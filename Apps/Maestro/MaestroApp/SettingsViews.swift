@@ -784,6 +784,27 @@ struct DeviceSettingsView: View {
                 .pickerStyle(.menu)
                 .disabled(true)
             }
+            if appState.device is XPCDeviceConnection || appState.device is ThunderboltDeviceConnection {
+                Toggle(isOn: Binding(
+                    get: { appState.followFrontPanelHelperValue },
+                    set: { appState.requestFollowFrontPanelChange($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        InfoLabel(title: "Follow the front panel while Maestro is closed",
+                                  paragraphs: SettingsInfoText.followFrontPanel,
+                                  helpSection: .volumeKeys, appState: appState)
+                        Text("For people who use the Symphony's front-panel knobs while Maestro isn't running.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!appState.followFrontPanelAvailable || appState.followFrontPanelWriteInProgress)
+                Text(appState.followFrontPanelCaption ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 16, alignment: .leading)
+                    .opacity(appState.followFrontPanelCaption == nil ? 0 : 1)
+            }
         } header: {
             Text("Volume Keys")
         } footer: {

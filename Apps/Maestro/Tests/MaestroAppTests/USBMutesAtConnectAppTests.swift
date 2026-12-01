@@ -43,6 +43,7 @@ private final class MuteUnit: XPCTransport, @unchecked Sendable {
     var guardedWrites = 0
     var reportAvailable = true
     var reportIdentity: UInt64? = MuteUnit.identity
+    var followedAtConnect: Set<UInt64> = []
     var configures: UInt64 = 1
     var configuration: USBHeadphoneConfiguration {
         USBHeadphoneConfiguration(unitIdentity: reportIdentity ?? 0,
@@ -86,6 +87,12 @@ private final class MuteUnit: XPCTransport, @unchecked Sendable {
             try await sendSetProperty(bRequest: 0x24, wValue: 0, wIndex: UInt16(index), data: Data([1]))
             return true
         } catch { return false }
+    }
+
+    func muteHeadphoneAtConnectOutcome(configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult {
+        guard configuration == self.configuration else { return .failed }
+        if followedAtConnect.contains(index) { return .followedFrontPanelUnmuted }
+        return await muteHeadphoneAtConnect(configuration: configuration, index: index) ? .accepted : .failed
     }
 
     func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64,
@@ -197,6 +204,18 @@ struct USBMutesAtConnectAppTests {
         #expect(unit.muteWrites.isEmpty)
         #expect(state.hp1Muted && state.hp2Muted)
         #expect(usb.savedMonitorMute(.headphone1) == true && usb.savedMonitorMute(.headphone2) == true)
+    }
+
+    @Test("a followed front-panel unmute is adopted instead of being overwritten at connect")
+    func adoptsFollowedFrontPanelUnmute() async throws {
+        let (state, usb, unit) = try make()
+        usb.recordSavedMonitorMute(.headphone1, muted: true)
+        unit.followedAtConnect = [0]
+        #expect(!(await step(state, usb, unit)))
+        #expect(unit.muteWrites.isEmpty)
+        #expect(state.hp1Muted == false)
+        #expect(unit.stateNotes.contains { $0.index == 0 && $0.muted == false && $0.connectSeed })
+        #expect(usb.savedMonitorMute(.headphone1) == false)
     }
 
     @Test("the shown mute changing while the step runs (a view or the Mac's control reading 'unmuted') never unmutes the unit or erases the saved mute")

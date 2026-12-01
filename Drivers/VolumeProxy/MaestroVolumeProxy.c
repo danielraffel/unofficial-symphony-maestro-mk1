@@ -254,13 +254,18 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    "setMonitorOutput" command (which output the volume and mute of
    "Maestro USB" move). 4: keeps both headphones for one USB unit, restores
    them under PreferenceLoadLock, and binds headphone observations and
-   connect mutes to its instance and configure. A helper from before the
+   connect mutes to its instance and configure. 5: the optional background
+   front-panel follow setting and poll. A helper from before the
    version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 4u
+#define MAESTRO_HELPER_VERSION 5u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
 #define HELPER_STATUS_UNIT_NOT_OPEN (-2)
+/* The front-panel follow poll has already recorded this headphone as
+   unmuted since the last app seed.  The connect-time safety mute must not
+   undo that newer observation. */
+#define HELPER_STATUS_FOLLOW_UNMUTED (-6)
 
 /* ── Which output the volume and mute of "Maestro USB" move ─────────────── */
 /* The original's "Audio Output" choice for the keyboard volume
@@ -355,6 +360,8 @@ typedef struct {
     bool levelKnown;
     bool muted;
     bool muteKnown;
+    bool followLevelChanged;
+    bool followMuteChanged;
 } HeadphoneState;
 
 typedef struct {
@@ -391,6 +398,7 @@ static bool     gSpeakerLineMode   = false;
 static uint8_t  gSpeakerAttenuation = 20;
 static bool     gSpeakerMuted       = false;
 static bool     gHasSpeakerLevel    = false;
+static bool     gHasSpeakerMute     = false;
 /* After "setMonitorOutput" the Mac's volume control still holds the level of
    the output chosen before, until Maestro has set it to the new output's.
    Until then (or until the wait runs out) a volume set louder than the new
@@ -404,6 +412,60 @@ static uint64_t gMuteWaitUntilNs   = 0;
    expires on its timer and must not be closed by the plug-in's echo. */
 static uint64_t gStartupVolumeWaitUntilNs = 0;
 static uint64_t gStartupMuteWaitUntilNs   = 0;
+/* Optional background front-panel follow. These values are owned by the
+   helper's single state file and all access happens on gQueue. */
+static bool gFollowFrontPanel = false;
+static bool gFollowFrontPanelEverEnabled = false;
+static uint64_t gFollowPollBackoffUntilNs = 0;
+static uint64_t gFollowPollBackoffNs = NSEC_PER_SEC;
+static _Atomic(uint64_t) gLastAppCommandNs = 0;
+static uint64_t gFollowHelperStartNs = 0;
+static _Atomic(bool) gFollowFrontPanelReply = false;
+static dispatch_source_t gFollowFrontPanelTimer = NULL;
+static xpc_connection_t *gAppPeers = NULL;
+static size_t gAppPeerCount = 0;
+static size_t gAppPeerCapacity = 0;
+static bool gAppPeerOverflow = false;
+typedef struct {
+    xpc_connection_t peer;
+    bool appOnlySeen;
+    bool pluginHandshakeSeen;
+    bool plugin;
+} PeerRecord;
+static PeerRecord *gPeerRecords = NULL;
+static size_t gPeerRecordCount = 0;
+static size_t gPeerRecordCapacity = 0;
+static bool gHeadphoneLevelFollowChanged[2];
+static bool gHeadphoneMuteFollowChanged[2];
+static bool gSpeakerModeKnown = false;
+static bool gLockedForPower = false;
+static unsigned gPowerLockGeneration;
+
+static void reset_follow_unit_state(void)
+{
+    memset(gHeadphoneLevelFollowChanged, 0, sizeof gHeadphoneLevelFollowChanged);
+    memset(gHeadphoneMuteFollowChanged, 0, sizeof gHeadphoneMuteFollowChanged);
+    /* The 0.9.36 helper retained the speaker mode across configure and close.
+       Follow mode needs a fresh live read, so only that mode forgets it at a
+       unit boundary. */
+    if (gFollowFrontPanel) {
+        gSpeakerModeKnown = false;
+        /* Keep the last known/persisted mode while the fresh read is unknown.
+           Volume-key writes use this value until the live mode settles. */
+    }
+    gFollowPollBackoffUntilNs = 0;
+    gFollowPollBackoffNs = NSEC_PER_SEC;
+}
+
+static void clear_followed_change_flags(void)
+{
+    memset(gHeadphoneLevelFollowChanged, 0, sizeof gHeadphoneLevelFollowChanged);
+    memset(gHeadphoneMuteFollowChanged, 0, sizeof gHeadphoneMuteFollowChanged);
+    for (unsigned i = 0; i < 2; i++) {
+        gHeadphones.outputs[i].followLevelChanged = false;
+        gHeadphones.outputs[i].followMuteChanged = false;
+    }
+}
 
 /* Whether a volume (or mute) set is taken. `value` and `expected` are an
    attenuation (more is quieter) or a mute (1 is muted). `waitUntil` is 0 when
@@ -510,6 +572,7 @@ static bool note_speaker_level(uint8_t bRequest, uint32_t nValue, const uint8_t 
             changed = true;
         }
         gSpeakerMuted = muted;
+        gHasSpeakerMute = true;
         return changed;
     }
     return false;
@@ -545,6 +608,10 @@ typedef struct {
     unsigned targetAttenuation;   /* the chosen output's level and mute */
     bool     targetMuted;
     HeadphoneBlock headphones;
+    bool     followFrontPanel;
+    bool     followFrontPanelEverEnabled;
+    bool     speakerModeKnown;
+    bool     speakerMuteKnown;
 } VolumeState;
 
 /* One line. The first two numbers are ALWAYS the speaker's attenuation and
@@ -554,19 +621,36 @@ typedef struct {
    the speaker mode is Line, the chosen output's attenuation and mute, and
    whether the speaker numbers are a level anyone set. The tagged headphone
    suffix carries an identity and the level, level-known, user mute and
-   mute-known fields for each output. Untagged legacy suffixes are ignored. */
+   mute-known fields for each output. Follow-enabled files append the global
+   option, an ever-enabled marker, the known speaker-mode bit, and the
+   independent speaker-mute-known bit. Old files omit those suffixes. */
 static int format_volume_state(char *buf, size_t size, const VolumeState *st)
 {
     char identity[32] = "none";
     if (st->headphones.identity)
         snprintf(identity, sizeof identity, "%" PRIu64, st->headphones.identity);
     const HeadphoneState *hp = st->headphones.outputs;
-    return snprintf(buf, size, "%u %d %u %d %u %d %d headphones %s %u %d %d %d %u %d %d %d\n",
+    /* Never for a helper whose option was never on: its file is the 0.9.36
+       line, byte for byte. */
+    const bool appendFollow = st->followFrontPanel || st->followFrontPanelEverEnabled;
+    const int base = snprintf(buf, size, "%u %d %u %d %u %d %d headphones %s %u %d %d %d %u %d %d %d",
                     st->speakerAttenuation, st->speakerMuted,
                     st->output, st->line ? 1 : 0, st->targetAttenuation, st->targetMuted ? 1 : 0,
                     st->speakerKnown ? 1 : 0, identity,
                     (unsigned)hp[0].attenuation, hp[0].levelKnown, hp[0].muted, hp[0].muteKnown,
                     (unsigned)hp[1].attenuation, hp[1].levelKnown, hp[1].muted, hp[1].muteKnown);
+    if (base < 0 || (size_t)base >= size) return base;
+    if (!appendFollow) return base + snprintf(buf + base, size - (size_t)base, "\n");
+    /* The last two: a headphone's user mute was changed by a followed
+       front-panel observation since Maestro last seeded it. Kept on disk so
+       a helper or Mac restart before Maestro opens does not lose it. */
+    return base + snprintf(buf + base, size - (size_t)base, " %d %d %d %d %d %d\n",
+                           st->followFrontPanel ? 1 : 0,
+                           st->followFrontPanelEverEnabled ? 1 : 0,
+                           st->speakerModeKnown ? 1 : 0,
+                           st->speakerMuteKnown ? 1 : 0,
+                           hp[0].followMuteChanged ? 1 : 0,
+                           hp[1].followMuteChanged ? 1 : 0);
 }
 
 static size_t state_token(const char **text, const char **token)
@@ -617,11 +701,23 @@ static bool parse_volume_state(const char *text, VolumeState *st)
     const bool headphone = st->output != MONITOR_OUTPUT_SPEAKERS;
     st->targetAttenuation = headphone ? (unsigned)t : (unsigned)a;
     st->targetMuted = headphone ? tm != 0 : m != 0;
+    st->speakerMuteKnown = st->speakerKnown;
 
     const char *tag;
-    if (state_token(&text, &tag) != 10 || memcmp(tag, "headphones", 10) != 0 ||
-        !state_uint(&text, UINT64_MAX, &st->headphones.identity) || !st->headphones.identity)
+    if (state_token(&text, &tag) != 10 || memcmp(tag, "headphones", 10) != 0)
         return true;
+    const char *identityToken;
+    const size_t identityLength = state_token(&text, &identityToken);
+    bool identityValid = false;
+    if (identityLength == 4 && memcmp(identityToken, "none", 4) == 0) {
+        identityValid = false;
+    } else {
+        const char *identityText = identityToken;
+        uint64_t identity = 0;
+        if (!state_uint(&identityText, UINT64_MAX, &identity) || identity == 0) return true;
+        identityValid = true;
+        st->headphones.identity = identity;
+    }
     for (unsigned i = 0; i < 2; i++) {
         uint64_t level = 0, levelKnown = 0, mute = 0, muteKnown = 0;
         const bool validLevel = state_uint(&text, 64, &level);
@@ -633,6 +729,30 @@ static bool parse_volume_state(const char *text, VolumeState *st)
             .muted = mute != 0, .muteKnown = validMute && muteKnown
         };
     }
+    if (!identityValid) st->headphones.identity = 0;
+    /* The follow suffix (helper 5): six 0/1 fields. 0.9.36 files have none.
+       Fields are applied only when the first four are all present and
+       valid; the two per-headphone flags are optional. Anything after the
+       known fields belongs to a newer helper and is ignored. */
+    uint64_t tail[6];
+    size_t tailCount = 0;
+    while (tailCount < sizeof tail / sizeof tail[0]) {
+        const char *probe = text;
+        uint64_t value = 0;
+        if (!state_uint(&probe, 1, &value)) break;
+        text = probe;
+        tail[tailCount++] = value;
+    }
+    if (tailCount >= 4) {
+        st->followFrontPanel = tail[0] != 0;
+        st->followFrontPanelEverEnabled = tail[1] != 0;
+        st->speakerModeKnown = tail[2] != 0;
+        st->speakerMuteKnown = tail[3] != 0;
+        if (tailCount == 6) {
+            st->headphones.outputs[0].followMuteChanged = tail[4] != 0;
+            st->headphones.outputs[1].followMuteChanged = tail[5] != 0;
+        }
+    }
     return true;
 }
 
@@ -643,8 +763,9 @@ static bool note_speaker_mode(uint8_t bRequest, uint32_t nValue, const uint8_t *
 {
     if (bRequest != VCMD_SPEAKER_MODE || nValue != 0 || !data || len < 1) return false;
     const bool line = data[0] == 0;
-    if (line == gSpeakerLineMode) return false;
+    if (line == gSpeakerLineMode && gSpeakerModeKnown) return false;
     gSpeakerLineMode = line;
+    gSpeakerModeKnown = true;
     return true;
 }
 
@@ -697,7 +818,9 @@ static bool save_volume_state(void)
     char text[160];
     note_target_level();
     const VolumeState st = { gSpeakerAttenuation, gSpeakerMuted, gHasSpeakerLevel, gMonitorOutput,
-                             gSpeakerLineMode, gCachedAttenuation, gCachedMuted, gHeadphones };
+                             gSpeakerLineMode, gCachedAttenuation, gCachedMuted, gHeadphones,
+                             gFollowFrontPanel, gFollowFrontPanelEverEnabled,
+                             gSpeakerModeKnown, gHasSpeakerMute };
     int length = format_volume_state(text, sizeof text, &st);
     bool formatted = length >= 0 && (size_t)length < sizeof text;
     if (!formatted) errno = EOVERFLOW;
@@ -781,10 +904,20 @@ static bool note_headphone_write(uint8_t request, uint32_t index, const uint8_t 
         keep_headphone_state(index, true, data[0], false, false);
         gHeadphoneLevelRestorePending[index] = false;
         gHeadphoneLevelChanged[index] = true;
+        if (gHeadphoneLevelFollowChanged[index] || gHeadphones.outputs[index].followLevelChanged) {
+            gHeadphoneLevelFollowChanged[index] = false;
+            gHeadphones.outputs[index].followLevelChanged = false;
+            gVolumeStateDirty = true;
+        }
     } else if (request == VCMD_HEADPHONE_MUTE && data[0] <= 1) {
         keep_headphone_state(index, false, 0, true, data[0] != 0);
         gHeadphoneMuteRestorePending[index] = false;
         gHeadphoneMuteChanged[index] = true;
+        if (gHeadphoneMuteFollowChanged[index] || gHeadphones.outputs[index].followMuteChanged) {
+            gHeadphoneMuteFollowChanged[index] = false;
+            gHeadphones.outputs[index].followMuteChanged = false;
+            gVolumeStateDirty = true;
+        }
     } else return false;
     return gVolumeStateDirty;
 }
@@ -793,24 +926,59 @@ static bool note_headphone_write(uint8_t request, uint32_t index, const uint8_t 
    on this configure. It may also describe a value whose restore is pending.
    Report the latter separately so Maestro can reapply a pending mute. */
 static int observe_headphone_state(unsigned index, bool hasLevel, uint8_t level,
-                                   bool hasMute, bool muted, bool seed)
+                                   bool hasMute, bool muted, bool seed, bool followed)
 {
     select_headphone_block(gUnitIdentity);
     const HeadphoneState *saved = &gHeadphones.outputs[index];
-    bool changedLevel = seed && hasLevel && gHeadphoneLevelChanged[index];
-    bool changedMute = seed && hasMute && gHeadphoneMuteChanged[index];
+    bool changedLevel = seed && hasLevel && (gHeadphoneLevelChanged[index] || gHeadphoneLevelFollowChanged[index]);
+    bool changedMute = seed && hasMute && (gHeadphoneMuteChanged[index] || gHeadphoneMuteFollowChanged[index]);
     bool pendingLevel = seed && hasLevel && gHeadphoneLevelRestorePending[index] && level < saved->attenuation;
     bool pendingMute = seed && hasMute && gHeadphoneMuteRestorePending[index] && saved->muted && !muted;
-    bool keepLevel = changedLevel || pendingLevel;
-    bool keepMute = changedMute || pendingMute;
+    const bool blockedFollowLevel = followed && hasLevel && gHeadphoneLevelRestorePending[index] &&
+                                    level < saved->attenuation;
+    const bool blockedFollowMute = followed && hasMute && gHeadphoneMuteRestorePending[index] &&
+                                   saved->muted && !muted;
+    bool keepLevel = changedLevel || pendingLevel || blockedFollowLevel;
+    bool keepMute = changedMute || pendingMute || blockedFollowMute;
     keep_headphone_state(index, hasLevel && !keepLevel, level, hasMute && !keepMute, muted);
     if (hasLevel && !keepLevel) gHeadphoneLevelRestorePending[index] = false;
     if (hasMute && !keepMute) gHeadphoneMuteRestorePending[index] = false;
-    if (!seed) {
-        if (hasLevel) gHeadphoneLevelChanged[index] = true;
-        if (hasMute) gHeadphoneMuteChanged[index] = true;
+    if (seed) {
+        const bool oldFollowLevel = gHeadphones.outputs[index].followLevelChanged;
+        const bool oldFollowMute = gHeadphones.outputs[index].followMuteChanged;
+        if (hasLevel) gHeadphoneLevelFollowChanged[index] = false;
+        if (hasMute) gHeadphoneMuteFollowChanged[index] = false;
+        if (hasLevel) gHeadphones.outputs[index].followLevelChanged = false;
+        if (hasMute) gHeadphones.outputs[index].followMuteChanged = false;
+        if ((hasLevel && oldFollowLevel) || (hasMute && oldFollowMute)) gVolumeStateDirty = true;
+    } else if (followed) {
+        if (hasLevel && !blockedFollowLevel) {
+            gHeadphoneLevelFollowChanged[index] = true;
+            gHeadphones.outputs[index].followLevelChanged = true;
+        }
+        if (hasMute && !blockedFollowMute) {
+            gHeadphoneMuteFollowChanged[index] = true;
+            gHeadphones.outputs[index].followMuteChanged = true;
+        }
+    } else {
+        if (hasLevel) {
+            gHeadphoneLevelChanged[index] = true;
+            if (gHeadphoneLevelFollowChanged[index] || gHeadphones.outputs[index].followLevelChanged) {
+                gHeadphoneLevelFollowChanged[index] = false;
+                gHeadphones.outputs[index].followLevelChanged = false;
+                gVolumeStateDirty = true;
+            }
+        }
+        if (hasMute) {
+            gHeadphoneMuteChanged[index] = true;
+            if (gHeadphoneMuteFollowChanged[index] || gHeadphones.outputs[index].followMuteChanged) {
+                gHeadphoneMuteFollowChanged[index] = false;
+                gHeadphones.outputs[index].followMuteChanged = false;
+                gVolumeStateDirty = true;
+            }
+        }
     }
-    if (pendingLevel || pendingMute) return -4;
+    if (pendingLevel || pendingMute || blockedFollowLevel || blockedFollowMute) return -4;
     if (changedLevel || changedMute) return -5;
     return 0;
 }
@@ -835,7 +1003,7 @@ static int note_headphone_state(HeadphoneConfiguration configuration, uint64_t i
         forget_unidentified_headphone((unsigned)index, hasLevel, hasMute);
         return -2;
     }
-    int status = observe_headphone_state((unsigned)index, hasLevel, (uint8_t)level, hasMute, muted, seed);
+    int status = observe_headphone_state((unsigned)index, hasLevel, (uint8_t)level, hasMute, muted, seed, false);
     if (gVolumeStateDirty && !save_volume_state()) return -3;
     return status;
 }
@@ -865,12 +1033,17 @@ static bool read_volume_state_file(int dir, const char *path)
     gSpeakerAttenuation = (uint8_t)st.speakerAttenuation;
     gSpeakerMuted = st.speakerMuted;
     gHasSpeakerLevel = st.speakerKnown;
+    gHasSpeakerMute = st.speakerMuteKnown;
     gMonitorOutput = st.output;
     gSpeakerLineMode = st.line;
+    gSpeakerModeKnown = st.speakerModeKnown;
     gCachedAttenuation = (uint8_t)st.targetAttenuation;
     gCachedMuted = st.targetMuted;
     gHasReceivedVolume = st.output != MONITOR_OUTPUT_SPEAKERS || st.speakerKnown;
     gHeadphones = st.headphones;
+    gFollowFrontPanel = st.followFrontPanel;
+    gFollowFrontPanelEverEnabled = st.followFrontPanelEverEnabled;
+    atomic_store_explicit(&gFollowFrontPanelReply, gFollowFrontPanel, memory_order_release);
     gVolumeStateDirty = false;
     LOG("Loaded persisted volume state from %s: speaker %udB atten mute=%d, output=%u (%udB atten mute=%d), line=%d",
         path, st.speakerAttenuation, (int)st.speakerMuted, st.output, st.targetAttenuation,
@@ -2580,6 +2753,7 @@ static int open_usb_device(void)
 static void close_usb_device(void)
 {
     gUnitIdentity = 0;
+    reset_follow_unit_state();
     gHeadphoneRestoreReady = false;
     memset(gHeadphoneLevelRestorePending, 0, sizeof gHeadphoneLevelRestorePending);
     memset(gHeadphoneMuteRestorePending, 0, sizeof gHeadphoneMuteRestorePending);
@@ -2618,6 +2792,239 @@ static int headphone_transfer(bool read, HeadphoneRead request, uint8_t *bytes)
 static bool headphone_read(HeadphoneRead read, uint8_t *data)
 {
     return headphone_transfer(true, read, data) == read.length;
+}
+
+typedef struct {
+    uint8_t selection;
+    uint8_t attenuation;
+    uint8_t muteAll;
+} FrontPanelPoll;
+
+static bool parse_front_panel_poll(const uint8_t *data, size_t len, FrontPanelPoll *out)
+{
+    if (!data || len < 12 || !out) return false;
+    const uint32_t rate = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16)
+                        | ((uint32_t)data[2] << 8) | data[3];
+    if (rate < 32000 || rate > 200000 || data[4] > 1 || data[7] > 2 ||
+        data[8] > 11 || data[10] > 1 || data[11] > 1 ||
+        data[9] > (data[8] == 2 ? 64 : 127)) return false;
+    out->selection = data[8];
+    out->attenuation = data[8] == 2 ? data[9] : (data[9] > 64 ? 64 : data[9]);
+    out->muteAll = data[7];
+    return true;
+}
+
+/* The firmware's clear-on-read 0x28 pulse must be consumed exactly once. A
+   0xDB readiness read is the only decoy, and this path never calls recovery or
+   configure. */
+static bool read_front_panel_poll(uint8_t *data, uint16_t length)
+{
+    if (!data || length != 12) return false;
+    uint8_t decoy = 0;
+    if (!headphone_read((HeadphoneRead){0xDB, 0, 1}, &decoy) || decoy == 0 || decoy > 4)
+        return false;
+    if (headphone_read((HeadphoneRead){0x28, 1, length}, data) == false)
+        return false;
+    return memcmp(data, &decoy, 1) != 0;
+}
+
+static bool headphone_read_believed(HeadphoneRead read, uint8_t *data);
+
+static void follow_note_selected_cache(unsigned index, bool levelChanged, bool muteChanged)
+{
+    if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS && index == 2) {
+        if (levelChanged) { gCachedAttenuation = gSpeakerAttenuation; gHasReceivedVolume = true; }
+        if (muteChanged) { gCachedMuted = gSpeakerMuted; gHasReceivedVolume = true; }
+    } else if (index < 2 && gMonitorOutput == MONITOR_OUTPUT_HP1 + index) {
+        if (levelChanged) gCachedAttenuation = gHeadphones.outputs[index].attenuation;
+        if (muteChanged) gCachedMuted = gHeadphones.outputs[index].muted;
+    }
+}
+
+/* Apply a believed poll as notes only. No hardware write is reachable from
+   this function. */
+static bool apply_follow_front_panel_poll(const FrontPanelPoll *poll)
+{
+    if (!poll) return false;
+    const bool headphonesBelongToUnit = gUnitIdentity != 0 && gHeadphones.identity == gUnitIdentity;
+    bool changed = false;
+    bool selectedLevelChanged = false;
+    bool selectedMuteChanged = false;
+    if (poll->attenuation <= 64) {
+        if (poll->selection <= 1 && headphonesBelongToUnit) {
+            HeadphoneState *hp = &gHeadphones.outputs[poll->selection];
+            if (!hp->levelKnown || hp->attenuation != poll->attenuation) {
+                const int status = observe_headphone_state(poll->selection, true, poll->attenuation,
+                                                           false, false, false, true);
+                if (status != -4) changed = true;
+                if (status != -4 && gMonitorOutput == MONITOR_OUTPUT_HP1 + poll->selection)
+                    selectedLevelChanged = true;
+            }
+        } else if (poll->selection == 2 && gSpeakerModeKnown && !gSpeakerLineMode &&
+                   (!gHasSpeakerLevel || gSpeakerAttenuation != poll->attenuation)) {
+            gSpeakerAttenuation = poll->attenuation;
+            gHasSpeakerLevel = true;
+            changed = true;
+            if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) selectedLevelChanged = true;
+        }
+    }
+    if (poll->muteAll != 0) {
+        const bool muted = poll->muteAll == 2;
+        for (unsigned i = 0; i < 2 && headphonesBelongToUnit; i++) {
+            HeadphoneState *hp = &gHeadphones.outputs[i];
+            if (!hp->levelKnown || hp->attenuation == 64) continue;
+            if (!hp->muteKnown || hp->muted != muted) {
+                const int status = observe_headphone_state(i, false, 0, true, muted, false, true);
+                if (status != -4) changed = true;
+                if (status != -4 && gMonitorOutput == MONITOR_OUTPUT_HP1 + i) selectedMuteChanged = true;
+            }
+        }
+        if (gSpeakerModeKnown && !gSpeakerLineMode && gHasSpeakerLevel && gSpeakerAttenuation != 64 &&
+            gSpeakerMuted != muted) {
+            gSpeakerMuted = muted;
+            gHasSpeakerMute = true;
+            changed = true;
+            if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) selectedMuteChanged = true;
+        }
+    }
+    if (!changed) return false;
+    const unsigned selectedOutput = gMonitorOutput == MONITOR_OUTPUT_SPEAKERS
+        ? 2u : (unsigned)(gMonitorOutput - MONITOR_OUTPUT_HP1);
+    follow_note_selected_cache(selectedOutput, selectedLevelChanged, selectedMuteChanged);
+    gVolumeStateDirty = true;
+    schedule_volume_save();
+    report_volume_state(gAudioPluginPeer, selectedLevelChanged, selectedMuteChanged);
+    return true;
+}
+
+#define FRONT_PANEL_FOLLOW_INTERVAL_NS (1ull * NSEC_PER_SEC)
+#define FRONT_PANEL_FOLLOW_CONFIGURE_HOLDOFF_NS (2ull * NSEC_PER_SEC)
+#define FRONT_PANEL_FOLLOW_APP_QUIET_NS (3ull * NSEC_PER_SEC)
+
+static bool follow_window_active(uint64_t nowNs, uint64_t *deadline)
+{
+    if (!*deadline) return false;
+    if (nowNs >= *deadline) { *deadline = 0; return false; }
+    return true;
+}
+
+static bool follow_front_panel_tick_allowed(uint64_t nowNs)
+{
+    const uint64_t lastAppCommandNs = atomic_load_explicit(&gLastAppCommandNs, memory_order_acquire);
+    if (!gFollowFrontPanel || !gUSBDev || !gUnitIdentity || gLockedForPower ||
+        (gAppPeerCount != 0 || gAppPeerOverflow) ||
+        (lastAppCommandNs && nowNs >= lastAppCommandNs &&
+         nowNs - lastAppCommandNs < FRONT_PANEL_FOLLOW_APP_QUIET_NS) ||
+        (gFollowHelperStartNs && nowNs < gFollowHelperStartNs + 10ull * NSEC_PER_SEC) ||
+        !gConfiguredAtNs || nowNs < gConfiguredAtNs + FRONT_PANEL_FOLLOW_CONFIGURE_HOLDOFF_NS)
+        return false;
+    if (follow_window_active(nowNs, &gStartupVolumeWaitUntilNs) ||
+        follow_window_active(nowNs, &gStartupMuteWaitUntilNs) ||
+        follow_window_active(nowNs, &gVolumeWaitUntilNs) ||
+        follow_window_active(nowNs, &gMuteWaitUntilNs)) return false;
+    return true;
+}
+
+/* 0 not yet, 1 answering, 2 failing: only for the log lines below. */
+static int gFollowPollState;
+
+static void follow_front_panel_tick(void)
+{
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (!follow_front_panel_tick_allowed(nowNs)) return;
+    if (gFollowPollBackoffUntilNs && nowNs < gFollowPollBackoffUntilNs) return;
+    bool speakerModeForTick = gSpeakerModeKnown;
+    if (!speakerModeForTick) {
+        uint8_t mode = 0;
+        speakerModeForTick = headphone_read_believed((HeadphoneRead){VCMD_SPEAKER_MODE, 0, 1}, &mode) &&
+            (mode == 0 || mode == 2 || mode == 6 || mode == 8 || mode == 9 || mode == 10);
+        if (speakerModeForTick) note_speaker_mode(VCMD_SPEAKER_MODE, 0, &mode, 1);
+    }
+    uint8_t bytes[12];
+    FrontPanelPoll poll;
+    if (!read_front_panel_poll(bytes, sizeof bytes) || !parse_front_panel_poll(bytes, sizeof bytes, &poll)) {
+        /* Logged once per run of failures, so a report shows whether the
+           front panel could be read at all. */
+        if (gFollowPollState != 2) LOG("Front panel follow: the Symphony did not answer the check; trying again with longer pauses");
+        gFollowPollState = 2;
+        gFollowPollBackoffUntilNs = nowNs + gFollowPollBackoffNs;
+        if (gFollowPollBackoffNs < 8 * NSEC_PER_SEC) gFollowPollBackoffNs *= 2;
+        return;
+    }
+    if (gFollowPollState != 1) LOG("Front panel follow: checking the Symphony about once a second (speaker format %s)",
+                                   speakerModeForTick ? (gSpeakerLineMode ? "Line" : "known") : "not read yet");
+    gFollowPollState = 1;
+    if (poll.muteAll) LOG("Front panel follow: mute button pressed on the Symphony (%s)", poll.muteAll == 2 ? "mute" : "unmute");
+    gFollowPollBackoffNs = NSEC_PER_SEC;
+    gFollowPollBackoffUntilNs = 0;
+    if (!speakerModeForTick) {
+        /* A failed mode read suppresses only speaker notes for this tick. */
+        const bool line = gSpeakerLineMode;
+        const bool known = gSpeakerModeKnown;
+        gSpeakerModeKnown = true;
+        gSpeakerLineMode = true;
+        apply_follow_front_panel_poll(&poll);
+        gSpeakerLineMode = line;
+        gSpeakerModeKnown = known;
+    } else {
+        apply_follow_front_panel_poll(&poll);
+    }
+}
+
+static void stop_follow_front_panel_timer(void)
+{
+    if (!gFollowFrontPanelTimer) return;
+    dispatch_source_cancel(gFollowFrontPanelTimer);
+    dispatch_release(gFollowFrontPanelTimer);
+    gFollowFrontPanelTimer = NULL;
+}
+
+static void start_follow_front_panel_timer(void)
+{
+    if (!gFollowFrontPanel || gFollowFrontPanelTimer || !gQueue) return;
+    gFollowFrontPanelTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
+    if (!gFollowFrontPanelTimer) return;
+    dispatch_source_set_timer(gFollowFrontPanelTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, FRONT_PANEL_FOLLOW_INTERVAL_NS),
+                              FRONT_PANEL_FOLLOW_INTERVAL_NS, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gFollowFrontPanelTimer, ^{ follow_front_panel_tick(); });
+    dispatch_resume(gFollowFrontPanelTimer);
+}
+
+static bool set_follow_front_panel(bool enabled)
+{
+    const bool old = gFollowFrontPanel;
+    const bool oldEverEnabled = gFollowFrontPanelEverEnabled;
+    bool oldLevelFlags[2], oldMuteFlags[2];
+    bool oldPersistedLevelFlags[2], oldPersistedMuteFlags[2];
+    memcpy(oldLevelFlags, gHeadphoneLevelFollowChanged, sizeof oldLevelFlags);
+    memcpy(oldMuteFlags, gHeadphoneMuteFollowChanged, sizeof oldMuteFlags);
+    for (unsigned i = 0; i < 2; i++) {
+        oldPersistedLevelFlags[i] = gHeadphones.outputs[i].followLevelChanged;
+        oldPersistedMuteFlags[i] = gHeadphones.outputs[i].followMuteChanged;
+    }
+    gFollowFrontPanel = enabled;
+    if (enabled) gFollowFrontPanelEverEnabled = true;
+    /* What was known of the speaker mode while the option was off may be
+       another unit's: the first tick reads this unit's own. */
+    if (enabled && !old) gSpeakerModeKnown = false;
+    if (!enabled) clear_followed_change_flags();
+    if (!save_volume_state()) {
+        gFollowFrontPanel = old;
+        gFollowFrontPanelEverEnabled = oldEverEnabled;
+        memcpy(gHeadphoneLevelFollowChanged, oldLevelFlags, sizeof oldLevelFlags);
+        memcpy(gHeadphoneMuteFollowChanged, oldMuteFlags, sizeof oldMuteFlags);
+        for (unsigned i = 0; i < 2; i++) {
+            gHeadphones.outputs[i].followLevelChanged = oldPersistedLevelFlags[i];
+            gHeadphones.outputs[i].followMuteChanged = oldPersistedMuteFlags[i];
+        }
+        atomic_store_explicit(&gFollowFrontPanelReply, old, memory_order_release);
+        if (old) start_follow_front_panel_timer(); else stop_follow_front_panel_timer();
+        return false;
+    }
+    atomic_store_explicit(&gFollowFrontPanelReply, enabled, memory_order_release);
+    if (enabled) start_follow_front_panel_timer(); else stop_follow_front_panel_timer();
+    return true;
 }
 
 static bool wait_for_headphone_restore(void)
@@ -2720,6 +3127,13 @@ static int mute_headphone_at_connect(HeadphoneConfiguration configuration, uint6
        and count still bind the write to that exact open configuration. */
     if (!gUSBDev || configuration.identity != gUnitIdentity ||
         configuration.instance != gHelperInstance || configuration.configures != gConfigureCount) return -2;
+    if (gFollowFrontPanel && gHeadphones.identity == gUnitIdentity &&
+        gHeadphones.outputs[index].muteKnown && !gHeadphones.outputs[index].muted &&
+        gHeadphones.outputs[index].followMuteChanged) {
+        LOG("Headphone %u connect mute refused: follow poll recorded a newer unmuted front-panel state",
+            (unsigned)index + 1);
+        return HELPER_STATUS_FOLLOW_UNMUTED;
+    }
     uint8_t on = 1;
     if (headphone_transfer(false, (HeadphoneRead){VCMD_HEADPHONE_MUTE, (uint16_t)index, 1}, &on)) return -1;
     if (!gUnitIdentity) forget_unidentified_headphone((unsigned)index, false, true);
@@ -2752,6 +3166,19 @@ static void configure_headphones(bool locked)
        four writes (4 x 150 ms) and four confirmations (4 x 870 ms).
        The surrounding legacy routing and lock/unlock are unchanged. */
     gHeadphoneRestoreReady = locked && wait_for_headphone_restore();
+    /* Read the speaker mode only after the readiness wait.  Once 0xDB has
+       answered, it is a usable decoy for the believed 0x25 read. */
+    if (gFollowFrontPanel && gHeadphoneRestoreReady) {
+        uint8_t mode = 0;
+        if (headphone_read_believed((HeadphoneRead){VCMD_SPEAKER_MODE, 0, 1}, &mode) &&
+            (mode == 0 || mode == 2 || mode == 6 || mode == 8 || mode == 9 || mode == 10)) {
+            note_speaker_mode(VCMD_SPEAKER_MODE, 0, &mode, 1);
+            LOG("SpeakerMode read during configure: %u (%s)", mode,
+                gSpeakerLineMode ? "Line" : "non-Line");
+        } else {
+            LOG("SpeakerMode read during configure: unknown");
+        }
+    }
     gUnitIdentity = locked ? read_headphone_unit_identity() : 0;
     const bool restore = gUnitIdentity && gHeadphones.identity == gUnitIdentity;
     if (gUnitIdentity) select_headphone_block(gUnitIdentity);
@@ -2844,8 +3271,6 @@ static int current_board_type(uint32_t board)
     return (type >= 1 && type <= 7) ? type : -1;
 }
 
-static bool gLockedForPower;
-static unsigned gPowerLockGeneration;
 static void power_unlock_retry(unsigned generation);
 
 static int configure_fpga_routing(void)
@@ -2854,6 +3279,7 @@ static int configure_fpga_routing(void)
     flush_volume_state();
     const uint64_t configure = ++gConfigureCount;
     gUnitIdentity = 0;
+    reset_follow_unit_state();
     gHeadphoneRestoreReady = false;
     memset(gHeadphoneLevelVerified, 0, sizeof gHeadphoneLevelVerified);
     memset(gHeadphoneMuteVerified, 0, sizeof gHeadphoneMuteVerified);
@@ -2882,25 +3308,45 @@ static int configure_fpga_routing(void)
        overwrites it — the hardware hears only one volume value. */
     uint8_t vol = gHasReceivedVolume ? gCachedAttenuation : 20;
     uint8_t muteVal = gHasReceivedVolume ? (gCachedMuted ? 1 : 0) : 0;
-    if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
-        err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &vol, 1);
-        LOG("SpeakerVolume(%ddB atten%s): %s", vol,
-            gHasReceivedVolume ? " [cached]" : " [default]",
-            err ? "FAILED" : "OK");
-
-        err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &muteVal, 1);
-        LOG("SpeakerMute(%s%s): %s",
-            muteVal ? "muted" : "unmuted",
-            gHasReceivedVolume ? " [cached]" : " [default]",
-            err ? "FAILED" : "OK");
-    } else {
-        /* A headphone is the chosen output. The speakers get their own kept
-           level, as every configure did (never the headphone's), and only
-           when one was ever set. */
-        if (gHasSpeakerLevel) {
+    if (!gFollowFrontPanel) {
+        /* Option OFF is byte-for-byte 0.9.36. It always writes the speaker
+           pair when speakers are selected, including the 20 dB/unmuted first
+           run, and writes both fields from the kept speaker state otherwise. */
+        if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
+            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &vol, 1);
+            LOG("SpeakerVolume(%ddB atten%s): %s", vol,
+                gHasReceivedVolume ? " [cached]" : " [default]", err ? "FAILED" : "OK");
+            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &muteVal, 1);
+            LOG("SpeakerMute(%s%s): %s", muteVal ? "muted" : "unmuted",
+                gHasReceivedVolume ? " [cached]" : " [default]", err ? "FAILED" : "OK");
+        } else if (gHasSpeakerLevel) {
             uint8_t spk = gSpeakerAttenuation, spkMute = gSpeakerMuted ? 1 : 0;
             err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &spk, 1);
             LOG("SpeakerVolume(%ddB atten [kept]): %s", spk, err ? "FAILED" : "OK");
+            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &spkMute, 1);
+            LOG("SpeakerMute(%s [kept]): %s", spkMute ? "muted" : "unmuted", err ? "FAILED" : "OK");
+        }
+    } else if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
+        /* Follow mode only writes the fields it has learned from the poll. */
+        if (gHasSpeakerLevel) {
+            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &gSpeakerAttenuation, 1);
+            LOG("SpeakerVolume(%ddB atten [known]): %s", gSpeakerAttenuation,
+                err ? "FAILED" : "OK");
+        }
+        if (gHasSpeakerMute) {
+            muteVal = gSpeakerMuted ? 1 : 0;
+            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &muteVal, 1);
+            LOG("SpeakerMute(%s [known]): %s", muteVal ? "muted" : "unmuted",
+                err ? "FAILED" : "OK");
+        }
+    } else {
+        if (gHasSpeakerLevel) {
+            uint8_t spk = gSpeakerAttenuation;
+            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &spk, 1);
+            LOG("SpeakerVolume(%ddB atten [kept]): %s", spk, err ? "FAILED" : "OK");
+        }
+        if (gHasSpeakerMute) {
+            uint8_t spkMute = gSpeakerMuted ? 1 : 0;
             err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &spkMute, 1);
             LOG("SpeakerMute(%s [kept]): %s", spkMute ? "muted" : "unmuted", err ? "FAILED" : "OK");
         }
@@ -3621,13 +4067,137 @@ static void select_monitor_output(uint32_t output, uint8_t attenuation, bool mut
     gCachedAttenuation = attenuation;
     gCachedMuted = muted;
     gHasReceivedVolume = true;
+    note_target_level();
+    if (output == MONITOR_OUTPUT_SPEAKERS) gHasSpeakerMute = true;
     /* Until the Mac's control holds this output's values. */
     gVolumeWaitUntilNs = gMuteWaitUntilNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) + SLIDER_WAIT_NS;
     save_volume_state();
 }
 
+static bool plugin_command(const char *cmd)
+{
+    if (!cmd) return false;
+    /* Only these four commands are emitted by the AudioServerPlugin. A peer
+       becomes the plugin only after its requestAudioShmem handshake and only
+       if it has never sent anything else. */
+    static const char *plugin[] = {
+        "setAttenuation", "setMute", "setHardwareRate", "requestAudioShmem"
+    };
+    for (unsigned i = 0; i < sizeof plugin / sizeof plugin[0]; i++)
+        if (strcmp(cmd, plugin[i]) == 0) return true;
+    return false;
+}
+
+static void app_peer_add(xpc_connection_t peer)
+{
+    const bool wasEmpty = gAppPeerCount == 0;
+    for (size_t i = 0; i < gAppPeerCount; i++) if (gAppPeers[i] == peer) return;
+    if (gAppPeerCount == gAppPeerCapacity) {
+        size_t capacity = gAppPeerCapacity ? gAppPeerCapacity * 2 : 4;
+        xpc_connection_t *peers = realloc(gAppPeers, capacity * sizeof(*peers));
+        if (!peers) {
+            /* Allocation failure is fail-closed for polling. */
+            gAppPeerOverflow = true;
+            return;
+        }
+        gAppPeers = peers;
+        gAppPeerCapacity = capacity;
+    }
+    xpc_retain(peer);
+    gAppPeers[gAppPeerCount++] = peer;
+    if (wasEmpty) {
+        /* Anything the poll saw before an app connected is older than the
+           app's first read.  Keep writes and app notes, which use the separate
+           changed arrays, intact. */
+        memset(gHeadphoneLevelFollowChanged, 0, sizeof gHeadphoneLevelFollowChanged);
+        memset(gHeadphoneMuteFollowChanged, 0, sizeof gHeadphoneMuteFollowChanged);
+    }
+}
+
+static void app_peer_remove(xpc_connection_t peer);
+
+static PeerRecord *peer_record_find(xpc_connection_t peer)
+{
+    for (size_t i = 0; i < gPeerRecordCount; i++)
+        if (gPeerRecords[i].peer == peer) return &gPeerRecords[i];
+    return NULL;
+}
+
+static void peer_record_add(xpc_connection_t peer)
+{
+    if (peer_record_find(peer)) return;
+    if (gPeerRecordCount == gPeerRecordCapacity) {
+        size_t capacity = gPeerRecordCapacity ? gPeerRecordCapacity * 2 : 4;
+        PeerRecord *records = realloc(gPeerRecords, capacity * sizeof(*records));
+        if (!records) {
+            gAppPeerOverflow = true;
+            return;
+        }
+        gPeerRecords = records;
+        gPeerRecordCapacity = capacity;
+    }
+    xpc_retain(peer);
+    gPeerRecords[gPeerRecordCount++] = (PeerRecord){ .peer = peer };
+    app_peer_add(peer); /* unknown peers are app peers until proven plugin */
+}
+
+static void peer_record_remove(xpc_connection_t peer)
+{
+    for (size_t i = 0; i < gPeerRecordCount; i++) {
+        if (gPeerRecords[i].peer != peer) continue;
+        app_peer_remove(peer);
+        xpc_release(gPeerRecords[i].peer);
+        gPeerRecords[i] = gPeerRecords[--gPeerRecordCount];
+        return;
+    }
+}
+
+static void peer_mark_command(xpc_connection_t peer, bool isPluginCommand, bool isShmemRequest)
+{
+    PeerRecord *record = peer_record_find(peer);
+    if (!record) {
+        peer_record_add(peer);
+        record = peer_record_find(peer);
+    }
+    if (!record) return;
+    if (isShmemRequest) record->pluginHandshakeSeen = true;
+    if (!isPluginCommand) {
+        record->appOnlySeen = true;
+        record->plugin = false;
+        app_peer_add(peer);
+    } else if (record->pluginHandshakeSeen && !record->appOnlySeen && !record->plugin) {
+        record->plugin = true;
+        app_peer_remove(peer);
+    }
+}
+
+static void app_peer_remove(xpc_connection_t peer)
+{
+    for (size_t i = 0; i < gAppPeerCount; i++) {
+        if (gAppPeers[i] != peer) continue;
+        xpc_release(gAppPeers[i]);
+        gAppPeers[i] = gAppPeers[--gAppPeerCount];
+        return;
+    }
+}
+
+static void mark_peer_command(xpc_connection_t peer, bool isPluginCommand, bool isShmemRequest)
+{
+    if (!gQueue) return;
+    xpc_retain(peer);
+    dispatch_async(gQueue, ^{
+        peer_mark_command(peer, isPluginCommand, isShmemRequest);
+        xpc_release(peer);
+    });
+}
+
 static void handle_peer(xpc_connection_t peer) {
     LOG("New XPC peer connected");
+    xpc_retain(peer);
+    dispatch_async(gQueue, ^{
+        peer_record_add(peer);
+        xpc_release(peer);
+    });
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
         if (xpc_get_type(msg) == XPC_TYPE_ERROR) {
             LOG("XPC peer disconnected");
@@ -3637,6 +4207,7 @@ static void handle_peer(xpc_connection_t peer) {
                     xpc_release(gAudioPluginPeer);
                     gAudioPluginPeer = NULL;
                 }
+                peer_record_remove(peer);
                 xpc_release(peer);
             });
             return;
@@ -3658,6 +4229,22 @@ static void handle_peer(xpc_connection_t peer) {
 
         const char *cmd = xpc_dictionary_get_string(msg, "command");
         if (!cmd) return;
+
+        const bool isPluginCommand = plugin_command(cmd);
+        const bool isShmemRequest = strcmp(cmd, "requestAudioShmem") == 0;
+        if (!isPluginCommand) {
+            /* This is the tick's immediate, lock-free app-traffic gate. It
+               must happen before any queue hop or retain. */
+            atomic_store_explicit(&gLastAppCommandNs,
+                                  clock_gettime_nsec_np(CLOCK_MONOTONIC),
+                                  memory_order_release);
+        }
+        /* With follow disabled, steady-state plug-in traffic needs no queue
+           hop. The handshake is still recorded so the peer can be removed
+           from the fail-closed app set. */
+        if (isShmemRequest ||
+            atomic_load_explicit(&gFollowFrontPanelReply, memory_order_acquire))
+            mark_peer_command(peer, isPluginCommand, isShmemRequest);
 
         LOG_V("XPC command: %s", cmd);
 
@@ -3751,6 +4338,7 @@ static void handle_peer(xpc_connection_t peer) {
                 /* Cache before writing — used by restore_cached_volume() after recovery */
                 gCachedMuted = muted;
                 const bool headphone = gMonitorOutput != MONITOR_OUTPUT_SPEAKERS;
+                if (!headphone) gHasSpeakerMute = true;
                 if (!headphone) save_volume_state();
                 if (gUSBDev) {
                     int err = set_hw_mute(gMonitorOutput, muted);
@@ -4164,16 +4752,34 @@ static void handle_peer(xpc_connection_t peer) {
             });
 
         } else if (strcmp(cmd, "helperVersion") == 0) {
-            /* Which helper this is (see MAESTRO_HELPER_VERSION). */
+            /* This probe must remain independent of gQueue.  Configure and
+               recovery can occupy it for seconds, while the app gives this
+               compatibility question only a short deadline.  App-peer
+               classification was queued above before any command block. */
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             if (reply) {
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
-                /* The output the volume and mute move now, so that Maestro
-                   only sends "setMonitorOutput" when it differs. Read without
-                   the queue: a stale answer costs one repeated command. */
                 xpc_dictionary_set_uint64(reply, "monitorOutput", gMonitorOutput);
+                xpc_dictionary_set_bool(reply, "followFrontPanel",
+                                        atomic_load_explicit(&gFollowFrontPanelReply, memory_order_acquire));
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
+            }
+        } else if (strcmp(cmd, "setFollowFrontPanel") == 0) {
+            xpc_object_t enabledValue = xpc_dictionary_get_value(msg, "enabled");
+            const bool valid = enabledValue && xpc_get_type(enabledValue) == XPC_TYPE_BOOL;
+            const bool enabled = valid && xpc_bool_get_value(enabledValue);
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (reply) {
+                xpc_retain(peer);
+                dispatch_async(gQueue, ^{
+                    const bool saved = valid && set_follow_front_panel(enabled);
+                    xpc_dictionary_set_int64(reply, "status", saved ? 0 : -1);
+                    xpc_dictionary_set_bool(reply, "enabled", gFollowFrontPanel);
+                    xpc_connection_send_message(peer, reply);
+                    xpc_release(reply);
+                    xpc_release(peer);
+                });
             }
         } else if (strcmp(cmd, "setMixerParam") == 0) {
             /* Dedicated mixer parameter command — bypasses generic setProperty.
@@ -4589,6 +5195,8 @@ int main(void) {
     /* Load persisted volume/mute state from previous run (survives proxy restarts) */
     load_volume_state();
     load_digital_state();
+    gFollowHelperStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (gFollowFrontPanel) start_follow_front_panel_timer();
 
     /* Leave the hardware alone on daemon replacement, but finish any
        deferred volume-state write before launchd starts the next instance. */

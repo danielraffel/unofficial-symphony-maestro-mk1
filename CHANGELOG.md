@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.37 (beta)
+
+This beta adds an optional setting for people who use the Symphony's front-panel knobs while Maestro is closed. Nothing changes unless you turn it on.
+
+### New
+
+- **Device Settings › Volume Keys › Follow the front panel while Maestro is closed** (off unless you turn it on; USB only for now). Turn it on if you change speaker or headphone levels or mutes on the Symphony's front panel while Maestro is not running. Maestro's background helper then keeps track of those changes, so a headphone you turned up or unmuted there is no longer turned back down or muted again the next time the Symphony or the Mac restarts.
+- While it is on and Maestro is closed, the helper asks the Symphony for changes about once a second, including while you record or play. While Maestro is open the helper does not ask; Maestro follows the front panel itself, as before.
+- Speaker changes are followed in every speaker format except Line.
+- Over ThunderBridge and PCIe the setting is shown but not available yet.
+- Help has a new question that explains it: "What does 'Follow the front panel while Maestro is closed' do?"
+
+### Changes that may affect your setup
+
+- The update replaces the USB helper. The ThunderBridge and PCIe driver is unchanged (0.11.23, build 154).
+- With the setting off, everything behaves as in 0.9.36.
+
+### Please test
+
+- **Everything in 0.9.36 still applies with the setting off:** over USB, muted headphones at about -40 dB stay muted and at -40 dB through a power cycle of the Symphony, with Maestro open and with Maestro closed, with no burst of sound.
+- **With the setting on:** quit Maestro and wait 15 seconds. On the Symphony's front panel, unmute and turn a headphone up a little. Wait a few seconds, then switch the Symphony off and on. The headphone should still be unmuted and at the level you set. Then open Maestro: it should show the same and not mute it.
+- **Maestro open:** with the setting on and Maestro open, press the mute button on the Symphony. Maestro should show the change every time.
+- **Recording:** with the setting on and Maestro closed, record or play for a few minutes. Any clicks or dropouts?
+- If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
+
 ## 0.9.36 (beta)
 
 Over USB, this beta puts your headphone level and mute back when the Symphony is switched off and on, before any sound is let through, and also when Maestro is not open.

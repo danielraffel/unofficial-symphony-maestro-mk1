@@ -17,9 +17,23 @@ private final class KeysHelper: XPCTransport, @unchecked Sendable {
     private(set) var monitorOutputs: [(output: UInt64, attenuation: UInt64, muted: Bool)] = []
     var helperOutput: UInt64? = 1
     var accepts = true
+    var followValue = false
+    private(set) var followWrites: [Bool] = []
     /// What the helper answers to "helperVersion".
     var version: UInt64? = XPCDeviceConnection.audioOutputHelperVersion
     func helperVersion() async -> UInt64? { version }
+    func followFrontPanelEnabled() async -> Bool? {
+        guard (version ?? 0) >= XPCDeviceConnection.frontPanelFollowHelperVersion else { return nil }
+        return followValue
+    }
+    func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply {
+        guard accepts, (version ?? 0) >= XPCDeviceConnection.frontPanelFollowHelperVersion else {
+            return XPCFollowFrontPanelReply(succeeded: false, enabled: followValue)
+        }
+        followWrites.append(enabled)
+        followValue = enabled
+        return XPCFollowFrontPanelReply(succeeded: true, enabled: followValue)
+    }
 
     func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         lock.withLock { writes.append(bRequest) }
@@ -425,6 +439,56 @@ struct KeyboardVolumeOutputAppTests {
         // The helper restarted and came back on its saved output: nothing more.
         await state.serviceKeyboardVolumeOutput()
         #expect(helper.monitorOutputs.count == 1)
+    }
+
+    @Test("USB front-panel follow uses the helper-confirmed value and leaves it on a failed write")
+    func usbFrontPanelFollowRoundTrip() async throws {
+        let helper = KeysHelper()
+        helper.version = XPCDeviceConnection.frontPanelFollowHelperVersion
+        let (state, _) = try usb(helper)
+        await state.refreshUSBHelperVersion()
+        #expect(state.followFrontPanelAvailable)
+        #expect(!state.followFrontPanelHelperValue)
+        state.requestFollowFrontPanelChange(true)
+        state.requestFollowFrontPanelChange(true)
+        #expect(state.followFrontPanelWriteInProgress)
+        await state.followFrontPanelWriteTask?.value
+        #expect(state.followFrontPanelHelperValue && helper.followWrites == [true])
+        helper.accepts = false
+        state.requestFollowFrontPanelChange(false)
+        await state.followFrontPanelWriteTask?.value
+        #expect(state.followFrontPanelHelperValue)
+    }
+
+    @Test("helpers 3 and 4 keep Audio Output and report that follow needs a newer helper",
+          arguments: [UInt64(3), UInt64(4)])
+    func olderHelpersKeepLegacyVolumeOutput(version: UInt64) async throws {
+        let helper = KeysHelper()
+        helper.version = version
+        let (state, _) = try usb(helper)
+        await state.refreshUSBHelperVersion()
+        await state.serviceKeyboardVolumeOutput()
+        #expect(state.keyboardVolumeOutputAvailable)
+        #expect(state.followFrontPanelCaption == "Requires a newer USB helper.")
+        #expect(!state.followFrontPanelAvailable)
+    }
+
+    @Test("An older USB helper disables front-panel follow with its caption")
+    func usbFrontPanelFollowOlderHelper() async throws {
+        let helper = KeysHelper()
+        helper.version = XPCDeviceConnection.frontPanelFollowHelperVersion - 1
+        let (state, _) = try usb(helper)
+        await state.refreshUSBHelperVersion()
+        #expect(!state.followFrontPanelAvailable)
+        #expect(state.followFrontPanelCaption == "Requires a newer USB helper.")
+    }
+
+    @Test("ThunderBridge shows front-panel follow as unavailable and sends no write")
+    func thunderboltFrontPanelFollowUnavailable() {
+        let (state, _, driver) = thunderbolt()
+        #expect(state.followFrontPanelCaption == "Not available over ThunderBridge or PCIe yet.")
+        state.requestFollowFrontPanelChange(true)
+        #expect(driver.monitorOutputCalls.isEmpty)
     }
 
     @Test("USB: nothing is sent while the output's level cannot be read, or to an older helper")

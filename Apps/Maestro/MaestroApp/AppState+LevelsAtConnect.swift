@@ -281,9 +281,18 @@ extension AppState {
         for (index, output) in outputs.enumerated()
             where !adopt && mutes[output] == false && xpc.savedMonitorMute(output) == true {
             guard current() else { return true }
-            let written = await xpc.muteHeadphoneAtConnect(configuration, index: UInt64(index))
-            mutes[output] = written ? true : nil
-            wroteMute = true
+            let result = await xpc.muteHeadphoneAtConnectOutcome(configuration, index: UInt64(index))
+            switch result {
+            case .accepted:
+                mutes[output] = true
+                wroteMute = true
+            case .followedFrontPanelUnmuted:
+                // The helper's believed poll value is newer than the saved
+                // connect mute. Adopt that unmuted value and seed it below.
+                mutes[output] = false
+            case .failed:
+                mutes[output] = nil
+            }
         }
         if wroteMute {
             guard await xpc.helperHeadphoneConfiguration() == configuration,
@@ -299,8 +308,8 @@ extension AppState {
                                                           attenuation: nil, muted: muted, connectSeed: true)
                 guard current() else { return true }
                 if status == .pendingRestore && !muted {
-                    let written = await xpc.muteHeadphoneAtConnect(configuration, index: UInt64(index))
-                    mutes[output] = written ? true : nil
+                    let result = await xpc.muteHeadphoneAtConnectOutcome(configuration, index: UInt64(index))
+                    mutes[output] = result == .accepted ? true : (result == .followedFrontPanelUnmuted ? false : nil)
                 } else if status == .changedSinceRestore {
                     let selector: AudioPropertySelector = index == 0 ? .headphone1Mute : .headphone2Mute
                     mutes[output] = await xpc.restoreReadBelievedByte(PropertyAddress(selector: selector),

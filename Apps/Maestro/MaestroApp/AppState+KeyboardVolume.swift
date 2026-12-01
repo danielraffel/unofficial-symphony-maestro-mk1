@@ -193,21 +193,70 @@ extension AppState {
         return "The installed USB helper is older than this version of Maestro, so the keys control the speaker. Reinstall Maestro with USB support to choose another output."
     }
 
+    var followFrontPanelAvailable: Bool {
+        connectionMode == .hardware && device is XPCDeviceConnection && connectedUnit == nil &&
+            usbHelperVersionKnown && followFrontPanelHelperKnown &&
+            (usbHelperVersion ?? 0) >= XPCDeviceConnection.frontPanelFollowHelperVersion
+    }
+
+    var followFrontPanelCaption: String? {
+        if device is ThunderboltDeviceConnection { return "Not available over ThunderBridge or PCIe yet." }
+        guard device is XPCDeviceConnection, usbHelperVersionKnown,
+              let version = usbHelperVersion,
+              version < XPCDeviceConnection.frontPanelFollowHelperVersion else { return nil }
+        return "Requires a newer USB helper."
+    }
+
     /// Ask the USB helper its version once per connection and helper start.
     @MainActor
     func refreshUSBHelperVersion() async {
         guard let xpc = device as? XPCDeviceConnection, connectionMode == .hardware else { return }
         let key = (ObjectIdentifier(xpc), xpc.helperEpoch)
         if let known = usbHelperVersionKey, known == key { return }
-        let version = await xpc.helperVersionNumber()
+        let info = await xpc.helperVersionInfo()
         guard device === xpc, xpc.helperEpoch == key.1 else { return }
         usbHelperVersionKey = key
         // A helper that does not answer the question is an older one.
-        let answered = version ?? 0
+        let answered = info?.version ?? 0
+        usbHelperVersionKnown = info != nil
         if usbHelperVersion != answered { usbHelperVersion = answered }
+        followFrontPanelHelperKnown = info?.followFrontPanel != nil
+        followFrontPanelHelperValue = info?.followFrontPanel ?? false
         if usbKeysMoveSpeakerOnly {
             readASPVolume()
             readASPMute()
+        }
+    }
+
+    @MainActor
+    func requestFollowFrontPanelChange(_ enabled: Bool) {
+        guard followFrontPanelAvailable, !followFrontPanelWriteInProgress,
+              enabled != followFrontPanelHelperValue,
+              let xpc = device as? XPCDeviceConnection else { return }
+        let connection = ObjectIdentifier(xpc)
+        let epoch = xpc.helperEpoch
+        followFrontPanelWriteInProgress = true
+        followFrontPanelWriteTask = Task { @MainActor [weak self] in
+            defer { self?.followFrontPanelWriteInProgress = false }
+            guard let self, self.device === xpc, ObjectIdentifier(xpc) == connection,
+                  xpc.helperEpoch == epoch else { return }
+            let result = await xpc.setFollowFrontPanel(enabled)
+            guard self.device === xpc, xpc.helperEpoch == epoch else { return }
+            if result.succeeded {
+                self.followFrontPanelHelperValue = result.enabled
+            } else {
+                /* A real timeout can race the helper's queued disk write. Give
+                   that write a chance to finish before rereading the confirmed
+                   value. */
+                try? await Task.sleep(for: .milliseconds(250))
+                if let info = await xpc.helperVersionInfo(), self.device === xpc,
+                   xpc.helperEpoch == epoch {
+                    self.followFrontPanelHelperValue = info.followFrontPanel ?? false
+                    self.followFrontPanelHelperKnown = info.followFrontPanel != nil
+                    self.usbHelperVersionKnown = true
+                    self.usbHelperVersion = info.version
+                }
+            }
         }
     }
 

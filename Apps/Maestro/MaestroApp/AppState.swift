@@ -382,7 +382,15 @@ final class AppState: @unchecked Sendable {
         }
     }
     /// Active transport type (USB or Thunderbolt).
-    var transportType: TransportType? = nil
+    var transportType: TransportType? = nil {
+        didSet {
+            if transportType != .usb {
+                followFrontPanelHelperValue = false
+                followFrontPanelHelperKnown = false
+                usbHelperVersionKnown = false
+            }
+        }
+    }
     /// Whether the transport itself is present. ThunderBridge can remain
     /// enumerated while the downstream Symphony is powered off, so this must
     /// not be inferred from `connectionMode`.
@@ -1785,7 +1793,13 @@ final class AppState: @unchecked Sendable {
     /// The USB helper's version, with the connection and helper epoch it was
     /// read for; nil until read.
     var usbHelperVersion: UInt64?
+    @ObservationIgnored var usbHelperVersionKnown = false
     @ObservationIgnored var usbHelperVersionKey: (connection: ObjectIdentifier, epoch: UInt64)?
+    /// The last value confirmed by the USB helper's atomic state-file write.
+    var followFrontPanelHelperValue = false
+    var followFrontPanelHelperKnown = false
+    var followFrontPanelWriteInProgress = false
+    @ObservationIgnored var followFrontPanelWriteTask: Task<Void, Never>?
     /// The choices while no hardware is connected (simulation): not saved.
     @ObservationIgnored var keyboardVolumeSimulated: [DeviceUnit: UInt32] = [:]
     /// What has reached the driver or the helper (`serviceKeyboardVolumeOutput`).

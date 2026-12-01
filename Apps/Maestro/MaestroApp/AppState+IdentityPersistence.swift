@@ -529,13 +529,21 @@ extension AppState {
         guard device === connection, connectionMode == .hardware, isHardwareInitialized,
               !hardwareWritesSuspended else { return }
         if let seen = usbRestoredHelperEpoch, usbRestoredGeneration == unitAGeneration,
-           seen != connection.helperEpoch, !usbRestoreOwed {
-            // The helper restarted: no mixer route until the restore has run
-            // on the helper now answering.
-            usbMixersWritten = nil
-            usbRestoreOwed = true
-            usbRestoreRetryAfter = .distantPast
-            print("[Maestro] USB helper restarted: restoring mixers and routing")
+           seen != connection.helperEpoch {
+            // Re-probe the new helper immediately. The restore below can spend
+            // seconds on ordered USB reads and must not delay the setting state.
+            Task { @MainActor [weak self, weak connection] in
+                guard let self, let connection, self.device === connection else { return }
+                await self.refreshUSBHelperVersion()
+            }
+            if !usbRestoreOwed {
+                // The helper restarted: no mixer route until the restore has run
+                // on the helper now answering.
+                usbMixersWritten = nil
+                usbRestoreOwed = true
+                usbRestoreRetryAfter = .distantPast
+                print("[Maestro] USB helper restarted: restoring mixers and routing")
+            }
         }
         updateRestoreStatus()
         guard usbRestoreOwed, usbRestoreTask == nil, usbRestoreServiceTask == nil,

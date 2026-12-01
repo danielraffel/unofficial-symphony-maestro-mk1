@@ -509,7 +509,8 @@ struct USBRestoreOrderTests {
         let line = try #require(text.split(separator: "\n").first { $0.hasPrefix("#define MAESTRO_HELPER_VERSION ") })
         let number = try #require(UInt64(line.split(separator: " ").last?.dropLast() ?? ""))
         // The helper this app ships has everything the app can ask for.
-        #expect(number == XPCDeviceConnection.headphoneStateHelperVersion)
+        #expect(number == XPCDeviceConnection.frontPanelFollowHelperVersion)
+        #expect(number >= XPCDeviceConnection.headphoneStateHelperVersion)
         #expect(XPCDeviceConnection.requiredHelperVersion == 2)
         #expect(number >= XPCDeviceConnection.requiredHelperVersion)
         #expect(text.contains("strcmp(cmd, \"helperVersion\") == 0"))

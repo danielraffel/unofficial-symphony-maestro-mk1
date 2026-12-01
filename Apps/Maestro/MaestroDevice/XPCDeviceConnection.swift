@@ -25,6 +25,26 @@ public struct XPCPropertyReply: Sendable {
     }
 }
 
+public struct XPCFollowFrontPanelReply: Sendable, Equatable {
+    public let succeeded: Bool
+    public let enabled: Bool
+    public init(succeeded: Bool, enabled: Bool) {
+        self.succeeded = succeeded
+        self.enabled = enabled
+    }
+}
+
+public struct XPCHelperVersionReply: Sendable, Equatable {
+    public let version: UInt64
+    /// Nil means the helper answered its version question but predates the
+    /// front-panel-follow field.
+    public let followFrontPanel: Bool?
+    public init(version: UInt64, followFrontPanel: Bool?) {
+        self.version = version
+        self.followFrontPanel = followFrontPanel
+    }
+}
+
 // MARK: - XPC Transport Protocol
 
 /// Abstraction over the XPC connection for testability.
@@ -91,6 +111,19 @@ public protocol XPCTransport: Sendable {
     /// a helper from before the question existed, or one that is not there.
     func helperVersion() async -> UInt64?
 
+    /// One compatibility reply containing both the helper epoch's version and
+    /// the confirmed front-panel-follow value.
+    func helperVersionInfo() async -> XPCHelperVersionReply?
+
+    /// The helper-owned background front-panel-follow setting.
+    func followFrontPanelEnabled() async -> Bool?
+
+    /// Set the helper-owned setting. The reply contains both the disk-write
+    /// result and the value the helper actually retained.
+    func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply
+
+    func muteHeadphoneAtConnectOutcome(configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult
+
     /// The output the helper's volume and mute move now (1 speakers, 2
     /// Headphone 1, 3 Headphone 2), nil when it did not say.
     func helperMonitorOutput() async -> UInt64?
@@ -139,6 +172,12 @@ public enum USBHeadphoneNoteResult: Int64, Sendable {
     case accepted = 0
     case pendingRestore = -4
     case changedSinceRestore = -5
+    case failed = -1
+}
+
+public enum USBHeadphoneMuteAtConnectResult: Int64, Sendable {
+    case accepted = 0
+    case followedFrontPanelUnmuted = -6
     case failed = -1
 }
 
@@ -231,6 +270,17 @@ public extension XPCTransport {
 
     /// Transports that do not model configure reports use the legacy path.
     func helperVersion() async -> UInt64? { XPCDeviceConnection.audioOutputHelperVersion }
+    func helperVersionInfo() async -> XPCHelperVersionReply? {
+        guard let version = await helperVersion() else { return nil }
+        return XPCHelperVersionReply(version: version, followFrontPanel: await followFrontPanelEnabled())
+    }
+    func followFrontPanelEnabled() async -> Bool? { nil }
+    func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply {
+        XPCFollowFrontPanelReply(succeeded: false, enabled: false)
+    }
+    func muteHeadphoneAtConnectOutcome(configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult {
+        await muteHeadphoneAtConnect(configuration: configuration, index: index) ? .accepted : .failed
+    }
 
     /// Transports that do not model the helper's volume output say nothing
     /// and accept nothing.
@@ -422,6 +472,78 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }
+    }
+
+    public func helperVersionInfo() async -> XPCHelperVersionReply? {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "helperVersion")
+        let once = ResumeOnce<XPCHelperVersionReply?>()
+        return await withCheckedContinuation { continuation in
+            once.set(continuation)
+            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
+                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else { once.resume(nil); return }
+                let version = xpc_dictionary_get_uint64(reply, "helperVersion")
+                guard version != 0 else {
+                    once.resume(nil); return
+                }
+                let followValue = xpc_dictionary_get_value(reply, "followFrontPanel")
+                once.resume(XPCHelperVersionReply(version: version,
+                                                  followFrontPanel: followValue.map { xpc_bool_get_value($0) }))
+            }
+            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        }
+    }
+
+    public func followFrontPanelEnabled() async -> Bool? {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "helperVersion")
+        let once = ResumeOnce<Bool?>()
+        return await withCheckedContinuation { continuation in
+            once.set(continuation)
+            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
+                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
+                      xpc_dictionary_get_value(reply, "followFrontPanel") != nil else {
+                    once.resume(nil); return
+                }
+                once.resume(xpc_dictionary_get_bool(reply, "followFrontPanel"))
+            }
+            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        }
+    }
+
+    public func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply {
+        guard hardwareWriteGate.allowsWrites else {
+            return XPCFollowFrontPanelReply(succeeded: false, enabled: false)
+        }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "setFollowFrontPanel")
+        xpc_dictionary_set_bool(msg, "enabled", enabled)
+        let once = ResumeOnce<XPCFollowFrontPanelReply>()
+        return await withCheckedContinuation { continuation in
+            once.set(continuation)
+            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
+                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
+                      xpc_dictionary_get_value(reply, "status") != nil,
+                      xpc_dictionary_get_value(reply, "enabled") != nil else {
+                    once.resume(XPCFollowFrontPanelReply(succeeded: false, enabled: false)); return
+                }
+                once.resume(XPCFollowFrontPanelReply(
+                    succeeded: xpc_dictionary_get_int64(reply, "status") == 0,
+                    enabled: xpc_dictionary_get_bool(reply, "enabled")))
+            }
+            queue.asyncAfter(deadline: .now() + 20) {
+                once.resume(XPCFollowFrontPanelReply(succeeded: false, enabled: false))
+            }
+        }
+    }
+
+    public func muteHeadphoneAtConnectOutcome(configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult {
+        guard hardwareWriteGate.allowsWrites, index <= 1 else { return .failed }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "muteHeadphoneAtConnect")
+        setHeadphoneConfiguration(configuration, on: msg)
+        xpc_dictionary_set_uint64(msg, "index", index)
+        return USBHeadphoneMuteAtConnectResult(rawValue: await sendHeadphoneCommand(msg)) ?? .failed
     }
 
     public func writeShadow() async -> USBWriteShadow? {
@@ -754,12 +876,23 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// The first helper that persists and restores both headphone states.
     public static let headphoneStateHelperVersion: UInt64 = 4
 
+    /// The first helper with the optional background front-panel-follow poll.
+    public static let frontPanelFollowHelperVersion: UInt64 = 5
+
     /// The status the helper's "getProperty" replies with when it has no
     /// unit open (`MaestroVolumeProxy.c`, `HELPER_STATUS_UNIT_NOT_OPEN`).
     public static let helperStatusUnitNotOpen: Int64 = -2
 
     /// The helper's version, nil when it did not say.
     public func helperVersionNumber() async -> UInt64? { await transport.helperVersion() }
+
+    public func helperVersionInfo() async -> XPCHelperVersionReply? { await transport.helperVersionInfo() }
+
+    public func followFrontPanelEnabled() async -> Bool? { await transport.followFrontPanelEnabled() }
+
+    public func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply {
+        await transport.setFollowFrontPanel(enabled)
+    }
 
     /// The level and mute an output had when it became the keys' output.
     public struct KeyboardVolumeState: Sendable, Equatable {
@@ -786,12 +919,16 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     }
 
     public func muteHeadphoneAtConnect(_ configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool {
+        await muteHeadphoneAtConnectOutcome(configuration, index: index) == .accepted
+    }
+
+    public func muteHeadphoneAtConnectOutcome(_ configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult {
         await sequenceOwner.acquire()
         await paceRestoreTransfer()
         let canWrite = !Task.isCancelled && transport.isConnected
-        let accepted = canWrite ? await transport.muteHeadphoneAtConnect(configuration: configuration, index: index) : false
+        let result = canWrite ? await transport.muteHeadphoneAtConnectOutcome(configuration: configuration, index: index) : .failed
         await sequenceOwner.release()
-        return accepted
+        return result
     }
 
     public func syncHeadphoneMuteAtConnect(_ configuration: USBHeadphoneConfiguration, index: UInt64,
