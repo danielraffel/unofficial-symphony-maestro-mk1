@@ -7,6 +7,41 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.37</title>
+      <pubDate>Tue, 01 Dec 2026 10:07:46 GMT</pubDate>
+      <sparkle:version>0.9.37</sparkle:version>
+      <sparkle:shortVersionString>0.9.37</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.37</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+This beta adds an optional setting for people who use the Symphony's front-panel knobs while Maestro is closed. Nothing changes unless you turn it on.
+
+### New
+
+- **Device Settings › Volume Keys › Follow the front panel while Maestro is closed** (off unless you turn it on; USB only for now). Turn it on if you change speaker or headphone levels or mutes on the Symphony's front panel while Maestro is not running. Maestro's background helper then keeps track of those changes, so a headphone you turned up or unmuted there is no longer turned back down or muted again the next time the Symphony or the Mac restarts.
+- While it is on and Maestro is closed, the helper asks the Symphony for changes about once a second, including while you record or play. While Maestro is open the helper does not ask; Maestro follows the front panel itself, as before.
+- Speaker changes are followed in every speaker format except Line.
+- Over ThunderBridge and PCIe the setting is shown but not available yet.
+- Help has a new question that explains it: "What does 'Follow the front panel while Maestro is closed' do?"
+
+### Changes that may affect your setup
+
+- The update replaces the USB helper. The ThunderBridge and PCIe driver is unchanged (0.11.23, build 154).
+- With the setting off, everything behaves as in 0.9.36.
+
+### Please test
+
+- **Everything in 0.9.36 still applies with the setting off:** over USB, muted headphones at about -40 dB stay muted and at -40 dB through a power cycle of the Symphony, with Maestro open and with Maestro closed, with no burst of sound.
+- **With the setting on:** quit Maestro and wait 15 seconds. On the Symphony's front panel, unmute and turn a headphone up a little. Wait a few seconds, then switch the Symphony off and on. The headphone should still be unmuted and at the level you set. Then open Maestro: it should show the same and not mute it.
+- **Maestro open:** with the setting on and Maestro open, press the mute button on the Symphony. Maestro should show the change every time.
+- **Recording:** with the setting on and Maestro closed, record or play for a few minutes. Any clicks or dropouts?
+- If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.37/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="bX4t3ttPjn+CkyfBG3e73wthYLnhicHTjkMuZzliPaAngx7eYLGak/U3cNIuwcstMcJeLeS56zbYJ1OXjgMsCA==" length="6508810" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.36</title>
       <pubDate>Tue, 01 Dec 2026 00:11:05 GMT</pubDate>
       <sparkle:version>0.9.36</sparkle:version>
@@ -1888,6 +1923,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: WMO3E6Rh8vf35IUVShRG8OBV1Hf4GhZ1nI3hWy/KxBt+VKOHbDhALIpWmLE0xwcJFIwBLcb2fB260nSae94BBg==
-length: 202134
+edSignature: jNKYOUdLGdcI8kd/dG5j4cqEw6JYbpZf0OeaOJDnN0Hk7hJMq6sybXMYMamv4A7w+I5V099bRWAtUH1v6I9oCg==
+length: 205378
 -->
