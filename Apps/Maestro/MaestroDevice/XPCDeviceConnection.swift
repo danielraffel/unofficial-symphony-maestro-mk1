@@ -101,6 +101,18 @@ public protocol XPCTransport: Sendable {
     /// False when the helper refused or did not answer.
     func setMonitorOutput(_ output: UInt64, attenuation: UInt64, muted: Bool) async -> Bool
 
+    /// Record a headphone level and/or mute observed by Maestro without
+    /// writing the unit. The helper uses it for front-panel changes and the
+    /// post-connect seed, which preserves any safer pending restore value.
+    func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?,
+                            muted: Bool?, connectSeed: Bool) async -> USBHeadphoneNoteResult
+
+    /// Mute a headphone only if the helper still has this configuration open.
+    func muteHeadphoneAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool
+
+    /// Reconcile the selected Mac control without echoing a USB mute write.
+    func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64, muted: Bool) async -> Bool
+
     /// What the unit holds of what the helper wrote to it since it opened it
     /// (helper "getWriteShadow"): nil from a helper without the question, or
     /// with no unit open.
@@ -108,6 +120,26 @@ public protocol XPCTransport: Sendable {
 
     /// Whether the transport is connected.
     var isConnected: Bool { get }
+}
+
+/// The USB handle and configure on which a headphone observation was made.
+public struct USBHeadphoneConfiguration: Codable, Equatable, Sendable {
+    public let unitIdentity: UInt64
+    public let helperInstance: UInt64
+    public let configures: UInt64
+
+    public init(unitIdentity: UInt64, helperInstance: UInt64, configures: UInt64) {
+        self.unitIdentity = unitIdentity
+        self.helperInstance = helperInstance
+        self.configures = configures
+    }
+}
+
+public enum USBHeadphoneNoteResult: Int64, Sendable {
+    case accepted = 0
+    case pendingRestore = -4
+    case changedSinceRestore = -5
+    case failed = -1
 }
 
 /// What the unit holds, as far as the helper knows: every route and digital
@@ -130,11 +162,23 @@ public struct USBWriteShadow: Sendable, Equatable {
     /// (every configure puts all outputs and headphones back on the direct
     /// table); nil from a helper that does not say.
     public var configures: UInt64?
+    /// Whether each headphone's saved level and mute were verified during the
+    /// most recent configure, with the identity the helper read in that configure.
+    public var headphoneLevelVerified: [Bool]
+    public var headphoneMuteVerified: [Bool]
+    public var headphoneUnitIdentity: UInt64?
+    public var helperInstance: UInt64?
 
-    public init(routes: [UInt8: UInt8] = [:], digital: [UInt16: UInt8] = [:], configures: UInt64? = nil) {
+    public init(routes: [UInt8: UInt8] = [:], digital: [UInt16: UInt8] = [:], configures: UInt64? = nil,
+                headphoneLevelVerified: [Bool] = [], headphoneMuteVerified: [Bool] = [],
+                headphoneUnitIdentity: UInt64? = nil, helperInstance: UInt64? = nil) {
         self.routes = routes
         self.digital = digital
         self.configures = configures
+        self.headphoneLevelVerified = headphoneLevelVerified
+        self.headphoneMuteVerified = headphoneMuteVerified
+        self.headphoneUnitIdentity = headphoneUnitIdentity
+        self.helperInstance = helperInstance
     }
 
     static func isAudibleDestination(_ destination: UInt8) -> Bool {
@@ -185,14 +229,17 @@ public extension XPCTransport {
     /// app then keeps its SW Return L/R path and shows no software output meters.
     func getSoftwareOutputPeaks() async -> [Float]? { nil }
 
-    /// Test transports stand for the helper this app ships.
+    /// Transports that do not model configure reports use the legacy path.
     func helperVersion() async -> UInt64? { XPCDeviceConnection.audioOutputHelperVersion }
 
     /// Transports that do not model the helper's volume output say nothing
     /// and accept nothing.
     func helperMonitorOutput() async -> UInt64? { nil }
     func setMonitorOutput(_ output: UInt64, attenuation: UInt64, muted: Bool) async -> Bool { false }
-
+    func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?,
+                            muted: Bool?, connectSeed: Bool) async -> USBHeadphoneNoteResult { .failed }
+    func muteHeadphoneAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool { false }
+    func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64, muted: Bool) async -> Bool { false }
     /// Transports that do not model the helper's record know nothing: every
     /// write is sent.
     func writeShadow() async -> USBWriteShadow? { nil }
@@ -405,6 +452,16 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 if xpc_dictionary_get_value(reply, "configures") != nil {
                     shadow.configures = xpc_dictionary_get_uint64(reply, "configures")
                 }
+                func verification(_ key: String) -> [Bool] {
+                    guard let values = bytes(key, 2), values.allSatisfy({ $0 <= 1 }) else { return [] }
+                    return values.map { $0 == 1 }
+                }
+                shadow.headphoneLevelVerified = verification("headphoneLevelVerified")
+                shadow.headphoneMuteVerified = verification("headphoneMuteVerified")
+                let identity = xpc_dictionary_get_uint64(reply, "headphoneUnitIdentity")
+                shadow.headphoneUnitIdentity = identity == 0 ? nil : identity
+                let instance = xpc_dictionary_get_uint64(reply, "helperInstance")
+                shadow.helperInstance = instance == 0 ? nil : instance
                 once.resume(shadow)
             }
             // A helper from before the question does not answer it.
@@ -445,6 +502,60 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 once.resume(xpc_dictionary_get_int64(reply, "status") == 0)
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(false) }
+        }
+    }
+
+    public func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?,
+                                   muted: Bool?, connectSeed: Bool) async -> USBHeadphoneNoteResult {
+        guard index <= 1, attenuation.map({ $0 <= 64 }) ?? true, attenuation != nil || muted != nil,
+              hardwareWriteGate.allowsWrites else { return .failed }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "noteHeadphoneState")
+        setHeadphoneConfiguration(configuration, on: msg)
+        if connectSeed { xpc_dictionary_set_bool(msg, "connectSeed", true) }
+        xpc_dictionary_set_uint64(msg, "index", index)
+        if let attenuation { xpc_dictionary_set_uint64(msg, "attenuation", attenuation) }
+        if let muted { xpc_dictionary_set_bool(msg, "muted", muted) }
+        return USBHeadphoneNoteResult(rawValue: await sendHeadphoneCommand(msg)) ?? .failed
+    }
+
+    public func muteHeadphoneAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool {
+        guard hardwareWriteGate.allowsWrites, index <= 1 else { return false }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "muteHeadphoneAtConnect")
+        setHeadphoneConfiguration(configuration, on: msg)
+        xpc_dictionary_set_uint64(msg, "index", index)
+        return await sendHeadphoneCommand(msg) == 0
+    }
+
+    public func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64,
+                                           muted: Bool) async -> Bool {
+        guard hardwareWriteGate.allowsWrites, index <= 1 else { return false }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "syncHeadphoneMuteAtConnect")
+        setHeadphoneConfiguration(configuration, on: msg)
+        xpc_dictionary_set_uint64(msg, "index", index)
+        xpc_dictionary_set_bool(msg, "muted", muted)
+        return await sendHeadphoneCommand(msg) == 0
+    }
+
+    private func setHeadphoneConfiguration(_ configuration: USBHeadphoneConfiguration, on message: xpc_object_t) {
+        xpc_dictionary_set_uint64(message, "unitIdentity", configuration.unitIdentity)
+        xpc_dictionary_set_uint64(message, "helperInstance", configuration.helperInstance)
+        xpc_dictionary_set_uint64(message, "configures", configuration.configures)
+    }
+
+    private func sendHeadphoneCommand(_ msg: xpc_object_t) async -> Int64 {
+        let once = ResumeOnce<Int64>()
+        return await withCheckedContinuation { continuation in
+            once.set(continuation)
+            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
+                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
+                      let status = xpc_dictionary_get_value(reply, "status"),
+                      xpc_get_type(status) == XPC_TYPE_INT64 else { once.resume(-1); return }
+                once.resume(xpc_int64_get_value(status))
+            }
+            queue.asyncAfter(deadline: .now() + 2) { once.resume(-1) }
         }
     }
 
@@ -640,6 +751,9 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// still safe for mixers and routing from `requiredHelperVersion` on.
     public static let audioOutputHelperVersion: UInt64 = 3
 
+    /// The first helper that persists and restores both headphone states.
+    public static let headphoneStateHelperVersion: UInt64 = 4
+
     /// The status the helper's "getProperty" replies with when it has no
     /// unit open (`MaestroVolumeProxy.c`, `HELPER_STATUS_UNIT_NOT_OPEN`).
     public static let helperStatusUnitNotOpen: Int64 = -2
@@ -661,6 +775,36 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     public func keyboardVolumeOutputInHelper() async -> KeyboardVolumeOutput? {
         guard let value = await transport.helperMonitorOutput() else { return nil }
         return [KeyboardVolumeOutput.speakers, .headphone1, .headphone2].first { $0.helperValue == value }
+    }
+
+    /// Record a headphone state observed by Maestro without sending it to the
+    /// unit. Connect seeds distinguish pending restores from newer changes.
+    public func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?, muted: Bool?,
+                                   connectSeed: Bool = false) async -> USBHeadphoneNoteResult {
+        await transport.noteHeadphoneState(configuration: configuration, index: index, attenuation: attenuation,
+                                           muted: muted, connectSeed: connectSeed)
+    }
+
+    public func muteHeadphoneAtConnect(_ configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool {
+        await sequenceOwner.acquire()
+        await paceRestoreTransfer()
+        let canWrite = !Task.isCancelled && transport.isConnected
+        let accepted = canWrite ? await transport.muteHeadphoneAtConnect(configuration: configuration, index: index) : false
+        await sequenceOwner.release()
+        return accepted
+    }
+
+    public func syncHeadphoneMuteAtConnect(_ configuration: USBHeadphoneConfiguration, index: UInt64,
+                                           muted: Bool) async {
+        _ = await transport.syncHeadphoneMuteAtConnect(configuration: configuration, index: index, muted: muted)
+    }
+
+    public var settledUSBHeadphoneConfiguration: USBHeadphoneConfiguration? {
+        settingsStore.usbHeadphoneConfiguration
+    }
+
+    public func recordSettledUSBHeadphoneConfiguration(_ configuration: USBHeadphoneConfiguration) {
+        settingsStore.recordUSBHeadphoneConfiguration(configuration)
     }
 
     /// The level and mute of an output, read from the unit; nil when either
@@ -1066,6 +1210,16 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         await transport.writeShadow()?.configures
     }
 
+    /// A zero identity means the helper has an open configure but could not
+    /// believe the unit's identity. It can still guard a one-way legacy mute.
+    public func helperHeadphoneConfiguration() async -> USBHeadphoneConfiguration? {
+        guard let shadow = await transport.writeShadow(),
+              let instance = shadow.helperInstance, let configures = shadow.configures, configures > 0
+        else { return nil }
+        return USBHeadphoneConfiguration(unitIdentity: shadow.headphoneUnitIdentity ?? 0,
+                                         helperInstance: instance, configures: configures)
+    }
+
     /// Whether `request` is skipped because the unit already holds it.
     private func elides(_ request: USBControlRequest) -> Bool {
         lock.withLock {
@@ -1143,19 +1297,19 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// second reply is the first one again (the decoy's bytes did not come
     /// through) is the opcode answered, for the rest of this restore. When
     /// it is not, every write of that opcode is sent (`.unproven`).
-    private func trustedRead(_ read: USBControlRequest) async -> TrustedRead {
-        if lock.withLock({ readLiveness[read.request] }) == false { return .unproven }
+    private func trustedRead(_ read: USBControlRequest, independently: Bool = false) async -> TrustedRead {
+        if !independently, lock.withLock({ readLiveness[read.request] }) == false { return .unproven }
         await readGate.acquire()
-        let result = await trustedReadHoldingGate(read)
+        let result = await trustedReadHoldingGate(read, independently: independently)
         await readGate.release()
         return result
     }
 
-    private func trustedReadHoldingGate(_ read: USBControlRequest) async -> TrustedRead {
+    private func trustedReadHoldingGate(_ read: USBControlRequest, independently: Bool) async -> TrustedRead {
         let opcode = read.request
         guard let first = await restoreRead(read) else { return .failed }
-        if lock.withLock({ readLiveness[opcode] }) == true { return .value(first) }
-        let attempt: Int = lock.withLock {
+        if !independently, lock.withLock({ readLiveness[opcode] }) == true { return .value(first) }
+        let attempt: Int = independently ? 0 : lock.withLock {
             probeAttempts[opcode, default: 0] += 1
             return probeAttempts[opcode] ?? 1
         }
@@ -1175,6 +1329,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         guard let again = await restoreRead(read) else { return .failed }
         let answered = again == first
         if answered { lock.withLock { answeredReads[opcode] = read } }
+        if independently { return answered ? .value(first) : .unproven }
         settleLiveness(opcode, answered: answered,
                        why: answered ? "\(Self.hex(first)) again after a read of \(String(format: "%02X", decoyByte))"
                                      : "\(Self.hex(first)), then \(Self.hex(again)) after a read of \(String(format: "%02X", decoyByte))")
@@ -1264,11 +1419,11 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// During a restore: the first reply byte of `address`'s read, only when
     /// the unit is seen to answer that opcode (``trustedRead(_:)``); nil
     /// otherwise.
-    public func restoreReadBelievedByte(_ address: PropertyAddress) async -> UInt8? {
+    public func restoreReadBelievedByte(_ address: PropertyAddress, independently: Bool = false) async -> UInt8? {
         guard lock.withLock({ restoreActive }),
               let read = try? SymphonyIOPropertyMapper.buildReadRequest(
                 for: try USBMixerAddressing.usbAddress(for: address)),
-              case .value(let data) = await trustedRead(read) else { return nil }
+              case .value(let data) = await trustedRead(read, independently: independently) else { return nil }
         return data.first
     }
 
@@ -1952,9 +2107,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             case .headphone2: PropertyAddress(selector: .headphone2Mute)
             case .speakers: PropertyAddress(selector: .outputMute)
             }
-            let unit = await restoreReadBelievedByte(address).flatMap { raw in
-                switch raw { case 0: false; case 1: true; default: nil }
-            }
+            let unit = await restoreReadBelievedByte(address).flatMap(SymphonyIOPropertyMapper.headphoneUserMute)
             var written = false
             let wanted = MonitorMutesAtConnect.write(output: output,
                                           saved: settingsStore.value(for: address)?.asBool,

@@ -200,7 +200,7 @@ extension AppState {
         let key = (ObjectIdentifier(xpc), xpc.helperEpoch)
         if let known = usbHelperVersionKey, known == key { return }
         let version = await xpc.helperVersionNumber()
-        guard device === xpc else { return }
+        guard device === xpc, xpc.helperEpoch == key.1 else { return }
         usbHelperVersionKey = key
         // A helper that does not answer the question is an older one.
         let answered = version ?? 0
@@ -421,6 +421,11 @@ extension AppState {
         // "Maestro USB" turned up late, the control's level is from before
         // and is replaced with the unit's instead (`giveMacVolumeMaestroLevel`).
         if adopt {
+            if monitorMutesSettled?.usbConfiguration != nil,
+               let xpc = device as? XPCDeviceConnection, let output = landed[.a] {
+                await syncSettledUSBHeadphoneMute(output, on: xpc)
+                guard device === xpc, keyboardVolumeSent?.epoch == xpc.helperEpoch else { return }
+            }
             if macVolumeOwedMaestroLevel {
                 await giveMacVolumeMaestroLevel()
             } else {
@@ -443,7 +448,7 @@ extension AppState {
             // control says so before it is read (`serviceKeyboardVolumeOutput`
             // reads it next), or that read would show it unmuted and erase
             // the saved mute. The helper is known to move this headphone.
-            if device === xpc {
+            if device === xpc, monitorMutesSettled?.usbConfiguration == nil {
                 let settledMuted: Bool = switch output {
                 case .headphone1: hp1Muted && monitorMutesSettled?.outputs.contains(.headphone1) == true
                 case .headphone2: hp2Muted && monitorMutesSettled?.outputs.contains(.headphone2) == true

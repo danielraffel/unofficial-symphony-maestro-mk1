@@ -274,11 +274,13 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             .flatMap { raw in SymphonyIOSpeakerMode(rawValue: UInt8(truncatingIfNeeded: raw)).map { _ in raw } }
         let inLine = mode.map { $0 == SpeakerOutputLogic.line } ?? true
         var result = MonitorLevelsResult(speakersInLine: inLine, speakerMode: mode, settled: [:], written: [])
+        var speakerAtMinimum = false
         for output in MonitorLevelsAtConnect.Output.allCases {
             if output == .speakers && inLine { continue }
             let address = Self.savedLevelAddress(output)
             let saved = savedMonitorLevel(output)
             let unit = readUnitByte(address)
+            if output == .speakers { speakerAtMinimum = unit == UInt32(MonitorLevelsAtConnect.maximumAttenuation) }
             var written = false
             if let level = MonitorLevelsAtConnect.write(output: output, saved: saved, unit: unit,
                                                         speakersInLine: inLine) {
@@ -293,19 +295,25 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             if let settled = MonitorLevelsAtConnect.settled(output: output, saved: saved, unit: unit,
                                                             speakersInLine: inLine, written: written) {
                 result.settled[output] = settled
+                if output == .speakers, settled == MonitorLevelsAtConnect.maximumAttenuation { speakerAtMinimum = true }
                 recordSavedMonitorLevel(output, attenuation: settled)
             }
         }
         for output in MonitorMutesAtConnect.Output.allCases {
+            // 0x27 cannot distinguish the speaker's minimum-volume mute
+            // from user mute. Evidence: og_source SymphonyIOCore3MainController.cpp:1725-1737.
             if output == .speakers && inLine { continue }
+            let speakerMuteReadAmbiguous = output == .speakers && speakerAtMinimum
             let address = Self.savedMuteAddress(output)
             let saved = savedMonitorMute(output)
-            let unit = readUnitByte(address).flatMap { raw in
-                switch raw { case 0: false; case 1: true; default: nil }
+            let unit: Bool? = (speakerMuteReadAmbiguous ? nil : readUnitByte(address)).flatMap { raw in
+                if output == .speakers { return raw <= 1 ? raw != 0 : nil }
+                return SymphonyIOPropertyMapper.headphoneUserMute(UInt8(raw))
             }
             var written = false
-            let wanted = MonitorMutesAtConnect.write(output: output, saved: saved, unit: unit,
-                                                     speakersInLine: inLine) != nil
+            let wanted = speakerMuteReadAmbiguous ? saved == true
+                : MonitorMutesAtConnect.write(output: output, saved: saved, unit: unit,
+                                              speakersInLine: inLine) != nil
             if wanted {
                 do {
                     try writeProperty(address, value: .bool(true))
@@ -317,6 +325,12 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
                 }
             }
             if wanted && !written { continue }
+            if speakerMuteReadAmbiguous {
+                // Open recording for later user changes without saving the
+                // unit's effective mute as a user mute.
+                result.mutesSettled[output] = saved ?? false
+                continue
+            }
             if saved == true && unit == nil { result.mutesOwed = true; continue }
             if let settled = MonitorMutesAtConnect.settled(output: output, unit: unit,
                                                             speakersInLine: inLine, written: written) {

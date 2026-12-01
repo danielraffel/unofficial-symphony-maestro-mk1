@@ -387,12 +387,11 @@ struct MonitorToolbarView: View {
                         Task { @MainActor in
                             guard !s.hardwareWritesSuspended else { return }
                             s.hp1Muted = prev
-                            try? await s.device?.setProperty(
-                                PropertyAddress(selector: .headphone1Mute), value: .bool(prev))
+                            await s.writeMonitorPanelHeadphoneMute(.headphone1, muted: prev)
                         }
                     }
                     um?.setActionName("Headphone 1 Mute")
-                    Task { await writeProperty(.headphone1Mute, value: .bool(muted)) }
+                    Task { await appState.writeMonitorPanelHeadphoneMute(.headphone1, muted: muted) }
                     appState.writeASPMute(muted, output: .headphone1)
                 }
                 .maestroHelp(appState.hp1Muted ? "HP 1: Unmute" : "HP 1: Mute")
@@ -450,12 +449,11 @@ struct MonitorToolbarView: View {
                         Task { @MainActor in
                             guard !s.hardwareWritesSuspended else { return }
                             s.hp2Muted = prev
-                            try? await s.device?.setProperty(
-                                PropertyAddress(selector: .headphone2Mute), value: .bool(prev))
+                            await s.writeMonitorPanelHeadphoneMute(.headphone2, muted: prev)
                         }
                     }
                     um?.setActionName("Headphone 2 Mute")
-                    Task { await writeProperty(.headphone2Mute, value: .bool(muted)) }
+                    Task { await appState.writeMonitorPanelHeadphoneMute(.headphone2, muted: muted) }
                     appState.writeASPMute(muted, output: .headphone2)
                 }
                 .maestroHelp(appState.hp2Muted ? "HP 2: Unmute" : "HP 2: Mute")

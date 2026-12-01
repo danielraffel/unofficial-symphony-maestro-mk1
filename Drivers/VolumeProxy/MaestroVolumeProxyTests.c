@@ -1,8 +1,38 @@
 /* Execute the real proxy render callback without starting its daemon or opening
    hardware. Synthetic shmem and output buffers cover both AudioUnit layouts. */
+#include <Block.h>
+#include <xpc/xpc.h>
+static xpc_connection_t testPeer;
+static xpc_handler_t testPeerHandler;
+static xpc_object_t testVolumeState;
+static void test_set_event_handler(xpc_connection_t peer, xpc_handler_t handler)
+{
+    if (peer == testPeer) testPeerHandler = Block_copy(handler);
+    else xpc_connection_set_event_handler(peer, handler);
+}
+static void test_resume(xpc_connection_t peer)
+{
+    if (peer != testPeer) xpc_connection_resume(peer);
+}
+static void test_send_message(xpc_connection_t peer, xpc_object_t message)
+{
+    if (peer != testPeer) {
+        xpc_connection_send_message(peer, message);
+        return;
+    }
+    if (testVolumeState) xpc_release(testVolumeState);
+    testVolumeState = xpc_retain(message);
+}
+
+#define xpc_connection_set_event_handler test_set_event_handler
+#define xpc_connection_resume test_resume
+#define xpc_connection_send_message test_send_message
 #define main maestro_proxy_daemon_main
 #include "MaestroVolumeProxy.c"
 #undef main
+#undef xpc_connection_set_event_handler
+#undef xpc_connection_resume
+#undef xpc_connection_send_message
 #include <assert.h>
 
 static int failures;
@@ -274,9 +304,10 @@ static void check_monitor_output(void)
        helper before version 3 reading it after a downgrade writes the
        speakers their own level and never a headphone's. */
     char text[64];
-    VolumeState st = { 12, false, true, MONITOR_OUTPUT_HP2, true, 37, true };
+    VolumeState st = { .speakerAttenuation = 12, .speakerKnown = true, .output = MONITOR_OUTPUT_HP2,
+                       .line = true, .targetAttenuation = 37, .targetMuted = true };
     format_volume_state(text, sizeof(text), &st);
-    CHECK(strcmp(text, "12 0 3 1 37 1 1\n") == 0, "state line: speaker first, then output, Line, the output's level");
+    CHECK(strcmp(text, "12 0 3 1 37 1 1 headphones none 0 0 0 0 0 0 0 0\n") == 0, "state line: speaker first, then output, Line, the output's level");
     {
         unsigned oldAtt = 99; int oldMuted = 9;   /* what a version-2 helper reads */
         CHECK(sscanf(text, "%u %d", &oldAtt, &oldMuted) == 2 && oldAtt == 12 && oldMuted == 0,
@@ -367,7 +398,7 @@ static void check_monitor_output(void)
     CHECK(slider_set_admitted(501, &wait, 8, 40), "after that a key is taken");
     wait = 1000;
     CHECK(slider_set_admitted(1000, &wait, 8, 40) && wait == 0, "the wait runs out");
-    CHECK(MAESTRO_HELPER_VERSION >= 3, "the version Maestro asks for has setMonitorOutput");
+    CHECK(MAESTRO_HELPER_VERSION == 4, "helper 4 binds headphone restore to its open configuration");
 }
 
 static void test_startup_volume_window(void)
@@ -407,6 +438,586 @@ static void test_startup_volume_window(void)
     CHECK(gVolumeWaitUntilNs == 9000000000ull, "a longer wait already armed is not shortened");
     gVolumeWaitUntilNs = gMuteWaitUntilNs = 0;
     gStartupVolumeWaitUntilNs = gStartupMuteWaitUntilNs = 0;
+}
+
+/* Script the real configure against an IOUSBDeviceInterface245 control endpoint.
+   The legacy speaker, clock, board and routing transfers are allowed through;
+   every lock, identity, decoy and headphone transfer must match in order. */
+typedef struct {
+    bool read;
+    uint8_t request;
+    uint16_t index, length;
+    IOReturn status;
+    uint8_t bytes[8];
+} RestoreTransfer;
+
+static const RestoreTransfer *restoreScript;
+static size_t restoreLength, restorePosition;
+static bool startupStaysAtZero;
+static unsigned startupZeroReads;
+
+static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
+{
+    (void)self;
+    bool read = (request->bmRequestType & 0x80) != 0;
+    if (startupStaysAtZero && read && request->bRequest == 0xDB) {
+        ++startupZeroReads;
+        *(uint8_t *)request->pData = 0;
+        request->wLenDone = 1;
+        return kIOReturnSuccess;
+    }
+    switch (request->bRequest) {
+    case VCMD_SPEAKER_VOL:
+    case VCMD_SPEAKER_MUTE:
+    case VCMD_CLOCK_MODE:
+    case VCMD_OPTICAL_FORMAT:
+    case VCMD_AUDIO_ROUTING:
+    case 0xA1:
+        if (read) memset(request->pData, 0, request->wLength);
+        request->wLenDone = request->wLength;
+        return kIOReturnSuccess;
+    default: break;
+    }
+    CHECK(restorePosition < restoreLength, "unexpected transfer in configure");
+    if (restorePosition >= restoreLength) return kIOReturnError;
+    const RestoreTransfer *next = &restoreScript[restorePosition++];
+    CHECK(next->request == request->bRequest && next->read == read &&
+          next->index == request->wIndex && request->wValue == 0 &&
+          next->length == request->wLength, "configure transfer matches the script");
+    if (next->length != request->wLength) return kIOReturnError;
+    if (read) memcpy(request->pData, next->bytes, next->length);
+    else CHECK(memcmp(request->pData, next->bytes, next->length) == 0, "configure write payload matches");
+    request->wLenDone = next->status == kIOReturnSuccess ? next->length : 0;
+    return next->status;
+}
+
+static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
+{
+    CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
+          "headphone transfers use the 150 ms bound");
+    IOUSBDevRequest untimed = {
+        .bmRequestType = request->bmRequestType, .bRequest = request->bRequest,
+        .wValue = request->wValue, .wIndex = request->wIndex,
+        .wLength = request->wLength, .pData = request->pData
+    };
+    IOReturn result = scripted_control(self, &untimed);
+    request->wLenDone = untimed.wLenDone;
+    return result;
+}
+
+static IOReturn scripted_close(void *self) { (void)self; return kIOReturnSuccess; }
+static ULONG scripted_release(void *self) { (void)self; return 0; }
+static IOUSBDeviceInterface245 scriptedDevice = {
+    .DeviceRequest = scripted_control, .DeviceRequestTO = scripted_control_timed,
+    .USBDeviceClose = scripted_close, .Release = scripted_release
+};
+static IOUSBDeviceInterface245 *scriptedHandle = &scriptedDevice;
+
+static void run_configure_script(const RestoreTransfer *script, size_t length)
+{
+    restoreScript = script;
+    restoreLength = length;
+    restorePosition = 0;
+    gUSBDev = &scriptedHandle;
+    uint64_t previousCount = gConfigureCount;
+    CHECK(configure_fpga_routing() == 0, "configure took the final unlock");
+    CHECK(gConfigureCount == previousCount + 1, "configure did not re-enter");
+    CHECK(restorePosition == length, "configure consumed the whole script");
+}
+
+#define READ_ONE(command, index, byte) {true, command, index, 1, kIOReturnSuccess, {byte}}
+#define WRITE_ONE(command, index, byte, status) {false, command, index, 1, status, {byte}}
+#define LOCK WRITE_ONE(VCMD_PREF_LOAD_LOCK, 0, 1, kIOReturnSuccess)
+#define READY READ_ONE(0xDB, 0, 2)
+#define UNLOCK WRITE_ONE(VCMD_PREF_LOAD_LOCK, 0, 0, kIOReturnSuccess)
+#define VERSION(byte) {true, 0xA0, 5, 3, kIOReturnSuccess, {byte,2,3}}
+#define PREFERENCES(byte) {true, 0xDE, 0, 4, kIOReturnSuccess, {byte,0,0,0}}
+#define IDENTITY(first, last) {true, 0xC0, 0, 8, kIOReturnSuccess, {first,0,0,0,0,0,0,last}}
+#define BELIEVED_IDENTITY(last) IDENTITY(0, last), READY, IDENTITY(0, last)
+#define BELIEVED(command, index, byte) \
+    READ_ONE(command, index, byte), READY, READ_ONE(command, index, byte)
+#define BELIEVED_TWO(command, index) \
+    READ_ONE(command, index, 2), READY, VERSION(7), READ_ONE(command, index, 2)
+#define UNBELIEVED_ZERO(command, index) READ_ONE(command, index, 0), VERSION(0), PREFERENCES(0)
+#define READY_RESIDUE_ZERO(command, index) \
+    READ_ONE(command, index, 0), READ_ONE(0xDB, 0, 0), VERSION(0), PREFERENCES(0)
+#define RUN_SCRIPT(script) run_configure_script(script, sizeof script / sizeof script[0])
+
+static HeadphoneConfiguration configuration(uint64_t identity)
+{
+    return (HeadphoneConfiguration){identity, gHelperInstance, gConfigureCount};
+}
+
+static void open_test_peer(void)
+{
+    gQueue = dispatch_queue_create("maestro.test-peer", DISPATCH_QUEUE_SERIAL);
+    /* An opaque retainable token. The wrappers give it a handler and
+       capture sends without starting a real XPC connection. */
+    testPeer = (xpc_connection_t)xpc_dictionary_create(NULL, NULL, 0);
+    assert(testPeer);
+    handle_peer(testPeer);
+    assert(testPeerHandler);
+}
+
+static void send_test_event(xpc_object_t event)
+{
+    testPeerHandler(event);
+    xpc_release(event);
+    dispatch_sync(gQueue, ^{});
+}
+
+static void close_test_peer(void)
+{
+    /* Let the production save timer drain before releasing this queue and
+       reusing the state globals in another test. */
+    dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 210 * NSEC_PER_MSEC), gQueue, ^{
+        dispatch_semaphore_signal(drained);
+    });
+    assert(dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    dispatch_release(drained);
+    dispatch_release(gQueue);
+    gQueue = NULL;
+    gAudioPluginPeer = NULL;
+    if (testVolumeState) xpc_release(testVolumeState);
+    testVolumeState = NULL;
+    Block_release(testPeerHandler);
+    testPeerHandler = NULL;
+    xpc_release(testPeer);
+    testPeer = NULL;
+}
+
+static void test_seed_preserves_newer_values(const char *path)
+{
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+    gHeadphones = (HeadphoneBlock){ .identity = 42 };
+    static const RestoreTransfer configured[] = {LOCK, READY, BELIEVED_IDENTITY(42), UNLOCK};
+    RUN_SCRIPT(configured);
+    static const RestoreTransfer readThenWrite[] = {
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20),
+        WRITE_ONE(VCMD_HEADPHONE_VOL, 0, 55, kIOReturnSuccess)
+    };
+    restoreScript = readThenWrite;
+    restoreLength = sizeof readThenWrite / sizeof readThenWrite[0];
+    restorePosition = 0;
+    uint8_t readLevel;
+    CHECK(read_headphone_level(0, &readLevel) && readLevel == 20, "connect first reads the old level");
+    open_test_peer();
+    xpc_object_t write = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(write, "command", "setProperty");
+    xpc_dictionary_set_uint64(write, "bRequest", VCMD_HEADPHONE_VOL);
+    const uint8_t level = 55;
+    xpc_dictionary_set_data(write, "data", &level, sizeof level);
+    send_test_event(write);
+    CHECK(restorePosition == restoreLength, "the volume write passed through to the unit before the seed");
+    CHECK(note_headphone_state(configuration(42), 0, true, readLevel, false, false, true) == -5,
+          "the helper refuses the stale level seed after a passing write");
+    CHECK(note_headphone_state(configuration(42), 0, false, 0, true, true, false) == 0 &&
+          note_headphone_state(configuration(42), 0, false, 0, true, false, true) == -5,
+          "the helper refuses a stale mute seed after a front-panel mute note");
+    close_test_peer();
+    CHECK(read_volume_state_file(AT_FDCWD, path) && gHeadphones.outputs[0].attenuation == 55 &&
+          gHeadphones.outputs[0].muted, "reopening the state file preserves the later level and mute");
+
+    static const RestoreTransfer reconfigured[] = {
+        LOCK, READY, BELIEVED_IDENTITY(42), BELIEVED(VCMD_HEADPHONE_VOL, 0, 55),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1), UNLOCK
+    };
+    RUN_SCRIPT(reconfigured);
+    CHECK(note_headphone_state(configuration(42), 0, true, 57, false, false, true) == 0 &&
+          note_headphone_state(configuration(42), 0, false, 0, true, false, true) == 0,
+          "both fields accept seeds again after a new configure");
+}
+
+static void test_verified_restore_reconciles_keys(void)
+{
+    gMonitorOutput = MONITOR_OUTPUT_HP1;
+    gCachedAttenuation = 20;
+    gCachedMuted = false;
+    gHeadphones = (HeadphoneBlock){ .identity = 42, .outputs = {
+        {.attenuation = 50, .levelKnown = true, .muted = true, .muteKnown = true}
+    }};
+    static const RestoreTransfer restored[] = {
+        LOCK, READY, BELIEVED_IDENTITY(42),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20),
+        WRITE_ONE(VCMD_HEADPHONE_VOL, 0, 50, kIOReturnSuccess),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 50),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 0),
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1),
+        {true, VCMD_HEADPHONE_VOL, 0, 1, kIOReturnError, {0}},
+        {true, VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnError, {0}}, UNLOCK
+    };
+    open_test_peer();
+    gAudioPluginPeer = testPeer;
+    RUN_SCRIPT(restored);
+    CHECK(gHeadphoneLevelVerified[0] && gHeadphoneMuteVerified[0] &&
+          gCachedAttenuation == 50 && gCachedMuted, "failed chosen-output reads fall back to the verified values");
+    CHECK(testVolumeState && strcmp(xpc_dictionary_get_string(testVolumeState, "command"), "volumeState") == 0 &&
+          xpc_dictionary_get_uint64(testVolumeState, "attenuation") == 50 &&
+          xpc_dictionary_get_bool(testVolumeState, "muted"), "the peer receives the restored level and mute");
+    if (testVolumeState) {
+        /* Apply the plug-in's raw-control conversion to the peer message,
+           then send a relative volume-up step through the real key handler. */
+        uint64_t raw = 64 - xpc_dictionary_get_uint64(testVolumeState, "attenuation");
+        static const RestoreTransfer step[] = {WRITE_ONE(VCMD_HEADPHONE_VOL, 0, 49, kIOReturnSuccess)};
+        restoreScript = step;
+        restoreLength = 1;
+        restorePosition = 0;
+        gVolumeWaitUntilNs = gStartupVolumeWaitUntilNs = 0;
+        xpc_object_t key = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(key, "command", "setAttenuation");
+        xpc_dictionary_set_uint64(key, "attenuation", 64 - (raw + 1));
+        send_test_event(key);
+        CHECK(restorePosition == 1 && gCachedAttenuation == 49 && gHeadphones.outputs[0].attenuation == 49,
+              "the next relative step writes the restored level's adjacent value");
+    }
+    close_test_peer();
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+}
+
+static void test_headphones_configure(const char *path)
+{
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+    gHeadphones = (HeadphoneBlock){ .identity = 42, .outputs = {
+        {.attenuation = 40, .levelKnown = true, .muted = true, .muteKnown = true},
+        {.attenuation = 12, .levelKnown = true, .muted = false, .muteKnown = true}
+    }};
+    static const RestoreTransfer restored[] = {
+        LOCK, READY, BELIEVED_IDENTITY(42),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20),
+        WRITE_ONE(VCMD_HEADPHONE_VOL, 0, 40, kIOReturnSuccess),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20), /* ACK before Core3 applies it */
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 40),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 0),
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1),
+        BELIEVED(VCMD_HEADPHONE_VOL, 1, 50),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 1, 3), UNLOCK
+    };
+    gVolumeStateDirty = true;
+    RUN_SCRIPT(restored);
+    CHECK(gUnitIdentity == 42 && gHeadphoneLevelVerified[0] && gHeadphoneLevelVerified[1] &&
+          gHeadphoneMuteVerified[0] && gHeadphoneMuteVerified[1], "both fields of both headphones verified");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && gHeadphones.identity == 42 &&
+          gHeadphones.outputs[0].attenuation == 40 && gHeadphones.outputs[0].muted &&
+          gHeadphones.outputs[1].attenuation == 12 && !gHeadphones.outputs[1].muted,
+          "an already quieter or muted unit does not ratchet the saved values");
+
+    gMonitorOutput = MONITOR_OUTPUT_HP1;
+    static const RestoreTransfer failed[] = {
+        LOCK, READY, BELIEVED_IDENTITY(42),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20),
+        WRITE_ONE(VCMD_HEADPHONE_VOL, 0, 40, kIOReturnNoDevice),
+        /* Mask 2 is user-unmuted. A colliding version byte requires a second decoy. */
+        READ_ONE(VCMD_HEADPHONE_MUTE, 0, 2), READY, VERSION(2), PREFERENCES(0), READ_ONE(VCMD_HEADPHONE_MUTE, 0, 2),
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnNoDevice),
+        BELIEVED(VCMD_HEADPHONE_VOL, 0, 20), BELIEVED_TWO(VCMD_HEADPHONE_MUTE, 0),
+        /* HP2 gives back the decoy then a garbage mute mask. */
+        READ_ONE(VCMD_HEADPHONE_VOL, 1, 20), READY, READ_ONE(VCMD_HEADPHONE_VOL, 1, 2),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 1, 0x30), UNLOCK
+    };
+    RUN_SCRIPT(failed);
+    CHECK(gCachedAttenuation == 20 && !gCachedMuted, "selected headphone cache reflects its believed live values");
+    CHECK(!gHeadphoneLevelVerified[0] && !gHeadphoneMuteVerified[0] &&
+          !gHeadphoneLevelVerified[1] && !gHeadphoneMuteVerified[1], "failed transfers and invalid mask are unverified");
+    CHECK(gHeadphones.outputs[0].attenuation == 40 && gHeadphones.outputs[0].muted &&
+          gHeadphones.outputs[1].attenuation == 12 && !gHeadphones.outputs[1].muted,
+          "unverified values remain pending in the saved file");
+
+    HeadphoneConfiguration current = configuration(42);
+    CHECK(note_headphone_state(current, 0, true, 20, false, false, true) == -4 &&
+          note_headphone_state(current, 0, false, 0, true, false, true) == -4,
+          "connect observations cannot replace a pending quieter or muted restore");
+    CHECK(note_headphone_state(current, 0, true, 45, false, false, true) == 0 &&
+          gHeadphones.outputs[0].attenuation == 45, "a pending level seed may only move quieter");
+    CHECK(note_headphone_state(current, 1, true, 7, false, false, false) == 0 &&
+          gHeadphones.outputs[1].attenuation == 7, "an explicit new observation supersedes a pending restore");
+    static const RestoreTransfer pendingMute[] = {
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess), BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1)
+    };
+    restoreScript = pendingMute;
+    restoreLength = sizeof pendingMute / sizeof pendingMute[0];
+    restorePosition = 0;
+    CHECK(mute_headphone_at_connect(current, 0) == 0 && restorePosition == restoreLength &&
+          !gHeadphoneMuteRestorePending[0], "the refused seed's guarded retry confirms the pending mute");
+
+    static const RestoreTransfer noLock[] = {
+        WRITE_ONE(VCMD_PREF_LOAD_LOCK, 0, 1, kIOReturnError),
+        READ_ONE(VCMD_HEADPHONE_VOL, 0, 20), VERSION(7), READ_ONE(VCMD_HEADPHONE_VOL, 0, 7),
+        READ_ONE(VCMD_HEADPHONE_MUTE, 0, 0xFF), VERSION(7), READ_ONE(VCMD_HEADPHONE_MUTE, 0, 0xFF), UNLOCK
+    };
+    gCachedAttenuation = 34;
+    gCachedMuted = true;
+    RUN_SCRIPT(noLock);
+    CHECK(!gUnitIdentity && !gHeadphoneLevelVerified[0] && !gHeadphoneMuteVerified[0] &&
+          gCachedAttenuation == 34 && gCachedMuted, "lock failure cannot restore and unbelieved cache reads keep the cache");
+
+    select_monitor_output(MONITOR_OUTPUT_HP2, 64, true);
+    CHECK(gCachedAttenuation == 64 && gCachedMuted &&
+          gHeadphones.outputs[1].attenuation == 7 && !gHeadphones.outputs[1].muted,
+          "legacy minimum-volume mute updates only the live cache");
+    select_monitor_output(MONITOR_OUTPUT_SPEAKERS, gSpeakerAttenuation, gSpeakerMuted);
+    gHeadphones.outputs[1] = (HeadphoneState){ .muteKnown = true };
+    static const RestoreTransfer masks[] = {
+        LOCK, READY, BELIEVED_IDENTITY(42), BELIEVED(VCMD_HEADPHONE_VOL, 0, 45),
+        BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1), BELIEVED_TWO(VCMD_HEADPHONE_MUTE, 1), UNLOCK
+    };
+    RUN_SCRIPT(masks);
+    CHECK(gHeadphoneMuteVerified[0] && gHeadphones.outputs[0].muted &&
+          gHeadphoneMuteVerified[1] && !gHeadphones.outputs[1].muted, "masks 1 and 2 keep distinct user mutes");
+
+    static const RestoreTransfer zeroIdentity[] = { LOCK, READY, BELIEVED_IDENTITY(0), UNLOCK };
+    RUN_SCRIPT(zeroIdentity);
+    CHECK(!gUnitIdentity && gHeadphones.identity == 42 && gHeadphones.outputs[0].muteKnown,
+          "zero identity leaves the old block intact until a value is invalidated");
+
+    static const RestoreTransfer staleIdentity[] = {
+        LOCK, READY, IDENTITY(0, 42), READY, IDENTITY(2, 42), UNLOCK
+    };
+    RUN_SCRIPT(staleIdentity);
+    CHECK(!gUnitIdentity && gHeadphones.identity == 42, "residue identity cannot select a block");
+
+    static const RestoreTransfer pureResidue[] = {
+        LOCK, READY, IDENTITY(0, 42), READ_ONE(0xDB, 0, 0),
+        {true, 0xA0, 5, 3, kIOReturnSuccess, {0}},
+        PREFERENCES(0), UNLOCK
+    };
+    RUN_SCRIPT(pureResidue);
+    CHECK(!gUnitIdentity && gHeadphones.identity == 42,
+          "identical prefixes across every decoy cannot prove an identity");
+
+    static const RestoreTransfer different[] = { LOCK, READY, BELIEVED_IDENTITY(43), UNLOCK };
+    RUN_SCRIPT(different);
+    CHECK(gUnitIdentity == 43 && read_volume_state_file(AT_FDCWD, path) && gHeadphones.identity == 43 &&
+          !gHeadphones.outputs[0].levelKnown && !gHeadphones.outputs[0].muteKnown &&
+          !gHeadphones.outputs[1].levelKnown && !gHeadphones.outputs[1].muteKnown,
+          "a different identity replaced the single headphone block with unknown values");
+    CHECK(gHasSpeakerLevel && gSpeakerAttenuation == 12 && gSpeakerMuted, "speaker state remains global");
+}
+
+static void test_starting_headphones(void)
+{
+    gHeadphones = (HeadphoneBlock){ .identity = 42, .outputs = {
+        {.attenuation = 40, .levelKnown = true, .muted = true, .muteKnown = true}
+    }};
+    static const RestoreTransfer starting[] = {
+        LOCK, READ_ONE(0xDB, 0, 0), READ_ONE(0xDB, 0, 0), READY,
+        BELIEVED_IDENTITY(42),
+        READY_RESIDUE_ZERO(VCMD_HEADPHONE_VOL, 0),
+        READY_RESIDUE_ZERO(VCMD_HEADPHONE_MUTE, 0),
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess),
+        READY_RESIDUE_ZERO(VCMD_HEADPHONE_MUTE, 0),
+        READY_RESIDUE_ZERO(VCMD_HEADPHONE_MUTE, 0),
+        READY_RESIDUE_ZERO(VCMD_HEADPHONE_MUTE, 0), UNLOCK
+    };
+    RUN_SCRIPT(starting);
+    CHECK(gUnitIdentity == 42 && !gHeadphoneLevelVerified[0] && !gHeadphoneMuteVerified[0] &&
+          gHeadphoneLevelRestorePending[0] && gHeadphoneMuteRestorePending[0],
+          "all-zero residue allows only a mute precaution, and ACK alone verifies nothing");
+
+    /* The version bytes equal the identity prefix. The preferences reply
+       also starts at zero, but differs over the common four bytes. */
+    #define STARTING_IDENTITY {true, 0xC0, 0, 8, kIOReturnSuccess, {0,2,3,0,0,0,0,42}}
+    gHeadphones.identity = UINT64_C(0x000203000000002A);
+    static const RestoreTransfer stillStarting[] = {
+        LOCK, STARTING_IDENTITY, VERSION(0), PREFERENCES(0), STARTING_IDENTITY,
+        UNBELIEVED_ZERO(VCMD_HEADPHONE_VOL, 0),
+        UNBELIEVED_ZERO(VCMD_HEADPHONE_MUTE, 0),
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess),
+        UNBELIEVED_ZERO(VCMD_HEADPHONE_MUTE, 0), UNBELIEVED_ZERO(VCMD_HEADPHONE_MUTE, 0),
+        UNBELIEVED_ZERO(VCMD_HEADPHONE_MUTE, 0), UNLOCK
+    };
+    #undef STARTING_IDENTITY
+    startupZeroReads = 0;
+    startupStaysAtZero = true;
+    uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    RUN_SCRIPT(stillStarting);
+    uint64_t took = clock_gettime_nsec_np(CLOCK_MONOTONIC) - started;
+    startupStaysAtZero = false;
+    CHECK(took < 2 * NSEC_PER_SEC && startupZeroReads > 1 && !gHeadphoneRestoreReady &&
+          gUnitIdentity == UINT64_C(0x000203000000002A) &&
+          !gHeadphoneMuteVerified[0] && gHeadphoneMuteRestorePending[0],
+          "a unit stuck at WaitForInit until the deadline still gets the precaution and unlock");
+}
+
+static void test_unknown_identity_forgets_values(const char *path)
+{
+    gHeadphones = (HeadphoneBlock){ .identity = 42, .outputs = {
+        {.attenuation = 40, .levelKnown = true, .muted = true, .muteKnown = true}
+    }};
+    static const RestoreTransfer unknown[] = {LOCK, READY, IDENTITY(0, 42), READY, IDENTITY(2, 42), UNLOCK};
+    RUN_SCRIPT(unknown);
+    const RestoreTransfer write[] = {WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess)};
+    restoreScript = write;
+    restoreLength = 1;
+    restorePosition = 0;
+    uint8_t on = 1;
+    bool held;
+    CHECK(set_property_write(VCMD_HEADPHONE_MUTE, 0, &on, 1, &held) == 0 && restorePosition == 1,
+          "setProperty sends the write on the unidentified open unit");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && !gHeadphones.outputs[0].muteKnown &&
+          gHeadphones.outputs[0].levelKnown, "the unknown unit's write durably forgets only the affected mute");
+    CHECK(note_headphone_state(configuration(42), 0, true, 20, false, false, false) == -2 &&
+          read_volume_state_file(AT_FDCWD, path) && !gHeadphones.outputs[0].levelKnown,
+          "a refused note also durably invalidates its field during unknown identity");
+    static const RestoreTransfer knownAgain[] = {LOCK, READY, BELIEVED_IDENTITY(42), UNLOCK};
+    RUN_SCRIPT(knownAgain);
+    CHECK(gUnitIdentity == 42 && !gHeadphoneMuteVerified[0] && !gHeadphoneLevelVerified[0],
+          "the same unit reopens unmuted without restoring or verifying either stale value");
+}
+
+static void test_stale_configuration_cannot_write_or_seed(const char *path)
+{
+    static const RestoreTransfer known[] = {LOCK, READY, BELIEVED_IDENTITY(43), UNLOCK};
+    RUN_SCRIPT(known);
+    HeadphoneConfiguration stale[] = {
+        {42, gHelperInstance, gConfigureCount},
+        {43, gHelperInstance + 1, gConfigureCount},
+        {43, gHelperInstance, gConfigureCount - 1}
+    };
+    for (unsigned i = 0; i < sizeof stale / sizeof stale[0]; ++i) {
+        CHECK(note_headphone_state(stale[i], 0, true, 55, false, false, true) == -2 &&
+              mute_headphone_at_connect(stale[i], 0) == -2 &&
+              !gHeadphones.outputs[0].levelKnown && !gHeadphones.outputs[0].muteKnown,
+              "a stale identity, token or count rejects both seed and fallback write");
+    }
+    const RestoreTransfer write[] = {
+        WRITE_ONE(VCMD_HEADPHONE_MUTE, 0, 1, kIOReturnSuccess), BELIEVED(VCMD_HEADPHONE_MUTE, 0, 1)
+    };
+    restoreScript = write;
+    restoreLength = sizeof write / sizeof write[0];
+    restorePosition = 0;
+    CHECK(mute_headphone_at_connect(configuration(43), 0) == 0 && restorePosition == restoreLength &&
+          gHeadphones.outputs[0].muteKnown && gHeadphones.outputs[0].muted,
+          "the current triple admits the guarded mute and its readback");
+    gMonitorOutput = MONITOR_OUTPUT_HP1;
+    gCachedMuted = true;
+    CHECK(save_volume_state(), "persist the previous Mac mute");
+    CHECK(sync_headphone_mute_at_connect(stale[1], 0, false) == -2 && gCachedMuted &&
+          sync_headphone_mute_at_connect(configuration(43), 1, false) == -2 && gCachedMuted,
+          "the Mac handoff requires the same configuration and selected headphone");
+    CHECK(sync_headphone_mute_at_connect(configuration(43), 0, false) == 0 &&
+          !gCachedMuted && gHeadphones.outputs[0].muted && restorePosition == restoreLength,
+          "Mac unmute reconciles the live control without a USB write or saved change");
+    gCachedMuted = true;
+    CHECK(read_volume_state_file(AT_FDCWD, path) && !gCachedMuted && gHeadphones.outputs[0].muted,
+          "reopening the file keeps the reconciled cache and the separate saved mute");
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+    gCachedMuted = gSpeakerMuted;
+}
+
+static void test_headphone_disk_retry(const char *path)
+{
+    CHECK(note_headphone_state(configuration(42), 0, true, 55, false, false, false) == -2 &&
+          !gHeadphones.outputs[0].levelKnown, "a different unit's note is refused");
+    CHECK(unlink(path) == 0 && mkdir(path, 0700) == 0, "make rename fail with a directory at the destination");
+    CHECK(note_headphone_state(configuration(43), 0, true, 45, true, true, false) == -3 && gVolumeStateDirty,
+          "failed rename is reported and the state stays dirty");
+    CHECK(rmdir(path) == 0, "clear the disk failure");
+    CHECK(note_headphone_state(configuration(43), 0, true, 45, true, true, false) == 0 && !gVolumeStateDirty,
+          "an identical note retries the disk");
+    struct stat info;
+    CHECK(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600, "state is written with mode 0600");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && gHeadphones.identity == 43 &&
+          gHeadphones.outputs[0].levelKnown && gHeadphones.outputs[0].attenuation == 45 &&
+          gHeadphones.outputs[0].muteKnown && gHeadphones.outputs[0].muted,
+          "a restart reads the successful retry");
+    close_usb_device();
+    CHECK(gUnitIdentity == 0 && note_headphone_state(configuration(43), 0, false, 0, true, false, false) == -2,
+          "closing the device clears the believed identity");
+}
+
+static void write_state_fixture(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+
+static void test_headphone_state_files(const char *path)
+{
+    write_state_fixture(path, "12 1\n");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && gSpeakerAttenuation == 12 && gSpeakerMuted &&
+          gHasSpeakerLevel && !gHeadphones.identity && !gHeadphones.outputs[0].muteKnown,
+          "an old two-field file loads with an empty block");
+    write_state_fixture(path, "12 1 1 0 12 1 1 41 1 1 1 52 1 0 1 1 1\n");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && !gHeadphones.identity && !gHeadphones.outputs[0].levelKnown,
+          "untagged follow-era state loads without importing headphones or follow");
+    write_state_fixture(path, "12 1 1 0 12 1 1 headphones 18446744073709551615 -1 1 1 1 64 1 2 1\n");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && gHeadphones.identity == UINT64_MAX &&
+          !gHeadphones.outputs[0].levelKnown && gHeadphones.outputs[0].muteKnown &&
+          gHeadphones.outputs[1].levelKnown && !gHeadphones.outputs[1].muteKnown,
+          "corrupt fields individually become unknown and maximum identity is valid");
+    write_state_fixture(path, "12 1 1 0 12 1 1 headphones 18446744073709551616 40 1 1 1\n");
+    CHECK(read_volume_state_file(AT_FDCWD, path) && !gHeadphones.identity && !gHeadphones.outputs[0].muteKnown,
+          "an overflowing identity cannot claim the block");
+    write_state_fixture(path, "18446744073709551628 1\n");
+    CHECK(!read_volume_state_file(AT_FDCWD, path) && gSpeakerAttenuation == 12, "corrupt mandatory fields are refused");
+}
+
+static void test_volume_save_coalesces_and_cleans_up(const char *path)
+{
+    CHECK(read_volume_state_file(AT_FDCWD, path), "read the preexisting state");
+    unsigned before = gSpeakerAttenuation;
+    gVolumeStateDirty = false;
+    gQueue = dispatch_queue_create("maestro.volume-state-test", DISPATCH_QUEUE_SERIAL);
+    dispatch_sync(gQueue, ^{
+        gCachedAttenuation = 31;
+        gVolumeStateDirty = true;
+        schedule_volume_save();
+        gCachedAttenuation = 32;
+        schedule_volume_save();
+        CHECK(gVolumeSaveScheduled && gVolumeStateDirty, "a burst schedules one pending save");
+        FILE *file = fopen(path, "r");
+        unsigned actual;
+        CHECK(file && fscanf(file, "%u", &actual) == 1 && actual == before,
+              "the burst has not written either intermediate level");
+        if (file) fclose(file);
+    });
+    dispatch_semaphore_t timerDone = dispatch_semaphore_create(0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), gQueue, ^{
+        CHECK(!gVolumeSaveScheduled && !gVolumeStateDirty && read_volume_state_file(AT_FDCWD, path) &&
+              gSpeakerAttenuation == 32, "the deferred flush writes the last level once");
+        dispatch_semaphore_signal(timerDone);
+    });
+    assert(dispatch_semaphore_wait(timerDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    dispatch_release(timerDone);
+    dispatch_release(gQueue);
+    gQueue = NULL;
+
+    int directory = open_volume_state_directory();
+    assert(directory >= 0);
+    int stale = openat(directory, ".volume-state.stale", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(stale >= 0);
+    close(stale);
+    CHECK(symlinkat(VOLUME_STATE_NAME, directory, ".volume-state.link") == 0, "create abandoned symlink");
+    load_volume_state();
+    CHECK(faccessat(directory, ".volume-state.stale", F_OK, 0) != 0 &&
+          faccessat(directory, ".volume-state.link", F_OK, AT_SYMLINK_NOFOLLOW) != 0 &&
+          faccessat(directory, VOLUME_STATE_NAME, F_OK, 0) == 0,
+          "startup removes its abandoned temp entries and leaves the state");
+    close(directory);
+}
+
+static void test_headphone_restore_and_persistence(void)
+{
+    char directory[] = "/tmp/maestro-headphones-XXXXXX";
+    assert(mkdtemp(directory));
+    char path[sizeof directory + sizeof VOLUME_STATE_NAME + 1];
+    snprintf(path, sizeof path, "%s/%s", directory, VOLUME_STATE_NAME);
+    gVolumeStateDirectory = directory;
+    test_headphone_state_files(path);
+    gHelperInstance = 123;
+    test_headphones_configure(path);
+    test_starting_headphones();
+    test_seed_preserves_newer_values(path);
+    test_verified_restore_reconciles_keys();
+    test_unknown_identity_forgets_values(path);
+    test_stale_configuration_cannot_write_or_seed(path);
+    test_headphone_disk_retry(path);
+    test_volume_save_coalesces_and_cleans_up(path);
+    CHECK(unlink(path) == 0 && rmdir(directory) == 0, "one state file and no temp file left");
+    gVolumeStateDirectory = VOLUME_STATE_DIR;
 }
 
 static void test_power_actions(void)
@@ -502,6 +1113,7 @@ int main(void)
     test_power_actions();
     test_startup_volume_window();
     check_monitor_output();
+    test_headphone_restore_and_persistence();
     check_direct_route_table();
     check_mixer_param_payload();
     check_optical_format_gate();

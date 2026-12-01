@@ -25,6 +25,8 @@ public final class DeviceSettingsStore: @unchecked Sendable {
     private var values: [PropertyAddress: PropertyValue] = [:]
     private var defaults: UserDefaults?
     private var key: String?
+    private var headphoneConfiguration: USBHeadphoneConfiguration?
+    private static let headphoneConfigurationSuffix = ".usbHeadphoneConfiguration"
 
     /// A store that lives only as long as the connection. Used by tests and
     /// tools, which must not read or leave settings in the user's preferences.
@@ -74,6 +76,25 @@ public final class DeviceSettingsStore: @unchecked Sendable {
                 self.values = Self.decode(defaults.data(forKey: legacyKey))
             }
         }
+        if let key, let data = defaults.data(forKey: key + Self.headphoneConfigurationSuffix) {
+            headphoneConfiguration = try? JSONDecoder().decode(USBHeadphoneConfiguration.self, from: data)
+        }
+    }
+
+    /// Connect metadata follows the identity-scoped settings key and never
+    /// enters the settings replay or the migration from a product-wide key.
+    public var usbHeadphoneConfiguration: USBHeadphoneConfiguration? {
+        lock.withLock { headphoneConfiguration }
+    }
+
+    public func recordUSBHeadphoneConfiguration(_ configuration: USBHeadphoneConfiguration) {
+        lock.withLock {
+            guard headphoneConfiguration != configuration else { return }
+            headphoneConfiguration = configuration
+            if let defaults, let key, let data = try? JSONEncoder().encode(configuration) {
+                defaults.set(data, forKey: key + Self.headphoneConfigurationSuffix)
+            }
+        }
     }
 
     /// The store the app uses for a real device.
@@ -105,6 +126,7 @@ public final class DeviceSettingsStore: @unchecked Sendable {
                 defaults = resolved.defaults
                 key = resolved.key
                 values = resolved.values
+                headphoneConfiguration = resolved.headphoneConfiguration
             }
             return resolved.values[PropertyAddress(selector: .prefix)]?.asString
         }.value

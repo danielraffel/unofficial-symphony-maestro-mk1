@@ -172,6 +172,7 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var usbRestoreServiceTask: Task<Void, Never>?
     @ObservationIgnored var usbRestoreRetryAttempts = 0
     @ObservationIgnored var usbRestoreRetryAfter = Date.distantPast
+    @ObservationIgnored var usbHeadphoneIdentityMismatch: USBHeadphoneIdentityMismatch?
     /// The helper connection the USB restore last ran on: a helper that
     /// reconnects re-programs the direct routes, so the restore runs again.
     @ObservationIgnored var usbRestoredHelperEpoch: UInt64?
@@ -507,6 +508,7 @@ final class AppState: @unchecked Sendable {
     /// a default or the unit's start-up level, not one the user chose.
     @ObservationIgnored var monitorLevelsSettled: MonitorLevelsSettled?
     @ObservationIgnored var monitorMutesSettled: MonitorMutesSettled?
+    @ObservationIgnored var usbHeadphoneLevelNotes: [UInt64: Task<Void, Never>] = [:]
     /// Earliest time the health loop runs the connect step again for a mute
     /// that could not be read or written.
     @ObservationIgnored var monitorMutesRetryAfter = Date.distantPast
@@ -5164,6 +5166,9 @@ final class AppState: @unchecked Sendable {
                     markSetupEdited(.monitorControls)
                 }
             }
+            if unit == .a, isUserChange, let attenuation = MonitorLevelsAtConnect.attenuation(dB: dB) {
+                sendUSBHeadphoneObservation(.headphone1, attenuation: UInt64(attenuation), muted: nil)
+            }
             if transportType != .thunderbolt { scheduleSpeakerLevelPush(dB, output: .headphone1) }
         case .level(.headphone2, let dB, _):
             if hp2Level != dB {
@@ -5172,6 +5177,9 @@ final class AppState: @unchecked Sendable {
                     showLevelOverlay(source: .headphone2, level: dB, muted: hp2Muted, change: .frontPanel)
                     markSetupEdited(.monitorControls)
                 }
+            }
+            if unit == .a, isUserChange, let attenuation = MonitorLevelsAtConnect.attenuation(dB: dB) {
+                sendUSBHeadphoneObservation(.headphone2, attenuation: UInt64(attenuation), muted: nil)
             }
             if transportType != .thunderbolt { scheduleSpeakerLevelPush(dB, output: .headphone2) }
         case .level: break   // MicPre selections arrive as .micPreGain
@@ -5192,8 +5200,18 @@ final class AppState: @unchecked Sendable {
             for output in targets {
                 switch output {
                 case .speaker: speakerMuted = muted
-                case .headphone1: hp1Muted = muted
-                case .headphone2: hp2Muted = muted
+                case .headphone1:
+                    if unit == .a, hp1Muted == muted { noteMonitorMute(.headphone1, muted: muted) }
+                    hp1Muted = muted
+                    if unit == .a, isUserChange {
+                        sendUSBHeadphoneObservation(.headphone1, attenuation: nil, muted: muted)
+                    }
+                case .headphone2:
+                    if unit == .a, hp2Muted == muted { noteMonitorMute(.headphone2, muted: muted) }
+                    hp2Muted = muted
+                    if unit == .a, isUserChange {
+                        sendUSBHeadphoneObservation(.headphone2, attenuation: nil, muted: muted)
+                    }
                 }
             }
             if isUserChange, changed {
@@ -5564,6 +5582,25 @@ final class AppState: @unchecked Sendable {
               !hardwareWritesSuspended, setupRecallDepth == 0, usbRestoreTask == nil else { return }
         for (before, after) in zip(previous, observedMonitorLevels()) where before != after {
             if let lastMacMonitorWrite, after.matches(lastMacMonitorWrite) { continue }
+            if mute, let xpc = device as? XPCDeviceConnection,
+               let settled = monitorMutesSettled, settled.connection === xpc,
+               let configuration = settled.usbConfiguration {
+                Task { @MainActor [weak self] in
+                    // A configure can also move the Mac's control. Only retain
+                    // a key change from the configuration we settled on.
+                    guard await xpc.helperHeadphoneConfiguration() == configuration,
+                          let self, self.device === xpc, self.monitorMutesSettled?.id == settled.id,
+                          self.unitAGeneration == settled.generation, xpc.helperEpoch == settled.usbHelperEpoch
+                    else { return }
+                    switch after.output {
+                    case .headphone1 where self.hp1Muted == after.muted:
+                        xpc.recordSavedMonitorMute(.headphone1, muted: after.muted)
+                    case .headphone2 where self.hp2Muted == after.muted:
+                        xpc.recordSavedMonitorMute(.headphone2, muted: after.muted)
+                    default: break
+                    }
+                }
+            }
             // Like front-panel changes, Mac volume changes edit levels stored in the setup file.
             markSetupEdited(.monitorControls)
             if ContinuousClock.now >= macVolumeOverlayAfter {
@@ -5648,6 +5685,43 @@ final class AppState: @unchecked Sendable {
         }
         guard (usbKeysMoveSpeakerOnly ? .speakers : keyboardVolumeOutput(for: .a)) == output else { return }
         writeMacMute(muted)
+    }
+
+    @MainActor
+    func syncSettledUSBHeadphoneMute(_ output: KeyboardVolumeOutput, on xpc: XPCDeviceConnection) async {
+        guard device === xpc, !hardwareWritesSuspended, keyboardVolumeSettled(output),
+              keyboardVolumeSent?.epoch == xpc.helperEpoch,
+              let settled = monitorMutesSettled, settled.connection === xpc,
+              settled.generation == unitAGeneration, settled.usbHelperEpoch == xpc.helperEpoch,
+              let configuration = settled.usbConfiguration, configuration.unitIdentity == unitAIdentity else { return }
+        let headphone: MonitorMutesAtConnect.Output
+        switch output {
+        case .headphone1: headphone = .headphone1
+        case .headphone2: headphone = .headphone2
+        default: return
+        }
+        guard let muted = settled.usbMacMutes[headphone],
+              keyboardVolumeLevel(of: output)?.muted == muted else { return }
+        aspWriteTimestamp = Date()
+        rememberMacMonitorWrite(for: output, muted: muted)
+        await xpc.syncHeadphoneMuteAtConnect(configuration, index: headphone == .headphone1 ? 0 : 1,
+                                             muted: muted)
+    }
+
+    @MainActor
+    func writeMonitorPanelHeadphoneMute(_ output: MonitorMutesAtConnect.Output, muted: Bool) async {
+        let source = device
+        let settled = monitorMutesSettled
+        let selector: AudioPropertySelector = output == .headphone1 ? .headphone1Mute : .headphone2Mute
+        do {
+            try await source?.setProperty(PropertyAddress(selector: selector), value: .bool(muted))
+            if let xpc = source as? XPCDeviceConnection, device === xpc,
+               let settled, settled.id == monitorMutesSettled?.id, settled.usbHelperEpoch == xpc.helperEpoch {
+                recordMonitorMuteWritten(output, muted: muted)
+            }
+        } catch {
+            print("[Maestro] ERROR: writeProperty \(selector) failed: \(error)")
+        }
     }
 
     @MainActor

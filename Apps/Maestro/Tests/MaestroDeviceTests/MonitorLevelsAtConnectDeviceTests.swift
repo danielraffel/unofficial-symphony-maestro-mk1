@@ -143,6 +143,29 @@ struct MonitorLevelsAtConnectDeviceTests {
         #expect(tb.savedMonitorMute(.headphone2) == true)
     }
 
+    @Test("minimum attenuation replies preserve user mute separately from minimum-volume mute")
+    func minimumVolumeMuteReplies() async throws {
+        let (driver, tb, _) = Self.unit(speaker: 64, hp1: 64, hp2: 64)
+        // 0x27 folds the speaker mask into one bit, 0x24 sends both bits.
+        driver.seedRead(command: Self.speakerMute, reply: [1])
+        driver.seedRead(command: 0x24, value: 0, reply: [2])
+        driver.seedRead(command: 0x24, value: 1, reply: [3])
+        tb.recordSavedMonitorMute(.headphone1, muted: true)
+        let result = try #require(await tb.applySavedMonitorLevels())
+        #expect(!result.mutesOwed)
+        #expect(result.mutesWritten == [.headphone1])
+        #expect(result.mutesSettled == [.speakers: false, .headphone1: true, .headphone2: true])
+        #expect(tb.savedMonitorMute(.speakers) == nil)
+        #expect(driver.sent.filter { $0.command == 0x24 }.map(\.value) == [0])
+        #expect(driver.sent.first { $0.command == 0x24 }?.payload == [1])
+        #expect(!driver.sent.contains { $0.command == Self.speakerMute })
+
+        tb.recordSavedMonitorMute(.speakers, muted: true)
+        let restored = try #require(await tb.applySavedMonitorLevels())
+        #expect(restored.mutesSettled[.speakers] == true && restored.mutesWritten.contains(.speakers))
+        #expect(driver.sent.filter { $0.command == Self.speakerMute }.map(\.payload) == [[1]])
+    }
+
     @Test("Line leaves the speaker mute alone")
     func muteLineLeavesSpeaker() async throws {
         let (driver, tb, _) = Self.unit(mode: 0)

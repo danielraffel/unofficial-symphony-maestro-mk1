@@ -155,6 +155,18 @@ struct LevelsAtConnectAppTests {
         #expect(levelWrites(driver).map(\.payload).last == [30])
     }
 
+    @Test("a speaker at minimum attenuation settles without importing mute and saves the user's later mute")
+    func minimumSpeakerLevelStillRecordsMute() async {
+        let (state, tb, driver) = thunderbolt()
+        driver.seedRead(command: Self.speakerVolume, reply: [64])
+        driver.seedRead(command: 0x27, reply: [1])
+        await state.applyMonitorLevelsAtConnect(tb)
+        #expect(state.monitorMutesSettled?.outputs.contains(.speakers) == true)
+        #expect(!state.speakerMuted && tb.savedMonitorMute(.speakers) == nil)
+        state.speakerMuted = true
+        #expect(tb.savedMonitorMute(.speakers) == true)
+    }
+
     @Test("a step that could not run (asleep) is owed and run by the health loop's service")
     func owedWhileAsleep() async {
         let (state, tb, driver) = thunderbolt(saved: [.speakers: 30])

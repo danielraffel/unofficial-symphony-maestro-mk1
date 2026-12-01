@@ -42,6 +42,10 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <stdint.h>
+#include <inttypes.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <dirent.h>
 #include <mach/mach_time.h>
 
 #include "MaestroAudioShm.h"
@@ -248,9 +252,11 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    leaves every audible destination (both I/O boards and both headphones) on a
    direct source, and no mixer strip is muted or unmuted by the helper. 3: the
    "setMonitorOutput" command (which output the volume and mute of
-   "Maestro USB" move). A helper from before this constant does not answer the
-   command at all, which is how Maestro recognises one. */
-#define MAESTRO_HELPER_VERSION 3u
+   "Maestro USB" move). 4: keeps both headphones for one USB unit, restores
+   them under PreferenceLoadLock, and binds headphone observations and
+   connect mutes to its instance and configure. A helper from before the
+   version command does not answer it at all. */
+#define MAESTRO_HELPER_VERSION 4u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -344,12 +350,40 @@ static os_log_t sLog;
 static uint8_t  gCachedAttenuation = 20;  /* safe default: -20 dB */
 static bool     gCachedMuted       = false;
 static bool     gHasReceivedVolume = false; /* true after first ASP setAttenuation */
+typedef struct {
+    uint8_t attenuation;
+    bool levelKnown;
+    bool muted;
+    bool muteKnown;
+} HeadphoneState;
+
+typedef struct {
+    uint64_t identity;  /* 0 means none */
+    HeadphoneState outputs[2];
+} HeadphoneBlock;
+
+static HeadphoneBlock gHeadphones;
+static uint64_t gUnitIdentity; /* believed identity of the open USB handle */
+static bool gHeadphoneRestoreReady; /* 0xDB has left WaitForInit on this configure */
+static uint8_t gHeadphoneLevelVerified[2];
+static uint8_t gHeadphoneMuteVerified[2];
+static bool gHeadphoneLevelRestorePending[2];
+static bool gHeadphoneMuteRestorePending[2];
+static bool gHeadphoneLevelChanged[2];
+static bool gHeadphoneMuteChanged[2];
+static bool gVolumeStateDirty;
+static bool gVolumeSaveScheduled;
+static uint64_t gHelperInstance;
+static uint64_t gConfigureCount;
+static xpc_connection_t gAudioPluginPeer; /* retained only for the current audio ring client */
+extern dispatch_queue_t gQueue;
 /* The output the cached level and mute belong to (MONITOR_OUTPUT_*), set by
    Maestro with "setMonitorOutput", and whether the speaker mode Maestro last
    wrote is Off (Line). Both are kept with the volume. */
 static uint32_t gMonitorOutput     = MONITOR_OUTPUT_SPEAKERS;
 static bool     gSpeakerLineMode   = false;
-/* The speaker's own level and mute, kept apart while a headphone is the
+/* The speaker's own level and mute are global as in 0.9.35. Kept apart
+   while a headphone is the
    chosen output: they stay the first two numbers of the state file, which is
    all an older helper reads (and writes to the speakers), and they are what
    a configure puts back on the speakers. gHasSpeakerLevel: they were set by a
@@ -409,13 +443,14 @@ static bool startup_mute_refusal_should_report(uint64_t nowNs, bool muted)
     return !muted && gCachedMuted;
 }
 
-static void report_kept_volume(xpc_connection_t peer)
+static void report_volume_state(xpc_connection_t peer, bool level, bool mute)
 {
+    if (!peer || (!level && !mute)) return;
     xpc_object_t state = xpc_dictionary_create(NULL, NULL, 0);
     if (!state) return;
     xpc_dictionary_set_string(state, "command", "volumeState");
-    xpc_dictionary_set_uint64(state, "attenuation", gCachedAttenuation);
-    xpc_dictionary_set_bool(state, "muted", gCachedMuted);
+    if (level) xpc_dictionary_set_uint64(state, "attenuation", gCachedAttenuation);
+    if (mute) xpc_dictionary_set_bool(state, "muted", gCachedMuted);
     xpc_connection_send_message(peer, state);
     xpc_release(state);
 }
@@ -496,8 +531,9 @@ static bool note_speaker_level(uint8_t bRequest, uint32_t nValue, const uint8_t 
  * upgrade mid-session does not lose the volume the user set ten seconds ago.
  */
 #define VOLUME_STATE_DIR  "/Library/Application Support/Maestro"
-#define VOLUME_STATE_PATH VOLUME_STATE_DIR "/volume-state"
+#define VOLUME_STATE_NAME "volume-state"
 #define VOLUME_STATE_LEGACY_PATH "/var/run/maestro-volume-state"
+static const char *gVolumeStateDirectory = VOLUME_STATE_DIR;
 
 /* What the state file holds. */
 typedef struct {
@@ -508,6 +544,7 @@ typedef struct {
     bool     line;                /* the speaker mode is Line */
     unsigned targetAttenuation;   /* the chosen output's level and mute */
     bool     targetMuted;
+    HeadphoneBlock headphones;
 } VolumeState;
 
 /* One line. The first two numbers are ALWAYS the speaker's attenuation and
@@ -515,12 +552,44 @@ typedef struct {
    speakers, so a headphone's level must never be there (a downgrade would
    put it on the speakers). Then, from version 3: the chosen output, whether
    the speaker mode is Line, the chosen output's attenuation and mute, and
-   whether the speaker numbers are a level anyone set. */
+   whether the speaker numbers are a level anyone set. The tagged headphone
+   suffix carries an identity and the level, level-known, user mute and
+   mute-known fields for each output. Untagged legacy suffixes are ignored. */
 static int format_volume_state(char *buf, size_t size, const VolumeState *st)
 {
-    return snprintf(buf, size, "%u %d %u %d %u %d %d\n", st->speakerAttenuation, st->speakerMuted ? 1 : 0,
+    char identity[32] = "none";
+    if (st->headphones.identity)
+        snprintf(identity, sizeof identity, "%" PRIu64, st->headphones.identity);
+    const HeadphoneState *hp = st->headphones.outputs;
+    return snprintf(buf, size, "%u %d %u %d %u %d %d headphones %s %u %d %d %d %u %d %d %d\n",
+                    st->speakerAttenuation, st->speakerMuted,
                     st->output, st->line ? 1 : 0, st->targetAttenuation, st->targetMuted ? 1 : 0,
-                    st->speakerKnown ? 1 : 0);
+                    st->speakerKnown ? 1 : 0, identity,
+                    (unsigned)hp[0].attenuation, hp[0].levelKnown, hp[0].muted, hp[0].muteKnown,
+                    (unsigned)hp[1].attenuation, hp[1].levelKnown, hp[1].muted, hp[1].muteKnown);
+}
+
+static size_t state_token(const char **text, const char **token)
+{
+    while (isspace((unsigned char)**text)) ++*text;
+    *token = *text;
+    while (**text && !isspace((unsigned char)**text)) ++*text;
+    return (size_t)(*text - *token);
+}
+
+/* UINTMAX_MAX can itself be a valid identity, so invalid and absent tokens
+   must be reported separately from the parsed number. */
+static bool state_uint(const char **text, uint64_t limit, uint64_t *value)
+{
+    const char *token;
+    size_t length = state_token(text, &token);
+    if (length == 0 || !isdigit((unsigned char)*token)) return false;
+    errno = 0;
+    char *end;
+    uintmax_t number = strtoumax(token, &end, 10);
+    if (errno != 0 || end != *text || number > limit) return false;
+    *value = (uint64_t)number;
+    return true;
 }
 
 /* A file from an older helper has only the first two numbers: the output is
@@ -528,21 +597,42 @@ static int format_volume_state(char *buf, size_t size, const VolumeState *st)
    Returns false for a line without a usable speaker attenuation and mute. */
 static bool parse_volume_state(const char *text, VolumeState *st)
 {
-    unsigned a = 20, o = MONITOR_OUTPUT_SPEAKERS, t = 20;
-    int m = 0, l = 0, tm = 0, known = 1;
-    const int n = sscanf(text, "%u %d %u %d %u %d %d", &a, &m, &o, &l, &t, &tm, &known);
-    if (n < 2 || a > 64) return false;
-    st->speakerAttenuation = a;
+    uint64_t a, m, o, l = 0, t = 0, tm = 0, known = 0;
+    if (!state_uint(&text, 64, &a) || !state_uint(&text, 1, &m)) return false;
+    bool chosen = state_uint(&text, MONITOR_OUTPUT_HP2, &o) && monitor_output_valid((uint32_t)o);
+    state_uint(&text, 1, &l);
+    const bool targetLevel = state_uint(&text, 64, &t);
+    const bool targetMute = state_uint(&text, 1, &tm);
+    const char *afterKnown = text, *knownToken;
+    const bool hasKnown = state_token(&afterKnown, &knownToken) != 0;
+    const bool validKnown = state_uint(&text, 1, &known);
+    *st = (VolumeState){0};
+    st->speakerAttenuation = (unsigned)a;
     st->speakerMuted = m != 0;
-    st->speakerKnown = n < 7 || known != 0;
+    st->speakerKnown = !hasKnown || (validKnown && known != 0);
     /* A choice that cannot be read is the speakers, not in Line mode. */
-    bool chosen = n >= 3 && monitor_output_valid(o);
-    if (chosen && o != MONITOR_OUTPUT_SPEAKERS && (n < 6 || t > 64)) chosen = false;
-    st->output = chosen ? o : MONITOR_OUTPUT_SPEAKERS;
-    st->line = chosen && n >= 4 && l != 0;
+    if (chosen && o != MONITOR_OUTPUT_SPEAKERS && (!targetLevel || !targetMute)) chosen = false;
+    st->output = chosen ? (unsigned)o : MONITOR_OUTPUT_SPEAKERS;
+    st->line = chosen && l != 0;
     const bool headphone = st->output != MONITOR_OUTPUT_SPEAKERS;
-    st->targetAttenuation = headphone ? t : a;
+    st->targetAttenuation = headphone ? (unsigned)t : (unsigned)a;
     st->targetMuted = headphone ? tm != 0 : m != 0;
+
+    const char *tag;
+    if (state_token(&text, &tag) != 10 || memcmp(tag, "headphones", 10) != 0 ||
+        !state_uint(&text, UINT64_MAX, &st->headphones.identity) || !st->headphones.identity)
+        return true;
+    for (unsigned i = 0; i < 2; i++) {
+        uint64_t level = 0, levelKnown = 0, mute = 0, muteKnown = 0;
+        const bool validLevel = state_uint(&text, 64, &level);
+        state_uint(&text, 1, &levelKnown);
+        const bool validMute = state_uint(&text, 1, &mute);
+        state_uint(&text, 1, &muteKnown);
+        st->headphones.outputs[i] = (HeadphoneState){
+            .attenuation = (uint8_t)level, .levelKnown = validLevel && levelKnown,
+            .muted = mute != 0, .muteKnown = validMute && muteKnown
+        };
+    }
     return true;
 }
 
@@ -558,34 +648,218 @@ static bool note_speaker_mode(uint8_t bRequest, uint32_t nValue, const uint8_t *
     return true;
 }
 
-/* Persist volume/mute to disk. Called on every setAttenuation/setMute. */
-static void save_volume_state(void)
+static int open_volume_state_directory(void)
 {
-    /* Cheap and idempotent; the directory does not exist on a fresh install and
-       there is no install step that would be a better place to create it. */
-    mkdir(VOLUME_STATE_DIR, 0755);
-    FILE *f = fopen(VOLUME_STATE_PATH, "w");
-    if (!f) {
-        LOG("Could not save volume state to %s: %s", VOLUME_STATE_PATH, strerror(errno));
-        return;
+    int dir = open(gVolumeStateDirectory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return -1;
+    struct stat info;
+    if (fstat(dir, &info) != 0 || info.st_uid != geteuid() || (info.st_mode & 022) != 0) {
+        close(dir);
+        errno = EACCES;
+        return -1;
     }
-    char text[64];
+    return dir;
+}
+
+/* A reader sees either the previous file or the complete new one. */
+static bool replace_volume_state(const char *text, size_t length)
+{
+    if (mkdir(gVolumeStateDirectory, 0755) != 0 && errno != EEXIST) return false;
+    int dir = open_volume_state_directory();
+    if (dir < 0) return false;
+    char temp[64];
+    snprintf(temp, sizeof temp, ".volume-state.%ld.%08x", (long)getpid(), arc4random());
+    int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int error = fd < 0 ? errno : 0;
+    if (fd >= 0) {
+        while (length > 0) {
+            ssize_t n = write(fd, text, length);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                error = n == 0 ? EIO : errno;
+                break;
+            }
+            text += n;
+            length -= (size_t)n;
+        }
+        if (!error && fsync(fd) != 0) error = errno;
+        if (close(fd) != 0 && !error) error = errno;
+        if (!error && renameat(dir, temp, dir, VOLUME_STATE_NAME) != 0) error = errno;
+        if (error) unlinkat(dir, temp, 0);
+    }
+    close(dir);
+    errno = error;
+    return error == 0;
+}
+
+static bool save_volume_state(void)
+{
+    char text[160];
     note_target_level();
     const VolumeState st = { gSpeakerAttenuation, gSpeakerMuted, gHasSpeakerLevel, gMonitorOutput,
-                             gSpeakerLineMode, gCachedAttenuation, gCachedMuted };
-    format_volume_state(text, sizeof(text), &st);
-    fputs(text, f);
-    fclose(f);
+                             gSpeakerLineMode, gCachedAttenuation, gCachedMuted, gHeadphones };
+    int length = format_volume_state(text, sizeof text, &st);
+    bool formatted = length >= 0 && (size_t)length < sizeof text;
+    if (!formatted) errno = EOVERFLOW;
+    gVolumeStateDirty = !formatted || !replace_volume_state(text, (size_t)length);
+    if (gVolumeStateDirty)
+        LOG_ERR("Could not save volume state in %s: %s", gVolumeStateDirectory, strerror(errno));
+    return !gVolumeStateDirty;
+}
+
+static void flush_volume_state(void)
+{
+    if (gVolumeStateDirty) save_volume_state();
+}
+
+/* Keep the latest level in memory immediately. One disk write per burst;
+   boundary flushes and subsequent changes can retry a dirty record. */
+static void schedule_volume_save(void)
+{
+    if (gVolumeSaveScheduled || !gQueue) return;
+    gVolumeSaveScheduled = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), gQueue, ^{
+        gVolumeSaveScheduled = false;
+        flush_volume_state();
+    });
+}
+
+/* A known unit replaces the previous unit's headphone block. Speaker state
+   continues to use the single global record. */
+static void select_headphone_block(uint64_t identity)
+{
+    if (gHeadphones.identity == identity) return;
+    gHeadphones = (HeadphoneBlock){ .identity = identity };
+    gVolumeStateDirty = true;
+}
+
+static void keep_headphone_state(unsigned index, bool hasLevel, uint8_t level, bool hasMute, bool muted)
+{
+    select_headphone_block(gUnitIdentity);
+    HeadphoneState *hp = &gHeadphones.outputs[index];
+    if (hasLevel && (!hp->levelKnown || hp->attenuation != level)) {
+        hp->attenuation = level;
+        hp->levelKnown = true;
+        gVolumeStateDirty = true;
+    }
+    if (hasMute && (!hp->muteKnown || hp->muted != muted)) {
+        hp->muted = muted;
+        hp->muteKnown = true;
+        gVolumeStateDirty = true;
+    }
+}
+
+/* With an open handle but no believed identity, the previous block could
+   describe this very unit. Once a value may have changed we cannot restore
+   the old value or claim it as verified. Forget only the fields involved. */
+static void forget_unidentified_headphone(unsigned index, bool level, bool mute)
+{
+    if (!gUSBDev || gUnitIdentity) return;
+    HeadphoneState *saved = &gHeadphones.outputs[index];
+    bool forgot = (level && saved->levelKnown) || (mute && saved->muteKnown);
+    if (level) {
+        saved->levelKnown = false;
+        gHeadphoneLevelVerified[index] = false;
+        gHeadphoneLevelRestorePending[index] = false;
+    }
+    if (mute) {
+        saved->muteKnown = false;
+        gHeadphoneMuteVerified[index] = false;
+        gHeadphoneMuteRestorePending[index] = false;
+    }
+    if (forgot) {
+        gVolumeStateDirty = true;
+        flush_volume_state();
+    }
+}
+
+/* Successful writes through setProperty or the Mac's volume control. */
+static bool note_headphone_write(uint8_t request, uint32_t index, const uint8_t *data, uint16_t length)
+{
+    if (!gUnitIdentity || index > 1 || !data || length != 1) return false;
+    if (request == VCMD_HEADPHONE_VOL && data[0] <= 64) {
+        keep_headphone_state(index, true, data[0], false, false);
+        gHeadphoneLevelRestorePending[index] = false;
+        gHeadphoneLevelChanged[index] = true;
+    } else if (request == VCMD_HEADPHONE_MUTE && data[0] <= 1) {
+        keep_headphone_state(index, false, 0, true, data[0] != 0);
+        gHeadphoneMuteRestorePending[index] = false;
+        gHeadphoneMuteChanged[index] = true;
+    } else return false;
+    return gVolumeStateDirty;
+}
+
+/* A connect seed may be older than a passing write or front-panel change
+   on this configure. It may also describe a value whose restore is pending.
+   Report the latter separately so Maestro can reapply a pending mute. */
+static int observe_headphone_state(unsigned index, bool hasLevel, uint8_t level,
+                                   bool hasMute, bool muted, bool seed)
+{
+    select_headphone_block(gUnitIdentity);
+    const HeadphoneState *saved = &gHeadphones.outputs[index];
+    bool changedLevel = seed && hasLevel && gHeadphoneLevelChanged[index];
+    bool changedMute = seed && hasMute && gHeadphoneMuteChanged[index];
+    bool pendingLevel = seed && hasLevel && gHeadphoneLevelRestorePending[index] && level < saved->attenuation;
+    bool pendingMute = seed && hasMute && gHeadphoneMuteRestorePending[index] && saved->muted && !muted;
+    bool keepLevel = changedLevel || pendingLevel;
+    bool keepMute = changedMute || pendingMute;
+    keep_headphone_state(index, hasLevel && !keepLevel, level, hasMute && !keepMute, muted);
+    if (hasLevel && !keepLevel) gHeadphoneLevelRestorePending[index] = false;
+    if (hasMute && !keepMute) gHeadphoneMuteRestorePending[index] = false;
+    if (!seed) {
+        if (hasLevel) gHeadphoneLevelChanged[index] = true;
+        if (hasMute) gHeadphoneMuteChanged[index] = true;
+    }
+    if (pendingLevel || pendingMute) return -4;
+    if (changedLevel || changedMute) return -5;
+    return 0;
+}
+
+typedef struct {
+    uint64_t identity, instance, configures;
+} HeadphoneConfiguration;
+
+static bool headphone_configuration_matches(HeadphoneConfiguration configuration)
+{
+    return gUSBDev && gUnitIdentity && configuration.identity == gUnitIdentity &&
+           configuration.instance == gHelperInstance && configuration.configures == gConfigureCount;
+}
+
+/* Observations belong to one open configuration and only touch disk and
+   memory. An identical note retries a dirty record after a failed save. */
+static int note_headphone_state(HeadphoneConfiguration configuration, uint64_t index,
+                                bool hasLevel, uint64_t level, bool hasMute, bool muted, bool seed)
+{
+    if (index > 1 || (!hasLevel && !hasMute) || (hasLevel && level > 64)) return -1;
+    if (!headphone_configuration_matches(configuration)) {
+        forget_unidentified_headphone((unsigned)index, hasLevel, hasMute);
+        return -2;
+    }
+    int status = observe_headphone_state((unsigned)index, hasLevel, (uint8_t)level, hasMute, muted, seed);
+    if (gVolumeStateDirty && !save_volume_state()) return -3;
+    return status;
 }
 
 /* Read one state file. Returns true if it had a usable pair. */
-static bool read_volume_state_file(const char *path)
+static bool read_volume_state_file(int dir, const char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
+    int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != geteuid() || (info.st_mode & 022) != 0) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return false;
+    }
     VolumeState st;
-    char text[64] = "";
-    bool ok = fgets(text, sizeof(text), f) != NULL && parse_volume_state(text, &st);
+    char text[256];
+    bool ok = fgets(text, sizeof text, f) != NULL &&
+        (strchr(text, '\n') || feof(f)) && parse_volume_state(text, &st);
     fclose(f);
     if (!ok) return false;
     gSpeakerAttenuation = (uint8_t)st.speakerAttenuation;
@@ -596,21 +870,49 @@ static bool read_volume_state_file(const char *path)
     gCachedAttenuation = (uint8_t)st.targetAttenuation;
     gCachedMuted = st.targetMuted;
     gHasReceivedVolume = st.output != MONITOR_OUTPUT_SPEAKERS || st.speakerKnown;
+    gHeadphones = st.headphones;
+    gVolumeStateDirty = false;
     LOG("Loaded persisted volume state from %s: speaker %udB atten mute=%d, output=%u (%udB atten mute=%d), line=%d",
         path, st.speakerAttenuation, (int)st.speakerMuted, st.output, st.targetAttenuation,
         (int)st.targetMuted, (int)st.line);
     return true;
 }
 
+/* Remove abandoned siblings without following links outside the verified
+   state directory. Only the helper creates files with this prefix. */
+static void remove_stale_volume_state_files(int dir)
+{
+    int scan = dup(dir);
+    if (scan < 0) return;
+    DIR *entries = fdopendir(scan);
+    if (!entries) {
+        close(scan);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(entries)) != NULL) {
+        if (strncmp(entry->d_name, ".volume-state.", sizeof ".volume-state." - 1) == 0 &&
+            unlinkat(dir, entry->d_name, 0) != 0 && errno != ENOENT) {
+            LOG_ERR("Could not remove stale volume-state temporary file: %s", strerror(errno));
+        }
+    }
+    closedir(entries);
+}
+
 /* Load persisted volume/mute from disk on startup. */
 static void load_volume_state(void)
 {
-    if (read_volume_state_file(VOLUME_STATE_PATH)) return;
+    int dir = open_volume_state_directory();
+    if (dir >= 0) {
+        remove_stale_volume_state_files(dir);
+        bool loaded = read_volume_state_file(dir, VOLUME_STATE_NAME);
+        close(dir);
+        if (loaded) return;
+    }
     /* Pre-move file, still present for the rest of this boot. Adopt it and write
        it forward so this is the last boot that needs the fallback. */
-    if (read_volume_state_file(VOLUME_STATE_LEGACY_PATH)) {
-        save_volume_state();
-        unlink(VOLUME_STATE_LEGACY_PATH);
+    if (read_volume_state_file(AT_FDCWD, VOLUME_STATE_LEGACY_PATH)) {
+        if (save_volume_state()) unlink(VOLUME_STATE_LEGACY_PATH);
     }
 }
 
@@ -773,8 +1075,6 @@ static AudioObjectID gRateListenerDev = kAudioObjectUnknown;
 static AudioObjectID gBoundDeviceID = kAudioObjectUnknown;
 static void register_rate_listener(AudioObjectID devID);
 static void unregister_rate_listener(void);
-/* Defined below with the daemon state; the audio section needs it earlier. */
-extern dispatch_queue_t gQueue;
 
 /* ── Audio output (HAL AudioUnit → USB Symphony IO) ────────────────────── */
 
@@ -1713,7 +2013,6 @@ static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
                            void *outBuf, uint16_t len);
 static void restore_cached_volume(void);
 static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, void *outBuf, uint16_t len);
-static void save_volume_state(void);
 static int set_hw_volume(uint32_t output, uint8_t attenuation);
 static int set_hw_mute(uint32_t output, bool muted);
 
@@ -2118,7 +2417,6 @@ static int16_t gDigitalShadow[SHADOW_DIGITAL_COUNT][2]; /* -1: unknown */
    handle or a ResetDevice in try_recover_usb, where its reads never answer
    "no unit"). Sent with getWriteShadow; Maestro restores the saved routing
    when it changes. gQueue only. */
-static uint64_t gConfigureCount = 0;
 
 static void shadow_reset(void)
 {
@@ -2138,12 +2436,18 @@ static void shadow_note_write(uint8_t bRequest, uint32_t nValue, const uint8_t *
     }
 }
 
-static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue, void *data, uint16_t len);
+static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue, void *data, uint16_t len,
+                                bool allowRecovery);
 
 static int usb_vendor_write(uint8_t bRequest, uint32_t nValue,
                             void *data, uint16_t len)
 {
-    const int err = usb_vendor_write_raw(bRequest, nValue, data, len);
+    bool hpLevel = bRequest == VCMD_HEADPHONE_VOL;
+    bool hpMute = bRequest == VCMD_HEADPHONE_MUTE;
+    bool headphone = nValue <= 1 && (hpLevel || hpMute);
+    if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
+    const int err = usb_vendor_write_raw(bRequest, nValue, data, len, true);
+    if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
     shadow_note_write(bRequest, nValue, (const uint8_t *)data, len, err == 0);
     return err;
 }
@@ -2172,7 +2476,7 @@ static int set_property_write(uint8_t bRequest, uint32_t nValue, void *data, uin
 }
 
 static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
-                                void *data, uint16_t len)
+                                void *data, uint16_t len, bool allowRecovery)
 {
     if (!gUSBDev) return -1;
 
@@ -2188,7 +2492,7 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     IOReturn kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
     if (kr == kIOReturnSuccess) return 0;
 
-    if (is_stale_handle_error(kr)) {
+    if (allowRecovery && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
             /* Retry the write on the new handle */
@@ -2275,6 +2579,10 @@ static int open_usb_device(void)
 
 static void close_usb_device(void)
 {
+    gUnitIdentity = 0;
+    gHeadphoneRestoreReady = false;
+    memset(gHeadphoneLevelRestorePending, 0, sizeof gHeadphoneLevelRestorePending);
+    memset(gHeadphoneMuteRestorePending, 0, sizeof gHeadphoneMuteRestorePending);
     gConfiguredAtNs = 0;   /* whatever is opened next is a new enumeration */
     shadow_reset();        /* and what it holds is not known */
     if (!gUSBDev) return;
@@ -2282,6 +2590,227 @@ static void close_usb_device(void)
     (*gUSBDev)->Release(gUSBDev);
     gUSBDev = NULL;
     LOG("USB device closed");
+}
+
+typedef struct {
+    uint8_t command;
+    uint16_t index;
+    uint16_t length;
+} HeadphoneRead;
+
+#define HEADPHONE_TRANSFER_TIMEOUT_MS 150
+
+/* The restore must finish even when EP0 stops replying. These requests
+   neither recover a handle nor use the unbounded default control timeout. */
+static int headphone_transfer(bool read, HeadphoneRead request, uint8_t *bytes)
+{
+    if (!gUSBDev) return -1;
+    IOUSBDevRequestTO usb = {
+        .bmRequestType = USBmakebmRequestType(read ? kUSBIn : kUSBOut, kUSBVendor, kUSBDevice),
+        .bRequest = request.command, .wIndex = request.index, .wLength = request.length,
+        .pData = bytes, .noDataTimeout = HEADPHONE_TRANSFER_TIMEOUT_MS,
+        .completionTimeout = HEADPHONE_TRANSFER_TIMEOUT_MS
+    };
+    IOReturn result = (*gUSBDev)->DeviceRequestTO(gUSBDev, &usb);
+    return result == kIOReturnSuccess ? (read ? (int)usb.wLenDone : 0) : -1;
+}
+
+static bool headphone_read(HeadphoneRead read, uint8_t *data)
+{
+    return headphone_transfer(true, read, data) == read.length;
+}
+
+static bool wait_for_headphone_restore(void)
+{
+    /* 0xDB = WaitForInit (0) until the firmware is ready. Evidence: og_source/
+       symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/generic/Products/
+       SymphonyIO/SymphonyIOVendorSpecific.h:640. A missing reply uses the same
+       deadline. Allow 1.35 s to start the last request, plus its 150 ms
+       timeout, for a 1.5 s readiness budget (40 ms between attempts). */
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
+        (1500 - HEADPHONE_TRANSFER_TIMEOUT_MS) * NSEC_PER_MSEC;
+    do {
+        uint8_t reset;
+        if (headphone_read((HeadphoneRead){0xDB, 0, 1}, &reset) && reset >= 1 && reset <= 4) return true;
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) + 40 * NSEC_PER_MSEC >= deadline) break;
+        usleep(40 * 1000);
+    } while (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline);
+    LOG("Headphone restore: unit readiness wait expired");
+    return false;
+}
+
+/* XMOS shares the EP0 reply buffer between commands. As in Maestro's
+   trustedRead, require a distinct intervening reply and a repeated answer.
+   Compare the common reply length: MK1 masks the identity's upper word so
+   its first byte is always zero (og_source/.../SymphonyIOMainFPGA.cpp:457).
+   For single-byte reads this still compares just the first byte. One proof
+   uses at most five transfers (750 ms). */
+static bool headphone_read_believed(HeadphoneRead read, uint8_t *data)
+{
+    static const HeadphoneRead decoys[] = {{0xDB, 0, 1}, {0xA0, 5, 3}, {0xDE, 0, 4}};
+    if (!headphone_read(read, data)) return false;
+    for (unsigned i = gHeadphoneRestoreReady ? 0 : 1; i < sizeof decoys / sizeof decoys[0]; i++) {
+        uint8_t decoy[4], again[8];
+        size_t commonLength = read.length < decoys[i].length ? read.length : decoys[i].length;
+        if (headphone_read(decoys[i], decoy) && memcmp(data, decoy, commonLength) != 0)
+            return headphone_read(read, again) && memcmp(data, again, read.length) == 0;
+    }
+    return false;
+}
+
+static uint64_t read_headphone_unit_identity(void)
+{
+    /* Same main-board FPGA ID as SymphonyIdentityReader. Evidence: og_source/
+       symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/Bulldog/MAL/
+       MainController/SymphonyIOMainController.cpp:589-630 (0xC0, big endian). */
+    uint8_t bytes[8];
+    if (!headphone_read_believed((HeadphoneRead){0xC0, 0, sizeof bytes}, bytes)) return 0;
+    uint64_t identity = 0;
+    for (unsigned i = 0; i < sizeof bytes; i++)
+        identity = (identity << 8) | bytes[i];
+    return identity;
+}
+
+static bool read_headphone_level(unsigned index, uint8_t *level)
+{
+    return headphone_read_believed((HeadphoneRead){VCMD_HEADPHONE_VOL, index, 1}, level) && *level <= 64;
+}
+
+static bool read_headphone_mute(unsigned index, bool *muted)
+{
+    /* Evidence: og_source/symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/
+       XMOS/XCore/Core3/MainFPGAThread/SymphonyIOCore3MainController/
+       SymphonyIOCore3MainController.cpp:1647-1668 returns the mask including
+       minimum-volume mute. Bulldog/Shared/SymphonyIOEventProperties.h:402-406
+       defines bit 0 as user mute and bit 1 as minimum-volume mute. */
+    uint8_t mask;
+    if (!headphone_read_believed((HeadphoneRead){VCMD_HEADPHONE_MUTE, index, 1}, &mask) || mask > 3)
+        return false;
+    *muted = (mask & 1) != 0;
+    return true;
+}
+
+/* The firmware acknowledges USB OUT after forwarding to the receiving
+   core (og_source/symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/
+   XMOS/USB/SymphonyIOVendorSpecifics.xc:23-29).
+   Confirm before dropping the lock. Start at most three proofs within a
+   100 ms retry window, plus at most 20 ms sleep and 750 ms for the last
+   proof (870 ms total). */
+static bool confirm_headphone_write(uint8_t command, unsigned index, uint8_t expected)
+{
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 100 * NSEC_PER_MSEC;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (command == VCMD_HEADPHONE_VOL) {
+            uint8_t actual;
+            if (read_headphone_level(index, &actual) && actual == expected) return true;
+        } else {
+            bool actual;
+            if (read_headphone_mute(index, &actual) && actual == (expected != 0)) return true;
+        }
+        if (attempt == 2 || clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) break;
+        usleep(20 * 1000);
+    }
+    return false;
+}
+
+static int mute_headphone_at_connect(HeadphoneConfiguration configuration, uint64_t index)
+{
+    if (index > 1) return -1;
+    /* The legacy mute rule can target an unidentified handle. The instance
+       and count still bind the write to that exact open configuration. */
+    if (!gUSBDev || configuration.identity != gUnitIdentity ||
+        configuration.instance != gHelperInstance || configuration.configures != gConfigureCount) return -2;
+    uint8_t on = 1;
+    if (headphone_transfer(false, (HeadphoneRead){VCMD_HEADPHONE_MUTE, (uint16_t)index, 1}, &on)) return -1;
+    if (!gUnitIdentity) forget_unidentified_headphone((unsigned)index, false, true);
+    if (!confirm_headphone_write(VCMD_HEADPHONE_MUTE, (unsigned)index, on)) return -1;
+    if (gUnitIdentity && note_headphone_write(VCMD_HEADPHONE_MUTE, (unsigned)index, &on, 1))
+        flush_volume_state();
+    return 0;
+}
+
+/* A connect read can adopt an unmute, but must never issue one. Reconcile
+   the selected Mac control through the same no-echo message as configure. */
+static int sync_headphone_mute_at_connect(HeadphoneConfiguration configuration, uint64_t index, bool muted)
+{
+    if (index > 1) return -1;
+    if (!headphone_configuration_matches(configuration) || gMonitorOutput != MONITOR_OUTPUT_HP1 + index)
+        return -2;
+    if (gCachedMuted != muted) {
+        gCachedMuted = muted;
+        gVolumeStateDirty = true;
+        flush_volume_state();
+    }
+    report_volume_state(gAudioPluginPeer, false, true);
+    return 0;
+}
+
+static void configure_headphones(bool locked)
+{
+    /* At most 10.83 s under transfer timeouts for this part of configure:
+       readiness (1.5 s), identity plus six value proofs (7 x 750 ms),
+       four writes (4 x 150 ms) and four confirmations (4 x 870 ms).
+       The surrounding legacy routing and lock/unlock are unchanged. */
+    gHeadphoneRestoreReady = locked && wait_for_headphone_restore();
+    gUnitIdentity = locked ? read_headphone_unit_identity() : 0;
+    const bool restore = gUnitIdentity && gHeadphones.identity == gUnitIdentity;
+    if (gUnitIdentity) select_headphone_block(gUnitIdentity);
+
+    for (unsigned i = 0; i < 2; i++) {
+        const HeadphoneState *saved = &gHeadphones.outputs[i];
+        uint8_t level = 0;
+        bool muted = false;
+        bool levelWritten = false, muteWritten = false;
+        bool levelOK = restore && saved->levelKnown && read_headphone_level(i, &level);
+        if (levelOK && saved->attenuation > level) {
+            level = saved->attenuation;
+            levelWritten = headphone_transfer(false, (HeadphoneRead){VCMD_HEADPHONE_VOL, i, 1}, &level) == 0;
+            levelOK = levelWritten && confirm_headphone_write(VCMD_HEADPHONE_VOL, i, level);
+        }
+        bool muteOK = restore && saved->muteKnown && read_headphone_mute(i, &muted);
+        if (restore && saved->muteKnown && saved->muted && (!muteOK || !muted)) {
+            uint8_t on = 1;
+            muteWritten = headphone_transfer(false, (HeadphoneRead){VCMD_HEADPHONE_MUTE, i, 1}, &on) == 0;
+            bool confirmed = muteWritten && confirm_headphone_write(VCMD_HEADPHONE_MUTE, i, on);
+            /* A one-way precaution on an unreadable unit remains unverified. */
+            muteOK = muteOK && confirmed;
+            muted = true;
+        }
+        /* Configure verifies what the unit has and can reapply the saved
+           value. Only an observation or a passing write changes saved
+           intent. A unit already quieter or muted keeps its live state. */
+        gHeadphoneLevelVerified[i] = levelOK;
+        gHeadphoneMuteVerified[i] = muteOK;
+        gHeadphoneLevelRestorePending[i] = restore && saved->levelKnown && !levelOK;
+        gHeadphoneMuteRestorePending[i] = restore && saved->muteKnown && !muteOK;
+
+        /* Volume Keys prefers the latest believed read. A verified restore
+           still gives us a live value if that read fails. The saved
+           headphone record is independent of this cache. */
+        if (gMonitorOutput == MONITOR_OUTPUT_HP1 + i) {
+            uint8_t chosenLevel;
+            bool chosenMute;
+            bool levelRead = read_headphone_level(i, &chosenLevel);
+            if (levelRead || levelOK) {
+                gCachedAttenuation = levelRead ? chosenLevel : level;
+                gHasReceivedVolume = true;
+                gVolumeStateDirty = true;
+            }
+            bool muteRead = read_headphone_mute(i, &chosenMute);
+            if (muteRead || muteOK) {
+                gCachedMuted = muteRead ? chosenMute : muted;
+                gVolumeStateDirty = true;
+            }
+        }
+        char levelStatus[48] = "not verified", muteStatus[48] = "not verified";
+        if (!levelOK && levelWritten) snprintf(levelStatus, sizeof levelStatus, "write acknowledged, not verified");
+        if (!muteOK && muteWritten) snprintf(muteStatus, sizeof muteStatus, "write acknowledged, not verified");
+        if (levelOK) snprintf(levelStatus, sizeof levelStatus, "%u dB attenuation%s",
+                              (unsigned)level, levelWritten ? " written" : " verified");
+        if (muteOK) snprintf(muteStatus, sizeof muteStatus, "%s%s",
+                             muted ? "muted" : "unmuted", muteWritten ? " written" : " verified");
+        LOG("Headphone %u configure: level %s, user mute %s", i + 1, levelStatus, muteStatus);
+    }
 }
 
 /* Bring the unit up for USB playback. The original's ApplySettingsToHardware
@@ -2315,16 +2844,28 @@ static int current_board_type(uint32_t board)
     return (type >= 1 && type <= 7) ? type : -1;
 }
 
+static bool gLockedForPower;
+static unsigned gPowerLockGeneration;
+static void power_unlock_retry(unsigned generation);
+
 static int configure_fpga_routing(void)
 {
     if (!gUSBDev) return -1;
-    gConfigureCount++;
+    flush_volume_state();
+    const uint64_t configure = ++gConfigureCount;
+    gUnitIdentity = 0;
+    gHeadphoneRestoreReady = false;
+    memset(gHeadphoneLevelVerified, 0, sizeof gHeadphoneLevelVerified);
+    memset(gHeadphoneMuteVerified, 0, sizeof gHeadphoneMuteVerified);
+    memset(gHeadphoneLevelChanged, 0, sizeof gHeadphoneLevelChanged);
+    memset(gHeadphoneMuteChanged, 0, sizeof gHeadphoneMuteChanged);
 
     int err;
 
     /* ── Step 1: Lock/mute XMOS while we configure ─────────────────────── */
     uint8_t lock = 1;
     err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &lock, 1);
+    const bool locked = err == 0;
     LOG("PreferenceLoadLock(true): %s", err ? "FAILED" : "OK");
 
     /* ── Step 2: Speaker volume and mute ───────────────────────────────── */
@@ -2363,24 +2904,6 @@ static int configure_fpga_routing(void)
             err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &spkMute, 1);
             LOG("SpeakerMute(%s [kept]): %s", spkMute ? "muted" : "unmuted", err ? "FAILED" : "OK");
         }
-        /* The headphone is not written: the unit keeps its level, which may
-           have been changed on the front panel since. It is read instead, so
-           that the level the Mac's control is given belongs to it. */
-        MonitorKeyWrite v = monitor_restore_write(gMonitorOutput, false);
-        MonitorKeyWrite m = monitor_restore_write(gMonitorOutput, true);
-        uint8_t level = 0, mute = 0;
-        if (usb_vendor_read(v.request, 0, (uint16_t)v.nValue, &level, 1) == 1 &&
-            usb_vendor_read(m.request, 0, (uint16_t)m.nValue, &mute, 1) == 1 && level <= 64) {
-            gCachedAttenuation = level;
-            gCachedMuted = mute != 0;
-            gHasReceivedVolume = true;
-            save_volume_state();
-            LOG("Headphone %u level read from the unit: %udB atten, mute=%d", v.nValue + 1, level, (int)gCachedMuted);
-        } else {
-            LOG_ERR("Headphone %u level could not be read; the kept one stays", v.nValue + 1);
-        }
-        vol = gCachedAttenuation;
-        muteVal = gCachedMuted ? 1 : 0;
     }
 
     /* ── Step 3: Clock source → Internal, Master mode ──────────────────── */
@@ -2495,6 +3018,18 @@ static int configure_fpga_routing(void)
        until a different approach is found (e.g., reading mixer input levels
        from a different TDM group, or implementing XLink register access). */
 
+    /* A recovery during the existing speaker/routing steps can supersede
+       this configure. Only the configure that owns the lock may restore. */
+    uint8_t beforeHeadphoneLevel = gCachedAttenuation;
+    bool beforeHeadphoneMute = gCachedMuted;
+    if (configure == gConfigureCount) {
+        configure_headphones(locked && gUSBDev);
+        if (gMonitorOutput != MONITOR_OUTPUT_SPEAKERS) {
+            vol = gCachedAttenuation;
+            muteVal = gCachedMuted ? 1 : 0;
+        }
+    }
+
     /* ── Step 5: Unlock XMOS — audio can now flow ──────────────────────── */
     uint8_t unlock = 0;
     err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &unlock, 1);
@@ -2504,8 +3039,21 @@ static int configure_fpga_routing(void)
 
     LOG("Hardware init complete — %s, vol=%ddB, clock=Internal/Master, outputs direct",
         muteVal ? "muted" : "unmuted", vol);
+    if (configure == gConfigureCount) {
+        if (err) {
+            gLockedForPower = true;
+            power_unlock_retry(++gPowerLockGeneration);
+        } else {
+            gLockedForPower = false;
+            if (gMonitorOutput != MONITOR_OUTPUT_SPEAKERS) {
+                report_volume_state(gAudioPluginPeer, beforeHeadphoneLevel != gCachedAttenuation,
+                                    beforeHeadphoneMute != gCachedMuted);
+            }
+        }
+    }
     /* Only a unit that took the final unlock counts as configured. */
     gConfiguredAtNs = err ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    flush_volume_state();
     return err;
 }
 
@@ -2516,8 +3064,7 @@ static int configure_fpga_routing(void)
 static void restore_cached_volume(void)
 {
     arm_startup_volume_window(clock_gettime_nsec_np(CLOCK_MONOTONIC));
-    /* Only the speakers: a headphone's level is the unit's own, read at
-       configure and never written back from a kept copy. */
+    /* Only the speakers: headphone restore runs inside the configure lock. */
     if (gHasReceivedVolume && gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
         set_hw_volume(gMonitorOutput, gCachedAttenuation);
         set_hw_mute(gMonitorOutput, gCachedMuted);
@@ -2530,8 +3077,8 @@ static void restore_cached_volume(void)
 /* Send a vendor control read request to the Symphony IO USB device.
    bmRequestType = 0xC0 (vendor, device-to-host) for reads.
    Returns bytes read, or -1 on error.  Data written to `outBuf`. */
-static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
-                           void *outBuf, uint16_t len)
+static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+                               void *outBuf, uint16_t len, bool allowRecovery)
 {
     if (!gUSBDev) return -1;
 
@@ -2547,7 +3094,7 @@ static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
     IOReturn kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
     if (kr == kIOReturnSuccess) return (int)req.wLenDone;
 
-    if (is_stale_handle_error(kr)) {
+    if (allowRecovery && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor read cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
             /* Retry the read on the new handle */
@@ -2559,6 +3106,12 @@ static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
 
     LOG_ERR("USB vendor read cmd=0x%02X failed: 0x%08X", bRequest, kr);
     return -1;
+}
+
+static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+                           void *outBuf, uint16_t len)
+{
+    return usb_vendor_read_raw(bRequest, wValue, wIndex, outBuf, len, true);
 }
 
 /* Set the chosen output's level directly via USB (the speakers, or a
@@ -2724,6 +3277,11 @@ static void register_device_listener(void)
    Must be called on gQueue (serial) so gAudioRing is set atomically. */
 static void setup_audio_shmem(xpc_connection_t peer)
 {
+    if (gAudioPluginPeer != peer) {
+        if (gAudioPluginPeer) xpc_release(gAudioPluginPeer);
+        gAudioPluginPeer = peer;
+        xpc_retain(peer);
+    }
     dispatch_async(gQueue, ^{ arm_startup_volume_window(clock_gettime_nsec_np(CLOCK_MONOTONIC)); });
     LOG("setup_audio_shmem: called (gAudioRing=%p, gOutputUnit=%p)",
         (void*)gAudioRing, (void*)gOutputUnit);
@@ -3055,11 +3613,32 @@ static int daemon_set_uint32(DaemonConn *c, uint32_t prop_id,
 
 static DaemonConn gDaemon = { .fd = -1 };
 
+/* Legacy control handoff: these values describe the Mac's current
+   controls. They have no unit identity or believed user-mute mask. */
+static void select_monitor_output(uint32_t output, uint8_t attenuation, bool muted)
+{
+    gMonitorOutput = output;
+    gCachedAttenuation = attenuation;
+    gCachedMuted = muted;
+    gHasReceivedVolume = true;
+    /* Until the Mac's control holds this output's values. */
+    gVolumeWaitUntilNs = gMuteWaitUntilNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) + SLIDER_WAIT_NS;
+    save_volume_state();
+}
+
 static void handle_peer(xpc_connection_t peer) {
     LOG("New XPC peer connected");
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
         if (xpc_get_type(msg) == XPC_TYPE_ERROR) {
             LOG("XPC peer disconnected");
+            xpc_retain(peer);
+            dispatch_async(gQueue, ^{
+                if (gAudioPluginPeer == peer) {
+                    xpc_release(gAudioPluginPeer);
+                    gAudioPluginPeer = NULL;
+                }
+                xpc_release(peer);
+            });
             return;
         }
 
@@ -3105,7 +3684,7 @@ static void handle_peer(xpc_connection_t peer) {
                      !slider_set_admitted(nowNs, &gVolumeWaitUntilNs, att, gCachedAttenuation))) {
                     LOG("setAttenuation %u ignored: the Mac's volume has not been given output %u's level yet",
                         att, gMonitorOutput);
-                    report_kept_volume(peer);
+                    report_volume_state(peer, true, true);
                     xpc_release(peer);
                     return;
                 }
@@ -3118,9 +3697,18 @@ static void handle_peer(xpc_connection_t peer) {
                 /* Cache before writing — used by restore_cached_volume() after recovery */
                 gCachedAttenuation = (uint8_t)att;
                 gHasReceivedVolume = true;
-                save_volume_state();
+                const bool headphone = gMonitorOutput != MONITOR_OUTPUT_SPEAKERS;
+                note_target_level();
+                gVolumeStateDirty = true;
+                schedule_volume_save();
                 if (gUSBDev) {
-                    set_hw_volume(gMonitorOutput, (uint8_t)att);
+                    int err = set_hw_volume(gMonitorOutput, (uint8_t)att);
+                    uint8_t level = (uint8_t)att;
+                    if (headphone && !err) {
+                        gCachedAttenuation = level;
+                        gHasReceivedVolume = true;
+                        note_headphone_write(w.request, w.nValue, &level, 1);
+                    }
                     LOG("setAttenuation %u → USB direct (output %u)", att, gMonitorOutput);
                 } else if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
                     /* Fallback to daemon if USB not open */
@@ -3150,7 +3738,7 @@ static void handle_peer(xpc_connection_t peer) {
                                           muted ? 1u : 0u, gCachedMuted ? 1u : 0u))) {
                     LOG("setMute %d ignored: the Mac's mute has not been given output %u's yet",
                         (int)muted, gMonitorOutput);
-                    report_kept_volume(peer);
+                    report_volume_state(peer, true, true);
                     xpc_release(peer);
                     return;
                 }
@@ -3162,14 +3750,21 @@ static void handle_peer(xpc_connection_t peer) {
                 }
                 /* Cache before writing — used by restore_cached_volume() after recovery */
                 gCachedMuted = muted;
-                save_volume_state();
+                const bool headphone = gMonitorOutput != MONITOR_OUTPUT_SPEAKERS;
+                if (!headphone) save_volume_state();
                 if (gUSBDev) {
-                    set_hw_mute(gMonitorOutput, muted);
+                    int err = set_hw_mute(gMonitorOutput, muted);
+                    uint8_t mute = muted ? 1 : 0;
+                    if (headphone && !err) {
+                        gCachedMuted = muted;
+                        note_headphone_write(w.request, w.nValue, &mute, 1);
+                    }
                     LOG("setMute %d → USB direct (output %u)", (int)muted, gMonitorOutput);
                 } else if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
                     daemon_set_uint32(&gDaemon, PROP_OUTPUT_MUTE, 0, 0, muted ? 1 : 0);
                     LOG("setMute %d → daemon (fallback)", (int)muted);
                 }
+                if (headphone) save_volume_state();
                 xpc_release(peer);
             });
 
@@ -3183,20 +3778,16 @@ static void handle_peer(xpc_connection_t peer) {
             uint64_t output = xpc_dictionary_get_uint64(msg, "output");
             uint64_t att = xpc_dictionary_get_uint64(msg, "attenuation");
             bool muted = xpc_dictionary_get_bool(msg, "muted");
-            bool complete = xpc_dictionary_get_value(msg, "attenuation") != NULL &&
-                            xpc_dictionary_get_value(msg, "muted") != NULL &&
-                            monitor_output_valid((uint32_t)output) && att <= 64;
+            xpc_object_t levelValue = xpc_dictionary_get_value(msg, "attenuation");
+            xpc_object_t muteValue = xpc_dictionary_get_value(msg, "muted");
+            bool complete = levelValue && xpc_get_type(levelValue) == XPC_TYPE_UINT64 &&
+                            muteValue && xpc_get_type(muteValue) == XPC_TYPE_BOOL &&
+                            output <= MONITOR_OUTPUT_HP2 && monitor_output_valid((uint32_t)output) && att <= 64;
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 if (complete) {
-                    gMonitorOutput = (uint32_t)output;
-                    gCachedAttenuation = (uint8_t)att;
-                    gCachedMuted = muted;
-                    gHasReceivedVolume = true;
-                    /* Until the Mac's control holds this output's values. */
-                    gVolumeWaitUntilNs = gMuteWaitUntilNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) + SLIDER_WAIT_NS;
-                    save_volume_state();
+                    select_monitor_output((uint32_t)output, (uint8_t)att, muted);
                     LOG("setMonitorOutput %u (level %udB atten, mute=%d)", gMonitorOutput,
                         gCachedAttenuation, (int)gCachedMuted);
                 } else {
@@ -3333,9 +3924,18 @@ static void handle_peer(xpc_connection_t peer) {
                         bReq, wVal, wIdx, copyLen, err ? "FAILED" : "OK");
                 /* The speaker mode decides whether the speakers can be moved
                    by the keys (Off, i.e. Line: they cannot). */
-                if (!err && (note_speaker_mode(bReq, nValue, dataCopy, copyLen) ||
-                             note_speaker_level(bReq, nValue, dataCopy, copyLen)))
-                    save_volume_state();
+                if (!err) {
+                    bool changed = note_speaker_mode(bReq, nValue, dataCopy, copyLen) ||
+                        note_speaker_level(bReq, nValue, dataCopy, copyLen) ||
+                        note_headphone_write(bReq, nValue, dataCopy, copyLen);
+                    if (changed) {
+                        gVolumeStateDirty = true;
+                        if (bReq == VCMD_SPEAKER_VOL || bReq == VCMD_HEADPHONE_VOL) schedule_volume_save();
+                        else flush_volume_state();
+                    } else if (bReq == VCMD_SPEAKER_MUTE || bReq == VCMD_HEADPHONE_MUTE) {
+                        flush_volume_state();
+                    }
+                }
                 if (!err && digital_setting_index(bReq) >= 0 && nValue <= 1 &&
                     note_digital_write(bReq, nValue, dataCopy, copyLen,
                                        current_board_type(nValue)))
@@ -3482,6 +4082,49 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_dictionary_set_data(reply, "levels16", peaks16, sizeof(peaks16));
                 xpc_connection_send_message(peer, reply);
             }
+        } else if (strcmp(cmd, "noteHeadphoneState") == 0 || strcmp(cmd, "muteHeadphoneAtConnect") == 0 ||
+                   strcmp(cmd, "syncHeadphoneMuteAtConnect") == 0) {
+            bool writeMute = strcmp(cmd, "muteHeadphoneAtConnect") == 0;
+            bool syncMute = strcmp(cmd, "syncHeadphoneMuteAtConnect") == 0;
+            xpc_object_t idx = xpc_dictionary_get_value(msg, "index");
+            xpc_object_t id = xpc_dictionary_get_value(msg, "unitIdentity");
+            xpc_object_t instance = xpc_dictionary_get_value(msg, "helperInstance");
+            xpc_object_t count = xpc_dictionary_get_value(msg, "configures");
+            xpc_object_t att = xpc_dictionary_get_value(msg, "attenuation");
+            xpc_object_t mute = xpc_dictionary_get_value(msg, "muted");
+            xpc_object_t seedValue = xpc_dictionary_get_value(msg, "connectSeed");
+            bool hasLevel = att != NULL, hasMute = mute != NULL;
+            bool valid = idx && xpc_get_type(idx) == XPC_TYPE_UINT64 &&
+                         id && xpc_get_type(id) == XPC_TYPE_UINT64 &&
+                         instance && xpc_get_type(instance) == XPC_TYPE_UINT64 &&
+                         count && xpc_get_type(count) == XPC_TYPE_UINT64 &&
+                         (!hasLevel || xpc_get_type(att) == XPC_TYPE_UINT64) &&
+                         (hasMute ? xpc_get_type(mute) == XPC_TYPE_BOOL : !syncMute) &&
+                         (!seedValue || xpc_get_type(seedValue) == XPC_TYPE_BOOL);
+            HeadphoneConfiguration configuration = {0};
+            if (valid) configuration = (HeadphoneConfiguration){
+                xpc_uint64_get_value(id), xpc_uint64_get_value(instance), xpc_uint64_get_value(count)
+            };
+            uint64_t index = valid ? xpc_uint64_get_value(idx) : 0;
+            uint64_t level = valid && hasLevel ? xpc_uint64_get_value(att) : 0;
+            bool muted = valid && hasMute && xpc_bool_get_value(mute);
+            bool seed = valid && seedValue && xpc_bool_get_value(seedValue);
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (!reply) return;
+            xpc_retain(peer);
+            dispatch_async(gQueue, ^{
+                int status = -1;
+                if (valid) {
+                    if (writeMute) status = mute_headphone_at_connect(configuration, index);
+                    else if (syncMute) status = sync_headphone_mute_at_connect(configuration, index, muted);
+                    else status = note_headphone_state(configuration, index, hasLevel, level, hasMute, muted, seed);
+                }
+                xpc_dictionary_set_int64(reply, "status", status);
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+                xpc_release(peer);
+            });
+
         } else if (strcmp(cmd, "getWriteShadow") == 0) {
             /* What the unit holds of what this helper wrote (see shadow_reset).
                Reply: { status, routes (256 bytes, the source per destination),
@@ -3509,6 +4152,12 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_dictionary_set_data(reply, "digital", digital, sizeof digital);
                 xpc_dictionary_set_data(reply, "digitalKnown", digitalKnown, sizeof digitalKnown);
                 xpc_dictionary_set_uint64(reply, "configures", gConfigureCount);
+                xpc_dictionary_set_uint64(reply, "helperInstance", gHelperInstance);
+                if (gUnitIdentity) xpc_dictionary_set_uint64(reply, "headphoneUnitIdentity", gUnitIdentity);
+                xpc_dictionary_set_data(reply, "headphoneLevelVerified", gHeadphoneLevelVerified,
+                                        sizeof gHeadphoneLevelVerified);
+                xpc_dictionary_set_data(reply, "headphoneMuteVerified", gHeadphoneMuteVerified,
+                                        sizeof gHeadphoneMuteVerified);
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
                 xpc_release(peer);
@@ -3854,10 +4503,8 @@ static io_connect_t gPowerRoot = MACH_PORT_NULL;
 /* True from the moment a lock is attempted until an unlock succeeds. A lock
    that reached the unit but returned an error (USB going down) still counts,
    so the unlock at wake is always tried. */
-static bool gLockedForPower = false;
 /* Bumped by every lock or unlock request, so a pending unlock retry from an
    earlier wake never unlocks a later sleep's lock. */
-static unsigned gPowerLockGeneration = 0;
 
 /* Whether the unit may still be locked after a lock (lock true) or unlock
    attempt that returned err. */
@@ -3865,8 +4512,6 @@ static bool power_lock_held_after(bool lock, int err)
 {
     return lock || err != 0;
 }
-
-static void power_unlock_retry(unsigned generation);
 
 static void set_power_lock(bool lock)
 {
@@ -3900,7 +4545,10 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
 {
     (void)refcon; (void)service;
     const PowerAction action = power_action(message);
-    if (action == POWER_LOCK) set_power_lock(true);
+    if (action == POWER_LOCK) {
+        flush_volume_state();
+        set_power_lock(true);
+    }
     /* A shutdown or restart that does not happen (cancelled after this
        message) must not leave the unit muted: unlock if the Mac is still up
        a minute later. */
@@ -3934,9 +4582,23 @@ int main(void) {
 
     LOG("MaestroVolumeProxy starting (pid %d)", getpid());
 
+    do {
+        arc4random_buf(&gHelperInstance, sizeof gHelperInstance);
+    } while (!gHelperInstance);
+
     /* Load persisted volume/mute state from previous run (survives proxy restarts) */
     load_volume_state();
     load_digital_state();
+
+    /* Leave the hardware alone on daemon replacement, but finish any
+       deferred volume-state write before launchd starts the next instance. */
+    signal(SIGTERM, SIG_IGN);
+    dispatch_source_t termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, gQueue);
+    dispatch_source_set_event_handler(termination, ^{
+        flush_volume_state();
+        _exit(0);
+    });
+    dispatch_resume(termination);
 
     /* Open USB device directly and configure FPGA routing.
        This bypasses the Apogee daemon which can't detect devices on macOS 26. */

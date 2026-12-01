@@ -877,6 +877,13 @@ public enum SymphonyIOPropertyMapper {
 
     // MARK: - Response Decoder
 
+    /// The 0x24 read returns user mute (bit 0) and minimum-volume mute
+    /// (bit 1). See SymphonyIOCore3MainController.cpp:1647-1663 and
+    /// Bulldog/Shared/SymphonyIOEventProperties.h:402-406 in og_source.
+    public static func headphoneUserMute(_ raw: UInt8) -> Bool? {
+        raw <= 3 ? (raw & 1) != 0 : nil
+    }
+
     /// Decode a USB response into a PropertyValue for the given address.
     ///
     /// - Parameters:
@@ -907,9 +914,14 @@ public enum SymphonyIOPropertyMapper {
             }
             return .uint32(UInt32(data[0]))
 
+        case .headphone1Mute, .headphone2Mute:
+            guard let byte = data.first, let muted = headphoneUserMute(byte) else {
+                throw DeviceConnectionError.transportError("Invalid headphone mute response")
+            }
+            return .bool(muted)
+
         // Single-byte boolean values
         case .phantom, .phaseReverse, .highPassFilter, .outputMute,
-             .headphone1Mute, .headphone2Mute,
              .headphone1Dim, .headphone2Dim,
              .headphone1SumToMono, .headphone2SumToMono,
              .outputSumToMono, .insertReturnEnable,

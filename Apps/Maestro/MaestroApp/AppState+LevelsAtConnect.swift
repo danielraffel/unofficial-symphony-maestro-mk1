@@ -12,10 +12,22 @@ struct MonitorLevelsSettled {
 }
 
 struct MonitorMutesSettled {
+    let id = UUID()
     weak var connection: (any DeviceConnection)?
     let generation: UUID
     let recoveryCount: UInt32?
     var outputs: Set<MonitorMutesAtConnect.Output>
+    var usbHelperEpoch: UInt64? = nil
+    var usbConfiguration: USBHeadphoneConfiguration? = nil
+    var usbMacMutes: [MonitorMutesAtConnect.Output: Bool] = [:]
+}
+
+struct USBHeadphoneIdentityMismatch {
+    let generation: UUID
+    let epoch: UInt64
+    let appIdentity: UInt64
+    let configuration: USBHeadphoneConfiguration
+    var passes: Int
 }
 
 /// A4: speaker and headphone levels at connect, ThunderBridge/PCIe.
@@ -155,16 +167,193 @@ extension AppState {
         if let tb = connection as? ThunderboltDeviceConnection {
             tb.recordSavedMonitorMute(output, muted: muted)
         } else if let xpc = connection as? XPCDeviceConnection {
+            // Same app-side store as 0.9.35. Only front-panel observations
+            // and connect seeds are sent to the helper.
             xpc.recordSavedMonitorMute(output, muted: muted)
+        }
+    }
+
+    /// Send each mute immediately. A level gesture keeps only its latest
+    /// observation. The next settle reads and seeds fresh values even when
+    /// a note was refused, timed out or failed to reach disk.
+    func sendUSBHeadphoneObservation(_ output: MonitorMutesAtConnect.Output,
+                                     attenuation: UInt64?, muted: Bool?) {
+        guard output != .speakers,
+              let xpc = device as? XPCDeviceConnection, let identity = unitAIdentity,
+              let settled = monitorMutesSettled, let configuration = settled.usbConfiguration,
+              settled.connection === xpc, settled.generation == unitAGeneration,
+              settled.outputs.contains(output), settled.usbHelperEpoch == xpc.helperEpoch,
+              (usbHelperVersion ?? 0) >= XPCDeviceConnection.headphoneStateHelperVersion,
+              transportType == .usb, connectionMode == .hardware, isHardwareInitialized,
+              !hardwareWritesSuspended, connectedUnit == nil, converterSystem == nil else { return }
+        if let muted { xpc.recordSavedMonitorMute(output, muted: muted) }
+        let index: UInt64 = output == .headphone1 ? 0 : 1
+        let task = Task { @MainActor [weak self] in
+            if attenuation != nil {
+                do { try await Task.sleep(for: .milliseconds(80)) }
+                catch { return }
+            }
+            guard let self, !Task.isCancelled, self.device === xpc, self.unitAIdentity == identity,
+                  self.monitorMutesSettled?.id == settled.id,
+                  self.unitAGeneration == settled.generation, xpc.helperEpoch == settled.usbHelperEpoch,
+                  self.connectionMode == .hardware, self.isHardwareInitialized,
+                  !self.hardwareWritesSuspended else { return }
+            _ = await xpc.noteHeadphoneState(configuration: configuration, index: index,
+                                             attenuation: attenuation, muted: muted)
+        }
+        if attenuation != nil {
+            usbHeadphoneLevelNotes[index]?.cancel()
+            usbHeadphoneLevelNotes[index] = task
         }
     }
 
     @MainActor
     func applyMonitorMutesAtConnect(_ xpc: XPCDeviceConnection) async -> Bool {
         monitorMutesSettled = nil
-        guard device === xpc, transportType == .usb, connectionMode == .hardware,
-              isHardwareInitialized, !hardwareWritesSuspended, connectedUnit == nil,
-              converterSystem == nil, unitAIdentity != nil else { return false }
+        guard let identity = unitAIdentity else { return false }
+        let generation = unitAGeneration
+        let epoch = xpc.helperEpoch
+        func current() -> Bool {
+            device === xpc && unitAIdentity == identity && unitAGeneration == generation
+                && xpc.helperEpoch == epoch && transportType == .usb && connectionMode == .hardware
+                && isHardwareInitialized && !hardwareWritesSuspended
+                && connectedUnit == nil && converterSystem == nil && !Task.isCancelled
+        }
+        guard current() else { return false }
+        let versionIsCurrent = usbHelperVersionKey?.connection == ObjectIdentifier(xpc)
+            && usbHelperVersionKey?.epoch == epoch
+        guard versionIsCurrent, (usbHelperVersion ?? 0) >= XPCDeviceConnection.headphoneStateHelperVersion else {
+            usbHeadphoneIdentityMismatch = nil
+            return await applyLegacyUSBMonitorMutes(xpc)
+        }
+
+        // An unidentified helper configure uses the legacy mute rule. A
+        // mismatched identity may mean the unit is changing, so require the
+        // same report on three passes before using that rule there too.
+        guard let configuration = await xpc.helperHeadphoneConfiguration(), current() else {
+            if current() { usbHeadphoneIdentityMismatch = nil }
+            return true
+        }
+        let matchesIdentity = configuration.unitIdentity == identity
+        if matchesIdentity || configuration.unitIdentity == 0 {
+            usbHeadphoneIdentityMismatch = nil
+        } else {
+            if usbHeadphoneIdentityMismatch?.configuration != configuration ||
+                usbHeadphoneIdentityMismatch?.generation != generation ||
+                usbHeadphoneIdentityMismatch?.epoch != epoch ||
+                usbHeadphoneIdentityMismatch?.appIdentity != identity {
+                usbHeadphoneIdentityMismatch = USBHeadphoneIdentityMismatch(
+                    generation: generation, epoch: epoch, appIdentity: identity,
+                    configuration: configuration, passes: 0)
+            }
+            let passes = usbHeadphoneIdentityMismatch?.passes ?? 0
+            if passes < 3 { usbHeadphoneIdentityMismatch?.passes = passes + 1 }
+            guard passes >= 2 else { return true }
+            if passes == 2 {
+                print("[Maestro] USB headphone identity differs for three passes on configure \(configuration.configures); using the saved-mute rule")
+            }
+        }
+        // The original daemon heard changes while its window was closed
+        // (og_source/maestrolink/Software/SymphonyIO.cpp:6456-6460, :6732-6743).
+        // Adopt only when this is still the configure Maestro last settled on.
+        let adopt = matchesIdentity && xpc.settledUSBHeadphoneConfiguration == configuration
+        let before = [hp1Muted, hp2Muted]
+        let outputs: [MonitorMutesAtConnect.Output] = [.headphone1, .headphone2]
+        var mutes: [MonitorMutesAtConnect.Output: Bool] = [:]
+        var levels: [MonitorMutesAtConnect.Output: UInt8] = [:]
+        for (index, output) in outputs.enumerated() {
+            let mute = PropertyAddress(selector: index == 0 ? .headphone1Mute : .headphone2Mute)
+            mutes[output] = await xpc.restoreReadBelievedByte(mute, independently: matchesIdentity)
+                .flatMap(SymphonyIOPropertyMapper.headphoneUserMute)
+            guard current() else { return true }
+            guard matchesIdentity else { continue }
+            let level = PropertyAddress(selector: index == 0 ? .headphone1Level : .headphone2Level)
+            if let value = await xpc.restoreReadBelievedByte(level, independently: true),
+               value <= MonitorLevelsAtConnect.maximumAttenuation {
+                levels[output] = value
+            }
+            guard current() else { return true }
+        }
+        guard await xpc.helperHeadphoneConfiguration() == configuration,
+              current(), before == [hp1Muted, hp2Muted] else { return true }
+
+        var wroteMute = false
+        for (index, output) in outputs.enumerated()
+            where !adopt && mutes[output] == false && xpc.savedMonitorMute(output) == true {
+            guard current() else { return true }
+            let written = await xpc.muteHeadphoneAtConnect(configuration, index: UInt64(index))
+            mutes[output] = written ? true : nil
+            wroteMute = true
+        }
+        if wroteMute {
+            guard await xpc.helperHeadphoneConfiguration() == configuration,
+                  current(), before == [hp1Muted, hp2Muted] else { return true }
+        }
+
+        // The helper checks the same configuration for every seed on its
+        // queue. Check again after the last seed before publishing locally.
+        for (index, output) in outputs.enumerated() where matchesIdentity {
+            guard current() else { return true }
+            if let muted = mutes[output] {
+                let status = await xpc.noteHeadphoneState(configuration: configuration, index: UInt64(index),
+                                                          attenuation: nil, muted: muted, connectSeed: true)
+                guard current() else { return true }
+                if status == .pendingRestore && !muted {
+                    let written = await xpc.muteHeadphoneAtConnect(configuration, index: UInt64(index))
+                    mutes[output] = written ? true : nil
+                } else if status == .changedSinceRestore {
+                    let selector: AudioPropertySelector = index == 0 ? .headphone1Mute : .headphone2Mute
+                    mutes[output] = await xpc.restoreReadBelievedByte(PropertyAddress(selector: selector),
+                                                                     independently: true)
+                        .flatMap(SymphonyIOPropertyMapper.headphoneUserMute)
+                } else if status == .failed {
+                    mutes.removeValue(forKey: output)
+                }
+            }
+            guard current() else { return true }
+            if let level = levels[output] {
+                let status = await xpc.noteHeadphoneState(configuration: configuration, index: UInt64(index),
+                                                          attenuation: UInt64(level), muted: nil, connectSeed: true)
+                if status != .accepted { levels.removeValue(forKey: output) }
+            }
+        }
+        guard await xpc.helperHeadphoneConfiguration() == configuration,
+              current(), before == [hp1Muted, hp2Muted] else { return true }
+
+        let owed = outputs.contains { output in
+            mutes[output] == nil && (matchesIdentity || xpc.savedMonitorMute(output) == true)
+        }
+        for (index, output) in outputs.enumerated() {
+            if let level = levels[output] {
+                if index == 0 { hp1Level = -Double(level) } else { hp2Level = -Double(level) }
+            }
+            guard let muted = mutes[output] else { continue }
+            if adopt || muted || xpc.savedMonitorMute(output) != nil {
+                xpc.recordSavedMonitorMute(output, muted: muted)
+            }
+            if index == 0 { hp1Muted = muted } else { hp2Muted = muted }
+        }
+        if matchesIdentity && !owed { xpc.recordSettledUSBHeadphoneConfiguration(configuration) }
+        monitorMutesSettled = MonitorMutesSettled(connection: xpc, generation: generation,
+                                                  recoveryCount: nil, outputs: Set(mutes.keys),
+                                                  usbHelperEpoch: epoch,
+                                                  usbConfiguration: matchesIdentity ? configuration : nil,
+                                                  usbMacMutes: mutes.filter { adopt || $0.value })
+        if current() {
+            let keys = keyboardVolumeOutput(for: .a)
+            if matchesIdentity {
+                await syncSettledUSBHeadphoneMute(keys, on: xpc)
+            } else if (keys == .headphone1 && mutes[.headphone1] == true) ||
+                        (keys == .headphone2 && mutes[.headphone2] == true),
+                      keyboardVolumeSettled(keys), keyboardVolumeSent?.epoch == epoch {
+                writeASPMute(true, output: keys)
+            }
+        }
+        return owed || !current()
+    }
+
+    @MainActor
+    private func applyLegacyUSBMonitorMutes(_ xpc: XPCDeviceConnection) async -> Bool {
         let oldHP1 = hp1Muted
         let oldHP2 = hp2Muted
         let values = await xpc.applySavedMonitorMutes()
@@ -185,7 +374,7 @@ extension AppState {
             if shown != before, muted != nil {
                 let raw = await xpc.restoreReadBelievedByte(PropertyAddress(selector: selector))
                 guard device === xpc else { return false }
-                muted = raw == 0 ? false : raw == 1 ? true : nil
+                muted = raw.flatMap(SymphonyIOPropertyMapper.headphoneUserMute)
                 if let muted { xpc.recordSavedMonitorMute(output, muted: muted) } else {
                     owed = true
                     monitorMutesSettled?.outputs.remove(output)

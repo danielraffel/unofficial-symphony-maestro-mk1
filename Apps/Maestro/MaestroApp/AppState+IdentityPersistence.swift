@@ -353,6 +353,11 @@ extension AppState {
         usbRestoreOwed = false
         let helperEpoch = connection.helperEpoch
         updateRestoreStatus()
+        // The helper version must be known before the headphone connect step.
+        // Helper 4 binds the step to its open USB configuration. An older
+        // or unknown helper uses the original app-side mute restore.
+        await refreshUSBHelperVersion()
+        guard isCurrent() else { return }
         // Mute the saved headphones before any mixer or route write can make
         // live audio audible. The helper's believed-read avoids residue bytes.
         let mutesOwed = await applyMonitorMutesAtConnect(connection)
@@ -393,8 +398,6 @@ extension AppState {
         let helper = await connection.helperStatus()
         guard isCurrent() else { return }
         usbHelperOutdated = helper == .outdated
-        await refreshUSBHelperVersion()
-        guard isCurrent() else { return }
         if usbHelperOutdated {
             // An older helper always moves the speakers: the Mac's volume is
             // the speaker's, and what was skipped until this was known is

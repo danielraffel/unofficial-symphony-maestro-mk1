@@ -66,6 +66,14 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
         await onWrite?(write)
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        // The fixture represents a unit with both headphones unmuted.
+        // Answer the reset request as a distinct decoy for those reads.
+        if bRequest == 0x24, dataLength == 1 {
+            return XPCPropertyReply(status: 0, data: Data([0]))
+        }
+        if bRequest == SymphonyIOResetRequest.command, dataLength == 1 {
+            return XPCPropertyReply(status: 0, data: Data([2]))
+        }
         throw DeviceConnectionError.transportError("no reads")
     }
     func getSoftwareMeterLevels() async -> (Float, Float)? { (0, 0) }
@@ -501,7 +509,7 @@ struct USBRestoreOrderTests {
         let line = try #require(text.split(separator: "\n").first { $0.hasPrefix("#define MAESTRO_HELPER_VERSION ") })
         let number = try #require(UInt64(line.split(separator: " ").last?.dropLast() ?? ""))
         // The helper this app ships has everything the app can ask for.
-        #expect(number == XPCDeviceConnection.audioOutputHelperVersion)
+        #expect(number == XPCDeviceConnection.headphoneStateHelperVersion)
         #expect(XPCDeviceConnection.requiredHelperVersion == 2)
         #expect(number >= XPCDeviceConnection.requiredHelperVersion)
         #expect(text.contains("strcmp(cmd, \"helperVersion\") == 0"))

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.36 (beta)
+
+Over USB, this beta puts your headphone level and mute back when the Symphony is switched off and on, before any sound is let through, and also when Maestro is not open.
+
+### Changes that may affect your setup
+
+- **Over USB, Maestro's background helper now remembers the level and mute of both headphones and puts them back when the Symphony starts or is reconnected.** It only ever turns a headphone down or mutes it; it never turns one up or unmutes it. Apogee's software also put its saved levels and mutes back when the Symphony connected.
+- **A headphone level or mute changed on the Symphony's front panel while Maestro is closed is not remembered.** The next time the Symphony is switched off and on or reconnected, or the Mac is restarted, a headphone you turned up there is turned back down to the level Maestro last knew, and one you unmuted there is muted again. Changes made in Maestro, with the Mac's volume keys, or on the front panel while Maestro is open are remembered.
+- **If you unmute a headphone on the front panel while Maestro is closed and then open Maestro, it now stays unmuted**, as long as the Symphony was not switched off and on or reconnected, and the Mac was not restarted, in between. In 0.9.35 Maestro muted it again.
+- The update replaces the USB helper. The ThunderBridge and PCIe driver is unchanged (0.11.23, build 154).
+
+### Fixed
+
+- Over USB, a short burst of sound could be heard from muted headphones when the Symphony was switched on.
+- Over USB, the headphone level came back at -20 dB after the Symphony was switched off and on, not at the level you had set.
+- Over USB, muted headphones stayed unmuted after a power cycle until Maestro was opened.
+- A headphone turned all the way down could be shown as muted when it was not, and a mute saved for it was then not put back. This also applies to ThunderBridge and PCIe.
+
+### Please test
+
+- **USB, Maestro open:** set both headphones to about -40 dB and mute them. Switch the Symphony off and on. Is there any burst of sound? Are both still muted and at -40 dB?
+- **USB, Maestro closed:** the same, but quit Maestro before switching the Symphony off and on. Listen before opening Maestro: are the headphones silent? Then open Maestro: muted and at -40 dB?
+- **Unmuted stays unmuted:** unmute both in Maestro, switch the Symphony off and on. They should stay unmuted, at -40 dB.
+- **Volume keys:** if a headphone is your Audio Output for the volume keys, press volume down once after the Symphony has come back. The level should step from where it was, never jump louder.
+- If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
+
 ## 0.9.35 (beta)
 
 This beta keeps a muted headphone or speaker muted when the Symphony is switched off and on, or reconnected.
