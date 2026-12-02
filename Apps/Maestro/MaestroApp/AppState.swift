@@ -2167,9 +2167,10 @@ final class AppState: @unchecked Sendable {
 
     /// AudioDeviceID of the ASP "Symphony I/O : Maestro USB" virtual device.
     /// Used to listen for volume/mute changes from media keys.
-    private var aspDeviceID: AudioDeviceID = kAudioObjectUnknown {
+    var aspDeviceID: AudioDeviceID = kAudioObjectUnknown {
         didSet { if aspDeviceID != oldValue { lastMacMonitorWrite = nil } }
     }
+    @ObservationIgnored var setUSBMacControl = AudioObjectSetPropertyData
     private var lastMacMonitorWrite: ObservedMonitorLevel?
     private var macVolumeOverlayAfter = ContinuousClock.now + .seconds(3)
 
@@ -5658,6 +5659,12 @@ final class AppState: @unchecked Sendable {
             return
         }
         guard (usbKeysMoveSpeakerOnly ? .speakers : keyboardVolumeOutput(for: .a)) == output else { return }
+        guard transportType != .usb || unitAIdentityState != .pending || usbKeysMoveSpeakerOnly else {
+            print("[Maestro] Skipping Mac volume write for \(output) while USB unit A identity is pending")
+            // The settle step gives the Mac's control the unit's own values.
+            macVolumeOwedMaestroLevel = true
+            return
+        }
         writeMacVolume(dB)
     }
 
@@ -5675,8 +5682,7 @@ final class AppState: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         var value = scalar
-        if AudioObjectSetPropertyData(targetID, &addr, 0, nil,
-                                      UInt32(MemoryLayout<Float32>.size), &value) == noErr {
+        if setUSBMacControl(targetID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr {
             let output = usbKeysMoveSpeakerOnly ? .speakers : keyboardVolumeOutput(for: .a)
             rememberMacMonitorWrite(for: output, level: USBMacVolume.dB(forScalar: scalar))
         }
@@ -5698,6 +5704,12 @@ final class AppState: @unchecked Sendable {
             return
         }
         guard (usbKeysMoveSpeakerOnly ? .speakers : keyboardVolumeOutput(for: .a)) == output else { return }
+        guard transportType != .usb || unitAIdentityState != .pending || usbKeysMoveSpeakerOnly else {
+            print("[Maestro] Skipping Mac mute write for \(output) while USB unit A identity is pending")
+            // The settle step gives the Mac's control the unit's own values.
+            macVolumeOwedMaestroLevel = true
+            return
+        }
         writeMacMute(muted)
     }
 
@@ -5780,9 +5792,11 @@ final class AppState: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         var value: UInt32 = muted ? 1 : 0
-        if AudioObjectSetPropertyData(targetID, &addr, 0, nil,
-                                      UInt32(MemoryLayout<UInt32>.size), &value) == noErr {
+        if setUSBMacControl(targetID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr {
             let output = usbKeysMoveSpeakerOnly ? .speakers : keyboardVolumeOutput(for: .a)
+            if transportType == .usb {
+                print("[Maestro] Mac mute control ← \(muted ? "muted" : "unmuted") for \(output)")
+            }
             rememberMacMonitorWrite(for: output, muted: muted)
         }
     }

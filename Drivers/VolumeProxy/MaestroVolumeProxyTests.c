@@ -1,7 +1,148 @@
 /* Execute the real proxy render callback without starting its daemon or opening
    hardware. Synthetic shmem and output buffers cover both AudioUnit layouts. */
 #include <Block.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/usb/IOUSBLib.h>
 #include <xpc/xpc.h>
+
+static AudioObjectID scriptedAudioDevice, scriptedBoundDevice;
+static uint64_t scriptedRegistryID;
+static unsigned scriptedOpens, scriptedCloses, scriptedAudioStops, scriptedAudioStarts;
+static bool testingDeviceChange;
+static unsigned listenerProbeFailures, listenerProbes;
+static IOUSBDeviceInterface245 *scriptedHandle;
+
+static OSStatus test_audio_property_size(AudioObjectID device, const AudioObjectPropertyAddress *address,
+                                        UInt32 qualifierSize, const void *qualifier, UInt32 *size)
+{
+    if (!scriptedAudioDevice)
+        return AudioObjectGetPropertyDataSize(device, address, qualifierSize, qualifier, size);
+    if (address->mSelector != kAudioHardwarePropertyDevices) return kAudioHardwareUnknownPropertyError;
+    *size = sizeof scriptedAudioDevice;
+    return noErr;
+}
+
+static OSStatus test_audio_property(AudioObjectID device, const AudioObjectPropertyAddress *address,
+                                   UInt32 qualifierSize, const void *qualifier, UInt32 *size, void *out)
+{
+    if (!scriptedAudioDevice)
+        return AudioObjectGetPropertyData(device, address, qualifierSize, qualifier, size, out);
+    switch (address->mSelector) {
+    case kAudioHardwarePropertyDevices: *(AudioObjectID *)out = scriptedAudioDevice; return noErr;
+    case kAudioObjectPropertyName: *(CFStringRef *)out = CFRetain(CFSTR("Symphony I/O")); return noErr;
+    case kAudioDevicePropertyTransportType: *(UInt32 *)out = kAudioDeviceTransportTypeUSB; return noErr;
+    case kAudioDevicePropertyNominalSampleRate: *(Float64 *)out = 48000; return noErr;
+    case kAudioDevicePropertyDeviceIsRunning: *(UInt32 *)out = 1; return noErr;
+    default: return kAudioHardwareUnknownPropertyError;
+    }
+}
+
+static OSStatus test_set_audio_property(AudioObjectID device, const AudioObjectPropertyAddress *address,
+                                       UInt32 qualifierSize, const void *qualifier, UInt32 size, const void *data)
+{
+    return scriptedAudioDevice ? noErr : AudioObjectSetPropertyData(device, address, qualifierSize, qualifier, size, data);
+}
+
+static OSStatus test_add_audio_listener(AudioObjectID device, const AudioObjectPropertyAddress *address,
+                                        AudioObjectPropertyListenerProc callback, void *context)
+{
+    return scriptedAudioDevice ? noErr : AudioObjectAddPropertyListener(device, address, callback, context);
+}
+
+static OSStatus test_remove_audio_listener(AudioObjectID device, const AudioObjectPropertyAddress *address,
+                                           AudioObjectPropertyListenerProc callback, void *context)
+{
+    return scriptedAudioDevice ? noErr : AudioObjectRemovePropertyListener(device, address, callback, context);
+}
+
+static OSStatus test_stop_audio(AudioUnit unit)
+{
+    if (!scriptedAudioDevice) return AudioOutputUnitStop(unit);
+    ++scriptedAudioStops;
+    return noErr;
+}
+
+static OSStatus test_dispose_audio(AudioComponentInstance unit)
+{
+    return scriptedAudioDevice ? noErr : AudioComponentInstanceDispose(unit);
+}
+
+static AudioComponent test_find_audio_component(AudioComponent component, const AudioComponentDescription *desc)
+{
+    return scriptedAudioDevice ? (AudioComponent)(uintptr_t)1 : AudioComponentFindNext(component, desc);
+}
+
+static OSStatus test_new_audio_unit(AudioComponent component, AudioComponentInstance *instance)
+{
+    if (!scriptedAudioDevice) return AudioComponentInstanceNew(component, instance);
+    *instance = (AudioUnit)(uintptr_t)2;
+    return noErr;
+}
+
+static OSStatus test_set_audio_unit_property(AudioUnit unit, AudioUnitPropertyID property, AudioUnitScope scope,
+                                            AudioUnitElement element, const void *data, UInt32 size)
+{
+    if (!scriptedAudioDevice) return AudioUnitSetProperty(unit, property, scope, element, data, size);
+    if (property == kAudioOutputUnitProperty_CurrentDevice) scriptedBoundDevice = *(const AudioObjectID *)data;
+    return noErr;
+}
+
+static OSStatus test_initialize_audio(AudioUnit unit)
+{
+    return scriptedAudioDevice ? noErr : AudioUnitInitialize(unit);
+}
+
+static OSStatus test_start_audio(AudioUnit unit)
+{
+    if (!scriptedAudioDevice) return AudioOutputUnitStart(unit);
+    ++scriptedAudioStarts;
+    return noErr;
+}
+
+static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef match)
+{
+    if (!scriptedAudioDevice) return IOServiceGetMatchingService(port, match);
+    CFRelease(match);
+    return 1;
+}
+
+static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
+{
+    if (!scriptedAudioDevice) return IORegistryEntryGetRegistryEntryID(service, id);
+    *id = scriptedRegistryID;
+    return kIOReturnSuccess;
+}
+
+static kern_return_t test_release_usb_service(io_object_t service)
+{
+    return scriptedAudioDevice ? kIOReturnSuccess : IOObjectRelease(service);
+}
+
+static HRESULT test_query_usb_interface(void *self, REFIID iid, LPVOID *out)
+{
+    (void)self; (void)iid;
+    *out = &scriptedHandle;
+    return S_OK;
+}
+
+static IOCFPlugInInterface scriptedPlugin = {.QueryInterface = test_query_usb_interface};
+static IOCFPlugInInterface *scriptedPluginHandle = &scriptedPlugin;
+
+static kern_return_t test_create_usb_plugin(io_service_t service, CFUUIDRef type, CFUUIDRef interface,
+                                          IOCFPlugInInterface ***plugin, SInt32 *score)
+{
+    if (!scriptedAudioDevice) return IOCreatePlugInInterfaceForService(service, type, interface, plugin, score);
+    *plugin = &scriptedPluginHandle;
+    return kIOReturnSuccess;
+}
+
+static kern_return_t test_destroy_usb_plugin(IOCFPlugInInterface **plugin)
+{
+    return scriptedAudioDevice ? kIOReturnSuccess : IODestroyPlugInInterface(plugin);
+}
+
 static xpc_connection_t testPeer;
 static xpc_handler_t testPeerHandler;
 static xpc_object_t testVolumeState;
@@ -27,6 +168,23 @@ static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 #define xpc_connection_set_event_handler test_set_event_handler
 #define xpc_connection_resume test_resume
 #define xpc_connection_send_message test_send_message
+#define AudioObjectGetPropertyDataSize test_audio_property_size
+#define AudioObjectGetPropertyData test_audio_property
+#define AudioObjectSetPropertyData test_set_audio_property
+#define AudioObjectAddPropertyListener test_add_audio_listener
+#define AudioObjectRemovePropertyListener test_remove_audio_listener
+#define AudioOutputUnitStop test_stop_audio
+#define AudioComponentInstanceDispose test_dispose_audio
+#define AudioComponentFindNext test_find_audio_component
+#define AudioComponentInstanceNew test_new_audio_unit
+#define AudioUnitSetProperty test_set_audio_unit_property
+#define AudioUnitInitialize test_initialize_audio
+#define AudioOutputUnitStart test_start_audio
+#define IOServiceGetMatchingService test_find_usb_service
+#define IORegistryEntryGetRegistryEntryID test_usb_registry_id
+#define IOObjectRelease test_release_usb_service
+#define IOCreatePlugInInterfaceForService test_create_usb_plugin
+#define IODestroyPlugInInterface test_destroy_usb_plugin
 #define main maestro_proxy_daemon_main
 #include "MaestroVolumeProxy.c"
 #undef main
@@ -623,6 +781,9 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
     bool read = (request->bmRequestType & 0x80) != 0;
+    if (testingDeviceChange && scriptedOpens == 1 && read && request->bRequest == VCMD_SPEAKER_VOL) {
+        if (++listenerProbes <= listenerProbeFailures) return kIOReturnNotResponding;
+    }
     if (startupStaysAtZero && read && request->bRequest == 0xDB) {
         ++startupZeroReads;
         *(uint8_t *)request->pData = 0;
@@ -668,11 +829,14 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
     return result;
 }
 
-static IOReturn scripted_close(void *self) { (void)self; return kIOReturnSuccess; }
+static IOReturn scripted_open(void *self) { (void)self; ++scriptedOpens; return kIOReturnSuccess; }
+static IOReturn scripted_close(void *self) { (void)self; ++scriptedCloses; return kIOReturnSuccess; }
+static IOReturn scripted_reset(void *self) { (void)self; return kIOReturnError; }
 static ULONG scripted_release(void *self) { (void)self; return 0; }
 static IOUSBDeviceInterface245 scriptedDevice = {
     .DeviceRequest = scripted_control, .DeviceRequestTO = scripted_control_timed,
-    .USBDeviceClose = scripted_close, .Release = scripted_release
+    .USBDeviceOpen = scripted_open, .USBDeviceClose = scripted_close, .ResetDevice = scripted_reset,
+    .Release = scripted_release
 };
 static IOUSBDeviceInterface245 *scriptedHandle = &scriptedDevice;
 
@@ -705,6 +869,93 @@ static void run_configure_script(const RestoreTransfer *script, size_t length)
 #define READY_RESIDUE_ZERO(command, index) \
     READ_ONE(command, index, 0), READ_ONE(0xDB, 0, 0), VERSION(0), PREFERENCES(0)
 #define RUN_SCRIPT(script) run_configure_script(script, sizeof script / sizeof script[0])
+
+static bool restoreOwedAfterRecovery;
+
+static void test_recovery_then_device_id_change(uint64_t currentRegistryID, unsigned probeFailures,
+                                               unsigned expectedProbes, bool reuse)
+{
+    /* Both recovery and listener fallback run the real lock/configure/unlock. */
+#define CONFIGURE LOCK, READY, BELIEVED_IDENTITY(42), UNLOCK
+    static const RestoreTransfer script[] = { CONFIGURE, CONFIGURE };
+    static const size_t configureLength = sizeof script / sizeof script[0] / 2;
+#undef CONFIGURE
+    scriptedAudioDevice = 249;
+    scriptedBoundDevice = kAudioObjectUnknown;
+    scriptedRegistryID = 12;
+    scriptedOpens = scriptedCloses = scriptedAudioStops = scriptedAudioStarts = 0;
+    gUSBDev = &scriptedHandle;
+    gBoundDeviceID = scriptedAudioDevice;
+    gOutputUnit = (AudioUnit)(uintptr_t)1;
+    gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+    gFollowFrontPanel = false;
+    gRecoveryDisarmed = 0;
+    gLastRecoveryAttempt = 0;
+    restoreScript = script;
+    restoreLength = sizeof script / sizeof script[0];
+    restorePosition = 0;
+    const uint64_t configures = gConfigureCount;
+    dispatch_sync(gQueue, ^{
+        CHECK(try_recover_usb() == 0 && restorePosition == configureLength &&
+              scriptedOpens == 1 && scriptedCloses == 1 && gConfigureCount == configures + 1,
+              "recovery reopens the unit and configures it once");
+        CHECK(scriptedAudioStops == 0 && gBoundDeviceID == 249,
+              "recovery leaves the running AudioUnit alone");
+        scriptedAudioDevice = 254;
+        scriptedRegistryID = currentRegistryID;
+        listenerProbeFailures = probeFailures;
+        listenerProbes = 0;
+        /* As if recovery's configure could not put a headphone level back. */
+        if (restoreOwedAfterRecovery) gHeadphoneLevelRestorePending[0] = true;
+        testingDeviceChange = true;
+    });
+    devices_changed_callback(kAudioObjectSystemObject, 0, NULL, NULL);
+    dispatch_sync(gQueue, ^{});
+    CHECK(gBoundDeviceID == 254 && scriptedBoundDevice == 254 &&
+          scriptedAudioStops == 1 && scriptedAudioStarts == 1 && gOutputUnit,
+          "listener rebinds the AudioUnit to the new HAL device ID");
+    CHECK(listenerProbes == expectedProbes, "listener probes only the matching enumeration and retries failures");
+    CHECK(scriptedCloses == (reuse ? 1u : 2u) && scriptedOpens == scriptedCloses,
+          "listener keeps a healthy handle and closes/reopens otherwise");
+    CHECK(restorePosition == configureLength * (reuse ? 1u : 2u) &&
+          gConfigureCount == configures + (reuse ? 1u : 2u),
+          "listener avoids a second lock/configure/unlock only for a healthy matching enumeration");
+
+    testingDeviceChange = false;
+    unregister_rate_listener();
+    stop_audio_output();
+    close_usb_device();
+    gBoundDeviceID = kAudioObjectUnknown;
+    free(gAudioRing);
+    gAudioRing = NULL;
+    scriptedAudioDevice = kAudioObjectUnknown;
+}
+
+static void test_recovery_rebind(void)
+{
+    char directory[] = "/tmp/maestro-recovery-rebind-XXXXXX";
+    assert(mkdtemp(directory));
+    gVolumeStateDirectory = directory;
+    gQueue = dispatch_queue_create("maestro.recovery-rebind-test", DISPATCH_QUEUE_SERIAL);
+    test_recovery_then_device_id_change(12, 0, 1, true);
+    test_recovery_then_device_id_change(12, 1, 2, true);
+    test_recovery_then_device_id_change(13, 0, 0, false);
+    test_recovery_then_device_id_change(12, 2, 2, false);   /* one retry, then the 0.9.37 path */
+    test_recovery_then_device_id_change(0, 0, 0, false);
+    /* A headphone restore still owed: the second configure is its retry. */
+    restoreOwedAfterRecovery = true;
+    test_recovery_then_device_id_change(12, 0, 0, false);
+    restoreOwedAfterRecovery = false;
+    dispatch_release(gQueue);
+    gQueue = NULL;
+    char path[sizeof directory + sizeof VOLUME_STATE_NAME + 1];
+    snprintf(path, sizeof path, "%s/%s", directory, VOLUME_STATE_NAME);
+    unlink(path);
+    CHECK(rmdir(directory) == 0, "recovery rebind test removes its temporary directory");
+    gVolumeStateDirectory = VOLUME_STATE_DIR;
+}
 
 static void test_scripted_front_panel_read(void)
 {
@@ -1509,6 +1760,7 @@ int main(void)
     check_digital_settings();
     check_reconfigure_holdoff();
     check_transport_filter();
+    test_recovery_rebind();
     /* As started: the software stage is out of the path (no mixer on USB 1-2
        feeds an output until Maestro says so), and all 16 channels pass. */
     CHECK(gSwReturnSoftwareProcessing == 0, "the software stage starts out of the path");

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.38 (beta)
+
+This beta fixes two things that happened over USB when the Symphony was switched off and on while Maestro was open.
+
+### Fixed
+
+- **A short burst of sound after power-on with unmuted headphones.** Maestro's helper set the Symphony up twice in a row and let sound through for a moment in between. It now sets it up once.
+- **The headphone chosen for the volume keys came back muted** when the speakers were muted. Maestro told the Mac's volume control about the speakers' mute before it knew which output the keys control.
+- **Diagnostics:** the note box you are typing in is now taller (about five lines). The other two stay visible at one line each.
+
+### Changes that may affect your setup
+
+- The update replaces the USB helper. The audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **USB, Maestro open, speakers muted, a headphone chosen under Device Settings › Volume Keys › Audio Output and unmuted at about -40 dB:** switch the Symphony off and on, a few times. Is there any burst of sound? Is the headphone still unmuted and at -40 dB afterwards? Press volume down once: does it step from -40 dB?
+- **Diagnostics note boxes:** when you send a report, are all three boxes, the consent text and the buttons visible, also in a small window?
+- If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
+
 ## 0.9.37 (beta)
 
 This beta adds an optional setting for people who use the Symphony's front-panel knobs while Maestro is closed. Nothing changes unless you turn it on.

@@ -1,4 +1,6 @@
+import CoreAudio
 import Foundation
+import Synchronization
 import Testing
 @testable import MaestroApp
 import MaestroCore
@@ -15,6 +17,7 @@ private final class KeysHelper: XPCTransport, @unchecked Sendable {
     private(set) var writes: [UInt8] = []
     private(set) var reads: [UInt8] = []
     private(set) var monitorOutputs: [(output: UInt64, attenuation: UInt64, muted: Bool)] = []
+    private(set) var syncedHeadphoneMutes: [(index: UInt64, muted: Bool)] = []
     var helperOutput: UInt64? = 1
     var accepts = true
     var followValue = false
@@ -57,6 +60,10 @@ private final class KeysHelper: XPCTransport, @unchecked Sendable {
         guard accepts else { return false }
         lock.withLock { monitorOutputs.append((output, attenuation, muted)) }
         helperOutput = output
+        return true
+    }
+    func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64, muted: Bool) async -> Bool {
+        lock.withLock { syncedHeadphoneMutes.append((index, muted)) }
         return true
     }
 }
@@ -439,6 +446,86 @@ struct KeyboardVolumeOutputAppTests {
         // The helper restarted and came back on its saved output: nothing more.
         await state.serviceKeyboardVolumeOutput()
         #expect(helper.monitorOutputs.count == 1)
+    }
+
+    @Test("USB reconnect holds Mac controls until the unit's saved Audio Output is known",
+          arguments: [false, true])
+    func usbReconnectSpeakerMute(macControlLinkedLate: Bool) async throws {
+        let helper = KeysHelper()
+        helper.version = XPCDeviceConnection.frontPanelFollowHelperVersion
+        helper.helperOutput = KeyboardVolumeOutput.headphone1.helperValue
+        helper.answers[0x27] = [0: 1]
+        let (state, previous) = try usb(helper)
+        let identity = try #require(state.unitAIdentity)
+        let savedOutput = PropertyValue.uint32(KeyboardVolumeOutput.headphone1.rawValue)
+        previous.settingsStore.record(savedOutput, for: AppState.keyboardVolumeAddress)
+        await state.serviceKeyboardVolumeOutput()
+        #expect(state.keyboardVolumeSettled(.headphone1))
+
+        let macMutes = Mutex<[Bool]>([])
+        let macVolumes = Mutex<[Float32]>([])
+        state.aspDeviceID = .max
+        state.setUSBMacControl = { _, address, _, _, _, data in
+            switch address.pointee.mSelector {
+            case kAudioDevicePropertyMute: macMutes.withLock { $0.append(data.load(as: UInt32.self) != 0) }
+            case kAudioDevicePropertyVolumeScalar: macVolumes.withLock { $0.append(data.load(as: Float32.self)) }
+            default: Issue.record("Unexpected Mac control write")
+            }
+            return noErr
+        }
+
+        let returning = XPCDeviceConnection(identifier: previous.identifier, transport: helper)
+        state.device = returning
+        #expect(state.unitAIdentityState == .pending)
+        #expect(state.keyboardVolumeOutput(for: .a) == .speakers)
+        await MonitorToolbarView.reloadSpeakerMute(state, inLine: false)
+        state.writeASPVolume(-64)
+        await state.serviceKeyboardVolumeOutput()
+        #expect(state.speakerMuted && !state.hp1Muted)
+        #expect(macMutes.withLock { $0.isEmpty })
+        #expect(macVolumes.withLock { $0.isEmpty })
+
+        // On completion the app binds the per-unit settings before marking
+        // the identity known and reloading the monitor view.
+        returning.settingsStore.record(savedOutput, for: AppState.keyboardVolumeAddress)
+        state.unitAIdentity = identity
+        await MonitorToolbarView.reloadSpeakerMute(state, inLine: false)
+        #expect(macMutes.withLock { $0.isEmpty })
+        if macControlLinkedLate {
+            let configuration = USBHeadphoneConfiguration(unitIdentity: identity, helperInstance: 1, configures: 1)
+            state.monitorMutesSettled = MonitorMutesSettled(
+                connection: returning, generation: state.unitAGeneration, recoveryCount: nil,
+                outputs: [.headphone1], usbHelperEpoch: helper.helperEpoch, usbConfiguration: configuration,
+                usbMacMutes: [.headphone1: false])
+        }
+        state.macVolumeOwedMaestroLevel = macControlLinkedLate
+        await state.serviceKeyboardVolumeOutput()
+        await MonitorToolbarView.reloadSpeakerMute(state, inLine: false)
+        #expect(state.keyboardVolumeSettled(.headphone1))
+        #expect(helper.monitorOutputs.isEmpty && helper.writes.isEmpty)
+        #expect(macMutes.withLock { $0 } == (macControlLinkedLate ? [false] : []))
+        #expect(macVolumes.withLock { $0.count } == (macControlLinkedLate ? 1 : 0))
+        #expect(helper.syncedHeadphoneMutes.map(\.muted) == (macControlLinkedLate ? [false] : []))
+        #expect(helper.syncedHeadphoneMutes.allSatisfy { $0.index == 0 })
+        #expect(state.speakerMuted && !state.hp1Muted)
+    }
+
+    @Test("USB mute and volume still mirror the selected output after identity finishes",
+          arguments: [false, true])
+    func usbFinishedIdentityKeepsMacControls(identityKnown: Bool) async throws {
+        let helper = KeysHelper()
+        helper.answers[0x27] = [0: 1]
+        let (state, _) = try usb(helper)
+        if !identityKnown { state.unitAIdentityState = .failed }
+        let writes = Mutex<[AudioObjectPropertySelector]>([])
+        state.aspDeviceID = .max
+        state.setUSBMacControl = { _, address, _, _, _, _ in
+            writes.withLock { $0.append(address.pointee.mSelector) }
+            return noErr
+        }
+        await MonitorToolbarView.reloadSpeakerMute(state, inLine: false)
+        state.writeASPVolume(-42)
+        #expect(writes.withLock { $0 } == [kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar])
     }
 
     @Test("USB front-panel follow uses the helper-confirmed value and leaves it on a failed write")

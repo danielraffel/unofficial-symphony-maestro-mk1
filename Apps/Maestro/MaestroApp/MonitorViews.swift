@@ -548,24 +548,7 @@ struct MonitorToolbarView: View {
         } catch {
             print("[Maestro] ERROR: loadMonitorState outputLevel failed: \(error)")
         }
-        do {
-            if !inLine, let mute = (try await appState.device?.getProperty(PropertyAddress(selector: .outputMute)))?.asBool {
-                // A muted speaker stays muted, as with the original; only the
-                // Mac's own mute control is brought into line.
-                // On ThunderBridge/PCIe a speaker muted earlier in this session
-                // is muted again when the unit comes back unmuted (replug).
-                let kept = appState.transportType == .thunderbolt && appState.speakerMuted
-                let decision = SpeakerMuteAdoption.decide(unitMuted: mute, keptMuted: kept)
-                if decision.writeUnit {
-                    print("[Maestro] Speaker was muted before the unit was lost; muting it again")
-                    try? await appState.device?.setProperty(PropertyAddress(selector: .outputMute), value: .bool(true))
-                }
-                appState.speakerMuted = decision.showMuted
-                if decision.tellMac { appState.writeASPMute(true) }
-            }
-        } catch {
-            print("[Maestro] ERROR: loadMonitorState outputMute failed: \(error)")
-        }
+        await Self.reloadSpeakerMute(appState, inLine: inLine)
         do {
             if let attenuation = (try await appState.device?.getProperty(PropertyAddress(selector: .headphone1Level)))?.asUInt32 {
                 let level = -Double(attenuation)
@@ -601,6 +584,27 @@ struct MonitorToolbarView: View {
         } catch DeviceConnectionError.unsupportedProperty(_) {
         } catch {
             print("[Maestro] ERROR: loadMonitorState headphone2Mute failed: \(error)")
+        }
+    }
+
+    static func reloadSpeakerMute(_ appState: AppState, inLine: Bool) async {
+        do {
+            if !inLine, let mute = (try await appState.device?.getProperty(PropertyAddress(selector: .outputMute)))?.asBool {
+                // A muted speaker stays muted, as with the original; only the
+                // Mac's own mute control is brought into line.
+                // On ThunderBridge/PCIe a speaker muted earlier in this session
+                // is muted again when the unit comes back unmuted (replug).
+                let kept = appState.transportType == .thunderbolt && appState.speakerMuted
+                let decision = SpeakerMuteAdoption.decide(unitMuted: mute, keptMuted: kept)
+                if decision.writeUnit {
+                    print("[Maestro] Speaker was muted before the unit was lost; muting it again")
+                    try? await appState.device?.setProperty(PropertyAddress(selector: .outputMute), value: .bool(true))
+                }
+                appState.speakerMuted = decision.showMuted
+                if decision.tellMac { appState.writeASPMute(true) }
+            }
+        } catch {
+            print("[Maestro] ERROR: loadMonitorState outputMute failed: \(error)")
         }
     }
 }

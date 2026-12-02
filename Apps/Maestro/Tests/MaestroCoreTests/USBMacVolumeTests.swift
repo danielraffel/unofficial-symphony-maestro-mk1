@@ -182,7 +182,7 @@ struct USBMacVolumeTests {
         #expect(tbBody.contains("kAudioDevicePropertyVolumeDecibels"))
         #expect(!tbBody.contains("USBMacVolume"))
         let write = try #require(app.range(of: "func writeASPVolume("))
-        let writeBody = String(app[write.lowerBound...].prefix(900))
+        let writeBody = String(app[write.lowerBound...].prefix(1400))
         let tbWrite = try #require(writeBody.range(of: "if transportType == .thunderbolt {"))
         let ret = try #require(writeBody.range(of: "return\n", range: tbWrite.upperBound..<writeBody.endIndex))
         let usbWrite = try #require(writeBody.range(of: "writeMacVolume(dB)"))

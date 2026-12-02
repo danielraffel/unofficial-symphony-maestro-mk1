@@ -158,6 +158,18 @@ struct DiagnosticsSendSheet: View {
         .interactiveDismissDisabled(state == .sending)
     }
 
+    private enum NoteBox { case notWorking, working, doing }
+    @FocusState private var noteFocus: NoteBox?
+    /// The last note box typed in; the first one until another is clicked.
+    @State private var tallNote: NoteBox = .notWorking
+    /// 100 + 30 + 30 = 160: the three boxes were 64 + 38 + 38 = 140, and the
+    /// issue field's label (a callout line and its spacing, about 21) is gone.
+    private static let tallNoteHeight: CGFloat = 100
+    private static let shortNoteHeight: CGFloat = 30
+    private func noteHeight(_ box: NoteBox) -> CGFloat {
+        box == tallNote ? Self.tallNoteHeight : Self.shortNoteHeight
+    }
+
     @ViewBuilder private var form: some View {
         VStack(alignment: .leading, spacing: 6) {
             (Text("Diagnostics saved to your Desktop: ").font(.headline)
@@ -199,19 +211,37 @@ struct DiagnosticsSendSheet: View {
 
                 // Right: the problem.
                 VStack(alignment: .leading, spacing: 12) {
-                    Field("What isn't working?") { NoteEditor(text: $note, minHeight: 64) }
-                    Field("What is working?") { NoteEditor(text: $working, minHeight: 38) }
-                    Field("What were you doing? (DAW, sample rate…)") { NoteEditor(text: $doing, minHeight: 38) }
-                    Field("Existing GitHub issue") {
-                        TextField("Link, if you already reported this", text: $issue)
-                            .textFieldStyle(.roundedBorder)
+                    // The box being typed in is the tall one; the other two
+                    // stay visible at one line, so nothing leaves the sheet
+                    // and nothing needs scrolling to be found. Together they
+                    // take the height the three fixed boxes took before.
+                    Field("What isn't working?") {
+                        NoteEditor(text: $note, height: noteHeight(.notWorking))
+                            .focused($noteFocus, equals: .notWorking)
+                            .accessibilityLabel("What isn't working?")
                     }
+                    Field("What is working?") {
+                        NoteEditor(text: $working, height: noteHeight(.working))
+                            .focused($noteFocus, equals: .working)
+                            .accessibilityLabel("What is working?")
+                    }
+                    Field("What were you doing? (DAW, sample rate…)") {
+                        NoteEditor(text: $doing, height: noteHeight(.doing))
+                            .focused($noteFocus, equals: .doing)
+                            .accessibilityLabel("What were you doing?")
+                    }
+                    TextField("GitHub issue link, if you already reported this", text: $issue)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Existing GitHub issue")
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
         .frame(maxHeight: 420)
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: noteFocus) { _, focused in
+            if let focused { tallNote = focused }
+        }
 
         // What pressing the button means, where it can't be missed.
         HStack(alignment: .top, spacing: 10) {
@@ -308,14 +338,15 @@ private struct CheckboxGrid: View {
 /// A bordered multi-line text field.
 private struct NoteEditor: View {
     @Binding var text: String
-    var minHeight: CGFloat
+    var height: CGFloat
 
     var body: some View {
         TextEditor(text: $text)
             .font(.body)
             .scrollContentBackground(.hidden)
-            .padding(6)
-            .frame(minHeight: minHeight)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(height: height)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.35)))
     }

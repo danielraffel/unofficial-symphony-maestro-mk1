@@ -345,6 +345,7 @@ static unsigned direct_route_table(uint8_t table[DIRECT_ROUTE_COUNT][2])
     return n;
 }
 static IOUSBDeviceInterface245 **gUSBDev = NULL;
+static uint64_t gUSBRegistryID;  /* Enumeration opened by gUSBDev; 0 = unknown. */
 
 static os_log_t sLog;
 
@@ -2679,18 +2680,16 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     return -1;
 }
 
-/* Open the Symphony IO USB device by VID/PID.  Returns 0 on success. */
-static int open_usb_device(void)
+/* Match the same Symphony IO service for opening and enumeration checks. */
+static CFMutableDictionaryRef usb_device_matching(void)
 {
-    if (gUSBDev) return 0;  /* already open */
-
     /* Match IOUSBHostDevice by vendor + product ID */
     CFMutableDictionaryRef matchDict = IOServiceMatching("IOUSBHostDevice");
     if (!matchDict) {
         /* Fallback to legacy class name */
         matchDict = IOServiceMatching(kIOUSBDeviceClassName);
     }
-    if (!matchDict) { LOG_ERR("IOServiceMatching failed"); return -1; }
+    if (!matchDict) return NULL;
 
     CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType,
                                      &(int){APOGEE_VID});
@@ -2700,7 +2699,22 @@ static int open_usb_device(void)
     CFDictionarySetValue(matchDict, CFSTR(kUSBProductID), pid);
     CFRelease(vid);
     CFRelease(pid);
+    return matchDict;
+}
 
+static uint64_t usb_registry_entry_id(io_service_t svc)
+{
+    uint64_t id = 0;
+    return IORegistryEntryGetRegistryEntryID(svc, &id) == kIOReturnSuccess ? id : 0;
+}
+
+/* Open the Symphony IO USB device by VID/PID.  Returns 0 on success. */
+static int open_usb_device(void)
+{
+    if (gUSBDev) return 0;  /* already open */
+
+    CFMutableDictionaryRef matchDict = usb_device_matching();
+    if (!matchDict) { LOG_ERR("IOServiceMatching failed"); return -1; }
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matchDict);
     /* matchDict consumed by IOServiceGetMatchingService */
     if (!svc) {
@@ -2708,6 +2722,7 @@ static int open_usb_device(void)
         return -1;
     }
 
+    const uint64_t registryID = usb_registry_entry_id(svc);
     /* Create plugin interface → USB device interface */
     IOCFPlugInInterface **plugin = NULL;
     SInt32 score = 0;
@@ -2746,6 +2761,7 @@ static int open_usb_device(void)
     }
 
     gUSBDev = dev;
+    gUSBRegistryID = registryID;
     LOG("USB device opened (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
     return 0;
 }
@@ -2758,6 +2774,7 @@ static void close_usb_device(void)
     memset(gHeadphoneLevelRestorePending, 0, sizeof gHeadphoneLevelRestorePending);
     memset(gHeadphoneMuteRestorePending, 0, sizeof gHeadphoneMuteRestorePending);
     gConfiguredAtNs = 0;   /* whatever is opened next is a new enumeration */
+    gUSBRegistryID = 0;
     shadow_reset();        /* and what it holds is not known */
     if (!gUSBDev) return;
     (*gUSBDev)->USBDeviceClose(gUSBDev);
@@ -3640,6 +3657,36 @@ static void init_usb_hardware(void)
 dispatch_queue_t gQueue;  /* serial queue for all daemon + audio work */
 static int gListenerRegistered = 0;
 
+static bool usb_enumeration_matches_open_handle(void)
+{
+    if (!gUSBDev || !gUSBRegistryID) return false;
+    CFMutableDictionaryRef match = usb_device_matching();
+    if (!match) return false;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!svc) return false;
+    uint64_t id = usb_registry_entry_id(svc);
+    IOObjectRelease(svc);
+    return id == gUSBRegistryID;
+}
+
+static bool can_reuse_recent_usb_configuration(void)
+{
+    if (!configured_recently(clock_gettime_nsec_np(CLOCK_MONOTONIC), gConfiguredAtNs))
+        return false;
+    /* A headphone level or mute that configure could not put back is still
+       owed: the second configure is its retry, as in 0.9.37. */
+    for (unsigned i = 0; i < 2; ++i)
+        if (gHeadphoneLevelRestorePending[i] || gHeadphoneMuteRestorePending[i]) return false;
+    /* EP0 can briefly fail while HAL publishes the new device ID. One retry
+       keeps the added wait on this queue small; after that the 0.9.37 path. */
+    for (unsigned attempt = 0; attempt <= 1; ++attempt) {
+        if (attempt) usleep(100000);
+        if (!usb_enumeration_matches_open_handle()) return false;
+        if (ep0_is_live()) return usb_enumeration_matches_open_handle();
+    }
+    return false;
+}
+
 static OSStatus devices_changed_callback(
     AudioObjectID                inObjectID,
     UInt32                       inNumberAddresses,
@@ -3671,8 +3718,12 @@ static OSStatus devices_changed_callback(
                 gBoundDeviceID, devID);
             unregister_rate_listener();
             stop_audio_output();
-            close_usb_device();
-            init_usb_hardware();
+            if (!can_reuse_recent_usb_configuration()) {
+                close_usb_device();
+                init_usb_hardware();
+            } else {
+                LOG("Same Symphony, configured moments ago and answering: keeping its configuration");
+            }
             if (gAudioRing) start_audio_output(gAudioRing);
             return;
         }
