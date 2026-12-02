@@ -7,6 +7,36 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.38</title>
+      <pubDate>Wed, 02 Dec 2026 06:46:44 GMT</pubDate>
+      <sparkle:version>0.9.38</sparkle:version>
+      <sparkle:shortVersionString>0.9.38</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.38</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+This beta fixes two things that happened over USB when the Symphony was switched off and on while Maestro was open.
+
+### Fixed
+
+- **A short burst of sound after power-on with unmuted headphones.** Maestro's helper set the Symphony up twice in a row and let sound through for a moment in between. It now sets it up once.
+- **The headphone chosen for the volume keys came back muted** when the speakers were muted. Maestro told the Mac's volume control about the speakers' mute before it knew which output the keys control.
+- **Diagnostics:** the note box you are typing in is now taller (about five lines). The other two stay visible at one line each.
+
+### Changes that may affect your setup
+
+- The update replaces the USB helper. The audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **USB, Maestro open, speakers muted, a headphone chosen under Device Settings › Volume Keys › Audio Output and unmuted at about -40 dB:** switch the Symphony off and on, a few times. Is there any burst of sound? Is the headphone still unmuted and at -40 dB afterwards? Press volume down once: does it step from -40 dB?
+- **Diagnostics note boxes:** when you send a report, are all three boxes, the consent text and the buttons visible, also in a small window?
+- If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.38/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="E3KSPcMwHc8txWdt/ylnGiu0HsW1AEFG7NXMGl1Im+qfFBtnkRqQWECEo9Sg6w4xq5g+rQULLn3stNhYuRHQDg==" length="6518424" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.37</title>
       <pubDate>Tue, 01 Dec 2026 10:07:46 GMT</pubDate>
       <sparkle:version>0.9.37</sparkle:version>
@@ -1923,6 +1953,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: jNKYOUdLGdcI8kd/dG5j4cqEw6JYbpZf0OeaOJDnN0Hk7hJMq6sybXMYMamv4A7w+I5V099bRWAtUH1v6I9oCg==
-length: 205378
+edSignature: 56CE3iSidL/UFkhOZuIBTe3KAzdN2aGF1Hj1YBILCvm5fNJNaayPg7kbF/IwwIS2RxSfZU9rXrzl0c/g4Np/Bg==
+length: 207798
 -->
