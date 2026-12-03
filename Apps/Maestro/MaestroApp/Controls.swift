@@ -727,6 +727,13 @@ struct FaderView: View {
                         TapGesture()
                             .modifiers(.option)
                             .onEnded { _ in
+                                // The drag above starts at distance 0, so this
+                                // click has already opened an Option-drag (a
+                                // group move) whose owner ignores single
+                                // changes while it is open. Close it first, or
+                                // the reset is shown but never sent to the
+                                // unit (reported 2026-12-03).
+                                onBatchDragEnd?()
                                 let oldValue = value
                                 value = defaultValue
                                 reportUserChange(oldValue: oldValue, newValue: defaultValue)

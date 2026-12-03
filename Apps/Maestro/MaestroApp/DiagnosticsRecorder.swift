@@ -685,7 +685,9 @@ final class DiagnosticsRecorder {
     /// panics: often the problem happened just before diagnostics was turned
     /// on. The newest few are included in full, the rest listed.
     nonisolated static let crashReportWindow: TimeInterval = 7 * 24 * 60 * 60
-    nonisolated static let crashReportPrefixes = ["MaestroApp", "MaestroVolumeProxy", "coreaudiod", "Core Audio Driver",
+    /// "Maestro" also takes a hang or spin report named after the app itself
+    /// ("Maestro_…hang"): a beachball on 2026-12-03 left "none" here.
+    nonisolated static let crashReportPrefixes = ["Maestro", "coreaudiod", "Core Audio Driver",
                                                   "com.danielraffel", "panic", "Kernel"]
 
     nonisolated private static func crashReports(since sessionStart: Date) -> String {
@@ -859,8 +861,29 @@ private final class StdoutTee: @unchecked Sendable {
         guard !stopped else { return }
         data.withUnsafeBytes { bytes in
             if original >= 0 { _ = write(original, bytes.baseAddress, bytes.count) }
-            if fileFD >= 0 { _ = write(fileFD, bytes.baseAddress, bytes.count) }
         }
+        guard fileFD >= 0 else { return }
+        // The report's copy gets the time at the start of each line, so a
+        // stall can be placed without the helper's log (2026-12-03).
+        let stamped = Self.stamped(data, atLineStart: &atLineStart, now: Date())
+        stamped.withUnsafeBytes { bytes in _ = write(fileFD, bytes.baseAddress, bytes.count) }
+    }
+
+    private var atLineStart = true
+
+    /// `data` with "HH:mm:ss.SSS " before each line that starts in it.
+    static func stamped(_ data: Data, atLineStart: inout Bool, now: Date) -> Data {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS "
+        let stamp = Data(formatter.string(from: now).utf8)
+        var out = Data(capacity: data.count + 64)
+        for byte in data {
+            if atLineStart, byte != 0x0A { out.append(stamp) }
+            out.append(byte)
+            atLineStart = byte == 0x0A
+        }
+        return out
     }
 
     func stop() {

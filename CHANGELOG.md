@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.39 (beta)
+
+A small fix for the Mixer, and two improvements to Diagnostics.
+
+### Fixed
+
+- **Mixer: Option-clicking a fader to reset it to 0 dB now changes the sound.** Before, the fader showed 0 dB but the Symphony kept the old level until you moved the fader again. Double-clicking a fader was not affected.
+
+### Diagnostics
+
+- A report now includes a hang report macOS wrote for Maestro itself, when there is one.
+- Each line of Maestro's own log in a report now carries the time.
+
+### Changes that may affect your setup
+
+- None. The USB helper, the audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **Mixer:** turn a fader down (an input strip, Software Return and Master), then Option-click it. Does it go to 0 dB and can you hear it at once?
+
 ## 0.9.38 (beta)
 
 This beta fixes two things that happened over USB when the Symphony was switched off and on while Maestro was open.
