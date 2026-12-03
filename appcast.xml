@@ -7,6 +7,37 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.39</title>
+      <pubDate>Thu, 03 Dec 2026 14:17:40 GMT</pubDate>
+      <sparkle:version>0.9.39</sparkle:version>
+      <sparkle:shortVersionString>0.9.39</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.39</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A small fix for the Mixer, and two improvements to Diagnostics.
+
+### Fixed
+
+- **Mixer: Option-clicking a fader to reset it to 0 dB now changes the sound.** Before, the fader showed 0 dB but the Symphony kept the old level until you moved the fader again. Double-clicking a fader was not affected.
+
+### Diagnostics
+
+- A report now includes a hang report macOS wrote for Maestro itself, when there is one.
+- Each line of Maestro's own log in a report now carries the time.
+
+### Changes that may affect your setup
+
+- None. The USB helper, the audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **Mixer:** turn a fader down (an input strip, Software Return and Master), then Option-click it. Does it go to 0 dB and can you hear it at once?
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.39/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="zUGNw6fKkZeZNCZWBOgwyaqeVIBDq6inbAj2XDH8bQkIjz5M45iPk9P+aavNoiHNNfAhGbhkY2BY8r5k5pIHAw==" length="6520689" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.38</title>
       <pubDate>Wed, 02 Dec 2026 06:46:44 GMT</pubDate>
       <sparkle:version>0.9.38</sparkle:version>
@@ -1953,6 +1984,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 56CE3iSidL/UFkhOZuIBTe3KAzdN2aGF1Hj1YBILCvm5fNJNaayPg7kbF/IwwIS2RxSfZU9rXrzl0c/g4Np/Bg==
-length: 207798
+edSignature: dh8Rs64HwzXGJQ6BfY9j6W2Vorcfy68r/+7FkWszZaUOr9Yh7yHutzrs6vAso5bVNdRRrpJGNfKntJm3GBxRDQ==
+length: 209603
 -->
