@@ -154,6 +154,8 @@ final class AppState: @unchecked Sendable {
     var usbMixerLifecycleRestoreGeneration: UUID?
     /// The running USB restore (`restoreUSBUnit`): one at a time per connection.
     @ObservationIgnored var usbRestoreTask: Task<Void, Never>?
+    /// Retain the opt-in peer as the USB device disappears and reconnects.
+    @ObservationIgnored var usbRestoreHoldPeer: XPCDeviceConnection?
     /// Which mixers the USB restore has written in full on this connection,
     /// since the unit last came back from a power cycle. Output Routing sends
     /// a route fed by a mixer only when that mixer is listed here.
@@ -327,6 +329,9 @@ final class AppState: @unchecked Sendable {
     var device: (any DeviceConnection)? {
         willSet {
             if device !== newValue {
+                if !(newValue is XPCDeviceConnection) {
+                    usbRestoreHoldPeer = nil
+                }
                 lastMacMonitorWrite = nil
                 suppressMacVolumeOverlay()
                 if hardwareWritesSuspended {
@@ -2780,6 +2785,7 @@ final class AppState: @unchecked Sendable {
                 self.isHardwareInitialized = true
                 self.activeAudioDeviceID = audioDeviceID
                 print("[Maestro] AppState.init: Connected to hardware via XPC proxy (USB)")
+                Task { await self.refreshUSBRestoreHold(xpcDevice) }
 
                 // Mixer restoration follows identity resolution.
             }
@@ -3912,6 +3918,7 @@ final class AppState: @unchecked Sendable {
                     self.activeAudioDeviceID = audioDeviceID
                     self.applyPendingAutoSwitch()
                     self.startThunderboltWatchWhileOnUSB(discovered)
+                    Task { await self.refreshUSBRestoreHold(xpcDevice) }
 
                     // Mixer restoration follows identity resolution.
                 }
@@ -4134,7 +4141,11 @@ final class AppState: @unchecked Sendable {
                                 if case .data(let outBytes)? = outVal,
                                    TDMMeterPayload.isSetupPacketEcho(outBytes, group: 1, requestLength: 64) {
                                     outVal = nil
-                                    self.tdmOutputEchoStreak += 1
+                                    if await xpcDev.currentUnlockOwed() == true {
+                                        self.tdmOutputEchoStreak = 0
+                                    } else {
+                                        self.tdmOutputEchoStreak += 1
+                                    }
                                     if self.tdmOutputEchoStreak >= 3 {
                                         self.tdmOutputMeteringUnavailable = true
                                         print("[MeterPoll] Output TDM payload is the echoed request (XMOS EP0 stack residue) on \(self.tdmOutputEchoStreak) consecutive reads -- firmware returns no output/mixer meter data over USB. Using software output meters; groups 1/2 will not be requested again on this connection.")
@@ -4879,8 +4890,14 @@ final class AppState: @unchecked Sendable {
 
     @MainActor
     func usbHealthTick() async {
-        guard isHardwareInitialized, tdmMeteringAvailable, !hardwareWritesSuspended,
-              let xpcDev = device as? XPCDeviceConnection else { return }
+        guard let xpcDev = device as? XPCDeviceConnection else { return }
+        await refreshUSBRestoreHold(xpcDev)
+        guard device === xpcDev else { return }
+        guard isHardwareInitialized, tdmMeteringAvailable, !hardwareWritesSuspended else {
+            if !isReconnecting { await releaseUnusedUSBRestoreHold(xpcDev) }
+            if device === xpcDev, !hardwareWritesSuspended { await xpcDev.confirmDeferredMicPreUnlock() }
+            return
+        }
         let quiet = Date().timeIntervalSince(usbLastReadOutcomeAt)
         let interval = Double(usbHealthInterval.components.seconds)
             + Double(usbHealthInterval.components.attoseconds) / 1e18
@@ -4903,6 +4920,11 @@ final class AppState: @unchecked Sendable {
             guard device === xpcDev else { return }
             serviceUSBRestore(xpcDev)
         }
+        if !isReconnecting, !mixerPreferences.isWritable || converterRoutingSurface ||
+            (!usbLoss.isFailing && usbRestoredGeneration == unitAGeneration && !usbRestoreOwed) {
+            await releaseUnusedUSBRestoreHold(xpcDev)
+        }
+        if device === xpcDev { await xpcDev.confirmDeferredMicPreUnlock() }
         // The volume keys' output, where the helper now answering has not
         // been told it.
         await serviceKeyboardVolumeOutput()

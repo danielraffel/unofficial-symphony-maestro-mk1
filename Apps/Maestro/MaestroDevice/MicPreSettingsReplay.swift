@@ -46,7 +46,7 @@ public enum MicPreSettingsReplay {
     /// Production transports use their existing serial transaction owners.
     /// The fallback is for simulated/test connections only, never a live HAL.
     public static func apply(_ writes: [ThunderboltPreset.Write], layout: CardLayout,
-                             device: any DeviceConnection) async throws {
+                             device: any DeviceConnection, duringUSBRestore: Bool = false) async throws {
         guard !writes.isEmpty else { return }
         guard AnalogChannelSettingsReplay.replays(layout: layout) else {
             throw DeviceConnectionError.notConnected
@@ -62,7 +62,7 @@ public enum MicPreSettingsReplay {
                 }
             }.value
         } else if let connection = device as? XPCDeviceConnection {
-            try await connection.applyMicPreWrites(writes)
+            try await connection.applyMicPreWrites(writes, duringUSBRestore: duringUSBRestore)
         } else if let connection = device as? any MicPreReplayConnection {
             try await connection.replayMicPreSettings(writes, layout: layout)
         } else {

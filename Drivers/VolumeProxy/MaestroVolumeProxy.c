@@ -255,9 +255,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    "Maestro USB" move). 4: keeps both headphones for one USB unit, restores
    them under PreferenceLoadLock, and binds headphone observations and
    connect mutes to its instance and configure. 5: the optional background
-   front-panel follow setting and poll. A helper from before the
-   version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 5u
+   front-panel follow setting and poll. 6: app-owned configure unlock.
+   A helper from before the version command does not answer it at all. */
+#define MAESTRO_HELPER_VERSION 6u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -432,6 +432,7 @@ typedef struct {
     bool appOnlySeen;
     bool pluginHandshakeSeen;
     bool plugin;
+    bool holdUnlockForRestore;
 } PeerRecord;
 static PeerRecord *gPeerRecords = NULL;
 static size_t gPeerRecordCount = 0;
@@ -440,7 +441,43 @@ static bool gHeadphoneLevelFollowChanged[2];
 static bool gHeadphoneMuteFollowChanged[2];
 static bool gSpeakerModeKnown = false;
 static bool gLockedForPower = false;
+static bool gPowerLockRequested;
 static unsigned gPowerLockGeneration;
+/* gQueue owns the obligation and its timer. A handle may come and go. */
+static bool gUnlockOwed;
+static uint64_t gUnlockDueNs;
+static bool gUnlockReleaseAsked;
+static dispatch_source_t gUnlockTimer;
+#define RESTORE_UNLOCK_DEADLINE_NS (8ull * NSEC_PER_SEC)
+#define RESTORE_UNLOCK_TICK_NS NSEC_PER_SEC
+
+static void service_owed_unlock(void);
+
+static void clear_owed_unlock(const char *reason, bool released)
+{
+    if (!gUnlockOwed) return;
+    if (released) {
+        const uint64_t held = clock_gettime_nsec_np(CLOCK_MONOTONIC) -
+                              (gUnlockDueNs - RESTORE_UNLOCK_DEADLINE_NS);
+        LOG("Restore unlock hold released (%s), held %llu ms", reason,
+            (unsigned long long)(held / NSEC_PER_MSEC));
+    }
+    gUnlockOwed = false;
+    gUnlockDueNs = 0;
+    gUnlockReleaseAsked = false;
+    if (gUnlockTimer) {
+        dispatch_source_cancel(gUnlockTimer);
+        dispatch_release(gUnlockTimer);
+    }
+    gUnlockTimer = NULL;
+}
+
+static bool app_requested_restore_hold(void)
+{
+    for (size_t i = 0; i < gPeerRecordCount; i++)
+        if (!gPeerRecords[i].plugin && gPeerRecords[i].holdUnlockForRestore) return true;
+    return false;
+}
 
 static void reset_follow_unit_state(void)
 {
@@ -2314,6 +2351,25 @@ static int gRecoveryFailures  = 0;   /* consecutive failed recoveries */
 static int gRecoveryDisarmed  = 0;   /* set after MAX_RECOVERY_FAILURES; stops thrash */
 #define MAX_RECOVERY_FAILURES 3
 
+static IOReturn usb_timed_request(IOUSBDevRequest *req)
+{
+    IOUSBDevRequestTO timed = {
+        .bmRequestType = req->bmRequestType, .bRequest = req->bRequest,
+        .wValue = req->wValue, .wIndex = req->wIndex, .wLength = req->wLength,
+        .pData = req->pData, .noDataTimeout = 150, .completionTimeout = 150
+    };
+    IOReturn result = (*gUSBDev)->DeviceRequestTO(gUSBDev, &timed);
+    req->wLenDone = timed.wLenDone;
+    return result;
+}
+
+static IOReturn usb_control_request(IOUSBDevRequest *req)
+{
+    /* As 0.9.39, also while an unlock is owed: only the owed unlock write
+       itself is timed (service_owed_unlock). */
+    return (*gUSBDev)->DeviceRequest(gUSBDev, req);
+}
+
 /* Does endpoint 0 actually answer?
 
    This is the ONLY way to tell a recovered device from a wedged one, and skipping
@@ -2340,7 +2396,7 @@ static IOReturn ep0_probe(void)
         .bRequest = VCMD_SPEAKER_VOL, .wValue = 0, .wIndex = 0,
         .wLength = 1, .pData = &test, .wLenDone = 0
     };
-    IOReturn kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
+    IOReturn kr = usb_control_request(&req);
     if (kr != kIOReturnSuccess)
         LOG("EP0 liveness probe (0x%02X) failed: 0x%08X", VCMD_SPEAKER_VOL, kr);
     return kr;
@@ -2430,8 +2486,22 @@ static int defer_to_device_listener(const char *why)
     return -1;
 }
 
+/* Service a due unlock before recovery can occupy gQueue. Skip a sleep
+   that would cross the deadline and let the normal USB paths retry later. */
+static bool recovery_can_wait(uint64_t waitNs)
+{
+    /* Recovery runs exactly as in 0.9.39. An owed unlock is attempted at its
+       entry and before each of its sleeps (longest 5 s), so a release that
+       falls due while recovery holds this queue waits at most one sleep. */
+    (void)waitNs;
+    service_owed_unlock();
+    return true;
+}
+
 static int try_recover_usb(void)
 {
+    if (!recovery_can_wait(0)) return -1;
+
     /* Prevent re-entrant recovery from writes inside configure_fpga_routing() */
     if (gRecoveryInProgress) return -1;
 
@@ -2483,6 +2553,10 @@ static int try_recover_usb(void)
             return defer_to_device_listener("the unit is off the bus");
         }
         if (kr == kIOReturnSuccess) {
+            if (!recovery_can_wait(500 * NSEC_PER_MSEC)) {
+                gRecoveryInProgress = 0;
+                return -1;
+            }
             usleep(500000);  /* 500ms for device to stabilize after reset */
             if (ep0_is_live()) {
                 LOG("ResetDevice succeeded — EP0 answers");
@@ -2519,6 +2593,10 @@ static int try_recover_usb(void)
     /* Step 3: Retry open with increasing delays (the port reset needs time to settle) */
     int delays_ms[] = { 1000, 2000, 3000, 4000, 5000 };
     for (int i = 0; i < 5; i++) {
+        if (!recovery_can_wait((uint64_t)delays_ms[i] * NSEC_PER_MSEC)) {
+            gRecoveryInProgress = 0;
+            return -1;
+        }
         usleep(delays_ms[i] * 1000);
         if (open_usb_device() == 0) {
             /* Reopening proves nothing on its own — see ep0_is_live(). Only
@@ -2663,17 +2741,18 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     req.pData         = data;
     req.wLenDone      = 0;
 
-    IOReturn kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
-    if (kr == kIOReturnSuccess) return 0;
-
-    if (allowRecovery && is_stale_handle_error(kr)) {
+    IOReturn kr = usb_control_request(&req);
+    if (kr != kIOReturnSuccess && allowRecovery && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
-            /* Retry the write on the new handle */
             req.wLenDone = 0;
-            kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
-            if (kr == kIOReturnSuccess) return 0;
+            kr = usb_control_request(&req);
         }
+    }
+    if (kr == kIOReturnSuccess) {
+        if (bRequest == VCMD_PREF_LOAD_LOCK && nValue == 0 && len == 1 && *(uint8_t *)data == 0)
+            clear_owed_unlock("unlock write", true);
+        return 0;
     }
 
     LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X", bRequest, kr);
@@ -2714,11 +2793,14 @@ static int open_usb_device(void)
     if (gUSBDev) return 0;  /* already open */
 
     CFMutableDictionaryRef matchDict = usb_device_matching();
-    if (!matchDict) { LOG_ERR("IOServiceMatching failed"); return -1; }
+    if (!matchDict) {
+        if (!gUnlockOwed) LOG_ERR("IOServiceMatching failed");
+        return -1;
+    }
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matchDict);
     /* matchDict consumed by IOServiceGetMatchingService */
     if (!svc) {
-        LOG("USB device not found (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
+        if (!gUnlockOwed) LOG("USB device not found (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
         return -1;
     }
 
@@ -2732,7 +2814,7 @@ static int open_usb_device(void)
     IOObjectRelease(svc);
 
     if (kr != kIOReturnSuccess || !plugin) {
-        LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
+        if (!gUnlockOwed) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
         return -1;
     }
 
@@ -2744,7 +2826,7 @@ static int open_usb_device(void)
     IODestroyPlugInInterface(plugin);
 
     if (hr != S_OK || !dev) {
-        LOG_ERR("QueryInterface for USB device failed");
+        if (!gUnlockOwed) LOG_ERR("QueryInterface for USB device failed");
         return -1;
     }
 
@@ -2755,14 +2837,14 @@ static int open_usb_device(void)
         kr = (*dev)->USBDeviceOpenSeize(dev);
     }
     if (kr != kIOReturnSuccess) {
-        LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
+        if (!gUnlockOwed) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
         (*dev)->Release(dev);
         return -1;
     }
 
     gUSBDev = dev;
     gUSBRegistryID = registryID;
-    LOG("USB device opened (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
+    if (!gUnlockOwed) LOG("USB device opened (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
     return 0;
 }
 
@@ -2780,7 +2862,7 @@ static void close_usb_device(void)
     (*gUSBDev)->USBDeviceClose(gUSBDev);
     (*gUSBDev)->Release(gUSBDev);
     gUSBDev = NULL;
-    LOG("USB device closed");
+    if (!gUnlockOwed) LOG("USB device closed");
 }
 
 typedef struct {
@@ -3289,10 +3371,57 @@ static int current_board_type(uint32_t board)
 }
 
 static void power_unlock_retry(unsigned generation);
+static int try_recover_usb(void);
+/* Consecutive failed owed-unlock writes on a handle that stayed open. */
+static unsigned gUnlockFailedOnOpenHandle;
+
+static void service_owed_unlock(void)
+{
+    if (!gUnlockOwed || gLockedForPower) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    const char *reason = gUnlockReleaseAsked ? "app request" :
+                         !app_requested_restore_hold() ? "last enrolled peer left" :
+                         now >= gUnlockDueNs ? "deadline" : NULL;
+    if (!reason) return;
+
+    /* A release-only open must not consume the listener's normal bring-up of
+       a newly enumerated unit. Restore the closed handle state after the write. */
+    const bool temporary = !gUSBDev;
+    const bool opened = !temporary || open_usb_device() == 0;
+    uint8_t unlock = 0;
+    IOUSBDevRequest req = {
+        .bmRequestType = USBmakebmRequestType(kUSBOut, kUSBVendor, kUSBDevice),
+        .bRequest = VCMD_PREF_LOAD_LOCK, .wLength = 1, .pData = &unlock
+    };
+    const bool released = opened && usb_timed_request(&req) == kIOReturnSuccess;
+    if (temporary && opened) close_usb_device();
+    if (released) {
+        clear_owed_unlock(reason, true);
+    } else {
+        /* A handle that stays open but dead (a stale handle with no app
+           traffic to trigger recovery, e.g. Maestro hung): after three
+           failed attempts run the normal recovery, which reopens and
+           configures; that configure then ends with the unlock. */
+        if (!temporary && !gRecoveryInProgress && ++gUnlockFailedOnOpenHandle >= 3) {
+            gUnlockFailedOnOpenHandle = 0;
+            try_recover_usb();
+            if (!gUnlockOwed) return;
+        }
+        static uint64_t nextFailureLogNs;
+        if (now >= nextFailureLogNs) {
+            LOG_ERR("Restore unlock hold release failed (%s, %s); still owed",
+                    reason, opened ? "USB unlock write failed" : "no USB handle");
+            nextFailureLogNs = now + 5 * NSEC_PER_SEC;
+        }
+    }
+}
 
 static int configure_fpga_routing(void)
 {
-    if (!gUSBDev) return -1;
+    if (!gUSBDev) {
+        service_owed_unlock();
+        return -1;
+    }
     flush_volume_state();
     const uint64_t configure = ++gConfigureCount;
     gUnitIdentity = 0;
@@ -3494,29 +3623,61 @@ static int configure_fpga_routing(void)
     }
 
     /* ── Step 5: Unlock XMOS — audio can now flow ──────────────────────── */
-    uint8_t unlock = 0;
-    err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &unlock, 1);
-    LOG("PreferenceLoadLock(false): %s — XMOS %s",
-        err ? "FAILED" : "OK",
-        err ? "STILL MUTED" : "UNLOCKED, audio should flow");
+    const bool restoreRequested = app_requested_restore_hold();
+    const bool powerOwnsLock = restoreRequested && gPowerLockRequested;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    /* An inner configure reached by USB recovery may already have taken the
+       lock. Keep that obligation on the same deadline when the caller unwinds. */
+    const bool hold = restoreRequested && !powerOwnsLock && gUSBDev &&
+                      (gUnlockOwed ? now < gUnlockDueNs : locked && configure == gConfigureCount);
+    if (powerOwnsLock) {
+        gLockedForPower = true;
+        err = 0;  /* the wake path owns this lock */
+    } else if (hold) {
+        err = 0;
+    } else {
+        uint8_t unlock = 0;
+        err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &unlock, 1);
+        LOG("PreferenceLoadLock(false): %s — XMOS %s",
+            err ? "FAILED" : "OK",
+            err ? "STILL MUTED" : "UNLOCKED, audio should flow");
+    }
 
     LOG("Hardware init complete — %s, vol=%ddB, clock=Internal/Master, outputs direct",
         muteVal ? "muted" : "unmuted", vol);
     if (configure == gConfigureCount) {
-        if (err) {
+        if (err && !gUnlockOwed) {
             gLockedForPower = true;
             power_unlock_retry(++gPowerLockGeneration);
-        } else {
-            gLockedForPower = false;
+        } else if (!err) {
+            if (!powerOwnsLock) gLockedForPower = false;
             if (gMonitorOutput != MONITOR_OUTPUT_SPEAKERS) {
                 report_volume_state(gAudioPluginPeer, beforeHeadphoneLevel != gCachedAttenuation,
                                     beforeHeadphoneMute != gCachedMuted);
             }
         }
     }
-    /* Only a unit that took the final unlock counts as configured. */
+    /* A held unit is configured and can be reused by the HAL listener. */
     gConfiguredAtNs = err ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
     flush_volume_state();
+    if (hold) {
+        if (!gUnlockOwed) {
+            gUnlockOwed = true;
+            gUnlockFailedOnOpenHandle = 0;
+            gUnlockDueNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) + RESTORE_UNLOCK_DEADLINE_NS;
+            gUnlockTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
+            if (gUnlockTimer) {
+                dispatch_source_set_timer(gUnlockTimer, dispatch_time(DISPATCH_TIME_NOW, RESTORE_UNLOCK_TICK_NS),
+                                          RESTORE_UNLOCK_TICK_NS, 0);
+                dispatch_source_set_event_handler(gUnlockTimer, ^{ service_owed_unlock(); });
+                dispatch_resume(gUnlockTimer);
+            }
+            LOG("Restore unlock hold armed (8 s deadline)");
+        }
+        /* Without its timer nothing would service the hold: release now. */
+        gUnlockReleaseAsked = gUnlockTimer == NULL;
+    }
+    service_owed_unlock();
     return err;
 }
 
@@ -3554,7 +3715,7 @@ static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wInde
     req.pData         = outBuf;
     req.wLenDone      = 0;
 
-    IOReturn kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
+    IOReturn kr = usb_control_request(&req);
     if (kr == kIOReturnSuccess) return (int)req.wLenDone;
 
     if (allowRecovery && is_stale_handle_error(kr)) {
@@ -3562,7 +3723,7 @@ static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wInde
         if (try_recover_usb() == 0) {
             /* Retry the read on the new handle */
             req.wLenDone = 0;
-            kr = (*gUSBDev)->DeviceRequest(gUSBDev, &req);
+            kr = usb_control_request(&req);
             if (kr == kIOReturnSuccess) return (int)req.wLenDone;
         }
     }
@@ -3737,7 +3898,7 @@ static OSStatus devices_changed_callback(
             /* USB device appeared but no USB handle yet — open and configure */
             LOG("USB device appeared (ID=%u), opening USB for hardware control", devID);
             init_usb_hardware();
-        } else if (devID == kAudioObjectUnknown && gOutputUnit) {
+        } else if (devID == kAudioObjectUnknown && (gOutputUnit || (gUnlockOwed && gUSBDev))) {
             /* USB device disappeared — stop audio and close USB.
                Ring buffer stays allocated so ASP side keeps writing
                (data is silently dropped until the device returns). */
@@ -4196,9 +4357,11 @@ static void peer_record_remove(xpc_connection_t peer)
 {
     for (size_t i = 0; i < gPeerRecordCount; i++) {
         if (gPeerRecords[i].peer != peer) continue;
+        bool held = gPeerRecords[i].holdUnlockForRestore;
         app_peer_remove(peer);
         xpc_release(gPeerRecords[i].peer);
         gPeerRecords[i] = gPeerRecords[--gPeerRecordCount];
+        if (held && !app_requested_restore_hold()) service_owed_unlock();
         return;
     }
 }
@@ -4467,7 +4630,10 @@ static void handle_peer(xpc_connection_t peer) {
 
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
-                if (!gUSBDev) {
+                const PeerRecord *record = peer_record_find(peer);
+                const bool restoreUnlock = gUnlockOwed && record && record->holdUnlockForRestore &&
+                    bReq == VCMD_PREF_LOAD_LOCK && !wVal && !wIdx && copyLen == 1 && dataCopy[0] == 0;
+                if (!gUSBDev && !restoreUnlock) {
                     LOG_ERR("setProperty: USB device not open");
                     if (setReply) {
                         xpc_dictionary_set_int64(setReply, "status", -1);
@@ -4550,9 +4716,11 @@ static void handle_peer(xpc_connection_t peer) {
                 /* Reconstruct nValue from wValue/wIndex for usb_vendor_write */
                 uint32_t nValue = ((uint32_t)wVal << 16) | (uint32_t)wIdx;
                 bool held = false;
-                int err = set_property_write(bReq, nValue, dataCopy, copyLen, &held);
+                int err = restoreUnlock ? 0 : set_property_write(bReq, nValue, dataCopy, copyLen, &held);
                 int mixerVal = mixer_param_payload(bReq, dataCopy, copyLen);
-                if (held)
+                if (restoreUnlock)
+                    LOG("setProperty: deferred enrolled peer's 0xDD=0 during restore");
+                else if (held)
                     LOG("setProperty cmd=0x%02X wVal=%u wIdx=%u len=%u: the unit already holds it, not sent",
                         bReq, wVal, wIdx, copyLen);
                 else if (mixerVal >= 0)
@@ -4792,6 +4960,7 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_dictionary_set_data(reply, "digitalKnown", digitalKnown, sizeof digitalKnown);
                 xpc_dictionary_set_uint64(reply, "configures", gConfigureCount);
                 xpc_dictionary_set_uint64(reply, "helperInstance", gHelperInstance);
+                xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
                 if (gUnitIdentity) xpc_dictionary_set_uint64(reply, "headphoneUnitIdentity", gUnitIdentity);
                 xpc_dictionary_set_data(reply, "headphoneLevelVerified", gHeadphoneLevelVerified,
                                         sizeof gHeadphoneLevelVerified);
@@ -4816,6 +4985,34 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
             }
+        } else if (strcmp(cmd, "holdUnlockForRestore") == 0 || strcmp(cmd, "releaseUnlockAfterRestore") == 0) {
+            const bool requestHold = strcmp(cmd, "holdUnlockForRestore") == 0;
+            xpc_object_t value = xpc_dictionary_get_value(msg, "enabled");
+            const bool valid = value && xpc_get_type(value) == XPC_TYPE_BOOL;
+            const bool enabled = valid && xpc_bool_get_value(value);
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (!reply) return;
+            xpc_retain(peer);
+            dispatch_async(gQueue, ^{
+                PeerRecord *record = peer_record_find(peer);
+                int status = 0;
+                if (requestHold && valid && record && !record->plugin) {
+                    const bool wasHeld = record->holdUnlockForRestore;
+                    record->holdUnlockForRestore = enabled;
+                    if (wasHeld && !enabled && !app_requested_restore_hold())
+                        service_owed_unlock();
+                } else if (!requestHold && record && !record->plugin) {
+                    if (gUnlockOwed) gUnlockReleaseAsked = true;
+                    service_owed_unlock();
+                } else {
+                    status = -1;
+                }
+                xpc_dictionary_set_int64(reply, "status", status);
+                xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+                xpc_release(peer);
+            });
         } else if (strcmp(cmd, "setFollowFrontPanel") == 0) {
             xpc_object_t enabledValue = xpc_dictionary_get_value(msg, "enabled");
             const bool valid = enabledValue && xpc_get_type(enabledValue) == XPC_TYPE_BOOL;
@@ -5172,8 +5369,16 @@ static bool power_lock_held_after(bool lock, int err)
 
 static void set_power_lock(bool lock)
 {
+    /* Only when the power lock really takes the unit over. With no handle
+       nothing is locked here, and the owed unlock is still sent after wake. */
+    if (lock && gUSBDev) clear_owed_unlock("power lock took over", false);
     gPowerLockGeneration++;
-    if (!gUSBDev) { gLockedForPower = false; return; }   /* re-enumeration unlocks in configure_fpga_routing */
+    gPowerLockRequested = true;  /* recovery during this transfer must not arm a restore hold */
+    if (!gUSBDev) {
+        gPowerLockRequested = lock;
+        gLockedForPower = false;
+        return;
+    }
     uint8_t value = lock ? 1 : 0;
     int err = -1;
     for (int attempt = 0; attempt < 3 && err != 0; attempt++) {
@@ -5182,6 +5387,7 @@ static void set_power_lock(bool lock)
         if (lock) break;   /* going to sleep: one try, never delay the Mac */
     }
     gLockedForPower = power_lock_held_after(lock, err);
+    gPowerLockRequested = lock;
     LOG("Power: PreferenceLoadLock(%s) %s", lock ? "true" : "false", err ? "FAILED" : "OK");
     if (!lock && err) power_unlock_retry(gPowerLockGeneration);
 }
@@ -5212,9 +5418,13 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
     if (message == kIOMessageSystemWillPowerOff || message == kIOMessageSystemWillRestart) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), gQueue, ^{
             if (gLockedForPower) { LOG("Power: still running a minute after shutdown/restart was announced; unlocking"); set_power_lock(false); }
+            else gPowerLockRequested = false;
         });
     }
-    else if (action == POWER_UNLOCK && gLockedForPower) set_power_lock(false);   /* always tried after an attempted lock */
+    else if (action == POWER_UNLOCK) {
+        if (gLockedForPower) set_power_lock(false);
+        else gPowerLockRequested = false;
+    }
     if (message == kIOMessageCanSystemSleep || message == kIOMessageSystemWillSleep)
         IOAllowPowerChange(gPowerRoot, (long)argument);
 }
@@ -5254,6 +5464,9 @@ int main(void) {
     signal(SIGTERM, SIG_IGN);
     dispatch_source_t termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, gQueue);
     dispatch_source_set_event_handler(termination, ^{
+        /* Never exit with a unit left muted by an unlock this helper owes. */
+        /* One bounded attempt; never a recovery on the way out. */
+        if (gUnlockOwed) { gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; service_owed_unlock(); }
         flush_volume_state();
         _exit(0);
     });

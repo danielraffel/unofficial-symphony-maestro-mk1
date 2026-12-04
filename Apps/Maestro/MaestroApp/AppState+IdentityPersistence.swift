@@ -165,6 +165,35 @@ extension AppState {
         }
     }
 
+    /// Keep an enrolled peer alive across enumeration, but also enroll each
+    /// new USB connection before it can send a legacy Mic Pre unlock.
+    @MainActor
+    func refreshUSBRestoreHold(_ connection: XPCDeviceConnection) async {
+        guard device === connection, connectionMode == .hardware else { return }
+        if usbRestoreHoldPeer !== connection {
+            connection.observeHelperEpoch { [weak self, weak connection] in
+                Task { @MainActor in
+                    guard let self, let connection, connection.isConnected else { return }
+                    if self.usbRestoreHoldPeer === connection {
+                        await connection.requestRestoreUnlockHold()
+                    } else if self.device === connection {
+                        await self.refreshUSBRestoreHold(connection)
+                    }
+                }
+            }
+        }
+        guard await connection.requestRestoreUnlockHold(), device === connection else { return }
+        usbRestoreHoldPeer = connection
+    }
+
+    @MainActor
+    func releaseUnusedUSBRestoreHold(_ connection: XPCDeviceConnection) async {
+        guard device === connection, usbRestoreTask == nil, usbRestoreServiceTask == nil,
+              await connection.restoreUnlockNeedsRelease(), device === connection,
+              usbRestoreTask == nil, usbRestoreServiceTask == nil else { return }
+        await connection.releaseRestoreUnlock()
+    }
+
     /// The one USB restore, used by connect and by recovery, one at a time
     /// per connection: a restore that starts while another runs cancels it and
     /// waits for it to stop, then starts over from what is saved now.
@@ -196,7 +225,14 @@ extension AppState {
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled else { return }
+            await self.refreshUSBRestoreHold(connection)
+            self.monitorMutesSettled = nil
+            guard self.device === connection, self.unitAIdentityState != .pending,
+                  !self.hardwareWritesSuspended, !Task.isCancelled else { return }
             await self.performUSBRestore(connection, helperMixer: helperMixer, owedOnly: owedOnly)
+            if await connection.restoreUnlockNeedsRelease() {
+                await connection.releaseRestoreUnlock()
+            }
         }
         usbRestoreTask = task
         await task.value
@@ -208,8 +244,6 @@ extension AppState {
     private func performUSBRestore(_ connection: XPCDeviceConnection, helperMixer: Int, owedOnly: Bool) async {
         let generation = unitAGeneration
         let preferences = mixerPreferences
-        monitorMutesSettled = nil
-        guard device === connection, unitAIdentityState != .pending, !hardwareWritesSuspended else { return }
         func isCurrent() -> Bool {
             device === connection && unitAGeneration == generation && !hardwareWritesSuspended
                 && !Task.isCancelled && mixerPreferences.isWritable == preferences.isWritable

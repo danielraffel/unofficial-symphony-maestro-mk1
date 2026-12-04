@@ -1,6 +1,8 @@
 /* Execute the real proxy render callback without starting its daemon or opening
    hardware. Synthetic shmem and output buffers cover both AudioUnit layouts. */
 #include <Block.h>
+#include <time.h>
+#include <unistd.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
@@ -11,16 +13,54 @@ static AudioObjectID scriptedAudioDevice, scriptedBoundDevice;
 static uint64_t scriptedRegistryID;
 static unsigned scriptedOpens, scriptedCloses, scriptedAudioStops, scriptedAudioStarts;
 static bool testingDeviceChange;
+static bool scriptedUSBEnvironment, scriptedUSBMissing;
+static uint64_t scriptedNowNs;
+static unsigned scriptedSleeps;
+static dispatch_source_t capturedUnlockTimer;
+static dispatch_block_t unlockTick;
+
+static uint64_t test_monotonic_clock(clockid_t clock)
+{
+    return scriptedNowNs && clock == CLOCK_MONOTONIC ? scriptedNowNs : clock_gettime_nsec_np(clock);
+}
+
+static int test_usleep(useconds_t micros)
+{
+    if (!scriptedNowNs) return usleep(micros);
+    ++scriptedSleeps;
+    scriptedNowNs += (uint64_t)micros * 1000;
+    return 0;
+}
+
+static void test_dispatch_source_set_timer(dispatch_source_t timer, dispatch_time_t start,
+                                           uint64_t interval, uint64_t leeway)
+{
+    if (scriptedNowNs && interval == NSEC_PER_SEC) {
+        capturedUnlockTimer = timer;
+        start = DISPATCH_TIME_FOREVER; /* Drive the real handler with the fake clock. */
+    }
+    dispatch_source_set_timer(timer, start, interval, leeway);
+}
+
+static void test_dispatch_source_set_event_handler(dispatch_source_t timer, dispatch_block_t handler)
+{
+    if (scriptedNowNs && timer == capturedUnlockTimer) {
+        if (unlockTick) Block_release(unlockTick);
+        unlockTick = Block_copy(handler);
+    }
+    dispatch_source_set_event_handler(timer, handler);
+}
+
 static unsigned listenerProbeFailures, listenerProbes;
 static IOUSBDeviceInterface245 *scriptedHandle;
 
 static OSStatus test_audio_property_size(AudioObjectID device, const AudioObjectPropertyAddress *address,
                                         UInt32 qualifierSize, const void *qualifier, UInt32 *size)
 {
-    if (!scriptedAudioDevice)
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment)
         return AudioObjectGetPropertyDataSize(device, address, qualifierSize, qualifier, size);
     if (address->mSelector != kAudioHardwarePropertyDevices) return kAudioHardwareUnknownPropertyError;
-    *size = sizeof scriptedAudioDevice;
+    *size = scriptedAudioDevice ? sizeof scriptedAudioDevice : 0;
     return noErr;
 }
 
@@ -103,9 +143,9 @@ static OSStatus test_start_audio(AudioUnit unit)
 
 static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef match)
 {
-    if (!scriptedAudioDevice) return IOServiceGetMatchingService(port, match);
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IOServiceGetMatchingService(port, match);
     CFRelease(match);
-    return 1;
+    return scriptedUSBMissing ? 0 : 1;
 }
 
 static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
@@ -146,6 +186,11 @@ static kern_return_t test_destroy_usb_plugin(IOCFPlugInInterface **plugin)
 static xpc_connection_t testPeer;
 static xpc_handler_t testPeerHandler;
 static xpc_object_t testVolumeState;
+static xpc_object_t test_create_reply(xpc_object_t message)
+{
+    if (xpc_dictionary_get_bool(message, "testReply")) return xpc_dictionary_create(NULL, NULL, 0);
+    return xpc_dictionary_create_reply(message);
+}
 static void test_set_event_handler(xpc_connection_t peer, xpc_handler_t handler)
 {
     if (peer == testPeer) testPeerHandler = Block_copy(handler);
@@ -168,6 +213,11 @@ static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 #define xpc_connection_set_event_handler test_set_event_handler
 #define xpc_connection_resume test_resume
 #define xpc_connection_send_message test_send_message
+#define xpc_dictionary_create_reply test_create_reply
+#define clock_gettime_nsec_np test_monotonic_clock
+#define usleep test_usleep
+#define dispatch_source_set_timer test_dispatch_source_set_timer
+#define dispatch_source_set_event_handler test_dispatch_source_set_event_handler
 #define AudioObjectGetPropertyDataSize test_audio_property_size
 #define AudioObjectGetPropertyData test_audio_property
 #define AudioObjectSetPropertyData test_set_audio_property
@@ -191,6 +241,11 @@ static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 #undef xpc_connection_set_event_handler
 #undef xpc_connection_resume
 #undef xpc_connection_send_message
+#undef xpc_dictionary_create_reply
+#undef clock_gettime_nsec_np
+#undef usleep
+#undef dispatch_source_set_timer
+#undef dispatch_source_set_event_handler
 #include <assert.h>
 
 static int failures;
@@ -560,7 +615,7 @@ static void check_monitor_output(void)
     CHECK(slider_set_admitted(501, &wait, 8, 40), "after that a key is taken");
     wait = 1000;
     CHECK(slider_set_admitted(1000, &wait, 8, 40) && wait == 0, "the wait runs out");
-    CHECK(MAESTRO_HELPER_VERSION == 5, "helper 5 carries background front-panel follow");
+    CHECK(MAESTRO_HELPER_VERSION >= 5, "helper carries background front-panel follow");
 }
 
 static void test_startup_volume_window(void)
@@ -774,7 +829,7 @@ typedef struct {
 
 static const RestoreTransfer *restoreScript;
 static size_t restoreLength, restorePosition;
-static bool startupStaysAtZero;
+static bool startupStaysAtZero, strictRestoreScript;
 static unsigned startupZeroReads;
 
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
@@ -790,7 +845,7 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
         request->wLenDone = 1;
         return kIOReturnSuccess;
     }
-    switch (request->bRequest) {
+    if (!strictRestoreScript) switch (request->bRequest) {
     case VCMD_SPEAKER_VOL:
     case VCMD_SPEAKER_MUTE:
     case VCMD_CLOCK_MODE:
@@ -1190,6 +1245,298 @@ static void test_peer_classification(void)
     dispatch_sync(gQueue, ^{ peer_record_remove(testPeer); });
     close_test_peer();
     gFollowFrontPanel = false;
+}
+
+static xpc_object_t test_restore_command(const char *command)
+{
+    xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "command", command);
+    xpc_dictionary_set_bool(msg, "testReply", true);
+    return msg;
+}
+
+static void enroll_restore_peer(bool enabled)
+{
+    xpc_object_t request = test_restore_command("holdUnlockForRestore");
+    xpc_dictionary_set_bool(request, "enabled", enabled);
+    send_test_event(request);
+    CHECK(xpc_dictionary_get_int64(testVolumeState, "status") == 0, "enrollment is acknowledged");
+}
+
+static bool send_restore_release(void)
+{
+    send_test_event(test_restore_command("releaseUnlockAfterRestore"));
+    CHECK(xpc_dictionary_get_int64(testVolumeState, "status") == 0, "release command returns its owed state");
+    return xpc_dictionary_get_bool(testVolumeState, "unlockOwed");
+}
+
+static void send_legacy_unlock(void)
+{
+    const uint8_t unlock = 0;
+    xpc_object_t request = test_restore_command("setProperty");
+    xpc_dictionary_set_uint64(request, "bRequest", VCMD_PREF_LOAD_LOCK);
+    xpc_dictionary_set_data(request, "data", &unlock, sizeof unlock);
+    send_test_event(request);
+    CHECK(xpc_dictionary_get_int64(testVolumeState, "status") == 0, "legacy unlock is answered OK");
+}
+
+static void tick_owed_unlock(void)
+{
+    assert(gUnlockTimer && unlockTick);
+    dispatch_sync(gQueue, unlockTick);
+}
+
+static void test_configure_unlock_hold(void)
+{
+    char directory[] = "/tmp/maestro-restore-hold-XXXXXX";
+    assert(mkdtemp(directory));
+    gVolumeStateDirectory = directory;
+    gMonitorOutput = MONITOR_OUTPUT_SPEAKERS;
+    gHeadphones = (HeadphoneBlock){0};
+    gFollowFrontPanel = false;
+    gHasReceivedVolume = false;
+    gHelperInstance = 1;
+    open_test_peer();
+    scriptedNowNs = 100 * NSEC_PER_SEC;
+    scriptedUSBEnvironment = true;
+    scriptedAudioDevice = 254;
+    scriptedRegistryID = 12;
+
+    send_test_event(test_restore_command("helperVersion"));
+    CHECK(xpc_dictionary_get_uint64(testVolumeState, "helperVersion") == 6, "hold protocol is helper 6");
+
+    /* This is the full 0.9.39 sequence for an uninitialized, empty slot
+       fixture with the follow option disabled. */
+#define OUTPUT(dest, source) {false, 0x31, 0, 2, kIOReturnSuccess, {dest, source}}
+#define DIRECT_OUTPUTS(base) \
+    OUTPUT(base, 192), OUTPUT(base+1, 193), OUTPUT(base+2, 194), OUTPUT(base+3, 195), \
+    OUTPUT(base+4, 196), OUTPUT(base+5, 197), OUTPUT(base+6, 198), OUTPUT(base+7, 199), \
+    OUTPUT(base+8, 200), OUTPUT(base+9, 201), OUTPUT(base+10, 202), OUTPUT(base+11, 203), \
+    OUTPUT(base+12, 204), OUTPUT(base+13, 205), OUTPUT(base+14, 206), OUTPUT(base+15, 207)
+    static const RestoreTransfer legacy[] = {
+        READ_ONE(VCMD_SPEAKER_VOL, 0, 20), LOCK,
+        WRITE_ONE(VCMD_SPEAKER_VOL, 0, 20, kIOReturnSuccess),
+        WRITE_ONE(VCMD_SPEAKER_MUTE, 0, 0, kIOReturnSuccess),
+        {false, VCMD_CLOCK_MODE, 0, 4, kIOReturnSuccess, {1,1,0,0}},
+        READ_ONE(0xA1, 0, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 0, 0, kIOReturnSuccess),
+        READ_ONE(0xA1, 1, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 1, 0, kIOReturnSuccess),
+        DIRECT_OUTPUTS(32), DIRECT_OUTPUTS(48),
+        OUTPUT(224, 192), OUTPUT(225, 193), OUTPUT(226, 192), OUTPUT(227, 193),
+        READY, BELIEVED_IDENTITY(42), UNLOCK
+    };
+#undef DIRECT_OUTPUTS
+#undef OUTPUT
+    static const RestoreTransfer held[] = {LOCK, READY, BELIEVED_IDENTITY(42)};
+    static const RestoreTransfer unlock[] = {UNLOCK};
+    static const RestoreTransfer sleepWake[] = {LOCK, UNLOCK};
+    static const RestoreTransfer failedUnlock[] = {
+        WRITE_ONE(VCMD_PREF_LOAD_LOCK, 0, 0, kIOReturnError),
+        WRITE_ONE(VCMD_PREF_LOAD_LOCK, 0, 0, kIOReturnError), UNLOCK
+    };
+    restoreScript = legacy;
+    restoreLength = sizeof legacy / sizeof *legacy;
+    restorePosition = 0;
+    strictRestoreScript = true;
+    dispatch_sync(gQueue, ^{ close_usb_device(); init_usb_hardware(); });
+    CHECK(restorePosition == restoreLength && !gUnlockOwed && !gUnlockTimer,
+          "no enrolled peer runs exactly the 0.9.39 open/init transfers");
+    strictRestoreScript = false;
+
+    enroll_restore_peer(true);
+    restoreLength = sizeof legacy / sizeof *legacy - 1;
+    restorePosition = 0;
+    strictRestoreScript = true;
+    dispatch_sync(gQueue, ^{ close_usb_device(); init_usb_hardware(); });
+    strictRestoreScript = false;
+    CHECK(restorePosition == restoreLength && gUnlockOwed && gUnlockTimer == capturedUnlockTimer && gConfiguredAtNs,
+          "configure ends held, starts a repeating timer and counts as configured");
+    send_test_event(test_restore_command("getWriteShadow"));
+    CHECK(xpc_dictionary_get_bool(testVolumeState, "unlockOwed"), "write shadow says unlock is owed");
+    send_legacy_unlock();
+    CHECK(gUnlockOwed && !gUnlockReleaseAsked, "an enrolled peer's legacy unlock leaves the obligation alone");
+
+    /* Same enumeration, new HAL ID: reuse the held configure. */
+    gBoundDeviceID = 249;
+    gOutputUnit = (AudioUnit)(uintptr_t)1;
+    gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+    const uint64_t configure = gConfigureCount;
+    devices_changed_callback(kAudioObjectSystemObject, 0, NULL, NULL);
+    dispatch_sync(gQueue, ^{});
+    CHECK(gConfigureCount == configure && gUnlockOwed && gBoundDeviceID == 254,
+          "the listener starts audio on the new ID without reconfiguring or unlocking");
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    CHECK(!send_restore_release() && restorePosition == 1 && !gUnlockTimer,
+          "the app releases the reused configuration and the timer is cancelled");
+    unregister_rate_listener();
+    stop_audio_output();
+    gBoundDeviceID = kAudioObjectUnknown;
+    free(gAudioRing); gAudioRing = NULL;
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    const uint64_t due = gUnlockDueNs;
+    dispatch_source_t originalTimer = gUnlockTimer;
+    scriptedNowNs += 5 * NSEC_PER_SEC;
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    CHECK(gUnlockDueNs == due && gUnlockTimer == originalTimer, "a second configure keeps the due time and timer");
+    tick_owed_unlock();
+    CHECK(gUnlockOwed && restorePosition == restoreLength, "the timer leaves a live hold alone before deadline");
+    scriptedNowNs = due;
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    tick_owed_unlock();
+    CHECK(!gUnlockOwed && restorePosition == 1, "the original deadline unlocks exactly once");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    scriptedNowNs = gUnlockDueNs + 1;
+    restoreScript = failedUnlock; restoreLength = sizeof failedUnlock / sizeof *failedUnlock; restorePosition = 0;
+    tick_owed_unlock();
+    CHECK(gUnlockOwed && restorePosition == 1, "a failed deadline write keeps the unlock owed");
+    static const RestoreTransfer normalConfigure[] = {LOCK, READY, BELIEVED_IDENTITY(42), UNLOCK};
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(normalConfigure); });
+    CHECK(!gUnlockOwed && !gUnlockTimer, "an overdue configure sends its normal unlock");
+
+    scriptedNowNs += 5 * NSEC_PER_SEC;
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    restoreScript = failedUnlock; restoreLength = sizeof failedUnlock / sizeof *failedUnlock; restorePosition = 0;
+    FILE *log = tmpfile();
+    int stderrFd = dup(STDERR_FILENO);
+    assert(log && stderrFd >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+    const bool owedAfterRequest = send_restore_release();
+    const unsigned firstAttempt = (unsigned)restorePosition;
+    scriptedNowNs += NSEC_PER_SEC;
+    tick_owed_unlock();
+    const bool owedAfterRetry = gUnlockOwed;
+    const unsigned secondAttempt = (unsigned)restorePosition;
+    const off_t beforeSuccess = lseek(fileno(log), 0, SEEK_CUR);
+    scriptedNowNs += NSEC_PER_SEC;
+    tick_owed_unlock();
+    assert(dup2(stderrFd, STDERR_FILENO) >= 0);
+    close(stderrFd);
+    rewind(log);
+    char line[512];
+    unsigned failedLogs = 0, releasedLogs = 0;
+    bool releasedEarly = false;
+    for (long offset = ftell(log); fgets(line, sizeof line, log); offset = ftell(log)) {
+        failedLogs += strstr(line, "release failed") != NULL;
+        if (strstr(line, "hold released")) {
+            ++releasedLogs;
+            releasedEarly |= offset < beforeSuccess;
+        }
+    }
+    fclose(log);
+    CHECK(owedAfterRequest && firstAttempt == 1 && owedAfterRetry && secondAttempt == 2 &&
+          !gUnlockOwed && restorePosition == 3, "failed writes stay owed and are retried on each tick");
+    CHECK(failedLogs == 1 && releasedLogs == 1 && !releasedEarly, "failures are throttled and only success is logged as released");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); close_usb_device(); });
+    const uint64_t configuresBeforeReopen = gConfigureCount;
+    unsigned opens = scriptedOpens;
+    send_legacy_unlock();
+    CHECK(gUnlockOwed && !gUSBDev && !gUnlockReleaseAsked, "legacy unlock is swallowed even without a handle");
+    scriptedUSBMissing = true;
+    CHECK(send_restore_release() && gUnlockOwed && !gLockedForPower && !gUSBDev,
+          "a transient registry miss preserves the owed unlock and leaves the power state alone");
+    send_test_event(test_restore_command("getWriteShadow"));
+    CHECK(xpc_dictionary_get_bool(testVolumeState, "unlockOwed"), "closed-handle shadow still reports the obligation");
+    scriptedUSBMissing = false;
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    scriptedNowNs += NSEC_PER_SEC;
+    tick_owed_unlock();
+    CHECK(!gUnlockOwed && scriptedOpens == opens + 1 && restorePosition == 1 &&
+          gConfigureCount == configuresBeforeReopen, "the next tick reopens and unlocks without configure");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    /* Recovery is never refused or cut short by an owed unlock: before each
+       of its sleeps it only attempts the unlock that has fallen due. */
+    restoreScript = failedUnlock; restoreLength = sizeof failedUnlock / sizeof *failedUnlock; restorePosition = 0;
+    scriptedNowNs = gUnlockDueNs;
+    dispatch_sync(gQueue, ^{
+        CHECK(recovery_can_wait(5 * NSEC_PER_SEC) && restorePosition == 1 && gUnlockOwed,
+              "a due unlock is attempted before a recovery sleep, and recovery goes on when it fails");
+    });
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    dispatch_sync(gQueue, ^{
+        CHECK(recovery_can_wait(5 * NSEC_PER_SEC) && restorePosition == 1 && !gUnlockOwed,
+              "the next attempt between recovery steps unlocks");
+    });
+    CHECK(!gUnlockOwed && !gLockedForPower, "nothing is left owed after recovery's attempts");
+
+    /* Sleep while an unlock is owed and the handle is closed: nothing is
+       locked for power, and the unlock is still owed and sent after wake. */
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); close_usb_device(); set_power_lock(true); });
+    CHECK(gUnlockOwed && gUnlockTimer && !gLockedForPower, "sleep with no handle keeps the owed unlock");
+    dispatch_sync(gQueue, ^{ power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL); });
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    scriptedNowNs = gUnlockDueNs;
+    tick_owed_unlock();
+    CHECK(!gUnlockOwed && restorePosition == 1, "after wake the owed unlock is sent");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    restoreScript = sleepWake; restoreLength = 2; restorePosition = 0;
+    dispatch_sync(gQueue, ^{ set_power_lock(true); });
+    CHECK(!send_restore_release() && restorePosition == 1 && !gUnlockTimer && gLockedForPower,
+          "sleep owns the lock and the app cannot release it");
+    dispatch_sync(gQueue, ^{ power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL); });
+    CHECK(restorePosition == 2 && !gLockedForPower, "wake uses the original unlock write");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    testPeerHandler((xpc_object_t)XPC_ERROR_CONNECTION_INVALID);
+    dispatch_sync(gQueue, ^{});
+    CHECK(restorePosition == 1 && !gUnlockOwed && !app_requested_restore_hold(),
+          "last enrolled peer leaving releases immediately");
+
+    enroll_restore_peer(true);
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedUSBMissing = true;
+    devices_changed_callback(kAudioObjectSystemObject, 0, NULL, NULL);
+    dispatch_sync(gQueue, ^{});
+    CHECK(!gUSBDev && gUnlockOwed, "the removal listener closes the handle and preserves the obligation");
+    scriptedNowNs = gUnlockDueNs;
+    tick_owed_unlock();
+    scriptedNowNs += NSEC_PER_SEC;
+    tick_owed_unlock();
+    CHECK(gUnlockOwed && !gLockedForPower && !gUSBDev, "a gone device remains owed with the timer alive");
+    scriptedUSBMissing = false;
+    scriptedRegistryID = 13;
+    scriptedAudioDevice = 255;
+    restoreScript = legacy; restoreLength = sizeof legacy / sizeof *legacy; restorePosition = 0;
+    strictRestoreScript = true;
+    devices_changed_callback(kAudioObjectSystemObject, 0, NULL, NULL);
+    dispatch_sync(gQueue, ^{});
+    strictRestoreScript = false;
+    CHECK(!gUnlockOwed && !gUnlockTimer && gUSBRegistryID == 13 && restorePosition == restoreLength,
+          "a new unit is configured normally and takes the overdue unlock");
+
+    dispatch_sync(gQueue, ^{ RUN_SCRIPT(held); });
+    /* A second, unenrolled client still sends its legacy write to the unit. */
+    xpc_connection_t enrolledPeer = testPeer;
+    testPeer = (xpc_connection_t)xpc_dictionary_create(NULL, NULL, 0);
+    assert(testPeer);
+    xpc_handler_t enrolledHandler = testPeerHandler;
+    handle_peer(testPeer);
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    send_legacy_unlock();
+    CHECK(restorePosition == 1 && !gUnlockOwed, "an unenrolled peer's confirmed unlock clears the obligation");
+    dispatch_sync(gQueue, ^{ peer_record_remove(testPeer); close_usb_device(); });
+    xpc_release(testPeer);
+    Block_release(testPeerHandler);
+    testPeer = enrolledPeer;
+    testPeerHandler = enrolledHandler;
+
+    Block_release(unlockTick);
+    unlockTick = NULL;
+    capturedUnlockTimer = NULL;
+    scriptedUSBEnvironment = false;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedNowNs = 0;
+    close_test_peer();
+    char path[sizeof directory + sizeof VOLUME_STATE_NAME + 1];
+    snprintf(path, sizeof path, "%s/%s", directory, VOLUME_STATE_NAME);
+    unlink(path);
+    CHECK(rmdir(directory) == 0, "hold test removes its temporary state directory");
+    gVolumeStateDirectory = VOLUME_STATE_DIR;
 }
 
 static void test_seed_preserves_newer_values(const char *path)
@@ -1666,6 +2013,7 @@ static void test_power_actions(void)
     gUSBDev = NULL; gLockedForPower = true;
     set_power_lock(true);
     CHECK(!gLockedForPower, "with no unit on USB nothing is locked");
+    power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL);
     CHECK(power_lock_held_after(true, 0), "a lock that was written holds");
     CHECK(power_lock_held_after(true, -1), "a lock that returned an error may still have landed: unlock at wake");
     CHECK(power_lock_held_after(false, -1), "a failed unlock leaves it held, so it is retried");
@@ -1749,6 +2097,7 @@ int main(void)
     test_startup_volume_window();
     test_background_front_panel_follow();
     test_peer_classification();
+    test_configure_unlock_hold();
     test_scripted_front_panel_read();
     test_scripted_follow_tick();
     test_followed_unmute_survives_connect_mute();

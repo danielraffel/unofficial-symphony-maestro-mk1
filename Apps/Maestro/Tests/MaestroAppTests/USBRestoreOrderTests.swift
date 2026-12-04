@@ -38,7 +38,16 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     func helperVersion() async -> UInt64? { version }
     /// What the helper says the unit holds; nil: an older helper, nothing said.
     var shadow: USBWriteShadow?
-    func writeShadow() async -> USBWriteShadow? { shadow }
+    func writeShadow() async -> USBWriteShadow? { lock.withLock { shadow } }
+    private var omitOwedReply = false
+    func setOwed(_ owed: Bool?) { lock.withLock { shadow?.unlockOwed = owed } }
+    func omitUnlockOwedReply() { lock.withLock { omitOwedReply = true } }
+    func unlockOwed() async -> Bool? { lock.withLock { omitOwedReply ? nil : shadow?.unlockOwed } }
+    var enrollmentFailures = 0
+    var releaseLeavesOwed = false
+    var lockReadbackStuck = false
+    private var unlockReads = 0
+    var unlockReadCount: Int { lock.withLock { unlockReads } }
     /// What a helper's configure leaves on the unit: both I/O boards on USB
     /// 1-16, both headphones on USB 1-2 (MaestroVolumeProxy.c direct_route_table).
     static var helperDirectTable: USBWriteShadow {
@@ -51,13 +60,43 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     var onWrite: (@Sendable (Write) async -> Void)?
 
     private var epoch: UInt64 = 0
+    private var epochObserver: (@Sendable () -> Void)?
     var helperEpoch: UInt64 { lock.withLock { epoch } }
+    func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void) {
+        lock.withLock { epochObserver = observer }
+    }
     /// The helper restarted under the app.
-    func restartHelper() { lock.withLock { epoch += 1 } }
+    func restartHelper() {
+        let observer = lock.withLock {
+            epoch += 1
+            return epochObserver
+        }
+        observer?()
+    }
 
     var writes: [Write] { lock.withLock { recorded } }
     var helperEvents: [String] { lock.withLock { helper } }
+    var releasedAtWriteCounts: [Int] { lock.withLock { releases } }
+    private var releases: [Int] = []
     var isConnected: Bool { true }
+
+    func holdUnlockForRestore(_ enabled: Bool) async -> Bool {
+        lock.withLock {
+            helper.append("hold \(enabled)")
+            guard enrollmentFailures > 0 else { return true }
+            enrollmentFailures -= 1
+            return false
+        }
+    }
+
+    func releaseUnlockAfterRestore() async -> Bool? {
+        lock.withLock {
+            helper.append("release")
+            releases.append(recorded.count)
+            if !releaseLeavesOwed { shadow?.unlockOwed = false }
+            return releaseLeavesOwed
+        }
+    }
 
     func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         let write = Write(request: bRequest, value: wValue, index: wIndex, data: Array(data))
@@ -73,6 +112,13 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
         }
         if bRequest == SymphonyIOResetRequest.command, dataLength == 1 {
             return XPCPropertyReply(status: 0, data: Data([2]))
+        }
+        if bRequest == 0xDD, dataLength == 1 {
+            let locked = lock.withLock {
+                unlockReads += 1
+                return lockReadbackStuck || shadow?.unlockOwed == true
+            }
+            return XPCPropertyReply(status: 0, data: Data([locked ? 1 : 0]))
         }
         throw DeviceConnectionError.transportError("no reads")
     }
@@ -197,6 +243,176 @@ struct USBRestoreOrderTests {
 
     private func saveHeadphone1Source(_ id: UInt32, _ usb: XPCDeviceConnection) {
         usb.settingsStore.record(.uint32(id), for: PropertyAddress(selector: .headphone1RoutingID))
+    }
+
+    private func armHold(_ unit: RecordingUnit) {
+        unit.shadow = USBWriteShadow(configures: 42, helperInstance: 7)
+        unit.setOwed(true)
+    }
+
+    @Test("Mic Pre skips the handshake only while helper 6 owes an unlock")
+    func unlockAfterRoutes() async throws {
+        func restore(version: UInt64, held: Bool, armDuringRestore: Bool = false) async throws -> RecordingUnit {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "held-micpre", identity: 0xF2A0_0040)
+            state.secondaryBoardType = .micPre8
+            state.peripheralRoutingCache(direction: "output").save([8: Set([0])])
+            state.channelStateStore.save([InputChannelState()], for: ChannelStateStore.inputKey)
+            saveHeadphone1Source(0, usb)
+            unit.version = version
+            armHold(unit)
+            unit.setOwed(held)
+            if armDuringRestore {
+                unit.onWrite = { [weak unit] write in
+                    if write.isMixer { unit?.setOwed(true) }
+                }
+            }
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            return unit
+        }
+        let legacy = try await restore(version: 5, held: false)
+        #expect(legacy.helperEvents.filter { $0.hasPrefix("hold") || $0.hasPrefix("release") }.isEmpty)
+        let unlock = try #require(legacy.writes.firstIndex { $0.request == 0xDD && $0.data == [0] })
+        let mixerRoute = try #require(legacy.writes.lastIndex { $0.isMixerFedRoute })
+        let headphone = try #require(legacy.writes.lastIndex { $0.isHeadphoneRoute })
+        #expect(unlock < mixerRoute && mixerRoute < headphone)
+
+        let unheld = try await restore(version: 6, held: false)
+        #expect(unheld.writes == legacy.writes)
+        #expect(unheld.unlockReadCount == legacy.unlockReadCount && legacy.unlockReadCount == 1)
+        #expect(unheld.releasedAtWriteCounts.isEmpty)
+
+        for unit in [try await restore(version: 6, held: true),
+                     try await restore(version: 6, held: false, armDuringRestore: true)] {
+            #expect(unit.writes == legacy.writes.filter { $0.request != 0xDD })
+            #expect(unit.unlockReadCount == 0)
+            #expect(unit.helperEvents.filter { $0.hasPrefix("hold") || $0.hasPrefix("release") }
+                    == ["hold true", "release"])
+            #expect(unit.releasedAtWriteCounts == [unit.writes.count])
+        }
+    }
+
+    @Test("a held configure is released when restore is skipped, interrupted or owed")
+    func releasesIncompleteRestore() async throws {
+        for phase in ["suspended", "identity failed", "converter", "converter idle", "not ready",
+                      "superseded", "write failed", "missing reply"] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "held-\(phase)", identity: 0xF2A0_0041)
+            unit.version = 6
+            armHold(unit)
+            switch phase {
+            case "suspended": state.hardwareSleepState = .validating
+            case "identity failed": state.unitAIdentityState = .pending
+            case "missing reply": unit.omitUnlockOwedReply()
+            case "converter", "converter idle": state.connectedUnit = .ad16x
+            case "not ready": state.isHardwareInitialized = false
+            case "superseded":
+                unit.onWrite = { @MainActor [weak state] write in
+                    if write.isAudibleRoute { state?.invalidateUnitAIdentity() }
+                }
+            default: unit.shouldFail = { $0.isMixer }
+            }
+            if phase == "identity failed" {
+                await state.resolveUnitIdentity(for: .a, connection: usb) { nil }
+            } else if phase == "suspended" || phase == "not ready" || phase == "converter idle" {
+                await state.usbHealthTick()
+                #expect(unit.writes.isEmpty, "\(phase)")
+            } else {
+                await state.restoreUSBUnit(usb, helperMixer: 0)
+            }
+            #expect(unit.releasedAtWriteCounts == [unit.writes.count], "\(phase)")
+            if phase == "identity failed" {
+                // 0.9.39 still replayed fallback mixer state after failed discovery.
+                #expect(state.unitAIdentityState == .failed && unit.writes.contains { $0.isMixer })
+                #expect(!unit.writes.contains { $0.isMixerFedRoute || $0.isMixerFedHeadphone })
+            }
+            if phase == "write failed" { #expect(state.usbRestoreOwed) }
+        }
+    }
+
+    @Test("a USB reconnect retains the hold peer and a new helper epoch enrolls it again")
+    func holdPeerSurvivesReconnect() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "hold-peer", identity: 0xF2A0_0042)
+        unit.version = 6
+        await state.refreshUSBRestoreHold(usb)
+        state.connectionMode = .disconnected
+        unit.restartHelper()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while unit.helperEvents.count < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(unit.helperEvents == ["hold true", "hold true"])
+        let nextUnit = RecordingUnit()
+        nextUnit.version = 6
+        let next = XPCDeviceConnection(identifier: usb.identifier, transport: nextUnit)
+        state.device = next
+        state.connectionMode = .hardware
+        await state.refreshUSBRestoreHold(next)
+        #expect(state.usbRestoreHoldPeer === next)
+        #expect(nextUnit.helperEvents == ["hold true"])
+        #expect(unit.helperEvents == ["hold true", "hold true"])
+    }
+
+    @Test("a failed enrollment is retried at the next health tick for the same helper epoch")
+    func retriesEnrollment() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "retry-enrollment", identity: 0xF2A0_0043)
+        unit.version = 6
+        unit.enrollmentFailures = 1
+        await state.refreshUSBRestoreHold(usb)
+        #expect(unit.helperEvents == ["hold true"])
+        await state.usbHealthTick()
+        await state.usbHealthTick()
+        #expect(unit.helperEvents.filter { $0.hasPrefix("hold") } == ["hold true", "hold true"])
+
+        unit.enrollmentFailures = 1
+        unit.restartHelper()
+        await state.usbHealthTick()
+        await state.usbHealthTick()
+        #expect(unit.helperEvents.filter { $0.hasPrefix("hold") } == Array(repeating: "hold true", count: 4))
+    }
+
+    @Test("a deferred interactive Mic Pre edit confirms unlock and turns phantom off if confirmation fails")
+    func confirmsInteractiveMicPreEditAfterRelease() async throws {
+        for stuck in [false, true] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "interactive-\(stuck)", identity: 0xF2A0_0044)
+            unit.version = 6
+            armHold(unit)
+            unit.releaseLeavesOwed = true
+            await state.refreshUSBRestoreHold(usb)
+            let phantom = PropertyAddress(selector: .phantom, element: 9)
+            try await usb.applyMicPreWrites([.property(phantom, .bool(true))])
+            let edit = try #require(unit.writes.last)
+            #expect(edit.data == [1] && edit.request != 0xDD)
+            await usb.releaseRestoreUnlock()
+            #expect(unit.unlockReadCount == 0)
+            #expect(unit.writes == [edit])
+
+            // The helper succeeds on a later timer tick.
+            unit.setOwed(false)
+            unit.lockReadbackStuck = stuck
+            await state.usbHealthTick()
+            #expect(unit.unlockReadCount > 0)
+            let phantomWrites = unit.writes.filter { $0.request == edit.request && $0.index == edit.index }
+            #expect(phantomWrites.map(\.data) == (stuck ? [[1], [0]] : [[1]]))
+            #expect(!unit.writes.contains { $0.request == 0xDD })
+
+            unit.setOwed(true)
+            let gain = PropertyAddress(selector: .micGain, element: 9)
+            try await usb.applyMicPreWrites([.property(gain, .uint32(10))])
+            let previousReads = unit.unlockReadCount
+            unit.setOwed(false)
+            unit.lockReadbackStuck = false
+            await state.usbHealthTick()
+            #expect(unit.unlockReadCount == previousReads + 1, "gain-only edits also get confirmation")
+        }
     }
 
     /// Every output and headphone a mixer feeds disabled first; then strips,
@@ -509,7 +725,8 @@ struct USBRestoreOrderTests {
         let line = try #require(text.split(separator: "\n").first { $0.hasPrefix("#define MAESTRO_HELPER_VERSION ") })
         let number = try #require(UInt64(line.split(separator: " ").last?.dropLast() ?? ""))
         // The helper this app ships has everything the app can ask for.
-        #expect(number == XPCDeviceConnection.frontPanelFollowHelperVersion)
+        #expect(number == XPCDeviceConnection.restoreUnlockHoldHelperVersion)
+        #expect(number >= XPCDeviceConnection.frontPanelFollowHelperVersion)
         #expect(number >= XPCDeviceConnection.headphoneStateHelperVersion)
         #expect(XPCDeviceConnection.requiredHelperVersion == 2)
         #expect(number >= XPCDeviceConnection.requiredHelperVersion)

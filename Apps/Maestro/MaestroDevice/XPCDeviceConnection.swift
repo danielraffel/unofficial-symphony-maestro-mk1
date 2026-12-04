@@ -56,6 +56,7 @@ public protocol XPCTransport: Sendable {
     /// generation does not change then, but the helper that answers next
     /// programs the direct routes again, so the app's restore must run again.
     var helperEpoch: UInt64 { get }
+    func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void)
 
     /// Send a setProperty message and await the proxy's reply. Throws if the XPC
     /// round-trip fails or the proxy reports a non-zero (USB write) status (S5).
@@ -114,6 +115,10 @@ public protocol XPCTransport: Sendable {
     /// One compatibility reply containing both the helper epoch's version and
     /// the confirmed front-panel-follow value.
     func helperVersionInfo() async -> XPCHelperVersionReply?
+
+    func holdUnlockForRestore(_ enabled: Bool) async -> Bool
+    func releaseUnlockAfterRestore() async -> Bool?
+    func unlockOwed() async -> Bool?
 
     /// The helper-owned background front-panel-follow setting.
     func followFrontPanelEnabled() async -> Bool?
@@ -207,6 +212,7 @@ public struct USBWriteShadow: Sendable, Equatable {
     public var headphoneMuteVerified: [Bool]
     public var headphoneUnitIdentity: UInt64?
     public var helperInstance: UInt64?
+    public var unlockOwed: Bool?
 
     public init(routes: [UInt8: UInt8] = [:], digital: [UInt16: UInt8] = [:], configures: UInt64? = nil,
                 headphoneLevelVerified: [Bool] = [], headphoneMuteVerified: [Bool] = [],
@@ -274,6 +280,9 @@ public extension XPCTransport {
         guard let version = await helperVersion() else { return nil }
         return XPCHelperVersionReply(version: version, followFrontPanel: await followFrontPanelEnabled())
     }
+    func holdUnlockForRestore(_ enabled: Bool) async -> Bool { false }
+    func releaseUnlockAfterRestore() async -> Bool? { nil }
+    func unlockOwed() async -> Bool? { await writeShadow()?.unlockOwed }
     func followFrontPanelEnabled() async -> Bool? { nil }
     func setFollowFrontPanel(_ enabled: Bool) async -> XPCFollowFrontPanelReply {
         XPCFollowFrontPanelReply(succeeded: false, enabled: false)
@@ -305,6 +314,7 @@ public extension XPCTransport {
 
 extension XPCTransport {
     public var helperEpoch: UInt64 { 0 }
+    public func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void) {}
 }
 
 /// XPC transport connecting to the MaestroVolumeProxy LaunchDaemon.
@@ -327,13 +337,13 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
             guard xpc_get_type(event) == XPC_TYPE_ERROR else { return }
             // Interrupted or invalid: the helper went away. The one that
             // answers next configures the unit again (direct routes).
-            self?.bumpHelperEpoch()
             // S5: Only CONNECTION_INVALID is terminal (service gone / cancelled).
             // CONNECTION_INTERRUPTED (e.g. proxy restart) is recoverable — the next
             // successful reply resets _connected, so never latch disconnected on it.
             if xpc_equal(event, XPC_ERROR_CONNECTION_INVALID) {
                 self?.setConnected(false)
             }
+            self?.bumpHelperEpoch()
         }
         xpc_connection_resume(connection)
     }
@@ -345,8 +355,19 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     }
 
     private var _helperEpoch: UInt64 = 0
-    private func bumpHelperEpoch() { lock.withLock { _helperEpoch &+= 1 } }
+    private var helperEpochObserver: (@Sendable () -> Void)?
+    private func bumpHelperEpoch() {
+        let observer = lock.withLock {
+            _helperEpoch &+= 1
+            return helperEpochObserver
+        }
+        observer?()
+    }
     public var helperEpoch: UInt64 { lock.withLock { _helperEpoch } }
+
+    public func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void) {
+        lock.withLock { helperEpochObserver = observer }
+    }
 
     public var isConnected: Bool {
         lock.lock()
@@ -547,46 +568,64 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     }
 
     public func writeShadow() async -> USBWriteShadow? {
+        await requestWriteShadow { reply in
+            guard xpc_dictionary_get_int64(reply, "status") == 0 else { return nil }
+            func bytes(_ key: String, _ count: Int) -> [UInt8]? {
+                var length = 0
+                guard let pointer = xpc_dictionary_get_data(reply, key, &length), length == count else { return nil }
+                return Array(UnsafeRawBufferPointer(start: pointer, count: length))
+            }
+            guard let routes = bytes("routes", 256), let routesKnown = bytes("routesKnown", 256),
+                  let digital = bytes("digital", 6), let digitalKnown = bytes("digitalKnown", 6) else {
+                return nil
+            }
+            var shadow = USBWriteShadow()
+            for destination in 0..<256 where routesKnown[destination] != 0 {
+                shadow.routes[UInt8(destination)] = routes[destination]
+            }
+            for slot in 0..<6 where digitalKnown[slot] != 0 {
+                shadow.digital[UInt16(0x34 + slot / 2) << 8 | UInt16(slot % 2)] = digital[slot]
+            }
+            if xpc_dictionary_get_value(reply, "configures") != nil {
+                shadow.configures = xpc_dictionary_get_uint64(reply, "configures")
+            }
+            func verification(_ key: String) -> [Bool] {
+                guard let values = bytes(key, 2), values.allSatisfy({ $0 <= 1 }) else { return [] }
+                return values.map { $0 == 1 }
+            }
+            shadow.headphoneLevelVerified = verification("headphoneLevelVerified")
+            shadow.headphoneMuteVerified = verification("headphoneMuteVerified")
+            let identity = xpc_dictionary_get_uint64(reply, "headphoneUnitIdentity")
+            shadow.headphoneUnitIdentity = identity == 0 ? nil : identity
+            let instance = xpc_dictionary_get_uint64(reply, "helperInstance")
+            shadow.helperInstance = instance == 0 ? nil : instance
+            shadow.unlockOwed = Self.unlockOwed(in: reply)
+            return shadow
+        }
+    }
+
+    public func unlockOwed() async -> Bool? {
+        // The obligation can outlive the open handle and its routing shadow.
+        await requestWriteShadow { Self.unlockOwed(in: $0) }
+    }
+
+    private static func unlockOwed(in reply: xpc_object_t) -> Bool? {
+        guard let value = xpc_dictionary_get_value(reply, "unlockOwed"),
+              xpc_get_type(value) == XPC_TYPE_BOOL else { return nil }
+        return xpc_bool_get_value(value)
+    }
+
+    private func requestWriteShadow<Result: Sendable>(
+        _ decode: @escaping @Sendable (xpc_object_t) -> Result?
+    ) async -> Result? {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "getWriteShadow")
-        let once = ResumeOnce<USBWriteShadow?>()
+        let once = ResumeOnce<Result?>()
         return await withCheckedContinuation { continuation in
             once.set(continuation)
             xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      xpc_dictionary_get_int64(reply, "status") == 0 else { once.resume(nil); return }
-                func bytes(_ key: String, _ count: Int) -> [UInt8]? {
-                    var length = 0
-                    guard let pointer = xpc_dictionary_get_data(reply, key, &length), length == count else { return nil }
-                    return Array(UnsafeRawBufferPointer(start: pointer, count: length))
-                }
-                guard let routes = bytes("routes", 256), let routesKnown = bytes("routesKnown", 256),
-                      let digital = bytes("digital", 6), let digitalKnown = bytes("digitalKnown", 6) else {
-                    once.resume(nil); return
-                }
-                var shadow = USBWriteShadow()
-                for destination in 0..<256 where routesKnown[destination] != 0 {
-                    shadow.routes[UInt8(destination)] = routes[destination]
-                }
-                for slot in 0..<6 where digitalKnown[slot] != 0 {
-                    shadow.digital[UInt16(0x34 + slot / 2) << 8 | UInt16(slot % 2)] = digital[slot]
-                }
-                if xpc_dictionary_get_value(reply, "configures") != nil {
-                    shadow.configures = xpc_dictionary_get_uint64(reply, "configures")
-                }
-                func verification(_ key: String) -> [Bool] {
-                    guard let values = bytes(key, 2), values.allSatisfy({ $0 <= 1 }) else { return [] }
-                    return values.map { $0 == 1 }
-                }
-                shadow.headphoneLevelVerified = verification("headphoneLevelVerified")
-                shadow.headphoneMuteVerified = verification("headphoneMuteVerified")
-                let identity = xpc_dictionary_get_uint64(reply, "headphoneUnitIdentity")
-                shadow.headphoneUnitIdentity = identity == 0 ? nil : identity
-                let instance = xpc_dictionary_get_uint64(reply, "helperInstance")
-                shadow.helperInstance = instance == 0 ? nil : instance
-                once.resume(shadow)
+                once.resume(xpc_get_type(reply) == XPC_TYPE_DICTIONARY ? decode(reply) : nil)
             }
-            // A helper from before the question does not answer it.
             queue.asyncAfter(deadline: .now() + 0.5) { once.resume(nil) }
         }
     }
@@ -678,6 +717,28 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 once.resume(xpc_int64_get_value(status))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(-1) }
+        }
+    }
+
+    public func holdUnlockForRestore(_ enabled: Bool) async -> Bool {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "holdUnlockForRestore")
+        xpc_dictionary_set_bool(msg, "enabled", enabled)
+        return await sendHeadphoneCommand(msg) == 0
+    }
+
+    public func releaseUnlockAfterRestore() async -> Bool? {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "releaseUnlockAfterRestore")
+        let once = ResumeOnce<Bool?>()
+        return await withCheckedContinuation { continuation in
+            once.set(continuation)
+            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
+                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
+                      xpc_dictionary_get_int64(reply, "status") == 0 else { once.resume(nil); return }
+                once.resume(Self.unlockOwed(in: reply))
+            }
+            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }
     }
 
@@ -813,6 +874,11 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
 
     private let transport: XPCTransport
     private let listenerStorage = XPCListenerStorage()
+    /// Interactive edits awaiting the legacy unlock confirmation, protected by
+    /// the connection lock and updated under the write sequence owner.
+    private var deferredPhantomOffWrites: [ThunderboltPreset.Write]?
+    private var restoreUnlockSupport: (epoch: UInt64, supported: Bool)?
+    @MainActor private var restoreEnrollment: (epoch: UInt64, task: Task<Bool?, Never>)?
 
     /// Cached write-only properties.
     private let lock = NSLock()
@@ -859,6 +925,10 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// See `XPCTransport.helperEpoch`.
     public var helperEpoch: UInt64 { transport.helperEpoch }
 
+    public func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void) {
+        transport.observeHelperEpoch(observer)
+    }
+
     /// The helper version this app is built for. From 2 on, every configure of
     /// the unit leaves both I/O boards and both headphones on direct sources
     /// and the helper mutes no mixer strip. An older helper puts Line 1/2 on
@@ -878,6 +948,60 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
 
     /// The first helper with the optional background front-panel-follow poll.
     public static let frontPanelFollowHelperVersion: UInt64 = 5
+
+    public static let restoreUnlockHoldHelperVersion: UInt64 = 6
+
+    @MainActor
+    @discardableResult
+    public func requestRestoreUnlockHold() async -> Bool {
+        let epoch = helperEpoch
+        let task: Task<Bool?, Never>
+        if let existing = restoreEnrollment, existing.epoch == epoch {
+            task = existing.task
+        } else {
+            task = Task {
+                guard let version = await transport.helperVersion(), helperEpoch == epoch else { return nil }
+                let supported = version >= Self.restoreUnlockHoldHelperVersion
+                lock.withLock { restoreUnlockSupport = (epoch, supported) }
+                guard supported else { return false }
+                guard await transport.holdUnlockForRestore(true), helperEpoch == epoch else { return nil }
+                print("[Maestro] USB restore: helper enrolled to hold the configure unlock (epoch \(epoch))")
+                return true
+            }
+            restoreEnrollment = (epoch, task)
+        }
+        let acknowledged = await task.value
+        if acknowledged == nil, restoreEnrollment?.task == task { restoreEnrollment = nil }
+        return acknowledged == true && helperEpoch == epoch
+    }
+
+    private func supportsRestoreUnlock(at epoch: UInt64) -> Bool? {
+        lock.withLock {
+            guard let support = restoreUnlockSupport, support.epoch == epoch else { return nil }
+            return support.supported
+        }
+    }
+
+    public func currentUnlockOwed() async -> Bool? {
+        let epoch = helperEpoch
+        if supportsRestoreUnlock(at: epoch) == false { return false }
+        let owed = await transport.unlockOwed()
+        guard helperEpoch == epoch else { return nil }
+        if owed != nil { lock.withLock { restoreUnlockSupport = (epoch, true) } }
+        return owed
+    }
+
+    public func restoreUnlockNeedsRelease() async -> Bool {
+        let owed = await currentUnlockOwed()
+        return owed ?? (supportsRestoreUnlock(at: helperEpoch) == true)
+    }
+
+    public func releaseRestoreUnlock() async {
+        print("[Maestro] USB restore: asking helper to release the configure unlock")
+        if await transport.releaseUnlockAfterRestore() == false {
+            await confirmDeferredMicPreUnlock()
+        }
+    }
 
     /// The status the helper's "getProperty" replies with when it has no
     /// unit open (`MaestroVolumeProxy.c`, `HELPER_STATUS_UNIT_NOT_OPEN`).
@@ -1849,7 +1973,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         }
     }
 
-    public func applyMicPreWrites(_ writes: [ThunderboltPreset.Write]) async throws {
+    public func applyMicPreWrites(_ writes: [ThunderboltPreset.Write], duringUSBRestore: Bool = false) async throws {
         await sequenceOwner.acquire()
         var failure: (any Error)?
         var changes: [PropertyChange] = []
@@ -1870,10 +1994,52 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                 }
             }
         }
-        var ready = false
+        let interactive = lock.withLock { deferredPhantomOffWrites ?? [] }
+        let phantomOff = MicPreSettingsReplay.phantomOffWrites(writes)
+        let cleanup = interactive + phantomOff.filter { !interactive.contains($0) }
+        let ready = await confirmMicPreUnlock(cleanup: cleanup, failure: &failure, changes: &changes)
+        lock.withLock {
+            if ready != nil { deferredPhantomOffWrites = nil }
+            else if !duringUSBRestore { deferredPhantomOffWrites = cleanup }
+        }
+        await sequenceOwner.release()
+        for change in changes { await listenerStorage.notifyListeners(for: change.address, change: change) }
+        if ready == false { throw DeviceConnectionError.transportError("The unit did not confirm the preference unlock") }
+        if let failure { throw failure }
+    }
+
+    /// A failed or timed-out release reply leaves confirmation for the health
+    /// tick. The helper remains responsible for sending the owed unlock.
+    public func confirmDeferredMicPreUnlock() async {
+        guard writeGate.allowsWrites, lock.withLock({ deferredPhantomOffWrites != nil }) else { return }
+        await sequenceOwner.acquire()
+        let cleanup = lock.withLock { deferredPhantomOffWrites }
+        var changes: [PropertyChange] = []
+        if writeGate.allowsWrites, let cleanup {
+            var failure: (any Error)?
+            let ready = await confirmMicPreUnlock(cleanup: cleanup, sendUnlock: false,
+                                                  failure: &failure, changes: &changes)
+            if ready != nil { lock.withLock { deferredPhantomOffWrites = nil } }
+            if ready == false { print("[Maestro] USB Mic Pre: deferred unlock was not confirmed") }
+        }
+        await sequenceOwner.release()
+        for change in changes { await listenerStorage.notifyListeners(for: change.address, change: change) }
+    }
+
+    private func readMicPreUnlock() async throws -> Bool {
+        let reply = try await transport.sendGetProperty(bRequest: 0xDD, wValue: 0, wIndex: 0, dataLength: 1)
+        return reply.status == 0 && reply.data == Data([0])
+    }
+
+    // nil means the helper currently owes the unlock. Check again after a
+    // failed readback in case configure armed a hold just before the write.
+    private func confirmMicPreUnlock(cleanup: [ThunderboltPreset.Write], sendUnlock: Bool = true,
+                                     failure: inout (any Error)?, changes: inout [PropertyChange]) async -> Bool? {
+        let owed = await currentUnlockOwed()
+        guard sendUnlock ? owed != true : owed == false else { return nil }
         for attempt in 0..<10 {
             if attempt == 9 {
-                for write in MicPreSettingsReplay.phantomOffWrites(writes) {
+                for write in cleanup {
                     if case .property(let address, let value) = write {
                         do {
                             try await setOwnedProperty(address, value: value)
@@ -1884,17 +2050,15 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                 if failure == nil { failure = DeviceConnectionError.transportError("Preference unlock timed out") }
             }
             do {
-                try await transport.sendSetProperty(bRequest: 0xDD, wValue: 0, wIndex: 0, data: Data([0]))
-                let reply = try await transport.sendGetProperty(bRequest: 0xDD, wValue: 0, wIndex: 0, dataLength: 1)
-                ready = reply.status == 0 && reply.data == Data([0])
+                if sendUnlock {
+                    try await transport.sendSetProperty(bRequest: 0xDD, wValue: 0, wIndex: 0, data: Data([0]))
+                }
+                if try await readMicPreUnlock() { return true }
             } catch { if failure == nil { failure = error } }
-            if ready { break }
+            if await currentUnlockOwed() == true { return nil }
             if attempt < 9 { try? await Task.sleep(for: .milliseconds(5)) }
         }
-        await sequenceOwner.release()
-        for change in changes { await listenerStorage.notifyListeners(for: change.address, change: change) }
-        if !ready { throw DeviceConnectionError.transportError("The unit did not confirm the preference unlock") }
-        if let failure { throw failure }
+        return false
     }
 
     public func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws {

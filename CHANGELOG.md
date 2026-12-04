@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.40 (beta)
+
+Over USB with Maestro open, the Symphony now stays silent after it is switched on until Maestro has put its routing and mixers back, as Apogee's software did.
+
+### Changes that may affect your setup
+
+- **Over USB with Maestro open, sound returns a few seconds later after the Symphony is switched off and on or reconnected** (about 3 seconds later in our tester's setup). In exchange, nothing plays before your routing, mixers and levels are back.
+- If Maestro does not finish within about 8 seconds, or is quit, the Symphony is let through anyway, so it cannot stay silent.
+- With Maestro closed nothing changes.
+- The update replaces the USB helper. The audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Fixed
+
+- Over USB with Maestro open, a short burst of whatever was playing could be heard after the Symphony was switched on, before Maestro had restored its settings.
+
+### Please test
+
+- **USB, Maestro open, something playing:** switch the Symphony off and on a few times. Is the burst gone? About how long until sound returns? Are levels, mutes, routing and Mic Pre settings as you left them?
+- **Maestro closed:** the same. It should behave as before.
+- **Quit Maestro a second after switching the Symphony on:** sound should come back straight away.
+- If the Symphony ever stays silent for more than about 15 seconds while it is on and connected, start Diagnostics and send the report.
+
 ## 0.9.39 (beta)
 
 A small fix for the Mixer, and two improvements to Diagnostics.

@@ -123,7 +123,8 @@ public enum AnalogChannelSettingsReplay {
         }
         let preampWrites = MicPreSettingsReplay.writes(inputs: inputs, layout: layout, identity: identity)
         do {
-            try await MicPreSettingsReplay.apply(preampWrites, layout: layout, device: device)
+            try await MicPreSettingsReplay.apply(preampWrites, layout: layout, device: device,
+                                                 duringUSBRestore: true)
             result.applied += preampWrites.count
         } catch { result.failed += 1 }
         return result
