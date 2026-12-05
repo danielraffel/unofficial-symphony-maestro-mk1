@@ -7,6 +7,40 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.41</title>
+      <pubDate>Sat, 05 Dec 2026 19:19:00 GMT</pubDate>
+      <sparkle:version>0.9.41</sparkle:version>
+      <sparkle:shortVersionString>0.9.41</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.41</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A fix for the older Apogee converters (AD-16X, DA-16X) on ThunderBridge.
+
+### Fixed
+
+- With converters on both ThunderBridge ports and 64 channels selected, the Output page showed meters on outputs 1 to 32 only. Outputs 33 to 64 now have meters too.
+
+### Changed
+
+- A Diagnostics report now says whether the card is metering inputs and outputs 33 to 64, which helps us with 64-channel setups we cannot test ourselves.
+
+### Known
+
+- With converters, an output's meter shows the software output of the same number. If you change Output Routing, the meter does not follow yet.
+
+### Changes that may affect your setup
+
+- None. Only the Maestro app changes. The USB helper, the audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **Converters on both ports, 64 channels:** play something to outputs 33 to 64. Do the meters on the Output page follow?
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.41/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="e5pjQ2ho6tzef9+lgu9yq+f3mY2qxccgPLeAAkDH+Dj6Kn8U7iDSeqDFeuvIy73r717E+SZhynF3FxCHC1hQAg==" length="6544608" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.40</title>
       <pubDate>Fri, 04 Dec 2026 06:17:21 GMT</pubDate>
       <sparkle:version>0.9.40</sparkle:version>
@@ -2016,6 +2050,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 6cXKo37WrNRxRRc6j2iUFzhmHt9uhpGPNSOng5ftd589kxKusGeSAa7cH3dDsQG5pz4yVNwg5C5bN5UarnwCDw==
-length: 212054
+edSignature: KvhZC+zqCOq+rcVFIaBoO6wqJW9O38ZcY12+OiI+H1MHdnQNz905xgZktCizjdO1R2Shl3Nra40c9sE5YrYIDg==
+length: 213967
 -->
