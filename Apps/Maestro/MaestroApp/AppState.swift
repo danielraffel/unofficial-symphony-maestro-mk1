@@ -4015,9 +4015,12 @@ final class AppState: @unchecked Sendable {
         let inChCount = (caDev?.inputMeterChannelCount ?? 0) > 0
             ? caDev!.inputMeterChannelCount
             : (device?.identifier.mode.channelCount ?? 16)
-        let outChCount = (caDev?.outputMeterChannelCount ?? 0) > 0
-            ? caDev!.outputMeterChannelCount
-            : (device?.identifier.mode.channelCount ?? 16)
+        // Converters on both ThunderBridge ports play up to 64 host outputs.
+        let outChCount = ConverterMeterWidth.strips(
+            base: (caDev?.outputMeterChannelCount ?? 0) > 0
+                ? caDev!.outputMeterChannelCount
+                : (device?.identifier.mode.channelCount ?? 16),
+            hostChannels: device is ThunderboltDeviceConnection ? cardLayout.converterLayout?.hostOutputCount : nil)
         if inputMeterLevels.count != inChCount {
             inputMeterLevels = Array(repeating: -60.0, count: inChCount)
         }
@@ -4046,6 +4049,8 @@ final class AppState: @unchecked Sendable {
             var pollCount = 0
             var cardMeterMissedPolls = 0
             var displayedUnitOutputStamp = Date.distantPast
+            // Set while this poll has sized the output bank for converters.
+            var converterOutputBankSized = false
             // The poll count starts again here, so the maps stamped with the
             // last task's count are read again at once.
             if let self {
@@ -4369,6 +4374,28 @@ final class AppState: @unchecked Sendable {
                         extensionSwapGrace: extensionSwapPending,
                         audioRunning: tbAudioRunning)
                     self.pollUnitOutputMetersIfNeeded(pollCount: pollCount, device: tbDev)
+                    // Converters: the device's streams size the output bank at
+                    // 32, but a chain on both ports plays 64 host outputs
+                    // (meter words 64-127). The bank follows the outputs in use.
+                    if let hostOutputs = self.cardLayout.converterLayout?.hostOutputCount {
+                        let streams = self.meterDevice?.outputMeterChannelCount ?? 0
+                        let width = ConverterMeterWidth.strips(base: streams > 0 ? streams : 32, hostChannels: hostOutputs)
+                        if self.outputMeterLevels.count != width {
+                            self.outputMeterLevels = ConverterMeterWidth.resized(self.outputMeterLevels, to: width)
+                            self.outputPeakHold = ConverterMeterWidth.resized(self.outputPeakHold, to: width)
+                        }
+                        converterOutputBankSized = true
+                    } else if converterOutputBankSized {
+                        // No longer converters (a Symphony I/O took their
+                        // place without a reconnect): back to the stream width.
+                        converterOutputBankSized = false
+                        let streams = self.meterDevice?.outputMeterChannelCount ?? 0
+                        let width = streams > 0 ? streams : 32
+                        if self.outputMeterLevels.count != width {
+                            self.outputMeterLevels = ConverterMeterWidth.resized(self.outputMeterLevels, to: width)
+                            self.outputPeakHold = ConverterMeterWidth.resized(self.outputPeakHold, to: width)
+                        }
+                    }
                     let words: [UInt32]?
                     if !allowMeterRead {
                         words = nil

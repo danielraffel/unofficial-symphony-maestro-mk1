@@ -111,6 +111,11 @@ struct DiagnosticsSenderTests {
         #expect(line?.contains("[MeterWords] playback 64=0xAB000002 peak=171 clip=1") == true)
         #expect(line?.contains("67=0x12000000 peak=18 clip=0") == true)
         #expect(line?.contains("mixer 128=0xFF000000 peak=255 clip=0") == true)
+        #expect(line?.contains("inputs 0-31 max=0 32-63 max=0; playback 64-95 max=171 96-127 max=0") == true)
+        words[40] = 0x30000000
+        words[127] = 0x7F000000
+        #expect(DiagnosticsRecorder.meterWordsLine(words)?
+            .contains("inputs 0-31 max=0 32-63 max=48; playback 64-95 max=171 96-127 max=127") == true)
         #expect(DiagnosticsRecorder.meterWordsLine(Array(words.prefix(131))) == nil)
     }
 

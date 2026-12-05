@@ -196,7 +196,13 @@ final class DiagnosticsRecorder {
             let clip = (value & 0x2) != 0 ? 1 : 0
             return String(format: "%d=0x%08X peak=%u clip=%d", index, value, peak, clip)
         }
-        return "[MeterWords] playback \(word(64)) \(word(65)) \(word(66)) \(word(67)); mixer \(word(128)) \(word(129)) \(word(130)) \(word(131))"
+        // The loudest word of each 32-channel block, so a 64-channel report
+        // says whether the second half is metered at all.
+        func loudest(_ range: Range<Int>) -> UInt32 {
+            range.filter { words.indices.contains($0) }.map { (words[$0] >> 24) & 0xff }.max() ?? 0
+        }
+        let blocks = "inputs 0-31 max=\(loudest(0..<32)) 32-63 max=\(loudest(32..<64)); playback 64-95 max=\(loudest(64..<96)) 96-127 max=\(loudest(96..<128))"
+        return "[MeterWords] playback \(word(64)) \(word(65)) \(word(66)) \(word(67)); mixer \(word(128)) \(word(129)) \(word(130)) \(word(131)); \(blocks)"
     }
 
     private func recordThunderboltMeterWords() {

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.41 (beta)
+
+A fix for the older Apogee converters (AD-16X, DA-16X) on ThunderBridge.
+
+### Fixed
+
+- With converters on both ThunderBridge ports and 64 channels selected, the Output page showed meters on outputs 1 to 32 only. Outputs 33 to 64 now have meters too.
+
+### Changed
+
+- A Diagnostics report now says whether the card is metering inputs and outputs 33 to 64, which helps us with 64-channel setups we cannot test ourselves.
+
+### Known
+
+- With converters, an output's meter shows the software output of the same number. If you change Output Routing, the meter does not follow yet.
+
+### Changes that may affect your setup
+
+- None. Only the Maestro app changes. The USB helper, the audio plug-in and the ThunderBridge and PCIe driver are unchanged (driver 0.11.23, build 154).
+
+### Please test
+
+- **Converters on both ports, 64 channels:** play something to outputs 33 to 64. Do the meters on the Output page follow?
+
 ## 0.9.40 (beta)
 
 Over USB with Maestro open, the Symphony now stays silent after it is switched on until Maestro has put its routing and mixers back, as Apogee's software did.
