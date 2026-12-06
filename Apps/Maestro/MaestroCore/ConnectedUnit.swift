@@ -10,12 +10,13 @@
 /// does not answer as a Symphony I/O, and publishes the reply in the last word
 /// of its link state.
 ///
-/// Experimental: written from the original source, without one of these units
-/// to test against.
+/// Written from the original source, without one of these units to test against.
 public enum ConnectedUnit: Sendable, Equatable {
     case ad16x
     case da16x
     case dd16x
+    /// Routing 0x0F with an optional Device Type choice for the displayed name.
+    case advancedRouting(ConverterDeviceType?)
     case rosetta800
     /// The unit answered, with banks that match none of the known converters.
     case unrecognised(reply: UInt8)
@@ -103,6 +104,7 @@ public enum ConnectedUnit: Sendable, Equatable {
         case .ad16x:      return (16, 0)
         case .da16x:      return (0, 16)
         case .dd16x:      return (16, 16)
+        case .advancedRouting: return (16, 16)
         case .rosetta800: return (8, 8)
         case .unrecognised, .silent: return nil
         case .chain(let units):
@@ -138,6 +140,7 @@ public enum ConnectedUnit: Sendable, Equatable {
         case .ad16x:      return "Apogee AD-16X"
         case .da16x:      return "Apogee DA-16X"
         case .dd16x:      return "Apogee DD-16X"
+        case .advancedRouting(let selection): return "Apogee " + ConverterDeviceType.advancedRoutingName(selection)
         case .rosetta800: return "Apogee Rosetta 800"
         case .unrecognised, .silent: return nil
         case .chain:
@@ -159,6 +162,8 @@ public enum ConnectedUnit: Sendable, Equatable {
         case .ad16x:      return "AD-16X (16 inputs)"
         case .da16x:      return "DA-16X (16 outputs)"
         case .dd16x:      return "DD-16X (16 inputs, 16 outputs)"
+        case .advancedRouting(let selection):
+            return ConverterDeviceType.advancedRoutingName(selection) + " (16 inputs, 16 outputs)"
         case .rosetta800: return "Rosetta 800 (8 inputs, 8 outputs)"
         case .unrecognised(let reply):
             return "Not recognised (identification reply 0x" + String(reply, radix: 16) + ")"

@@ -381,6 +381,23 @@ public struct SecondPortState: Sendable, Equatable {
     public static let port2InUseValue = "in use (channels 33–64)"
     public static var port2InUseLine: String { "\(notInUseLabel): \(port2InUseValue)" }
 
+    /// With converters on port 1 the DAW channel numbers are not the port's
+    /// block: channels are counted unit by unit across both ports, as in
+    /// Apogee's software (one 16-channel unit on each port gives 1–16 and
+    /// 17–32, not 1–32 and 33–64). The per-unit rows say the numbers, so the
+    /// port rows must not suggest others.
+    public static let convertersInUseValue = "in use (DAW channels are listed for each unit)"
+    public static func portValue(_ value: String, convertersOnPort1: Bool) -> String {
+        guard convertersOnPort1, value == port1Value || value == port2InUseValue else { return value }
+        return convertersInUseValue
+    }
+    public static func portLine(_ line: String, convertersOnPort1: Bool) -> String {
+        guard convertersOnPort1 else { return line }
+        if line == port1Line { return "\(port1Label): \(convertersInUseValue)" }
+        if line == port2InUseLine { return "\(notInUseLabel): \(convertersInUseValue)" }
+        return line
+    }
+
     /// One unit at 32 channels: 64 is neither selected nor being tried, and
     /// nothing was found or runs on port 2.
     public func isNotInUse(sixtyFourSelected: Bool) -> Bool {

@@ -315,7 +315,6 @@ if $USE_REF; then
         git -C "$REPO_ROOT" archive "$BASE_REF" Drivers/Thunderbolt/Source | tar -x -C "$TMP/ref-src"
         build_and_run "$TMP/ref-src/Drivers/Thunderbolt/Source" "$TMP/ref" \
             "$BASE_REF @ $(git -C "$REPO_ROOT" rev-parse --short "$BASE_REF")"
-        compare_dir 'p2-32-*.trace' "$TMP/work" "$TMP/ref" "driver source at $BASE_REF" || status=1
         # p1-legacy-2100 is the one single-port trace that is meant to differ
         # from a base without the PCIe card's receive order: there the driver
         # reads that card the ThunderBridge way and never gets a vendor reply.
@@ -368,6 +367,29 @@ if $USE_REF; then
             fi
             rm -f "$TMP/ref/p1-converters.trace"
         fi
+        # Only these converter scenarios have intentional differences from
+        # the base. Each is still compared byte-for-byte with its golden.
+        if grep -q 'kConverterDownstreamProbeRetries' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
+            converter_traces=(
+                p1-converter-chain-ends        # One port-1 converter and an unanswered downstream probe.
+                p1-converter-late-chain        # Port-1 converter answers on retry.
+                p1-converters                  # Port-1 converter startup and reinitialisation.
+                p2-audio-enable                # 64-channel switch with converters on port 2.
+                p2-audio-late-chain            # Converters are plugged in on port 2 after startup.
+                p2-audio-phase                 # Phase alignment with converters on both ports.
+                p2-audio-port2-vanishes        # Port-2 converters disappear after starting audio.
+                p2-audio-switch                # Port-2 converter bring-up at multiple rates.
+                p2-converter-late-chain        # Port-2 converter answers on retry.
+                p2-converters-both-ports       # Converter startup on both ports.
+                p2-port1-empty                 # Converters on port 2 with port 1 empty.
+                p2-port2-powered-on-late       # Converters on port 2 are powered on after startup.
+                p2-rate-change                 # Port-2 converters are brought up before the rate changes.
+                p2-symphony-plus-converters    # Symphony I/O on port 1, converters on port 2.
+            )
+            for t in "${converter_traces[@]}"; do
+                rm -f "$TMP/ref/$t.trace"
+            done
+        fi
         # TEMPORARY (remove once the base ref contains MicPreChannelsForSlots,
         # i.e. after 0.9.9 is on dev): this exception accepts any XLink 1
         # message difference against an older base, because one removed read
@@ -399,6 +421,7 @@ if $USE_REF; then
         if compgen -G "$TMP/ref/p1-*.trace" > /dev/null; then
             compare_dir 'p1-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
         fi
+        compare_dir 'p2-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
     else
         echo "[trace] note: base ref '$BASE_REF' not available; compared with golden files only"
     fi
@@ -409,4 +432,4 @@ if [[ $status -ne 0 ]]; then
     echo "[FAIL] the driver no longer programs the card the way the baseline does"
     exit 1
 fi
-echo "[ok] single-port and shipped two-port-at-32 traces are identical to the baseline"
+echo "[ok] register traces match the goldens and any requested base comparisons"

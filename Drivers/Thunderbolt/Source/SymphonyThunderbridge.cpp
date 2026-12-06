@@ -849,13 +849,19 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars)
 // Admission check for every block on the serial xlinkQueue (and the rate
 // transaction) that touches the card. Replaces the former
 // txShutdown/stopping/pciDevice triple with the same checks plus reachability.
-static bool XLinkTxAdmissible(SymphonyThunderbridge_IVars *ivars)
+static bool XLinkTxAdmissible(SymphonyThunderbridge_IVars *ivars, bool probeEndpoint = true)
 {
     if (!ivars) return false;
     if (__atomic_load_n(&ivars->txShutdown, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
         !ivars->pciDevice)
         return false;
+    // A converter transaction polls through this helper while it is already
+    // serialized on xlinkQueue. Its endpoint state is supplied by the same
+    // cached hwSuspended/providerPowerOff flags that the health loop updates.
+    // Avoid a second PCI config-space probe on every poll so the normal BAR
+    // register sequence remains byte-for-byte unchanged.
+    if (!probeEndpoint) return true;
     return HardwareReachable(ivars);
 }
 
@@ -893,6 +899,11 @@ static constexpr uint32_t kXLinkCmdRxEmpty         = 0x80000000;
 static constexpr uint8_t  kXLinkCmdAddrAll         = 0x00;  // Broadcast
 static constexpr uint8_t  kXLinkCmdSetAddr         = 0x01;
 static constexpr uint8_t  kXLinkCmdPassCommands    = 0x02;
+// A downstream converter can miss the first broadcast probe immediately after
+// PASS_COMMANDS. Keep the retry bounded and use the original's short command
+// spacing so a chain that really ends still finishes promptly.
+static constexpr int kConverterDownstreamProbeRetries = 2;
+static constexpr int kConverterDownstreamProbeDelayMs = 5;
 static constexpr uint8_t  kXLinkCmdSetSampleRate   = 0x03;
 static constexpr uint8_t  kXLinkCmdSetExtLock      = 0x04;
 static constexpr uint8_t  kXLinkCmdUnmute          = 0x0A;
@@ -1183,19 +1194,23 @@ static uint8_t ComputeCRC8(const uint8_t *data, uint32_t len)
 // or, in the two-port experiment only, kRegXLink2TX).
 // Returns true if the command was sent (busy bit cleared within timeout).
 static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister,
-                               uint8_t addr, uint8_t cmd, uint8_t data)
+                               uint8_t addr, uint8_t cmd, uint8_t data,
+                               SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     // Wait for TX busy bit to clear (max 100ms)
     for (int i = 0; i < 100; i++) {
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t txReg = 0;
         dev->MemoryRead32(memIndex, txRegister, &txReg);
         if (!(txReg & kXLinkCmdBusyBit))
             goto send;
         IOSleep(1);
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
     return false;  // Timeout
 
 send:
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     // Format: [sym2sym:1][addr:6][cmd:8][data:8][valid:1] — all shifted left 1, bit0=0
     uint32_t val = 0;               // sym2sym = 0
     val <<= 6;
@@ -1211,17 +1226,20 @@ send:
     // MSG_BYTE commands are written ONCE (legacy SendMessageBytes XLink.cpp:1610).
     // Double-writing MSG_BYTE corrupts SimpleMessageProtocol framing on the receiver.
     dev->MemoryWrite32(memIndex, txRegister, val);
-    if (cmd != kXLinkCmdMsgByte)
+    if (cmd != kXLinkCmdMsgByte) {
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         dev->MemoryWrite32(memIndex, txRegister, val);
+    }
     return true;
 }
 
 // Port 1. Everything the driver did before the two-port experiment goes
 // through here.
 static bool SendXLinkCommand(IOPCIDevice *dev, uint8_t memIndex,
-                              uint8_t addr, uint8_t cmd, uint8_t data)
+                              uint8_t addr, uint8_t cmd, uint8_t data,
+                              SymphonyThunderbridge_IVars *ivars = nullptr)
 {
-    return SendXLinkCommandOn(dev, memIndex, kRegXLink1TX, addr, cmd, data);
+    return SendXLinkCommandOn(dev, memIndex, kRegXLink1TX, addr, cmd, data, ivars);
 }
 
 // ── Symphony IO Control Protocol ──────────────────────────────────────────
@@ -1336,18 +1354,23 @@ static bool SendVendorRequest(IOPCIDevice *dev, uint8_t memIndex,
 // be attached at once.
 // Returns true and *outWord when a word was popped; false when the FIFO is empty.
 static bool ReadXLinkRXWordOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t rxRegister,
-                              bool pcieOrder, uint32_t *outWord)
+                              bool pcieOrder, uint32_t *outWord,
+                              SymphonyThunderbridge_IVars *ivars = nullptr)
 {
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     uint32_t data = 0;
     dev->MemoryRead32(memIndex, rxRegister, &data);       // read #1
     if (data & kXLinkCmdRxEmpty)
         return false;                                     // FIFO empty
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     if (pcieOrder) {
         dev->MemoryWrite32(memIndex, rxRegister, 0);      // advance the FIFO
         *outWord = data;                                  // read #1 was the word
         return true;
     }
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     dev->MemoryWrite32(memIndex, rxRegister, 0);          // pop / advance FIFO
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     dev->MemoryRead32(memIndex, rxRegister, &data);       // read #2: the actual word
     data &= ~kXLinkCmdRxEmpty;
     *outWord = data;
@@ -1372,13 +1395,16 @@ static bool ReadXLinkRXWord(IOPCIDevice *dev, uint8_t memIndex, bool pcieOrder,
 static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
                            uint64_t txRegister, uint64_t rxRegister,
                            uint8_t addr, uint8_t cmd, uint8_t *outReply,
-                           bool pcieOrder)
+                           bool pcieOrder,
+                           SymphonyThunderbridge_IVars *ivars = nullptr)
 {
-    if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, 0))
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, 0, ivars))
         return false;
     for (int ms = 0; ms < 20; ms++) {
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t word = 0;
-        while (ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word)) {
+        while (ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word, ivars)) {
             const uint8_t slot    = (uint8_t)((word & 0x0F000000u) >> 24);
             const uint8_t rxAddr  = (uint8_t)((word & 0x007E0000u) >> 17);
             const uint8_t rxCmd   = (uint8_t)((word & 0x0001FE00u) >> 9);
@@ -1388,16 +1414,18 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
             return true;
         }
         IOSleep(1);
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
     return false;
 }
 
 // Port 1.
 static bool XLinkInquire(IOPCIDevice *dev, uint8_t memIndex, uint8_t addr,
-                         uint8_t cmd, uint8_t *outReply, bool pcieOrder)
+                         uint8_t cmd, uint8_t *outReply, bool pcieOrder,
+                         SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     return XLinkInquireOn(dev, memIndex, kRegXLink1TX, kRegXLink1RX, addr, cmd, outReply,
-                          pcieOrder);
+                          pcieOrder, ivars);
 }
 
 // Byte-at-a-time reassembler for a SimpleMessageProtocol Response frame.
@@ -1672,7 +1700,8 @@ static void AlignXLinkPhase(SymphonyThunderbridge_IVars *ivars);  // below
 // set (syncComponents -> CMD_SYNC -> SampleClock::Synchronise: set
 // SAMPLE_FRAME_USE_EXTERNAL in CLKCTRL, 2 ms, clear; SampleClock.cpp:46-55,
 // SymphonyBaseAudioEngine.cpp:2007-2031 and 2088, "align the slave frame
-// interrupts to the master"). Symphony 64 PCIe card only.
+// interrupts to the master"). Symphony64Card handles both PCIe and
+// ThunderBridge, so converter bring-up uses this pulse on either card.
 static void PulseFrameSyncLegacyPCIe(IOPCIDevice *dev, uint8_t memIndex, const char *where)
 {
     uint32_t before = 0, after = 0;
@@ -1691,20 +1720,24 @@ static void PulseFrameSyncLegacyPCIe(IOPCIDevice *dev, uint8_t memIndex, const c
 // statusRegister is kRegXLink1Status, or kRegXLink2Status in the two-port
 // experiment only (port-2 rate change).
 static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusRegister,
-                          int timeoutMs)
+                          int timeoutMs, SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     int maxPasses = timeoutMs / 250;
     if (maxPasses < 1) maxPasses = 1;
 
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     WriteRegister(dev, memIndex, statusRegister, kXLinkDataSlipSticky);
     for (int pass = 0; pass < maxPasses; pass++) {
         bool slipFree = true;
         for (int i = 0; i < 5; i++) {
             IOSleep(50);
+            if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             uint32_t status = 0;
+            if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             ReadRegister(dev, memIndex, statusRegister, &status);
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
+                if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
                 WriteRegister(dev, memIndex, statusRegister, kXLinkDataSlipSticky);
                 break;
             }
@@ -1719,16 +1752,19 @@ static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusReg
 }
 
 // Port 1. Everything the driver did before the two-port experiment.
-static bool WaitForLock(IOPCIDevice *dev, uint8_t memIndex, int timeoutMs)
+static bool WaitForLock(IOPCIDevice *dev, uint8_t memIndex, int timeoutMs,
+                        SymphonyThunderbridge_IVars *ivars = nullptr)
 {
-    return WaitForLockOn(dev, memIndex, kRegXLink1Status, timeoutMs);
+    return WaitForLockOn(dev, memIndex, kRegXLink1Status, timeoutMs, ivars);
 }
 
 // Read the actual detected clock rate from the XLink Clocking register.
 // Returns the detected rate in Hz, or 0 if no clock / unrecognized.
 // Legacy: XLink.cpp:2763 — reads SM_REG_XLINK_CLOCKING, decodes SR1 bits.
-static uint32_t GetActualClockRate(IOPCIDevice *dev, uint8_t memIndex)
+static uint32_t GetActualClockRate(IOPCIDevice *dev, uint8_t memIndex,
+                                   SymphonyThunderbridge_IVars *ivars = nullptr)
 {
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return 0;
     uint32_t clockReg = 0;
     ReadRegister(dev, memIndex, kRegXLinkClocking, &clockReg);
 
@@ -1793,8 +1829,10 @@ struct Port2RateChange {
 // Port 2's detected rate (SR2 bits: the port-1 detect bits, sixteen up),
 // or 0 if its receive clock or rate is not there. Legacy GetActualClockRate
 // for the secondary port (XLink.cpp:2763-2825).
-static uint32_t GetActualClockRatePort2(IOPCIDevice *dev, uint8_t memIndex)
+static uint32_t GetActualClockRatePort2(IOPCIDevice *dev, uint8_t memIndex,
+                                        SymphonyThunderbridge_IVars *ivars = nullptr)
 {
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return 0;
     uint32_t clockReg = 0;
     ReadRegister(dev, memIndex, kRegXLinkClocking, &clockReg);
     if (!(clockReg & kXLinkRX2ClockDetect))
@@ -1845,29 +1883,37 @@ static void Port2RateBefore(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_
 // Step b for port 2, after port 1 has locked and verified. Same shape as the
 // port-1 sequence in ChangeSampleRate (lock, rate check, lock).
 static void Port2RateAfter(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_t rateCode,
-                           Port2RateChange *p2)
+                           Port2RateChange *p2, bool converterBringUp = false)
 {
-    if (p2->ivars && !XLinkTxAdmissible(p2->ivars)) {
+    SymphonyThunderbridge_IVars *ivars = p2 ? p2->ivars : nullptr;
+    if (ivars && !XLinkTxAdmissible(ivars)) {
         STERR("ChangeSampleRate: stop began or endpoint gone — port 2 step skipped");
         return;
     }
     if (!SendXLinkCommandOn(dev, mi, kRegXLink2TX, kXLinkCmdAddrAll,
-                            kXLinkCmdSetSampleRate, rateCode)) {
+                            kXLinkCmdSetSampleRate, rateCode, ivars)) {
         STERR("ChangeSampleRate: port 2 SET_SAMPLE_RATE (second) timeout");
         return;
     }
     p2->sentNew = true;
-    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs)) {
+    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs, ivars)) {
         STERR("ChangeSampleRate: port 2 did not lock after the rate command");
         return;
+    }
+    if (converterBringUp) {
+        IOSleep(250);   // XLink.cpp:1030, settle before measuring
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return;
     }
     const uint32_t expected = (uint32_t)newRate;
     uint32_t actual = 0;
     bool matched = false;
-    for (int i = 0; i < 100; i++) {   // 100 × 10 ms, as port 1
-        actual = GetActualClockRatePort2(dev, mi);
+    const int polls = converterBringUp ? 300 : 100;
+    for (int i = 0; i < polls; i++) {
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return;
+        actual = GetActualClockRatePort2(dev, mi, ivars);
         if (actual == expected) { matched = true; break; }
         IOSleep(10);
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return;
     }
     p2->detectedHz = actual;
     if (!matched) {
@@ -1875,7 +1921,7 @@ static void Port2RateAfter(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_t
               expected, actual);
         return;
     }
-    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs)) {
+    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs, ivars)) {
         STERR("ChangeSampleRate: port 2 final stability lock failed");
         return;
     }
@@ -2511,30 +2557,58 @@ static void ApplyConverterWordClock(SymphonyThunderbridge_IVars *ivars)
 // The part of SetSampleRate the converters need after their chain is known:
 // the rate to every unit, wait for lock, check the card's measured rate, then
 // the phase alignment (only with DMA stopped, as AlignXLinkPhase requires; with
-// DMA running the recovery waits for a controlled restart) and, on the PCIe
-// card, the frame-sync pulse.
+// DMA running the recovery waits for a controlled restart) and the shared card
+// frame-sync pulse.
 static bool ConverterRateAndPhase(SymphonyThunderbridge_IVars *ivars, double rate, uint8_t rateCode,
                                   const char *why)
 {
+    if (!XLinkTxAdmissible(ivars, false)) return false;
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
-    SendXLinkCommand(dev, mi, kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode);
-    const bool locked = WaitForLock(dev, mi, 5000);   // WAIT_FOR_LOCK_AFTER_SRATE_CHANGE scale
-    const uint32_t actual = GetActualClockRate(dev, mi);
-    STLOG("Converter: rate %u Hz (%{public}s): data link %{public}s, card measures %u Hz",
-          (uint32_t)(rate + 0.5), why, locked ? "LOCKED" : "still slipping", actual);
-    if (!ivars->dmaRunning) {
-        AlignXLinkPhase(ivars);
-        if (ivars->isLegacyPCIe2100)
-            PulseFrameSyncLegacyPCIe(dev, mi, "converter rate set");
-        __atomic_store_n(&ivars->convRecoveryPending, false, __ATOMIC_RELEASE);
-        __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvRecoveryPending, __ATOMIC_RELEASE);
-    } else {
+    if (!SendXLinkCommand(dev, mi, kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode, ivars))
+        return false;
+    const bool locked = WaitForLock(dev, mi, 5000, ivars);   // WAIT_FOR_LOCK_AFTER_SRATE_CHANGE
+    if (ivars->dmaRunning) {
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+        const uint32_t actual = GetActualClockRate(dev, mi, ivars);
+        STLOG("Converter: rate %u Hz (%{public}s): data link %{public}s, card measures %u Hz",
+              (uint32_t)(rate + 0.5), why, locked ? "LOCKED" : "still slipping", actual);
         __atomic_store_n(&ivars->convRecoveryPending, true, __ATOMIC_RELEASE);
         __atomic_or_fetch(&ivars->convFlags, kSymphonyConvRecoveryPending, __ATOMIC_RELEASE);
         STLOG("Converter: phase alignment waits for a controlled restart (audio is running)");
+        return locked;
     }
-    return locked;
+    if (!locked) return false;
+
+    IOSleep(250);                                     // original clock settle
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    const uint32_t expected = (uint32_t)(rate + 0.5);
+    uint32_t actual = 0;
+    bool rateMatched = false;
+    for (int poll = 0; poll < 300; poll++) {          // WAIT_FOR_MATCHING_SRATE (3 s)
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+        actual = GetActualClockRate(dev, mi, ivars);
+        if (actual == expected) {
+            rateMatched = true;
+            STLOG("Converter: rate verified — actual=%u Hz (%d ms after initial lock)",
+                  actual, 250 + poll * 10);
+            break;
+        }
+        IOSleep(10);
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+    }
+    const bool stable = rateMatched && WaitForLock(dev, mi, 5000, ivars);
+    STLOG("Converter: rate %u Hz (%{public}s): card measures %u Hz, final lock %{public}s",
+          expected, why, actual, stable ? "LOCKED" : "FAILED");
+    if (!stable) return false;
+
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    AlignXLinkPhase(ivars);
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    PulseFrameSyncLegacyPCIe(dev, mi, "converter rate set");
+    __atomic_store_n(&ivars->convRecoveryPending, false, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvRecoveryPending, __ATOMIC_RELEASE);
+    return true;
 }
 
 // EnableDeviceRouting's UNMUTE to each unit by address (XLink.cpp:1873-1876).
@@ -2906,10 +2980,30 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             if ((probe & kUnitProbeInquireOK) && (inquire >> 4) != 0) {
                 for (uint8_t addr = 2; addr <= kXLinkMaxDevices; addr++) {
                     uint8_t next = 0, nextXtd = 0, scratch = 0;
-                    if (!XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex,
-                                      kXLinkCmdAddrAll, kXLinkCmdInquire, &next,
-        ivars->isLegacyPCIe2100)
-                        || (next >> 4) == 0) {
+                    bool nextAnswered = false;
+                    const bool priorConverter = unit1Converter && UnitsAreConverters(&units[unitCount - 1], 1);
+                    const int attempts = priorConverter ? kConverterDownstreamProbeRetries + 1 : 1;
+                    for (int attempt = 0; attempt < attempts; attempt++) {
+                        if (!XLinkTxAdmissible(ivars, false)) return false;
+                        if (attempt) {
+                            IOSleep(kConverterDownstreamProbeDelayMs);
+                            if (!XLinkTxAdmissible(ivars, false)) return false;
+                        }
+                        next = 0;
+                        nextAnswered = XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex,
+                                                    kXLinkCmdAddrAll, kXLinkCmdInquire, &next,
+                                                    ivars->isLegacyPCIe2100, ivars) && (next >> 4) != 0;
+                        if (!XLinkTxAdmissible(ivars, false)) return false;
+                        if (nextAnswered) {
+                            if (attempt) STLOG("Unit probe: downstream unit after address %u answered on retry %d",
+                                               addr - 1, attempt);
+                            break;
+                        }
+                        if (attempt + 1 < attempts)
+                            STLOG("Unit probe: downstream unit after address %u missed broadcast INQUIRE, retry %d/%d",
+                                  addr - 1, attempt + 1, kConverterDownstreamProbeRetries);
+                    }
+                    if (!nextAnswered) {
                         STLOG("Unit probe: no further unit after address %u", addr - 1);
                         break;
                     }
@@ -2917,16 +3011,18 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                     if (unit1Converter) {
                         nextXtdOK = XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex,
                                                  kXLinkCmdAddrAll, kXLinkCmdXtdInquire, &nextXtd,
-                                                 ivars->isLegacyPCIe2100);
+                                                 ivars->isLegacyPCIe2100, ivars);
+                        if (!XLinkTxAdmissible(ivars, false)) return false;
                         XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, kXLinkCmdAddrAll,
-                                     kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100);   // major firmware
+                                     kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);   // major firmware
                         XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, kXLinkCmdAddrAll,
-                                     kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100);      // minor firmware
+                                     kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);      // minor firmware
                         XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, kXLinkCmdAddrAll,
-                                     kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100);
+                                     kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
+                        if (!XLinkTxAdmissible(ivars, false)) return false;
                     }
                     if (!SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
-                                          kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr)) {
+                                          kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars)) {
                         STERR("Unit probe: could not address unit %u", addr);
                         break;
                     }
@@ -2934,17 +3030,19 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                                   | (nextXtdOK ? (kSymphonyConvUnitXtdOK | ((uint32_t)nextXtd << kSymphonyConvUnitXtdShift)) : 0);
                     if (unit1Converter) {
                         XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, addr,
-                                     kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100);
+                                     kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
+                        if (!XLinkTxAdmissible(ivars, false)) return false;
                         word |= AuthenticateConverter(ivars, kRegXLink1TX, kRegXLink1RX, addr,
                                                       ConverterUnitRouting(word), next, 1);
                     }
                     if (!SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
-                                          addr, kXLinkCmdPassCommands, 1)) {
+                                          addr, kXLinkCmdPassCommands, 1, ivars)) {
                         STERR("Unit probe: could not address unit %u", addr);
                         units[unitCount++] = word;
                         break;
                     }
                     IOSleep(5);
+                    if (!XLinkTxAdmissible(ivars, false)) return false;
                     units[unitCount++] = word | kSymphonyConvUnitAddressed;
                     probe |= (uint32_t)(next >> 4) << (16 + 4 * (addr - 2));
                     STLOG("Unit probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x, addressed",
@@ -3661,19 +3759,24 @@ static void SetPort2Enabled(SymphonyThunderbridge_IVars *ivars, bool on)
 
 // Wait for port 2's data link to stop slipping: the same three passes of
 // 5 × 50 ms the port-1 bring-up uses. Returns true once a pass is clean.
-static bool WaitForPort2Lock(IOPCIDevice *dev, uint8_t mi, int timeoutMs)
+static bool WaitForPort2Lock(IOPCIDevice *dev, uint8_t mi, int timeoutMs,
+                             SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     const int passes = timeoutMs <= 1000 ? 4 : 20;
     IOSleep(50);
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     WriteRegister(dev, mi, kRegXLink2Status, kXLinkDataSlipSticky);
     for (int pass = 0; pass < passes; pass++) {
         bool slipFree = true;
         for (int i = 0; i < 5; i++) {
             IOSleep(50);
+            if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             uint32_t status = 0;
+            if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             ReadRegister(dev, mi, kRegXLink2Status, &status);
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
+                if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
                 WriteRegister(dev, mi, kRegXLink2Status, kXLinkDataSlipSticky);
                 break;
             }
@@ -3699,9 +3802,19 @@ static bool Port2UnitIsSymphony(uint32_t word)
            (word >> kSymphonyPort2UnitTypeShift) == kSymphonyXLinkDeviceTypeSymphonyIO;
 }
 
+static bool Port2UnitIsConverter(uint32_t word)
+{
+    // A single-card Symphony I/O can report 0x0F. Require the type reply to
+    // rule it out for that routing byte before changing the command sequence.
+    return (word & kSymphonyPort2UnitAddressed) && !Port2UnitIsSymphony(word) &&
+           UnitsAreConverters(&word, 1) &&
+           (ConverterUnitRouting(word) != kConverterRoutingDD || (word & kSymphonyPort2UnitTypeOK));
+}
+
 static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
                             int clockPolls)
 {
+    if (!XLinkTxAdmissible(ivars, false)) return;
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
     uint32_t flags = kSymphonyPort2FlagProbed;
@@ -3712,17 +3825,22 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
     if (rateCode == 0xFF) rateCode = kXLinkSRate44100;
 
     uint32_t gcsr2 = 0, clk = 0, status = 0;
+    if (!XLinkTxAdmissible(ivars, false)) return;
     ReadRegister(dev, mi, kRegGCSR2, &gcsr2);
     // Port 2's receive clock and a detected rate, with the patience the port-1
     // bring-up has (the original read it five times, XLink.cpp:2631-2690).
     bool clock = false;
     for (int poll = 0; poll < clockPolls; poll++) {
+        if (!XLinkTxAdmissible(ivars, false)) return;
         ReadRegister(dev, mi, kRegXLinkClocking, &clk);
         clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
         if (clock) break;
         IOSleep(50);
+        if (!XLinkTxAdmissible(ivars, false)) return;
     }
+    if (!XLinkTxAdmissible(ivars, false)) return;
     ReadRegister(dev, mi, kRegXLink2Status, &status);
+    if (!XLinkTxAdmissible(ivars, false)) return;
     const bool dataUp = (status & kXLinkDataDownCurrent) == 0;
     STLOG("Port 2 probe (%{public}s): XLinkClocking=0x%08x RX2_clock=%u SR2_bits=0x%02x, "
           "XLink2Status=0x%08x data_link=%{public}s slip=%u slave_mode=%u, GCSR2=0x%08x port2_disabled=%u",
@@ -3742,24 +3860,30 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
     } else {
         // Clear the latched status and reset the bus (ResetBus, XLink.cpp:2089),
         // then the rate, as ResetBus did.
+        if (!XLinkTxAdmissible(ivars, false)) return;
         WriteRegister(dev, mi, kRegXLink2Status, 0xFFFFFFFF);
+        if (!XLinkTxAdmissible(ivars, false)) return;
         WriteRegister(dev, mi, kRegXLink2TX, kXLinkResetCmd);
         IOSleep(200);
+        if (!XLinkTxAdmissible(ivars, false)) return;
         bool sent = SendXLinkCommandOn(dev, mi, kRegXLink2TX,
-                                       kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode);
+                                       kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode, ivars);
         IOSleep(10);
+        if (!XLinkTxAdmissible(ivars, false)) return;
         // Every bus after the first takes external word clock: SET_EXT_LOCK to
         // the broadcast address with data 1 (SetWCMaster(bus, TRUE) → SetExtLock).
         sent = sent && SendXLinkCommandOn(dev, mi, kRegXLink2TX,
-                                          kXLinkCmdAddrAll, kXLinkCmdSetExtLock, 1);
+                                          kXLinkCmdAddrAll, kXLinkCmdSetExtLock, 1, ivars);
         if (!sent) {
             flags |= kSymphonyPort2FlagTxTimeout;
             STERR("Port 2 probe: XLink 2 TX stayed busy — bus not enumerated");
         } else {
             // BusInit's initial data-link check is the short wait. Changing
             // the word-clock source is the original 5-second WC-change wait.
-            const bool dataLocked = WaitForPort2Lock(dev, mi, kPort2LockShortMs);
-            const bool locked = dataLocked && WaitForPort2Lock(dev, mi, kPort2LockWordClockMs);
+            const bool dataLocked = WaitForPort2Lock(dev, mi, kPort2LockShortMs, ivars);
+            if (!XLinkTxAdmissible(ivars, false)) return;
+            const bool locked = dataLocked && WaitForPort2Lock(dev, mi, kPort2LockWordClockMs, ivars);
+            if (!XLinkTxAdmissible(ivars, false)) return;
             if (locked) flags |= kSymphonyPort2FlagLocked;
             STLOG("Port 2 probe: bus reset, rate %u Hz, external word clock; data link %{public}s",
                   (uint32_t)(rate + 0.5), locked ? "LOCKED" : "still slipping (continuing)");
@@ -3779,34 +3903,56 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
                 // The waiting rounds only while no audio runs (a switch to 64);
                 // the link watch's look with port 1 streaming asks once, so this
                 // queue is held about 80 ms longer there, not over a second.
-                const int rounds = (addr == 1 && !__atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE)) ? 5 : 1;
+                const bool priorConverter = addr > 1 && unitCount > 0 && Port2UnitIsConverter(units[unitCount - 1]);
+                const int rounds = (addr == 1 && !__atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE))
+                    ? 5 : (priorConverter ? kConverterDownstreamProbeRetries + 1 : 1);
                 for (int round = 0; round < rounds; round++) {
-                    if (round) IOSleep(250);
+                    if (!XLinkTxAdmissible(ivars, false)) return;
+                    if (round) {
+                        IOSleep(priorConverter ? kConverterDownstreamProbeDelayMs : 250);
+                        if (!XLinkTxAdmissible(ivars, false)) return;
+                    }
                     word = 0; inquire = 0; xtd = 0;
                     if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
                                        kXLinkCmdAddrAll, kXLinkCmdInquire, &inquire,
-                                       ivars->isLegacyPCIe2100))
+                                       ivars->isLegacyPCIe2100, ivars))
                         word |= kSymphonyPort2UnitInquireOK | inquire;
+                    if (!XLinkTxAdmissible(ivars, false)) return;
                     if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
                                        kXLinkCmdAddrAll, kXLinkCmdXtdInquire, &xtd,
-                                       ivars->isLegacyPCIe2100))
+                                       ivars->isLegacyPCIe2100, ivars))
                         word |= kSymphonyPort2UnitXtdOK | ((uint32_t)xtd << 8);
-                    if (((xtd & 0xF0) | ((inquire & 0xF0) >> 4)) != 0 || addr != 1) break;
+                    if (!XLinkTxAdmissible(ivars, false)) return;
+                    const bool channelsPresent = ((xtd & 0xF0) | ((inquire & 0xF0) >> 4)) != 0;
+                    if (channelsPresent) {
+                        if (round && priorConverter)
+                            STLOG("Port 2 probe: downstream unit after address %u answered on retry %d",
+                                  addr - 1, round);
+                        break;
+                    }
+                    if (addr > 1) {
+                        if (round + 1 < rounds)
+                            STLOG("Port 2 probe: downstream unit after address %u missed broadcast INQUIRE, retry %d/%d",
+                                  addr - 1, round + 1, kConverterDownstreamProbeRetries);
+                        continue;   // only the downstream broadcast probe is retried
+                    }
                     uint8_t i1 = 0, x1 = 0;
                     uint32_t w1 = 0;
                     if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdInquire, &i1,
-                                       ivars->isLegacyPCIe2100))
+                                       ivars->isLegacyPCIe2100, ivars))
                         w1 |= kSymphonyPort2UnitInquireOK | i1;
+                    if (!XLinkTxAdmissible(ivars, false)) return;
                     if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdXtdInquire, &x1,
-                                       ivars->isLegacyPCIe2100))
+                                       ivars->isLegacyPCIe2100, ivars))
                         w1 |= kSymphonyPort2UnitXtdOK | ((uint32_t)x1 << 8);
+                    if (!XLinkTxAdmissible(ivars, false)) return;
                     // Only a Symphony I/O is taken this way (the unit this was
                     // seen on). A converter chain in that state would be found
                     // one unit short, so it is left as "no unit", as before.
                     uint8_t t1 = 0;
                     if (((x1 & 0xF0) | ((i1 & 0xF0) >> 4)) != 0 &&
                         XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdDeviceType, &t1,
-                                       ivars->isLegacyPCIe2100) &&
+                                       ivars->isLegacyPCIe2100, ivars) &&
                         t1 == kSymphonyXLinkDeviceTypeSymphonyIO) {
                         inquire = i1; xtd = x1; word = w1 | kSymphonyPort2UnitKeptAddress;
                         keptAddress = true;
@@ -3814,6 +3960,7 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
                         break;
                     }
                 }
+                if (!XLinkTxAdmissible(ivars, false)) return;
                 // The original's test for "a unit is here": any channel-group bit
                 // in either reply (CONVERT_ROUTING_COMMANDS_TO_NEW_FORMAT,
                 // XLinkRegisters.h:444; the low nibbles are not channel bits).
@@ -3838,14 +3985,15 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
                 uint8_t scratch = 0, type = 0;
                 if (!keptAddress) {
                     XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100);
+                                   kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
                     XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100);
+                                   kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
                     XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100);
+                                   kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
                 }
+                if (!XLinkTxAdmissible(ivars, false)) return;
                 const bool addressed = keptAddress ||
-                    SendXLinkCommandOn(dev, mi, kRegXLink2TX, kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr);
+                    SendXLinkCommandOn(dev, mi, kRegXLink2TX, kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars);
                 bool typeOK = false;
                 if (addressed) {
                     // Asked up to three times: one lost answer would make a
@@ -3853,18 +4001,20 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
                     // original asked again on every link check, XLink.cpp:2031.)
                     for (int attempt = 0; attempt < 3 && !typeOK; attempt++)
                         typeOK = XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, addr,
-                                                kXLinkCmdDeviceType, &type, ivars->isLegacyPCIe2100);
+                                                kXLinkCmdDeviceType, &type, ivars->isLegacyPCIe2100, ivars);
+                    if (!XLinkTxAdmissible(ivars, false)) return;
                     if (typeOK) word |= kSymphonyPort2UnitTypeOK | ((uint32_t)type << kSymphonyPort2UnitTypeShift);
                     word |= AuthenticateConverter(ivars, kRegXLink2TX, kRegXLink2RX, addr, channels, inquire, 2);
                 }
                 if (!addressed ||
-                    !SendXLinkCommandOn(dev, mi, kRegXLink2TX, addr, kXLinkCmdPassCommands, 1)) {
+                    !SendXLinkCommandOn(dev, mi, kRegXLink2TX, addr, kXLinkCmdPassCommands, 1, ivars)) {
                     flags |= kSymphonyPort2FlagTxTimeout;
                     units[unitCount++] = word;
                     STERR("Port 2 probe: could not address unit %u", addr);
                     break;
                 }
                 IOSleep(5);
+                if (!XLinkTxAdmissible(ivars, false)) return;
                 units[unitCount++] = word | kSymphonyPort2UnitAddressed;
                 STLOG("Port 2 probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x → channel groups 0x%02x, "
                       "DEVICE_TYPE %{public}s 0x%02x (%{public}s), addressed",
@@ -4984,12 +5134,15 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
     // audio: the per-bus part of the original's SetSampleRate.
     Port2RateChange p2;
     p2.ivars = ivars;
+    bool converterBringUp = ivars->port2UnitCount != 0;
+    for (uint32_t u = 0; u < ivars->port2UnitCount && converterBringUp; u++)
+        converterBringUp = Port2UnitIsConverter(ivars->port2Unit[u]);
     {
         uint32_t clk = 0;
         ReadRegister(dev, mi, kRegXLinkClocking, &clk);
         p2.clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
     }
-    if (p2.clock && rateCode != 0xFF) Port2RateAfter(dev, mi, rate, rateCode, &p2);
+    if (p2.clock && rateCode != 0xFF) Port2RateAfter(dev, mi, rate, rateCode, &p2, converterBringUp);
     ivars->port2RateHz = p2.ok ? (uint32_t)(rate + 0.5) : 0;
     if (!p2.ok) {
         SetPort2Enabled(ivars, false);
@@ -5013,6 +5166,7 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
 
     AlignXLinkPhase(ivars);
 
+    if (converterBringUp) PulseFrameSyncLegacyPCIe(dev, mi, "port 2 converter rate set");
     Port2SilenceBuffers(ivars);
     if (!Port2ProgramBuffers(ivars, true)) {
         Port2ProgramBuffers(ivars, false);

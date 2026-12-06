@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.9.42 (beta)
+
+For Apogee's older converters (AD-16X, DA-16X, Rosetta) on a ThunderBridge or Symphony 64 PCIe card, alone, linked, on both ports, or behind a Symphony I/O. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 155), so macOS may ask you to allow it again.
+
+### Fixed
+
+- **A linked converter was sometimes not found.** If the second unit on a cable was slow to answer when the driver looked for it, the driver stopped at one unit. It now asks again before deciding the chain has ended.
+- **ThunderBridge: a converter could be silent after the Mac started** until the converter was switched off and on. At start-up the driver now waits for the converter's clock to settle and checks its sample rate before aligning it, as Apogee's driver did. Not yet confirmed on hardware.
+- **A DA-16X in Advanced Routing was called "Apogee DD-16X".** A unit in Advanced Routing does not say whether it is an AD-16X or a DA-16X. Maestro now shows the model you choose under Device Settings › Info › Device Type, and a neutral name until you choose.
+- **"Port 2: in use (channels 33–64)" was wrong for converters.** With converters, DAW channels are counted unit by unit across both ports, as in Apogee's software: one 16-channel converter on each port gives 1–16 and 17–32. Device Settings › Info now lists each unit's DAW inputs and outputs, and the port rows no longer suggest other numbers.
+
+### Added
+
+- **Symphony I/O on port 1 with converters on port 2:** with 64 channels (Ports 1 and 2) chosen in Device Settings, the Input and Output pages now show the converters' channels after the Symphony's own, at the right-hand end of the row under a PORT 2 label: their names, their DAW channels (33 upward) and level meters. They are shown only; there is nothing to set on them.
+- **Converters on port 1 with a Symphony I/O on port 2:** Device Settings › Info and Help now say this order is not used, and to connect the Symphony I/O to port 1 and the converters to port 2, as Apogee's guide requires.
+- Help now has Apogee's connection rules for converters: which port, linking, word clock, firmware and choosing 64 channels.
+
+### Known
+
+- Converters on port 2 behind a Symphony I/O are not in the Mixer or the routing pages yet. They play and record on DAW channels 33 upward.
+- Port 2 is used only after you choose 64 channels (Ports 1 and 2) in Device Settings, as with Apogee's software.
+- In Advanced Routing each AD-16X or DA-16X uses 16 channels each way. With an AD-16X first and a DA-16X second, the DA-16X's analog outputs are DAW outputs 17–32 (Apogee's Symphony 64 guide, page 22).
+
+### Changes that may affect your setup
+
+- **Starting up with converters takes about half a second longer**, and longer if a converter is slow to lock. A Symphony I/O starts exactly as before.
+- The update replaces the ThunderBridge and PCIe driver. The USB helper and the audio plug-in are unchanged.
+- Nothing saved is changed, and channel numbers are the same as in 0.9.41.
+
+### Please test
+
+- **ThunderBridge with a converter:** restart the Mac with the converter left on. Is there sound without switching the converter off and on?
+- **Two linked converters:** are both always listed in Device Settings › Info after a restart?
+- **Two converters, linked or one per port:** play to the DAW outputs that Device Settings › Info lists for the second unit (for example 17–18). Does it play? Does its input arrive on the DAW inputs listed?
+- **Symphony I/O on port 1, converters on port 2, 64 channels:** do the converters' channels appear at the right-hand end of the Input and Output pages (scroll right), and are the Symphony's own settings, Mixer and routing exactly as before?
+
 ## 0.9.41 (beta)
 
 A fix for the older Apogee converters (AD-16X, DA-16X) on ThunderBridge.

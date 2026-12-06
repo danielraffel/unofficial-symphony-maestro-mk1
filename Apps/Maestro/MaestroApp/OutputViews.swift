@@ -449,6 +449,16 @@ struct OutputControlsView: View {
                             )
                         }
                     }
+                    if let section = appState.port2ConverterSection {
+                        Divider().opacity(0.4)
+                        Port2ConverterSectionView(
+                            section: section,
+                            direction: .output,
+                            levels: appState.port2ConverterOutputMeterLevels,
+                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                            showZoneColoring: appState.showMeterZoneColoring,
+                            onClear: appState.clearMeters)
+                    }
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
                 .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom

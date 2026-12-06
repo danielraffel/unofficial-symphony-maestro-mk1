@@ -166,13 +166,28 @@ struct ConverterSystemTests {
         let nothing = ConverterUnit(port: 0, address: 1, word: UInt32(0x30) | ConverterState.unitInquireOK)
         #expect(nothing.firmwareText == "Unknown" && !nothing.firmwareOutOfDate)
         #expect(noXtd.authOK == nil)
-        // 0x0F: AD by default, DA when the driver applied that Device Type.
+        // 0x0F: the driver bit keeps routing/kind, while the display name waits
+        // for the app's stored Device Type choice.
         let dd = ConverterUnit(port: 0, address: 2, word: word(0xF7, 0x02))
         #expect(dd.kind == .ddAsAD && dd.deviceType == .ddAsAD)
-        #expect(dd.rowValue == "DD-16X / AD-16X (Advanced Routing) (16 inputs, 16 outputs), X-Symphony v2.7")
+        #expect(dd.modelName == "DD-16X / AD-16X (Advanced Routing)")
+        #expect(dd.legacy == .advancedRouting(nil))
         #expect(dd.deviceTypeChoices == [.ddAsAD, .ddAsDA])
         let ddDA = ConverterUnit(port: 0, address: 2, word: word(0xF7, 0x02, extra: ConverterState.unitTypeIsDA))
         #expect(ddDA.kind == .ddAsDA && ddDA.deviceType == .ddAsDA)
+        #expect(ddDA.modelName == "DD-16X / AD-16X (Advanced Routing)")
+        #expect(ddDA.legacy == .advancedRouting(nil))
+        #expect(ddDA.legacy.channels?.inputs == 16 && ddDA.legacy.channels?.outputs == 16)
+        let ddDAStored = ConverterUnit(port: 0, address: 2, word: word(0xF7, 0x02, extra: ConverterState.unitTypeIsDA), selectedDeviceType: .ddAsDA)
+        #expect(ddDAStored.modelName == "DA-16X (Advanced Routing)")
+        #expect(ddDAStored.legacy.modelName == "Apogee DA-16X")
+        let ddAD = ConverterUnit(port: 0, address: 2, word: word(0xF7, 0x02), selectedDeviceType: .ddAsAD)
+        #expect(ddAD.modelName == "AD-16X (Advanced Routing)")
+        #expect(ddAD.legacy.modelName == "Apogee AD-16X")
+        #expect(ddAD.legacy.channels?.inputs == 16 && ddAD.legacy.channels?.outputs == 16)
+        let legacyProbe = UInt32(0xE000_02F7)
+        let config = ConverterConfig(deviceTypes: [ConverterDeviceType.defaultsKey(port: 0, address: 1): .ddAsDA])
+        #expect(ConverterSystem(probeWord: legacyProbe, config: config)?.connectedUnit?.modelName == "Apogee DA-16X")
         let r200 = ConverterUnit(port: 0, address: 1, word: word(0x57, 0x02, extra: ConverterState.unitIsR200))
         #expect(r200.modelName == "Rosetta 200" && r200.deviceTypeChoices == [.rosetta800, .rosetta200])
         #expect(ConverterUnit(port: 0, address: 1, word: word(0x37, 0x02)).deviceTypeChoices.isEmpty)
@@ -375,19 +390,41 @@ struct ConverterSystemTests {
         let system = try #require(ConverterSystem(state: decoded))
         let rows = system.deviceInfoRows(twoPortDriver: true)
         #expect(rows.map(\.label) == ["Port 1, Unit 1 of up to 4", "Port 1, Unit 2 of up to 4", "Port 2"])
-        #expect(rows[0].value == "AD-16X (16 inputs), X-Symphony v2.7")
+        #expect(rows[0].value == "AD-16X (16 inputs), X-Symphony v2.7, DAW inputs 1–16")
         #expect(rows[2].value == "Checked when 64 channels is chosen")
         // Authentication only in the copied details.
         #expect(!rows.contains { $0.value.contains("authentication") })
         #expect(system.deviceInfoRows(twoPortDriver: false).count == 2)
         let lines = system.reportLines(twoPortDriver: true)
-        #expect(lines.contains("Port 1, Unit 2 of up to 4: DA-16X (16 outputs), X-Symphony v2.7, authentication failed "
+        #expect(lines.contains("Port 1, Unit 2 of up to 4: DA-16X (16 outputs), X-Symphony v2.7, DAW outputs 1–16, authentication failed "
                                + "[INQUIRE 0xc7, XTD 0x02, routing 0x0c, word 0x000f02c7]"))
         #expect(lines.contains("Converter Health: checks 100, phase errors 1, unlocks 2, recoveries 3"))
         #expect(lines.contains("Converter Latency: input 36, output 35 samples"))
         #expect(lines.contains("Converter Phase: port 1 0x1a1b1c1d, port 2 0x00002122"))
         #expect(lines.contains("Converter Host Channels: 16 inputs, 16 outputs"))
         #expect(lines.contains { $0.hasPrefix("Port 2, Unit 1 of up to 4: AD-16X") && $0.hasSuffix("(not carrying audio)") })
+    }
+
+    @Test("Device Info gives each unit its DAW channel range")
+    func channelRanges() throws {
+        let linked = try #require(ConverterSystem(simulationName: "dd16x+dd16x"))
+        let linkedRows = linked.deviceInfoRows(twoPortDriver: false)
+        #expect(linkedRows[0].value.contains("DAW inputs 1–16, DAW outputs 1–16"))
+        #expect(linkedRows[1].value.contains("DAW inputs 17–32, DAW outputs 17–32"))
+
+        let mixed = try #require(ConverterSystem(simulationName: "ad16x+da16x+da16x"))
+        let mixedRows = mixed.deviceInfoRows(twoPortDriver: false)
+        #expect(mixedRows[0].value.contains("DAW inputs 1–16") && !mixedRows[0].value.contains("DAW outputs"))
+        #expect(mixedRows[1].value.contains("DAW outputs 1–16"))
+        #expect(mixedRows[2].value.contains("DAW outputs 17–32"))
+
+        let port2 = try #require(ConverterSystem(simulationName: "ad16x+da16x+da16x|da16x+dd16x",
+                                                   config: ConverterConfig(deviceTypes: [
+                                                       ConverterDeviceType.defaultsKey(port: 1, address: 2): .ddAsDA
+                                                   ])))
+        let port2Rows = port2.deviceInfoRows(twoPortDriver: false)
+        #expect(port2Rows[3].value.contains("DAW outputs 33–48"))
+        #expect(port2Rows[4].value.contains("DAW inputs 17–32, DAW outputs 49–64"))
     }
 
     @Test("clock picker: Internal and External for converters, the board inputs for a Symphony I/O")
