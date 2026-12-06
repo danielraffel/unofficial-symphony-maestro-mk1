@@ -184,8 +184,9 @@ extension AppState {
         // EXPERIMENT (64 channels): read now, not from the snapshot, so the copy
         // carries what the driver knows at this moment. Empty unless the driver
         // reports the two-port experiment on.
-        report.port2Lines = currentSecondPortState()?.reportLines(
-            sixtyFourSelected: portSelection.sixtyFourSelected) ?? []
+        report.port2Lines = (currentSecondPortState()?.reportLines(
+            sixtyFourSelected: portSelection.sixtyFourSelected) ?? [])
+            .map { SecondPortState.portLine($0, convertersOnPort1: convertersOnPort1) }
         // VBus: the size chosen for this card and what the driver last reported.
         report.vbusLine = vbusReportLine
         // A second Symphony I/O (unit B) on port 2, as the driver reports it now.

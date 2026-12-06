@@ -1042,6 +1042,8 @@ final class AppState: @unchecked Sendable {
         outputPeakHold = Array(repeating: -60.0, count: outputPeakHold.count)
         digitalInputPeakHold = Array(repeating: -60.0, count: digitalInputPeakHold.count)
         digitalOutputPeakHold = Array(repeating: -60.0, count: digitalOutputPeakHold.count)
+        port2ConverterInputMeterLevels = Array(repeating: -60.0, count: port2ConverterInputMeterLevels.count)
+        port2ConverterOutputMeterLevels = Array(repeating: -60.0, count: port2ConverterOutputMeterLevels.count)
     }
 
     // MARK: - I/O Card Types (P3G-15c)
@@ -1406,11 +1408,30 @@ final class AppState: @unchecked Sendable {
     /// The chain whose saved routes were last sent to the driver.
     @ObservationIgnored private var converterRoutingReplayedSignature: String?
 
+    /// Port 1 carries converters, so DAW channels are counted unit by unit.
+    var convertersOnPort1: Bool { converterSystem?.ports[0].isEmpty == false }
+
     /// Whether the routing pages are the converters' (port 1 carries
     /// converters, identified or not): the Symphony I/O grids must not show,
     /// since their writes would land on converter channels.
     var converterRoutingSurface: Bool {
         connectedUnit != nil || converterSystem?.ports[0].isEmpty == false
+    }
+
+    /// Read-only port-2 converter channels behind the Symphony on port 1.
+    /// This is independent of card detection, identity restore and the
+    /// editable Symphony layout.
+    var port2ConverterSection: Port2ConverterSection? {
+        Port2ConverterSection(system: converterSystem,
+                              port1IsSymphonyIO: transportType == .thunderbolt && connectedUnit == nil
+                                && device != nil && connectionMode != .disconnected)
+    }
+
+    /// A converter chain on port 1 with a Symphony reported on port 2 is not
+    /// a supported mixed layout in the current driver.
+    var reverseMixedTopology: Bool {
+        ConverterTopologyText.isReverseMixed(system: converterSystem,
+                                             port2UnitWords: secondPortState?.units ?? [])
     }
 
     /// The converter channels the routing pages show, nil unless the layout
@@ -1576,7 +1597,7 @@ final class AppState: @unchecked Sendable {
         }
         let system = Self.converterSystem(state: tb.converterState(), probeWord: connectedUnitProbeWord)
         if system != converterSystem { converterSystem = system }
-        if connectedUnit == nil, let unit = system?.connectedUnit { connectedUnit = unit }
+        if let unit = system?.connectedUnit { connectedUnit = unit }
         for notice in system?.firmwareNotices ?? [] where !loggedConverterNotices.contains(notice) {
             loggedConverterNotices.insert(notice)
             print("[Maestro] \(notice)")
@@ -1597,9 +1618,10 @@ final class AppState: @unchecked Sendable {
         if probeWord == 0, state?.port1Converters == true {
             return nil
         }
-        if let state, state.port1Converters || state.port2Converters,
-           let system = ConverterSystem(state: state) {
-            return system
+        if let state, state.port1Converters || state.port2Converters {
+            return ConverterSystem.withStoredConfig(simulated: false) {
+                ConverterSystem(state: state, config: $0)
+            }
         }
         return ConverterSystem.withStoredConfig(simulated: false) {
             ConverterSystem(probeWord: probeWord, config: $0)
@@ -2077,6 +2099,10 @@ final class AppState: @unchecked Sendable {
     var inputMeterLevels: [Double] = []
     /// Real-time meter levels for output channels (dBFS, -60..0).
     var outputMeterLevels: [Double] = []
+    /// Read-only port-2 converter levels, in the section's channel order.
+    var port2ConverterInputMeterLevels: [Double] = []
+    var port2ConverterOutputMeterLevels: [Double] = []
+    @ObservationIgnored var port2ConverterMeterSection: Port2ConverterSection?
     /// Displayed input peak marks.
     var inputPeakHold: [Double] = []
     /// Displayed output peak marks.
@@ -2660,6 +2686,21 @@ final class AppState: @unchecked Sendable {
         if let secondUnitRequest {
             applySecondUnitSimulation(secondUnitRequest, identifier: simDevice.identifier)
         }
+        // Debug only: `-MaestroSimulatePort2Converters dd16x` (with a card
+        // simulation) shows the app as it would look with converters on port 2
+        // behind the simulated Symphony I/O. No hardware is touched.
+        if cardSimulation != nil,
+           let name = UserDefaults.standard.string(forKey: "MaestroSimulatePort2Converters") {
+            guard let both = ConverterSystem(simulationName: name + "|" + name) else {
+                print("[Maestro] PORT 2 CONVERTER SIMULATION: invalid request '\(name)'; exiting.")
+                exit(1)
+            }
+            converterSystem = ConverterSystem(source: .simulation, ports: [[], both.ports[1]], port2Counted: true)
+            transportType = .thunderbolt
+            syncPort2ConverterMeterLevels()
+            port2ConverterInputMeterLevels = port2ConverterInputMeterLevels.indices.map { -40.0 + Double($0) * 2 }
+            port2ConverterOutputMeterLevels = port2ConverterOutputMeterLevels.indices.map { -10.0 - Double($0) * 2 }
+        }
         installSleepWakeObservers()
     }
 
@@ -2914,7 +2955,7 @@ final class AppState: @unchecked Sendable {
             let system = Self.converterSystem(state: state, probeWord: probeWord)
             ownChange {
                 if system != converterSystem { converterSystem = system }
-                connectedUnit = connectedUnit ?? system?.connectedUnit
+                connectedUnit = system?.connectedUnit ?? connectedUnit
             }
         } else { ownChange { refreshConverterSystem() } }
         // Only when the verdict changes. Re-running this on every pass made a new
@@ -4005,6 +4046,7 @@ final class AppState: @unchecked Sendable {
     func startMeterPolling() {
         guard !hardwareWritesSuspended else { return }
         meterPollingTask?.cancel()
+        syncPort2ConverterMeterLevels()
         startUSBHealthTick()
         refreshSoftwareReturnMeterGains()
         // Use actual stream-derived channel count when available (inputMeterStreamCount × 8).
@@ -4064,6 +4106,7 @@ final class AppState: @unchecked Sendable {
                     try? await Task.sleep(for: .milliseconds(100))
                     continue
                 }
+                self.syncPort2ConverterMeterLevels()
                 // Hardware TDM metering via XPC (command 0x30) — reads directly from
                 // FPGA meter taps. Provides both input AND output levels. More accurate
                 // than software metering and shows output from all audio clients.
@@ -4417,6 +4460,10 @@ final class AppState: @unchecked Sendable {
                         }
                         func dbW(_ i: Int) -> Double { reading(i).level }
                         func isOver(_ i: Int) -> Bool { reading(i).isOver }
+                        // The port-2 converter section reads its own card
+                        // words and does not wait for Symphony identity or
+                        // restore state.
+                        self.updatePort2ConverterCardMeters(words)
                         // Words 0-31 meter host inputs 1-32: what the unit's
                         // capture table sends over XLink, not the device-wide
                         // input order the strips use. Each strip reads the word
@@ -4677,7 +4724,10 @@ final class AppState: @unchecked Sendable {
                         if allowMeterRead, tbAudioRunning,
                            let softwarePeaks = self.hardwareSoftwarePeaks(self.meterDevice?.softwareOutputPeaks()),
                            softwarePeaks.count >= 2 {
-                            if let softwareInputs = self.hardwareSoftwarePeaks(self.meterDevice?.softwareInputPeaks()),
+                            let softwareInputs = self.hardwareSoftwarePeaks(self.meterDevice?.softwareInputPeaks())
+                            self.updatePort2ConverterSoftwareMeters(
+                                inputPeaks: softwareInputs, outputPeaks: softwarePeaks)
+                            if let softwareInputs,
                                !softwareInputs.isEmpty {
                                 // Core Audio channel n is host input n: map it
                                 // to the strips as the FPGA words are.

@@ -486,6 +486,16 @@ struct InputControlsView: View {
                             )
                         }
                     }
+                    if let section = appState.port2ConverterSection {
+                        Divider().opacity(0.4)
+                        Port2ConverterSectionView(
+                            section: section,
+                            direction: .input,
+                            levels: appState.port2ConverterInputMeterLevels,
+                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                            showZoneColoring: appState.showMeterZoneColoring,
+                            onClear: appState.clearMeters)
+                    }
                 }
                 .overlayPreferenceValue(InputRowAnchors.self) { anchors in
                     GeometryReader { geometry in

@@ -111,6 +111,14 @@ public enum ConverterDeviceType: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
+    static func advancedRoutingName(_ selection: Self?) -> String {
+        switch selection {
+        case .ddAsAD: return "AD-16X"
+        case .ddAsDA: return "DA-16X"
+        default: return Self.ddAsAD.label
+        }
+    }
+
     /// The choices for a routing byte, default first. Empty for a routing
     /// that needs no choice.
     public static func choices(routing: UInt8) -> [ConverterDeviceType] {
@@ -262,6 +270,9 @@ public struct ConverterUnit: Sendable, Equatable {
     public let addressed: Bool
     /// Nil when the authentication exchange did not run (or is not reported).
     public let authOK: Bool?
+    /// The stored Device Type choice, when the user has made one. Routing
+    /// 0x0F remains AD-shaped for channel placement until a choice changes it.
+    public let selectedDeviceType: ConverterDeviceType?
     public let routing: UInt8
     public let kind: ConverterKind
     /// Routing 0x05 named Rosetta 200.
@@ -272,10 +283,12 @@ public struct ConverterUnit: Sendable, Equatable {
 
     public init(port: Int, address: Int, word: UInt32? = nil, inquire: UInt8, xtd: UInt8,
                 inquireOK: Bool = true, xtdOK: Bool, addressed: Bool = true, authOK: Bool? = nil,
-                ddIsAD: Bool = true, isR200: Bool = false) {
+                ddIsAD: Bool = true, isR200: Bool = false,
+                selectedDeviceType: ConverterDeviceType? = nil) {
         self.port = port; self.address = address; self.word = word
         self.inquire = inquire; self.xtd = xtd; self.inquireOK = inquireOK; self.xtdOK = xtdOK
         self.addressed = addressed; self.authOK = authOK
+        self.selectedDeviceType = selectedDeviceType
         let routing = ConverterRules.routing(inquire: inquire, xtd: xtdOK ? xtd : 0)
         self.routing = routing
         self.kind = ConverterRules.kind(routing: routing, ddIsAD: ddIsAD)
@@ -288,7 +301,7 @@ public struct ConverterUnit: Sendable, Equatable {
     }
 
     /// A unit from the driver's unit word (selector 9).
-    public init(port: Int, address: Int, word: UInt32) {
+    public init(port: Int, address: Int, word: UInt32, selectedDeviceType: ConverterDeviceType? = nil) {
         let authRan = word & ConverterState.unitAuthRan != 0
         self.init(port: port, address: address, word: word,
                   inquire: UInt8(word & 0xFF), xtd: UInt8((word >> 8) & 0xFF),
@@ -297,7 +310,8 @@ public struct ConverterUnit: Sendable, Equatable {
                   addressed: word & ConverterState.unitAddressed != 0,
                   authOK: authRan ? word & ConverterState.unitAuthOK != 0 : nil,
                   ddIsAD: word & ConverterState.unitTypeIsDA == 0,
-                  isR200: word & ConverterState.unitIsR200 != 0)
+                  isR200: word & ConverterState.unitIsR200 != 0,
+                  selectedDeviceType: selectedDeviceType)
     }
 
     public var firmwareKnown: Bool { firmwareMajor != 0 || firmwareMinor != 0 }
@@ -314,8 +328,9 @@ public struct ConverterUnit: Sendable, Equatable {
         case .rosetta: return isR200 ? "Rosetta 200" : "Rosetta 800"
         case .ad16x: return "AD-16X"
         case .da16x: return "DA-16X"
-        case .ddAsAD: return ConverterDeviceType.ddAsAD.label
-        case .ddAsDA: return ConverterDeviceType.ddAsDA.label
+        case .ddAsAD, .ddAsDA:
+            guard let selectedDeviceType else { return ConverterDeviceType.ddAsAD.label }
+            return ConverterDeviceType.advancedRoutingName(selectedDeviceType) + " (Advanced Routing)"
         case .none, .unknown:
             return "Not recognised (routing 0x" + String(routing, radix: 16) + ")"
         }
@@ -356,8 +371,8 @@ public struct ConverterUnit: Sendable, Equatable {
     public var shortName: String {
         let model: String
         switch kind {
-        case .ddAsAD: model = "DD-16X"
-        case .ddAsDA: model = "DA-16X"
+        case .ddAsAD, .ddAsDA:
+            model = selectedDeviceType == nil ? "DD-16X / AD-16X" : ConverterDeviceType.advancedRoutingName(selectedDeviceType)
         default: model = modelName
         }
         return "\(model) (port \(port + 1), unit \(address))"
@@ -373,7 +388,7 @@ public struct ConverterUnit: Sendable, Equatable {
         switch kind {
         case .ad16x: return .ad16x
         case .da16x: return .da16x
-        case .ddAsAD, .ddAsDA: return .dd16x
+        case .ddAsAD, .ddAsDA: return .advancedRouting(selectedDeviceType)
         case .rosetta: return .rosetta800
         case .none, .unknown: return .unrecognised(reply: inquire)
         }
@@ -406,12 +421,16 @@ public struct ConverterSystem: Sendable, Equatable {
     /// port 1 lists no units (the Symphony I/O is not a converter), so
     /// `connectedUnit` stays nil and everything Symphony I/O keeps working;
     /// port 2's units get their Device Info rows and Device Type choices.
-    public init?(state: ConverterState) {
+    public init?(state: ConverterState, config: ConverterConfig? = nil) {
         guard state.port1Converters || state.port2Converters else { return nil }
         let ports = (0..<2).map { port -> [ConverterUnit] in
             if port == 0 && !state.port1Converters { return [] }
             return (0..<state.unitCount[port]).map { n in
-                ConverterUnit(port: port, address: n + 1, word: state.units[port][n])
+                let address = n + 1
+                let word = state.units[port][n]
+                let stored = config?.deviceType(port: port, address: address)
+                return ConverterUnit(port: port, address: address, word: word,
+                                     selectedDeviceType: stored)
             }
         }
         self.init(source: .driver, ports: ports, port2Counted: state.port2Converters, state: state)
@@ -428,14 +447,17 @@ public struct ConverterSystem: Sendable, Equatable {
         guard inquire >> 4 != 0 else { return nil }
         var units = [ConverterUnit(port: 0, address: 1, inquire: inquire, xtd: xtd, xtdOK: xtdOK,
                                    ddIsAD: config.ddIsAD(port: 0, address: 1),
-                                   isR200: config.isR200(port: 0, address: 1))]
+                                   isR200: config.isR200(port: 0, address: 1),
+                                   selectedDeviceType: config.deviceType(port: 0, address: 1))]
         for index in 0..<3 {
             let nibble = UInt8((probeWord >> (16 + 4 * UInt32(index))) & 0xF)
             guard nibble != 0 else { break }
             let address = index + 2
+            let stored = config.deviceType(port: 0, address: address)
             units.append(ConverterUnit(port: 0, address: address, inquire: nibble << 4, xtd: 0, xtdOK: false,
-                                       ddIsAD: config.ddIsAD(port: 0, address: address),
-                                       isR200: config.isR200(port: 0, address: address)))
+                                       ddIsAD: stored != .ddAsDA,
+                                       isR200: config.isR200(port: 0, address: address),
+                                       selectedDeviceType: stored))
         }
         self.init(source: .probeWord, ports: [units, []], port2Counted: false)
     }
@@ -465,9 +487,11 @@ public struct ConverterSystem: Sendable, Equatable {
                 case "rosetta200": banks = 0x5; r200 = true
                 default: return nil
                 }
+                let stored = config.deviceType(port: port, address: address)
                 units.append(ConverterUnit(port: port, address: address, inquire: banks << 4 | 0x7, xtd: 0x02,
                                            xtdOK: true, authOK: true,
-                                           ddIsAD: config.ddIsAD(port: port, address: address), isR200: r200))
+                                           ddIsAD: stored != .ddAsDA, isR200: r200,
+                                           selectedDeviceType: stored))
             }
             ports.append(units)
         }
@@ -563,13 +587,52 @@ public struct ConverterSystem: Sendable, Equatable {
 
     public static let port2NotCheckedText = "Checked when 64 channels is chosen"
 
+    private func countedUnitIndex(port: Int, address: Int) -> Int? {
+        var index = 0
+        for p in 0..<2 {
+            if p == 1 && !port2Counted { continue }
+            for unit in ports[p] {
+                if unit.port == port && unit.address == address { return index }
+                index += 1
+            }
+        }
+        return nil
+    }
+
+    /// DAW channels before the converters': 32 when port 1 holds a Symphony
+    /// I/O (converters on port 2 only), otherwise none.
+    private var hostBase: Int { ports[0].isEmpty && port2Counted ? ConverterRules.channelsPerPort : 0 }
+
+    private static func hostRange(_ map: [ConverterRules.Channel?], unitIndex: Int, base: Int) -> String? {
+        let hosts = map.enumerated().compactMap { index, channel in
+            channel?.unit == unitIndex ? base + index + 1 : nil
+        }
+        guard let first = hosts.first, let last = hosts.last else { return nil }
+        return first == last ? String(first) : String(first) + "–" + String(last)
+    }
+
+    private func channelUsage(for unit: ConverterUnit) -> String {
+        guard let unitIndex = countedUnitIndex(port: unit.port, address: unit.address) else { return "not in use" }
+        let (inputs, outputs) = ConverterRules.channels(unit.kind)
+        let inputRange = Self.hostRange(inputMap, unitIndex: unitIndex, base: hostBase)
+        let outputRange = Self.hostRange(outputMap, unitIndex: unitIndex, base: hostBase)
+        var parts: [String] = []
+        if inputs > 0 { parts.append("DAW inputs " + (inputRange ?? "not in use")) }
+        if outputs > 0 { parts.append("DAW outputs " + (outputRange ?? "not in use")) }
+        return parts.joined(separator: ", ")
+    }
+
+    private func deviceInfoValue(for unit: ConverterUnit) -> String {
+        unit.rowValue + ", " + channelUsage(for: unit)
+    }
+
     /// Device Info rows: one per unit, by port. `twoPortDriver` adds the port
     /// 2 line while 64 channels are not running. Authentication is left to the
     /// copied details.
     public func deviceInfoRows(twoPortDriver: Bool) -> [(label: String, value: String)] {
-        var rows = ports[0].map { (label: Self.rowLabel(port: 0, address: $0.address), value: $0.rowValue) }
+        var rows = ports[0].map { (label: Self.rowLabel(port: 0, address: $0.address), value: deviceInfoValue(for: $0)) }
         if port2Counted {
-            rows += ports[1].map { (label: Self.rowLabel(port: 1, address: $0.address), value: $0.rowValue) }
+            rows += ports[1].map { (label: Self.rowLabel(port: 1, address: $0.address), value: deviceInfoValue(for: $0)) }
         } else if twoPortDriver, source == .driver {
             rows.append((label: "Port 2", value: Self.port2NotCheckedText))
         }
@@ -584,7 +647,7 @@ public struct ConverterSystem: Sendable, Equatable {
         let counted = port2Counted ? "ports 1 and 2" : "port 1"
         lines.append("Converters: \(countedUnits.count) unit\(countedUnits.count == 1 ? "" : "s") on \(counted) (from \(source.rawValue))")
         for unit in ports[0] + ports[1] {
-            var line = Self.rowLabel(port: unit.port, address: unit.address) + ": " + unit.rowValue
+            var line = Self.rowLabel(port: unit.port, address: unit.address) + ": " + deviceInfoValue(for: unit)
             line += ", " + unit.authText
             if !unit.addressed { line += ", could not be addressed" }
             line += " [INQUIRE " + (unit.inquireOK ? Self.hex(UInt32(unit.inquire), 2) : "none")

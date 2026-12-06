@@ -1035,6 +1035,11 @@ struct DeviceSettingsView: View {
                         if let system = appState.converterSystem {
                             // One row per unit, by port, in the order they are cabled.
                             ConverterUnitRows(appState: appState, system: system)
+                            if appState.port2ConverterSection != nil {
+                                Text("Maestro shows these channels on the Input and Output pages. They are not in the Mixer or the routing pages yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if let unit = appState.connectedUnit {
                             // One row per unit, in the order they are cabled.
                             ForEach(Array(unit.unitRows.enumerated()), id: \.offset) { _, row in
@@ -1093,7 +1098,8 @@ struct DeviceSettingsView: View {
                 // One unit at 32 channels: one line, not five.
                 if let port2 = appState.secondPortState {
                     if port2.experimentOn {
-                        LabeledContent(SecondPortState.port1Label, value: SecondPortState.port1Value)
+                        LabeledContent(SecondPortState.port1Label, value: SecondPortState.portValue(
+                            SecondPortState.port1Value, convertersOnPort1: appState.convertersOnPort1))
                     }
                     if port2.isNotInUse(sixtyFourSelected: appState.portSelection.sixtyFourSelected) {
                         LabeledContent(SecondPortState.notInUseLabel, value: SecondPortState.notInUseValue)
@@ -1101,7 +1107,8 @@ struct DeviceSettingsView: View {
                         let shown = PortsPresentation(model: appState.portSelection, state: port2)
                         ForEach(Array(shown.rows.filter { !port2UnitsListedAbove || !$0.label.hasPrefix("Port 2 Unit") }
                             .enumerated()), id: \.offset) { _, row in
-                            LabeledContent(row.label, value: row.value)
+                            LabeledContent(row.label, value: SecondPortState.portValue(
+                                row.value, convertersOnPort1: appState.convertersOnPort1))
                         }
                     } else {
                         // A stage-1 driver (no selector): its rows as before.
@@ -1110,6 +1117,11 @@ struct DeviceSettingsView: View {
                             LabeledContent(row.label, value: row.value)
                         }
                     }
+                }
+                if appState.reverseMixedTopology {
+                    Label(ConverterTopologyText.reverseMixed, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } else if appState.connectionMode == .simulated, let unit = appState.connectedUnit {
                 if let system = appState.converterSystem {
@@ -1611,8 +1623,9 @@ struct DeviceSettingsView: View {
         if appState.connectedUnit != nil, let raw = ConnectedUnit.rawProbeLine(appState.connectedUnitProbeWord) {
             report.connectedUnitLines.append(raw)
         }
-        report.port2Lines = appState.secondPortState?.reportLines(
-            sixtyFourSelected: appState.portSelection.sixtyFourSelected) ?? []
+        report.port2Lines = (appState.secondPortState?.reportLines(
+            sixtyFourSelected: appState.portSelection.sixtyFourSelected) ?? [])
+            .map { SecondPortState.portLine($0, convertersOnPort1: appState.convertersOnPort1) }
         report.vbusLine = appState.vbusReportLine
         report.unitBLines = appState.unitBDeviceInfoReportLines
         return report

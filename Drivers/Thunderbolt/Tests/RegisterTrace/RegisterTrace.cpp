@@ -194,6 +194,7 @@ struct Port {
     uint8_t  symAddr = 0;
     bool     symPassing = false;
     bool     unitsHoldAddress = false;// converters: keep address and pass-through over a bus reset (hypothetical)
+    bool     dropNextDownstreamInquire = false; // converter: first broadcast probe after PASS_COMMANDS is unanswered
     bool     symHoldsAddress = false; // keeps address and pass-through over a bus reset (the field behaviour)
     uint8_t  symAuthOut[16] = {};
     uint32_t symAuthIdx = 0;
@@ -454,6 +455,10 @@ struct Port {
                 break;
             }
             Unit *u = addr ? reachable(addr) : firstNotPassing();
+            if (cmd == 0x05 && addr == 0 && dropNextDownstreamInquire && u && u != &units.front()) {
+                dropNextDownstreamInquire = false;
+                break;
+            }
             if (u) reply(addr, cmd, cmd == 0x05 ? u->inquire : u->xtd);
             break;
         }
@@ -735,6 +740,7 @@ struct Options {
     uint8_t     symphonyInquire = 0;      // port 1 Symphony: INQUIRE reply (0 = none)
     std::vector<Unit> port1Units;         // converters on port 1 other than the default AD,DA
     std::vector<Unit> port2Units;         // converters on port 2 other than the default AD,DA
+    bool        delayedDownstreamProbe = false;
     int         slotType[2] = { -1, -1 }; // port 1 Symphony: 0xA1 answers (-1: the fake's default)
     std::deque<int> boardTypeScript;      // port 1 Symphony: Port::boardTypeScript from Start
 };
@@ -783,6 +789,7 @@ static void RunScenario(const Options &o, Run &r)
     card.gatePort2 = o.portCountProperty == 2;
     if (!o.lateSymphony) Attach(card.port[0], o.port1);
     if (!o.port1Units.empty() && o.port1 == Port::Converters) card.port[0].units = o.port1Units;
+    card.port[0].dropNextDownstreamInquire = o.delayedDownstreamProbe;
     card.port[0].dropVendorReads = o.dropVendorReads;
     card.port[0].symphonyInquire = o.symphonyInquire;
     if (o.micPreInstrument) {
@@ -801,6 +808,7 @@ static void RunScenario(const Options &o, Run &r)
     card.port[0].boardTypeScript = o.boardTypeScript;
     if (!o.latePort2) Attach(card.port[1], o.port2);
     if (!o.latePort2 && o.port2 == Port::Converters && !o.port2Units.empty()) card.port[1].units = o.port2Units;
+    card.port[1].dropNextDownstreamInquire = o.delayedDownstreamProbe;
     if (o.port2 == Port::Symphony) {
         // Two cards: all eight banks. One card: what report 6F64285E showed.
         card.port[1].symphonyInquire = o.port2OneCard ? 0xF8 : 0xF8;
@@ -2034,6 +2042,8 @@ static std::vector<Options> SinglePortScenarios()
     { Options o; o.name = "p1-no-unit-then-power-on"; o.lateSymphony = true; v.push_back(o); }
     { Options o; o.name = "p1-nothing-attached"; o.port1 = Port::Empty; o.unplugBeforeStop = true; v.push_back(o); }
     { Options o; o.name = "p1-converters"; o.port1 = Port::Converters; o.port2 = Port::Converters; v.push_back(o); }
+    { Options o; o.name = "p1-converter-late-chain"; o.port1 = Port::Converters; o.delayedDownstreamProbe = true; v.push_back(o); }
+    { Options o; o.name = "p1-converter-chain-ends"; o.port1 = Port::Converters; o.port1Units = { Unit{0x30, 0x00} }; v.push_back(o); }
     { Options o; o.name = "p1-legacy-2100"; o.legacy2100 = true; o.shortFlow = true; v.push_back(o); }
     // dext 130: the PCIe card through the full flow, so the expansion write in
     // the card re-init after an FPGA reset is pinned too.
@@ -3795,6 +3805,8 @@ static std::vector<Options> TwoPortScenarios()
     std::vector<Options> v;
     { Options o; o.name = "p2-symphony-plus-converters"; o.port2 = Port::Converters; o.portCountProperty = 2;
       o.dirtyRegisters = true; v.push_back(o); }
+    { Options o; o.name = "p2-converter-late-chain"; o.port2 = Port::Converters; o.portCountProperty = 2;
+      o.delayedDownstreamProbe = true; o.shortFlow = true; v.push_back(o); }
 #ifdef TRACE_HAVE_UNITB_MIXER
     { Options o; o.name = "p2-symphony-plus-symphony"; o.port2 = Port::Symphony; o.portCountProperty = 2;
       o.shortFlow = true; v.push_back(o); }
