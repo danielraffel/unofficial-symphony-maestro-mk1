@@ -324,10 +324,10 @@ struct USBMeterPollingTests {
 
     @Test("over USB the Mixer page never re-sends a mixer it shows, and resends on reset only once it is written")
     func mixerPageWrites() throws {
-        let (state, _, _) = try makeState(visible: true, area: .mixer)
+        let (state, usb, _) = try makeState(visible: true, area: .mixer)
         #expect(!state.mixerPageMayWriteStrips(mixer: 0, recalling: true), "before the restore")
         #expect(!state.mixerPageMayWriteStrips(mixer: 0, recalling: false), "a reset before the restore")
-        state.usbMixersWritten = (state.unitAGeneration, [true, false])
+        state.usbMixersWritten = (state.unitAGeneration, usb.helperEpoch, [true, false])
         #expect(!state.mixerPageMayWriteStrips(mixer: 0, recalling: true), "page open after the restore")
         #expect(state.mixerPageMayWriteStrips(mixer: 0, recalling: false), "a reset after the restore")
         #expect(!state.mixerPageMayWriteStrips(mixer: 1, recalling: false), "a mixer not written")

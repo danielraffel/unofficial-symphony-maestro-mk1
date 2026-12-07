@@ -459,7 +459,7 @@ extension AppState {
             mark = connection.restoreCountsNow
         }
         guard isCurrent() else { return }
-        usbMixersWritten = (generation, mixers)
+        usbMixersWritten = (generation, helperEpoch, mixers)
         // A retry of owed mixers or routes (`serviceUSBRestore`) does not send
         // the input routing and the device settings again, unless they have
         // not been sent on this connection and helper.
@@ -562,6 +562,9 @@ extension AppState {
     func serviceUSBRestore(_ connection: XPCDeviceConnection) {
         guard device === connection, connectionMode == .hardware, isHardwareInitialized,
               !hardwareWritesSuspended else { return }
+        if usbMixersWritten?.helperEpoch != connection.helperEpoch {
+            usbMixersWritten = nil
+        }
         if let seen = usbRestoredHelperEpoch, usbRestoredGeneration == unitAGeneration,
            seen != connection.helperEpoch {
             // Re-probe the new helper immediately. The restore below can spend
@@ -573,7 +576,6 @@ extension AppState {
             if !usbRestoreOwed {
                 // The helper restarted: no mixer route until the restore has run
                 // on the helper now answering.
-                usbMixersWritten = nil
                 usbRestoreOwed = true
                 usbRestoreRetryAfter = .distantPast
                 print("[Maestro] USB helper restarted: restoring mixers and routing")

@@ -47,6 +47,7 @@ extension AppState {
     /// simulation everything is.
     @MainActor
     func mixerPageMayWriteStrips(mixer: Int, recalling: Bool) -> Bool {
+        if recalling, mixerResetsInFlight > 0 { return false }
         if let tb = device as? ThunderboltDeviceConnection {
             return !(recalling && !tb.cardMixers.isBypassed && tb.cardMixers.isRestored)
         }

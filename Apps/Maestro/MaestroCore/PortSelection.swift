@@ -74,6 +74,22 @@ public enum PortSelection: UInt32, CaseIterable, Sendable, Identifiable {
             + "\(apogeeNamesSentence)"
     }
 
+    public static func infoText(convertersOnPort1: Bool) -> String {
+        guard convertersOnPort1 else { return infoText }
+        return "In Audio MIDI Setup (Source) and the macOS Sound menu, these choices are named:\n"
+            + "• \(PortSelection.port1.name) — 32 channels\n"
+            + "• \(PortSelection.ports1And2.name) — 64 channels (two units)\n"
+            + "Converter DAW channels are listed for each unit in Device Settings."
+    }
+
+    public static func explanationLines(convertersOnPort1: Bool) -> [String] {
+        guard convertersOnPort1 else { return explanationLines }
+        return [
+            "32 channels: the first converter port is active.",
+            "64 channels: both converter ports are active and DAW channels are listed for each unit.",
+        ]
+    }
+
     /// The Help answer for the two-unit setup (HelpView). Nothing here may
     /// call the build a test or a beta: the same package becomes stable when
     /// it is promoted.
@@ -83,7 +99,8 @@ public enum PortSelection: UInt32, CaseIterable, Sendable, Identifiable {
                 + "Choose **64 channels (two units)** under **Ports** in Device Settings › Connection, "
                 + "or pick **\(PortSelection.ports1And2.name)** in Audio MIDI Setup's **Source** menu "
                 + "or the macOS Sound menu. **\(PortSelection.port1.name)** is the usual 32 channels. "
-                + "Channels 33–64 are the unit on port 2. \(apogeeNamesSentence)",
+                + "With a Symphony I/O on port 1, the unit on port 2 is channels 33–64. With converters on port 1, "
+                + "channels are counted unit by unit and Device Settings › Info lists them. \(apogeeNamesSentence)",
             "If no second unit is found on port 2, the driver refuses 64 channels and stays at 32; "
                 + "Device Settings › Connection says why.",
         ]
@@ -232,7 +249,7 @@ public struct PortsPresentation: Sendable, Equatable {
     /// The rows after the picker.
     public var rows: [Row]
 
-    public init(model: PortSelectionModel, state: SecondPortState) {
+    public init(model: PortSelectionModel, state: SecondPortState, convertersOnPort1: Bool = false) {
         let selection = model.selection
         let switching = model.pending == .ports1And2
             || (selection == .ports1And2 && model.pending == nil && !state.audioActive)
@@ -250,7 +267,8 @@ public struct PortsPresentation: Sendable, Equatable {
             statusIsRefusal = false
         }
         rows = running
-            ? [Row(label: SecondPortState.notInUseLabel, value: SecondPortState.port2InUseValue)]
+            ? [Row(label: SecondPortState.notInUseLabel,
+                   value: convertersOnPort1 ? SecondPortState.convertersInUseValue : SecondPortState.port2InUseValue)]
                 + state.port2DetailRows.map { Row(label: $0.label, value: $0.value) }
             : []
     }

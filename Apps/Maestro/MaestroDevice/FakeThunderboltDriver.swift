@@ -267,6 +267,18 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
 
     /// The converter flags `readConverterState` reports (0: a Symphony I/O).
     public var converterFlags: UInt32 = 0
+    /// Optional full selector-9 report for app-level converter tests.
+    private var converterStateValue: ConverterState?
+    public var converterStateOverride: ConverterState? {
+        get { lock.withLock { converterStateValue } }
+        set { lock.withLock { converterStateValue = newValue } }
+    }
+    /// Number of successful config writes whose selector-9 readback remains
+    /// stale. This exercises the app's bounded retry across connect and didSet.
+    public var converterConfigStaleReadbacks = 0
+    public var acceptsConverterConfig = true
+    private var converterConfigWritesValue: [UInt32] = []
+    public var converterConfigWrites: [UInt32] { lock.withLock { converterConfigWritesValue } }
 
     public func readLinkState() -> LinkState? {
         lock.withLock {
@@ -313,11 +325,42 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public func readDriverBuild() -> UInt32? { driverBuild }
     public func readPort2State() -> SecondPortState? { port2 }
     public func readConverterState() -> ConverterState? {
+        if let override = lock.withLock({ converterStateValue }) { return override }
         var words = Array(repeating: UInt32(0), count: ConverterState.wordCount)
         words[2] = converterFlags
         return ConverterState.decode(words)
     }
-    public func setConverterConfig(_ config: UInt32) -> Bool { false }
+    public func setConverterConfig(_ config: UInt32) -> Bool {
+        lock.withLock {
+            guard connected, acceptsConverterConfig else { return false }
+            converterConfigWritesValue.append(config)
+            guard var state = converterStateValue else { return true }
+            if converterConfigStaleReadbacks > 0 {
+                converterConfigStaleReadbacks -= 1
+            } else {
+                state.config = config
+                for port in 0..<2 {
+                    for unit in 0..<state.unitCount[port] {
+                        let word = state.units[port][unit]
+                        let routing = ConverterRules.routing(inquire: UInt8(truncatingIfNeeded: word),
+                                                             xtd: UInt8(truncatingIfNeeded: word >> 8))
+                        let bit = UInt32(port * 4 + unit)
+                        state.units[port][unit] &= ~(ConverterState.unitTypeIsDA | ConverterState.unitIsR200)
+                        if routing == ConverterRules.routingDD,
+                           config & (1 << (ConverterConfig.ddAsDAShift + bit)) != 0 {
+                            state.units[port][unit] |= ConverterState.unitTypeIsDA
+                        }
+                        if routing == ConverterRules.routingRosetta,
+                           config & (1 << (ConverterConfig.r200Shift + bit)) != 0 {
+                            state.units[port][unit] |= ConverterState.unitIsR200
+                        }
+                    }
+                }
+                converterStateValue = state
+            }
+            return true
+        }
+    }
     public func retireForUpgrade(replacementBuild: UInt32) -> DextUserClient.RetireReply { .refused(0) }
     public func readTimingHealth() -> TimingHealth? { nil }
     public func readBoardTypes() -> (primary: UInt8?, secondary: UInt8?)? { boards }

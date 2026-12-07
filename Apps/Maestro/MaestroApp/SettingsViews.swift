@@ -546,7 +546,8 @@ struct DeviceSettingsView: View {
                 // menu), with plain labels here. Shown only when the
                 // device publishes it. Its port-2 detail rows are in Info.
                 if let port2 = appState.secondPortState, appState.portSelection.selection != nil {
-                    let shown = PortsPresentation(model: appState.portSelection, state: port2)
+                    let shown = PortsPresentation(model: appState.portSelection, state: port2,
+                                                   convertersOnPort1: appState.convertersOnPort1)
                     LabeledContent {
                         HStack(spacing: 6) {
                             if shown.isChecking {
@@ -592,7 +593,7 @@ struct DeviceSettingsView: View {
                                 // would otherwise carry into the popover).
                                 .popover(isPresented: $showPortsInfo, arrowEdge: .bottom) {
                                     VStack(alignment: .leading, spacing: 8) {
-                                        Text(PortSelection.infoText)
+                                        Text(PortSelection.infoText(convertersOnPort1: appState.convertersOnPort1))
                                         SeeHelpLink(section: .twoUnits, appState: appState, popover: $showPortsInfo)
                                     }
                                     .font(.callout)
@@ -604,7 +605,7 @@ struct DeviceSettingsView: View {
                         }
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(PortSelection.explanationLines, id: \.self) { Text($0) }
+                        ForEach(PortSelection.explanationLines(convertersOnPort1: appState.convertersOnPort1), id: \.self) { Text($0) }
                         if let status = shown.statusLine {
                             if shown.statusIsRefusal {
                                 // A refused request: stands apart from the
@@ -1036,7 +1037,7 @@ struct DeviceSettingsView: View {
                             // One row per unit, by port, in the order they are cabled.
                             ConverterUnitRows(appState: appState, system: system)
                             if appState.port2ConverterSection != nil {
-                                Text("Maestro shows these channels on the Input and Output pages. They are not in the Mixer or the routing pages yet.")
+                                Text("Maestro shows these channels on the Input and Output pages. They are not in the routing pages yet.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1104,7 +1105,8 @@ struct DeviceSettingsView: View {
                     if port2.isNotInUse(sixtyFourSelected: appState.portSelection.sixtyFourSelected) {
                         LabeledContent(SecondPortState.notInUseLabel, value: SecondPortState.notInUseValue)
                     } else if appState.portSelection.selection != nil {
-                        let shown = PortsPresentation(model: appState.portSelection, state: port2)
+                        let shown = PortsPresentation(model: appState.portSelection, state: port2,
+                                                       convertersOnPort1: appState.convertersOnPort1)
                         ForEach(Array(shown.rows.filter { !port2UnitsListedAbove || !$0.label.hasPrefix("Port 2 Unit") }
                             .enumerated()), id: \.offset) { _, row in
                             LabeledContent(row.label, value: SecondPortState.portValue(
@@ -1112,7 +1114,7 @@ struct DeviceSettingsView: View {
                         }
                     } else {
                         // A stage-1 driver (no selector): its rows as before.
-                        ForEach(Array(port2.deviceInfoRows.filter { !port2UnitsListedAbove || !$0.label.hasPrefix("Port 2 Unit") }
+                        ForEach(Array(port2.deviceInfoRows(convertersOnPort1: appState.convertersOnPort1).filter { !port2UnitsListedAbove || !$0.label.hasPrefix("Port 2 Unit") }
                             .enumerated()), id: \.offset) { _, row in
                             LabeledContent(row.label, value: row.value)
                         }
@@ -1624,7 +1626,8 @@ struct DeviceSettingsView: View {
             report.connectedUnitLines.append(raw)
         }
         report.port2Lines = (appState.secondPortState?.reportLines(
-            sixtyFourSelected: appState.portSelection.sixtyFourSelected) ?? [])
+            sixtyFourSelected: appState.portSelection.sixtyFourSelected,
+            convertersOnPort1: appState.convertersOnPort1) ?? [])
             .map { SecondPortState.portLine($0, convertersOnPort1: appState.convertersOnPort1) }
         report.vbusLine = appState.vbusReportLine
         report.unitBLines = appState.unitBDeviceInfoReportLines

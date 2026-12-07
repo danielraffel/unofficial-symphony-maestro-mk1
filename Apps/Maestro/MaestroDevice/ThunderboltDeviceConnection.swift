@@ -40,6 +40,9 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// Listener storage (NSLock-protected, same pattern as XPCDeviceConnection).
     private let listenerLock = NSLock()
     private let presetLock = NSRecursiveLock()
+    /// Mixer writes from page recall, edits, and lifecycle restoration share
+    /// one async tail so awaited restores cannot interleave commands.
+    private let mixerWriteQueue = ThunderboltMixerWriteQueue()
     private var presetOutputRoutes: [UInt8: UInt8] = [:]
     private var presetCardInputRoutes: [Int: Int] = [:]
     /// Where the clock source answer comes from; see `ThunderboltClockState`.
@@ -661,6 +664,14 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
                                     shouldContinue: @escaping @Sendable () -> Bool,
                                     gap: Duration = CardMixerReplay.commandGap) async throws {
         guard !writes.isEmpty else { return }
+        try await mixerWriteQueue.run { [self] in
+            try await writeCardMixerEditsUnqueued(writes, shouldContinue: shouldContinue, gap: gap)
+        }
+    }
+
+    private func writeCardMixerEditsUnqueued(_ writes: [ThunderboltPreset.Write],
+                                             shouldContinue: @escaping @Sendable () -> Bool,
+                                             gap: Duration) async throws {
         try await CardMixerReplay.run([writes],
             validateMixer: {
                 try self.withPresetLock {
@@ -993,6 +1004,19 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     public let cardMixers = CardMixerLedger()
 
     public func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws {
+        if Self.mixerEditSelectors.contains(address.selector) {
+            // Fence a whole-mixer write that is already running: it stops at
+            // its next command instead of making this edit wait behind it.
+            mixerEdits.invalidate()
+            try await mixerWriteQueue.run { [self] in
+                try await setPropertyUnqueued(address, value: value)
+            }
+            return
+        }
+        try await setPropertyUnqueued(address, value: value)
+    }
+
+    private func setPropertyUnqueued(_ address: PropertyAddress, value: PropertyValue) async throws {
         if Self.mixerEditSelectors.contains(address.selector) {
             // An edit: a whole-mixer write in progress starts again from the
             // saved state.
@@ -1930,6 +1954,24 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transportType)
         guard status == noErr else { return false }
         return transportType == kAudioDeviceTransportTypeThunderbolt
+    }
+}
+
+/// A tiny FIFO for asynchronous card-mixer operations. The operation itself
+/// owns the connection's existing recursive lock for each individual command.
+private actor ThunderboltMixerWriteQueue {
+    private var tail: Task<Void, Never>?
+
+    func run(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+        let previous = tail
+        let current = Task {
+            await previous?.value
+            try await operation()
+        }
+        tail = Task {
+            _ = try? await current.value
+        }
+        try await current.value
     }
 }
 

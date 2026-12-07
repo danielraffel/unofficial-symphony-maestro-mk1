@@ -2177,9 +2177,11 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// Returns whether it landed.
     public func setUnitMixerWithRetry(
         _ address: PropertyAddress, value: PropertyValue,
-        retryDelay: Duration = .milliseconds(150)
+        retryDelay: Duration = .milliseconds(150),
+        shouldContinue: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> Bool {
         for attempt in 0..<2 {
+            if let shouldContinue, await !shouldContinue() { return false }
             do {
                 try await setProperty(address, value: value, helperMuted: nil)
                 return true

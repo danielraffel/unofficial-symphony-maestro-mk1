@@ -325,6 +325,15 @@ struct OutputControlsView: View {
                 .disabled(appState.activeUnit == .b)
                 .symphonyOnly(appState.converterRoutingSurface)
 
+                if let summary = appState.converterSystem?.summaryText(input: false),
+                   (appState.converterSystem?.channelRanges(input: false).count ?? 0) > 1 {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Spacer()
             }
             .padding(.horizontal, 16)
@@ -363,6 +372,12 @@ struct OutputControlsView: View {
                 HStack(alignment: .top, spacing: 0) {
                     // Analog output strips
                     ForEach(Array(0..<min(channels.count, analogOutputStripCount)), id: \.self) { i in
+                        if let system = layout.converterLayout,
+                           let range = system.channelRanges(input: false).first(where: { $0.first == i + 1 }) {
+                            Divider().opacity(0.4)
+                            ConverterUnitLabelColumn(range: range, input: false,
+                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
+                        }
                         if i > 0 {
                             Divider()
                                 .frame(height: nil)

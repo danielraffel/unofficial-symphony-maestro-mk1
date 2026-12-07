@@ -2,7 +2,218 @@ import Foundation
 import MaestroCore
 import MaestroDevice
 
+struct ConverterMixerActivation: Equatable {
+    let signature: String
+    let audioModeChanges: UInt32
+    let mixerInstanceNonce: UInt64?
+}
+
 extension AppState {
+    @MainActor
+    @discardableResult
+    func resetMixerDefaults(mixer: Int, editor: inout MixerEditorState, inputElements: [UInt32]) -> Task<Void, Never>? {
+        guard editor.canEdit(self) else { return nil }
+        let connection = device
+        let signature = converterSystem?.routingSignature
+        let topology = converterMixerTopologyGeneration.capture()
+        let empty = MixerChannelState(level: 0, pan: 0, isMuted: false, isSoloed: false)
+        let converterStart = editor.channels.count - port2ConverterMixerChannels.count
+        editor.channels = editor.channels.indices.map { $0 >= converterStart ? Self.newConverterMixerStrip : empty }
+        editor.swReturnChannel = empty
+        editor.softwareReturnSource = 0
+        editor.masterLevel = 0
+        editor.save(appState: self, selectedMixer: mixer)
+        editor = MixerEditorState(appState: self, selectedMixer: mixer)
+
+        guard let connection else { return nil }
+        let snapshot = editor
+        let usb = connection as? XPCDeviceConnection
+        let base = UInt32(mixer + 1) << 16
+        let master = base | UInt32(usb == nil ? USBMixerStrip.masterLogicalID : USBMixerStrip.master)
+        let softwareReturn = base | UInt32(usb == nil ? USBMixerStrip.softwareReturnLogicalID : USBMixerStrip.softwareReturn)
+        let savedSource = UInt32(clamping: mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)"))
+        let sendSource = softwareReturnPairCount > 0
+            && !TwoUnitMixer.isHeld(shown: 0, saved: savedSource, pairCount: softwareReturnPairCount)
+
+        mixerResetsInFlight += 1
+        return Task { @MainActor in
+            var completed = false
+            var anyStripWriteFailed = false
+            defer {
+                if !completed {
+                    print("[Maestro] Mixer reset did not complete; restoring the saved mixer state on the next service pass")
+                    converterMixerRestoreActivation = nil
+                    (connection as? ThunderboltDeviceConnection)?.cardMixers.noteOwed()
+                    if connection is XPCDeviceConnection {
+                        // USB: the restore puts the saved (reset) mixers on the unit.
+                        usbRestoreOwed = true
+                        usbRestoreRetryAfter = .distantPast
+                    }
+                }
+                mixerResetsInFlight -= 1
+            }
+            let isCurrent: @MainActor @Sendable () -> Bool = {
+                self.device === connection && connection.isConnected && snapshot.canEdit(self)
+                    && self.converterSystem?.routingSignature == signature
+                    && self.converterMixerTopologyGeneration.isCurrent(topology)
+            }
+            @MainActor
+            func write(_ selector: AudioPropertySelector, _ element: UInt32, _ value: PropertyValue) async -> Bool {
+                guard isCurrent() else {
+                    print("[Maestro] Mixer reset stopped before \(selector.rawValue) element \(element): connection or chain changed")
+                    return false
+                }
+                do {
+                    try await connection.setProperty(.init(selector: selector, element: element), value: value)
+                    return true
+                } catch {
+                    print("[Maestro] Mixer reset write \(selector.rawValue) element \(element) failed: \(error)")
+                    return false
+                }
+            }
+            if isCurrent(), mixerPageMayWriteStrips(mixer: mixer, recalling: false) {
+                for element in inputElements {
+                    guard isCurrent() else { return }
+                    // One strip's failed write does not stop the reset (as
+                    // before 0.9.43); only a changed connection or chain does.
+                    // A failure is remembered: the reset then ends as not
+                    // completed, so the saved state is put on the unit again.
+                    if await !write(.mixerChannelLevel, element, .float64(0)) { anyStripWriteFailed = true }
+                    if await !write(.mixerChannelMute, element, .bool(false)) { anyStripWriteFailed = true }
+                }
+                guard isCurrent() else { return }
+                if await !write(.mixerChannelLevel, master, .float64(0)) { anyStripWriteFailed = true }
+            }
+            guard isCurrent() else { return }
+            if let tb = connection as? ThunderboltDeviceConnection {
+                guard await resetPort2ConverterMixerToDefaults(tb, mixer: mixer) else { return }
+            }
+            if sendSource { guard await write(.mixerSoftwareReturnID, base, .uint32(0)) else { return } }
+            if let usb {
+                // Keep helper processing in place until the unit has the
+                // captured mixer's Software Return controls.
+                let controls: [(AudioPropertySelector, PropertyValue)] = [
+                    (.mixerChannelLevel, .float64(0)), (.mixerChannelMute, .bool(false)),
+                    (.mixerChannelSolo, .bool(false))
+                ]
+                for (selector, value) in controls {
+                    guard isCurrent() else { return }
+                    let address = PropertyAddress(selector: selector, element: softwareReturn)
+                    if await !usb.setUnitMixerWithRetry(address, value: value, shouldContinue: isCurrent) {
+                        print("[Maestro] Mixer reset USB write \(selector.rawValue) element \(softwareReturn) failed")
+                        return
+                    }
+                }
+                guard isCurrent() else { return }
+                usb.applyHelperSoftwareReturn(usbHelperSoftwareReturn(editing: (mixer, 0, false)))
+            } else {
+                guard await write(.mixerChannelLevel, softwareReturn, .float64(0)) else { return }
+                guard await write(.mixerChannelPan, softwareReturn, .float64(0)) else { return }
+                guard await write(.mixerChannelMute, softwareReturn, .bool(false)) else { return }
+                guard await write(.mixerChannelSolo, softwareReturn, .bool(false)) else { return }
+            }
+            completed = !anyStripWriteFailed
+        }
+    }
+
+    private func port2ConverterMixerStates(mixer: Int, count: Int, signature: String) -> [MixerChannelState] {
+        let key = ChannelStateStore.converterMixerKey(signature: signature, mixer: mixer,
+                                                       simulated: connectionMode == .simulated)
+        let saved: [MixerChannelState] = channelStateStore.load(key) ?? []
+        return Array(saved.prefix(count))
+            + Array(repeating: Self.newConverterMixerStrip, count: max(0, count - saved.count))
+    }
+
+    /// The Mixer page's Reset Mixer Defaults path uses this same write stage
+    /// for converter strips, keeping their safety default muted on the card.
+    @MainActor
+    @discardableResult
+    func resetPort2ConverterMixerToDefaults(_ tb: ThunderboltDeviceConnection, mixer: Int) async -> Bool {
+        guard device === tb, connectionMode == .hardware,
+              let system = converterSystem, system.port2Counted,
+              !port2ConverterMixerChannels.isEmpty else { return true }
+        let states = Array(repeating: Self.newConverterMixerStrip,
+                           count: port2ConverterMixerChannels.count)
+        // Only the mix being reset: the other mix keeps what the user set.
+        guard (0..<2).contains(mixer) else { return true }
+        let writes = ConverterMixerReplay.writes(mixer: mixer, channels: port2ConverterMixerChannels, states: states)
+        let topology = converterMixerTopologyGeneration
+        let generation = topology.capture()
+        do {
+            try await tb.writeCardMixerEdits(writes, shouldContinue: {
+                tb.isConnected && topology.isCurrent(generation)
+            }, gap: cardMixerCommandGap)
+            return true
+        } catch {
+            print("[Maestro] Converter mixer reset failed: \(error)")
+            return false
+        }
+    }
+
+    /// Replay the converter-only card mixer inputs once port 2 is confirmed
+    /// active. It uses the same paced, serialized write path and bounded retry
+    /// rule as the existing card-mixer restore.
+    @MainActor
+    func servicePort2ConverterMixerRestore(_ tb: ThunderboltDeviceConnection) async {
+        guard device === tb, connectionMode == .hardware,
+              let system = converterSystem,
+              system.port2Counted,
+              let port2 = secondPortState, port2.audioActive,
+              !port2ConverterMixerChannels.isEmpty,
+              !converterMixerRestoreInFlight else { return }
+        let signature = system.routingSignature
+        let activation = ConverterMixerActivation(signature: signature,
+                                                   audioModeChanges: port2.audioModeChanges,
+                                                   mixerInstanceNonce: tb.linkState()?.mixerInstance?.nonce)
+        guard converterMixerRestoreActivation != activation else { return }
+        let channels = port2ConverterMixerChannels
+        let edits = tb.mixerEdits
+        let topology = converterMixerTopologyGeneration
+        let editGeneration = edits.capture()
+        let topologyGeneration = topology.capture()
+        converterMixerRestoreInFlight = true
+        defer { converterMixerRestoreInFlight = false }
+        let gap = cardMixerCommandGap
+        for attempt in 0..<CardMixerReplay.maxAttempts {
+            guard device === tb, connectionMode == .hardware,
+                  converterSystem?.routingSignature == signature,
+                  secondPortState?.audioActive == true,
+                  topology.isCurrent(topologyGeneration),
+                  edits.isCurrent(editGeneration) else {
+                converterMixerRestoreActivation = nil
+                return
+            }
+            // Read the saved state at the start of each attempt. If a Mixer
+            // page edit happens during the transaction, the generation fence
+            // aborts before the next command and the next health pass rebuilds
+            // from the user's newly saved values.
+            var writes: [ThunderboltPreset.Write] = []
+            for mixer in 0..<2 {
+                let states = port2ConverterMixerStates(mixer: mixer, count: channels.count, signature: signature)
+                writes += ConverterMixerReplay.writes(mixer: mixer, channels: channels, states: states)
+            }
+            guard !writes.isEmpty else { return }
+            do {
+                try await tb.writeCardMixerEdits(writes, shouldContinue: {
+                    tb.isConnected && edits.isCurrent(editGeneration) && topology.isCurrent(topologyGeneration)
+                }, gap: gap)
+                guard edits.isCurrent(editGeneration), topology.isCurrent(topologyGeneration),
+                      converterSystem?.routingSignature == signature else {
+                    converterMixerRestoreActivation = nil
+                    return
+                }
+                converterMixerRestoreActivation = activation
+                print("[Maestro] Port-2 converter card mixers restored: \(writes.count) commands")
+                return
+            } catch {
+                print("[Maestro] Port-2 converter card mixer restore attempt \(attempt + 1) failed: \(error)")
+                if attempt + 1 < CardMixerReplay.maxAttempts {
+                    try? await Task.sleep(for: cardMixerEditQuietWindow)
+                }
+            }
+        }
+    }
+
     /// Input routing changes the receive slots under the card mixer. Rebuild
     /// both mixers immediately after a successful route write. A driver
     /// in-place recovery with non-default routing can still expose defaults

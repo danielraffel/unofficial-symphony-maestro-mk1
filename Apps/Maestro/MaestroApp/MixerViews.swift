@@ -151,8 +151,16 @@ struct MixerView: View {
 
     private var unitACount: Int { appState.cardLayout.mixerChannels.count }
 
+    private var converterBaseIndex: Int {
+        unitACount + (appState.unitBOnCard ? (appState.unitBLayout?.mixerChannels.count ?? 0) : 0)
+    }
+
+    private func isPort2ConverterChannel(_ index: Int) -> Bool {
+        index >= converterBaseIndex && index < converterBaseIndex + appState.port2ConverterMixerChannels.count
+    }
+
     private func isUnitBChannel(_ index: Int) -> Bool {
-        appState.unitBOnCard && index >= unitACount
+        appState.unitBOnCard && index >= unitACount && !isPort2ConverterChannel(index)
     }
 
     private func localChannelIndex(_ index: Int) -> Int {
@@ -678,25 +686,11 @@ struct MixerView: View {
         lastSelectedChannel = nil
         batchDragStartLevels.removeAll()
         batchDragStartPans.removeAll()
-        let empty = MixerChannelState(level: 0, pan: 0, isMuted: false, isSoloed: false)
-        editor.channels = Array(repeating: empty, count: editor.channels.count)
-        editor.swReturnChannel = empty
-        editor.swReturnLeftLevel = 0
-        editor.swReturnRightLevel = 0
-        editor.softwareReturnSource = 0
-        editor.masterLevel = 0
-        editor.masterLeftLevel = 0
-        editor.masterRightLevel = 0
-        saveMixerState()
-        initializeChannels()
-        Task {
-            await syncMixerToHardware()
-            await writeSWReturnLevel(0)
-            await centreSWReturnPanOnCard()
-            await writeSWReturnMute(false)
-            await writeSWReturnSolo(false)
-            await writeSoftwareReturnSource(0)
+        let inputs = (0..<min(editor.channels.count, channelCount)).compactMap { index -> UInt32? in
+            guard !isPort2ConverterChannel(index) else { return nil }
+            return mixerElement(channel: index)
         }
+        appState.resetMixerDefaults(mixer: selectedMixer, editor: &editor, inputElements: inputs)
     }
 
     // MARK: - Batch Operations
@@ -970,6 +964,7 @@ struct MixerView: View {
     }
 
     private func customChannelLabel(for index: Int) -> String {
+        if isPort2ConverterChannel(index) { return "" }
         let names = isUnitBChannel(index) ? decodeNames(unitBChannelNamesJSON) : decodeNames(channelNamesJSON)
         let local = localChannelIndex(index)
         return local < names.count ? names[local] : ""
@@ -978,13 +973,17 @@ struct MixerView: View {
     private var mixerStripLabels: [String] {
         let a = appState.inputNamingLayout(for: .a, labels: decodeNames(channelNamesJSON))
             .mixerChannels.map(\.label)
-        guard appState.unitBOnCard else { return a }
-        let b = appState.inputNamingLayout(for: .b, labels: decodeNames(unitBChannelNamesJSON))
-            .mixerChannels.map { TwoUnitMixer.unitChannelName($0.label, prefix: appState.unitBPeripheralPrefix) }
-        return a + b
+        var result = a
+        if appState.unitBOnCard {
+            result += appState.inputNamingLayout(for: .b, labels: decodeNames(unitBChannelNamesJSON))
+                .mixerChannels.map { TwoUnitMixer.unitChannelName($0.label, prefix: appState.unitBPeripheralPrefix) }
+        }
+        result += appState.port2ConverterMixerChannels.map(\.label)
+        return result
     }
 
     private func setCustomChannelLabel(_ value: String, for index: Int) {
+        guard !isPort2ConverterChannel(index) else { return }
         let unitB = isUnitBChannel(index)
         var names = unitB ? decodeNames(unitBChannelNamesJSON) : decodeNames(channelNamesJSON)
         let local = localChannelIndex(index)
@@ -1012,6 +1011,7 @@ struct MixerView: View {
     /// `Docs/2026-11-21-parity-differences.md:103` (C9). The meter map's nil
     /// entry is the exact unrouted condition.
     private func isChannelRouted(_ index: Int) -> Bool {
+        if isPort2ConverterChannel(index) { return true }
         guard appState.transportType == .thunderbolt,
               appState.connectedUnit == nil,
               !appState.converterRoutingSurface else { return true }
@@ -1103,6 +1103,16 @@ struct MixerView: View {
                 try await device.setProperty(
                     PropertyAddress(selector: .mixerChannelMute, element: elem),
                     value: .bool(ch.isMuted))
+                if isPort2ConverterChannel(i) {
+                    guard loaded.canEdit(appState), appState.device === device else { return }
+                    try await device.setProperty(
+                        PropertyAddress(selector: .mixerChannelPan, element: elem),
+                        value: .float64(ch.pan))
+                    guard loaded.canEdit(appState), appState.device === device else { return }
+                    try await device.setProperty(
+                        PropertyAddress(selector: .mixerChannelSolo, element: elem),
+                        value: .bool(ch.isSoloed))
+                }
             } catch {
                 // Non-critical — channel may not exist on this board config
             }
@@ -1135,6 +1145,12 @@ struct MixerView: View {
     /// selectedMixer is 0-based in UI; USB protocol mixer IDs are 1-based.
     private func mixerElement(channel: Int, includeUnrouted: Bool = false) -> UInt32? {
         guard channel >= 0 else { return nil }
+        if isPort2ConverterChannel(channel) {
+            let local = channel - converterBaseIndex
+            guard appState.port2ConverterMixerChannels.indices.contains(local) else { return nil }
+            return (UInt32(selectedMixer + 1) << 16)
+                | UInt32(appState.port2ConverterMixerChannels[local].hardwareIndex)
+        }
         if usbDevice != nil, channel >= mixerChannels.count {
             return (UInt32(selectedMixer + 1) << 16) | UInt32(channel)
         }

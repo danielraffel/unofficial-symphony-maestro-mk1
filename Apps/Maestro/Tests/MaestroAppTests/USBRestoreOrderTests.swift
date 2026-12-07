@@ -661,6 +661,93 @@ struct USBRestoreOrderTests {
         #expect(unit.writes.suffix(2).map { $0.data } == [[226, 64], [227, 65]])
     }
 
+    @Test("a failed headphone selection is owed and retried by the USB restore service")
+    func failedHeadphoneSelectionIsRetried() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, usb, unit) = try makeState(uid: "order-hp-selection-failed", identity: 0xF2A0_0015,
+                                               routeMixer1ToLine12: false)
+        saveHeadphone1Source(0, usb)
+        unit.shouldFail = { $0.isHeadphoneRoute }
+
+        #expect(await !HeadphoneCrosspoint.apply(.headphone1, sourceID: 0, device: usb,
+                                                 cachedRoutes: state.cachedOutputRouteMap(), state: state))
+        #expect(state.usbRestoreOwed)
+
+        unit.shouldFail = nil
+        state.usbRestoreRetryAfter = .distantPast
+        state.serviceUSBRestore(usb)
+        await state.usbRestoreServiceTask?.value
+        #expect(unit.writes.suffix(2).map { $0.data } == [[224, 192], [225, 193]])
+        #expect(!state.usbRestoreOwed)
+    }
+
+    @Test("a failed headphone write followed by helper restart invalidates mixer readiness")
+    func failedHeadphoneWriteThenHelperRestart() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, usb, unit) = try makeState(uid: "order-hp-restart-after-failure", identity: 0xF2A0_0018)
+        saveHeadphone1Source(0, usb)
+        await state.restoreUSBMixerAfterRecovery(usb, helperMixer: 0)
+        #expect(state.usbRestoredHelperEpoch == usb.helperEpoch)
+        let cachedRoutes = state.cachedOutputRouteMap()
+        // Hold the retry service where identity is pending so a route can be
+        // attempted after it sees the restart and before it writes the mixers.
+        let identity = state.unitAIdentityState
+        state.unitAIdentityState = .pending
+        unit.shouldFail = { $0.isHeadphoneRoute }
+        #expect(await !HeadphoneCrosspoint.apply(.headphone1, sourceID: 0, device: usb,
+                                                 cachedRoutes: cachedRoutes, state: state))
+        #expect(state.usbRestoreOwed)
+        #expect(state.usbMixerIsWritten(0))
+        unit.shouldFail = nil
+        unit.restartHelper()
+        let before = unit.writes.count
+        state.serviceUSBRestore(usb)
+        #expect(!state.usbMixerIsWritten(0))
+        #expect(await !HeadphoneCrosspoint.apply(.headphone1, sourceID: 0, device: usb,
+                                                 cachedRoutes: cachedRoutes, state: state))
+        #expect(!unit.writes[before...].contains { $0.isMixerFedHeadphone })
+        state.unitAIdentityState = identity
+        state.serviceUSBRestore(usb)
+        #expect(state.usbRestoreServiceTask != nil)
+        await state.usbRestoreServiceTask?.value
+        #expect(state.usbMixerIsWritten(0))
+        let retry = Array(unit.writes[before...])
+        #expect(retry.contains { $0.isMixerFedHeadphone })
+        #expect(USBWriteLogChecker.violations(retry, strips: strips(state)) == [])
+    }
+
+    @Test("reducing speaker sets reapplies saved headphone crosspoints")
+    func reducingSpeakerSetsReappliesHeadphoneCrosspoints() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, usb, unit) = try makeState(uid: "order-speaker-set-reduce", identity: 0xF2A0_0016,
+                                               routeMixer1ToLine12: false)
+        state.peripheralRoutingCache(direction: "output").save([8: Set([1])])
+        saveHeadphone1Source(1, usb)
+
+        await state.applySpeakerSetRouting(from: SpeakerOutputLogic.twoSpeakerSets,
+                                           to: SpeakerOutputLogic.stereo, device: usb)
+
+        #expect(unit.writes.suffix(4).map { $0.data } == [[34, 194], [35, 195], [224, 194], [225, 195]])
+    }
+
+    @Test("increasing speaker sets reapplies saved headphone crosspoints")
+    func increasingSpeakerSetsReappliesHeadphoneCrosspoints() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, usb, unit) = try makeState(uid: "order-speaker-set-increase", identity: 0xF2A0_0017,
+                                               routeMixer1ToLine12: false)
+        state.peripheralRoutingCache(direction: "output").save([0: Set([0])])
+        saveHeadphone1Source(1, usb)
+
+        await state.applySpeakerSetRouting(from: SpeakerOutputLogic.stereo,
+                                           to: SpeakerOutputLogic.twoSpeakerSets, device: usb)
+
+        #expect(unit.writes.suffix(4).map { $0.data } == [[34, 192], [35, 193], [224, 192], [225, 193]])
+    }
+
     @Test("a route that cannot be taken off a mixer: that run writes no strip")
     func noStripWhileARouteCannotBeMoved() async throws {
         let restore = restoringDefaults()

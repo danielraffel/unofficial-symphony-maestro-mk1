@@ -230,6 +230,14 @@ public struct SecondPortState: Sendable, Equatable {
         return "Off: 32 channels, port 1 only"
     }
 
+    public func audioText(convertersOnPort1: Bool) -> String {
+        guard convertersOnPort1, audioActive else { return audioText }
+        if audioPublished64 {
+            return "On: 64 channels (DAW channels are listed for each unit)"
+        }
+        return "On: 64 channels (DAW channels are listed for each unit; Core Audio has not switched yet)"
+    }
+
     /// The last phase alignment, nil until one has run.
     public var phaseText: String? {
         guard phase & Self.phaseValid != 0 else { return nil }
@@ -308,13 +316,17 @@ public struct SecondPortState: Sendable, Equatable {
     /// Every row, for the copied details (and for a stage-1 driver, which has
     /// no picker). Empty unless the experiment is on.
     public var deviceInfoRows: [(label: String, value: String)] {
+        deviceInfoRows(convertersOnPort1: false)
+    }
+
+    public func deviceInfoRows(convertersOnPort1: Bool) -> [(label: String, value: String)] {
         guard experimentOn else { return [] }
         var rows: [(label: String, value: String)] = [
             (Self.experimentLabel, audio == 0 ? Self.experimentValue : Self.experimentValueWithAudio),
         ]
         // Stage 2 rows only from a driver that reports stage 2.
         if audio != 0 {
-            rows.append(("Port 2 Audio", audioText))
+            rows.append(("Port 2 Audio", audioText(convertersOnPort1: convertersOnPort1)))
             if let phaseText { rows.append(("Port 2 Phase", phaseText)) }
         }
         rows.append(("Port 2 Link", linkText))
@@ -361,8 +373,12 @@ public struct SecondPortState: Sendable, Equatable {
     /// The lines added to the copied device details. Empty unless the
     /// experiment is on, so every other report is unchanged.
     public var reportLines: [String] {
+        reportLines(convertersOnPort1: false)
+    }
+
+    public func reportLines(convertersOnPort1: Bool) -> [String] {
         guard experimentOn else { return [] }
-        return deviceInfoRows.map { "\($0.label): \($0.value)" } + ["Port 2 Raw: \(rawText)"]
+        return deviceInfoRows(convertersOnPort1: convertersOnPort1).map { "\($0.label): \($0.value)" } + ["Port 2 Raw: \(rawText)"]
     }
 
     /// The one line that stands for port 2 while it has nothing to report.
@@ -407,9 +423,19 @@ public struct SecondPortState: Sendable, Equatable {
     /// Port 1, then `reportLines`, folded into `notInUseLine` when port 2
     /// is not in use. Empty when the experiment is off (one-port driver).
     public func reportLines(sixtyFourSelected: Bool) -> [String] {
+        reportLines(sixtyFourSelected: sixtyFourSelected, convertersOnPort1: false)
+    }
+
+    public func reportLines(sixtyFourSelected: Bool, convertersOnPort1: Bool) -> [String] {
         guard experimentOn else { return [] }
-        if isNotInUse(sixtyFourSelected: sixtyFourSelected) { return [Self.port1Line, Self.notInUseLine] }
-        return [Self.port1Line] + (audioActive ? [Self.port2InUseLine] : []) + reportLines
+        if isNotInUse(sixtyFourSelected: sixtyFourSelected) {
+            let port1 = Self.portLine(Self.port1Line, convertersOnPort1: convertersOnPort1)
+            return [port1, Self.notInUseLine]
+        }
+        let port2 = Self.portLine(Self.port2InUseLine, convertersOnPort1: convertersOnPort1)
+        return [Self.portLine(Self.port1Line, convertersOnPort1: convertersOnPort1)]
+            + (audioActive ? [port2] : [])
+            + reportLines(convertersOnPort1: convertersOnPort1)
     }
 
     private static func hex(_ value: UInt32, digits: Int = 8) -> String {

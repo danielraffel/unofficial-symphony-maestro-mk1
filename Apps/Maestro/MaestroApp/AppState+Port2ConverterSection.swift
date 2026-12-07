@@ -7,48 +7,63 @@ extension AppState {
     /// or retained levels.
     func syncPort2ConverterMeterLevels() {
         let section = port2ConverterSection
-        guard section != port2ConverterMeterSection else { return }
-        port2ConverterMeterSection = section
-        port2ConverterInputMeterLevels = section.map {
-            Array(repeating: -60.0, count: $0.inputs.count)
-        } ?? []
-        port2ConverterOutputMeterLevels = section.map {
-            Array(repeating: -60.0, count: $0.outputs.count)
-        } ?? []
+        if section != port2ConverterMeterSection {
+            port2ConverterMeterSection = section
+            port2ConverterInputMeterLevels = Array(repeating: -60.0, count: section?.inputs.count ?? 0)
+            port2ConverterOutputMeterLevels = Array(repeating: -60.0, count: section?.outputs.count ?? 0)
+        }
+        let mixerCount = port2ConverterMixerChannels.count
+        let signature = converterSystem?.routingSignature
+        if mixerCount != port2ConverterMixerMeterLevels.count || signature != port2ConverterMeterSignature {
+            port2ConverterMeterSignature = signature
+            port2ConverterMixerMeterLevels = Array(repeating: -60.0, count: mixerCount)
+            port2ConverterMixerPeakHold = Array(repeating: -60.0, count: mixerCount)
+        }
     }
 
     func updatePort2ConverterCardMeters(_ words: [UInt32]) {
-        guard let section = port2ConverterSection else { return }
         let level: (Int) -> Double = { index in
             guard words.indices.contains(index) else { return -60.0 }
             return MeterReading.card(word: words[index]).level
         }
-        port2ConverterInputMeterLevels = smoothMeterLevels(
-            port2ConverterInputMeterLevels,
-            raw: section.inputs.map { level($0.meterWord) })
-        port2ConverterOutputMeterLevels = smoothMeterLevels(
-            port2ConverterOutputMeterLevels,
-            raw: section.outputs.map { level($0.meterWord) })
+        let channels = port2ConverterMixerChannels
+        if !channels.isEmpty {
+            port2ConverterMixerMeterLevels = smoothMeterLevels(
+                port2ConverterMixerMeterLevels,
+                raw: channels.map { $0.meterWord.map(level) ?? -60.0 })
+        }
+        if let section = port2ConverterSection {
+            port2ConverterInputMeterLevels = smoothMeterLevels(
+                port2ConverterInputMeterLevels,
+                raw: section.inputs.map { level($0.meterWord) })
+            port2ConverterOutputMeterLevels = smoothMeterLevels(
+                port2ConverterOutputMeterLevels,
+                raw: section.outputs.map { level($0.meterWord) })
+        }
     }
 
     /// Core Audio peaks are indexed by the 0-based host channel, while the
     /// section stores the driver's 1-based channel number for display.
     func updatePort2ConverterSoftwareMeters(inputPeaks: [Float]?, outputPeaks: [Float]?) {
-        guard let section = port2ConverterSection else { return }
-        func level(_ hostChannel: Int, from peaks: [Float]?) -> Double {
-            guard let peaks, peaks.indices.contains(hostChannel - 1) else { return -60.0 }
-            let peak = peaks[hostChannel - 1]
+        func level(_ index: Int, from peaks: [Float]) -> Double {
+            guard peaks.indices.contains(index) else { return -60.0 }
+            let peak = peaks[index]
             return (peak.isNaN || peak.isInfinite || peak < -60.0) ? -60.0 : Double(peak)
         }
         if let inputPeaks {
-            port2ConverterInputMeterLevels = smoothMeterLevels(
-                port2ConverterInputMeterLevels,
-                raw: section.inputs.map { level($0.hostChannel, from: inputPeaks) })
+            port2ConverterMixerMeterLevels = smoothMeterLevels(
+                port2ConverterMixerMeterLevels,
+                raw: port2ConverterMixerChannels.map { level($0.hostChannel ?? -1, from: inputPeaks) })
+            if let section = port2ConverterSection {
+                port2ConverterInputMeterLevels = smoothMeterLevels(
+                    port2ConverterInputMeterLevels,
+                    raw: section.inputs.map { level($0.hostChannel - 1, from: inputPeaks) })
+            }
         }
-        if let outputPeaks {
+        if let section = port2ConverterSection, let outputPeaks {
             port2ConverterOutputMeterLevels = smoothMeterLevels(
                 port2ConverterOutputMeterLevels,
-                raw: section.outputs.map { level($0.hostChannel, from: outputPeaks) })
+                raw: section.outputs.map { level($0.hostChannel - 1, from: outputPeaks) })
         }
     }
 }

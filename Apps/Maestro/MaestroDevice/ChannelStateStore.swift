@@ -32,6 +32,9 @@ public struct ChannelStateStore {
     public static let inputKey = "inputChannelStates"
     public static let outputKey = "outputChannelStates"
     public static func mixerKey(_ mixer: Int) -> String { "mixerState_\(mixer)" }
+    public static func converterMixerKey(signature: String, mixer: Int, simulated: Bool = false) -> String {
+        "converterMixerState.v1.port2.\(simulated ? "sim:" : "")\(signature).mixer\(mixer)"
+    }
 
     private let defaults: UserDefaults
     /// Scope suffix, or nil to use the legacy unscoped key.

@@ -4,6 +4,7 @@ import MaestroDevice
 
 enum DisplayMeterBank: Hashable {
     case input, output, digitalInput, digitalOutput, mixer
+    case port2ConverterMixer
     case unitBInput, unitBOutput, unitBDigitalInput, unitBDigitalOutput
 }
 
@@ -47,6 +48,7 @@ extension AppState {
         digitalInputPeakHold = advance(.digitalInput, digitalInputMeterLevels, settingsA)
         digitalOutputPeakHold = advance(.digitalOutput, digitalOutputMeterLevels, settingsA)
         mixerPeakHold = advance(.mixer, mixerMeterLevels, settingsA)
+        port2ConverterMixerPeakHold = advance(.port2ConverterMixer, port2ConverterMixerMeterLevels, settingsA)
         if unitBOnCard {
             unitBInputPeakHold = advance(.unitBInput, unitBInputMeterLevels, settingsB)
             unitBOutputPeakHold = advance(.unitBOutput, unitBOutputMeterLevels, settingsB)
@@ -65,7 +67,8 @@ extension AppState {
         meterOvers.removeAll()
         for keyPath in [\.inputPeakHold, \.outputPeakHold, \.digitalInputPeakHold,
                         \.digitalOutputPeakHold, \.mixerPeakHold, \.unitBInputPeakHold,
-                        \.unitBOutputPeakHold, \.unitBDigitalInputPeakHold, \.unitBDigitalOutputPeakHold]
+                        \.unitBOutputPeakHold, \.unitBDigitalInputPeakHold, \.unitBDigitalOutputPeakHold,
+                        \.port2ConverterMixerPeakHold]
             as [ReferenceWritableKeyPath<AppState, [Double]>] {
             self[keyPath: keyPath] = Array(repeating: -60, count: self[keyPath: keyPath].count)
         }
@@ -97,7 +100,17 @@ extension AppState {
         var bank = DisplayMeterBank.input
         var levels = inputMeterLevels
         var peaks = inputPeakHold
-        if unitBOnCard, strip >= cardLayout.mixerChannels.count {
+        let converterStart = cardLayout.mixerChannels.count + (unitBOnCard ? (unitBLayout?.mixerChannels.count ?? 0) : 0)
+        if port2ConverterMixerChannels.indices.contains(strip - converterStart) {
+            // The dedicated converter bank follows the counted port-2 mixer
+            // channels for every converter topology. Port2ConverterSection is
+            // only a read-only Device Info surface for Symphony-plus-
+            // converters, so it cannot be the bank's gate.
+            index = strip - converterStart
+            levels = port2ConverterMixerMeterLevels
+            peaks = port2ConverterMixerPeakHold
+            bank = .port2ConverterMixer
+        } else if unitBOnCard, strip >= cardLayout.mixerChannels.count {
             index -= cardLayout.mixerChannels.count
             bank = .unitBInput
             levels = unitBInputMeterLevels

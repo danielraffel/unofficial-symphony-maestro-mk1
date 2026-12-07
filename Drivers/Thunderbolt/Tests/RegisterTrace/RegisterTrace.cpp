@@ -160,6 +160,7 @@ struct Unit {
     bool    passing = false;
     uint8_t phase = 0x20;             // reply to XLINK_CMD_WCLK_PHASE (0x09)
     bool    answersPhase = true;
+    bool    answersXtd = true;
     uint32_t unmutes = 0;             // UNMUTE (0x0A, data 0x80) commands addressed to it
     uint8_t  authOut[16] = {};        // AUTH_WRITE bytes since AUTH_START
     uint32_t authIdx = 0;
@@ -459,7 +460,8 @@ struct Port {
                 dropNextDownstreamInquire = false;
                 break;
             }
-            if (u) reply(addr, cmd, cmd == 0x05 ? u->inquire : u->xtd);
+            if (u && (cmd == 0x05 || u->answersXtd))
+                reply(addr, cmd, cmd == 0x05 ? u->inquire : u->xtd);
             break;
         }
         case 0x09:
@@ -741,6 +743,8 @@ struct Options {
     std::vector<Unit> port1Units;         // converters on port 1 other than the default AD,DA
     std::vector<Unit> port2Units;         // converters on port 2 other than the default AD,DA
     bool        delayedDownstreamProbe = false;
+    bool        port1ConvertersHoldAddresses = false;
+    bool        port2ConvertersHoldAddresses = false;
     int         slotType[2] = { -1, -1 }; // port 1 Symphony: 0xA1 answers (-1: the fake's default)
     std::deque<int> boardTypeScript;      // port 1 Symphony: Port::boardTypeScript from Start
 };
@@ -789,6 +793,13 @@ static void RunScenario(const Options &o, Run &r)
     card.gatePort2 = o.portCountProperty == 2;
     if (!o.lateSymphony) Attach(card.port[0], o.port1);
     if (!o.port1Units.empty() && o.port1 == Port::Converters) card.port[0].units = o.port1Units;
+    if (o.port1 == Port::Converters && o.port1ConvertersHoldAddresses) {
+        card.port[0].unitsHoldAddress = true;
+        for (size_t i = 0; i < card.port[0].units.size(); i++) {
+            card.port[0].units[i].addr = (uint8_t)(i + 1);
+            card.port[0].units[i].passing = i > 0;
+        }
+    }
     card.port[0].dropNextDownstreamInquire = o.delayedDownstreamProbe;
     card.port[0].dropVendorReads = o.dropVendorReads;
     card.port[0].symphonyInquire = o.symphonyInquire;
@@ -808,6 +819,13 @@ static void RunScenario(const Options &o, Run &r)
     card.port[0].boardTypeScript = o.boardTypeScript;
     if (!o.latePort2) Attach(card.port[1], o.port2);
     if (!o.latePort2 && o.port2 == Port::Converters && !o.port2Units.empty()) card.port[1].units = o.port2Units;
+    if (o.port2 == Port::Converters && o.port2ConvertersHoldAddresses) {
+        card.port[1].unitsHoldAddress = true;
+        for (size_t i = 0; i < card.port[1].units.size(); i++) {
+            card.port[1].units[i].addr = (uint8_t)(i + 1);
+            card.port[1].units[i].passing = i > 0;
+        }
+    }
     card.port[1].dropNextDownstreamInquire = o.delayedDownstreamProbe;
     if (o.port2 == Port::Symphony) {
         // Two cards: all eight banks. One card: what report 6F64285E showed.
@@ -2044,6 +2062,8 @@ static std::vector<Options> SinglePortScenarios()
     { Options o; o.name = "p1-converters"; o.port1 = Port::Converters; o.port2 = Port::Converters; v.push_back(o); }
     { Options o; o.name = "p1-converter-late-chain"; o.port1 = Port::Converters; o.delayedDownstreamProbe = true; v.push_back(o); }
     { Options o; o.name = "p1-converter-chain-ends"; o.port1 = Port::Converters; o.port1Units = { Unit{0x30, 0x00} }; v.push_back(o); }
+    { Options o; o.name = "p1-converter-earlier-address"; o.port1 = Port::Converters;
+      o.port1ConvertersHoldAddresses = true; v.push_back(o); }
     { Options o; o.name = "p1-legacy-2100"; o.legacy2100 = true; o.shortFlow = true; v.push_back(o); }
     // dext 130: the PCIe card through the full flow, so the expansion write in
     // the card re-init after an FPGA reset is pinned too.
@@ -3800,6 +3820,8 @@ static void RunAudioPort2Vanishes(const Options &o, Run &r)
 }
 #endif   // TRACE_HAVE_PORT2_AUDIO
 
+static Unit U(uint8_t inquire, uint8_t xtd);
+
 static std::vector<Options> TwoPortScenarios()
 {
     std::vector<Options> v;
@@ -3807,6 +3829,10 @@ static std::vector<Options> TwoPortScenarios()
       o.dirtyRegisters = true; v.push_back(o); }
     { Options o; o.name = "p2-converter-late-chain"; o.port2 = Port::Converters; o.portCountProperty = 2;
       o.delayedDownstreamProbe = true; o.shortFlow = true; v.push_back(o); }
+    { Options o; o.name = "p2-converter-earlier-address"; o.port2 = Port::Converters; o.portCountProperty = 2;
+      o.port2ConvertersHoldAddresses = true; o.shortFlow = true; v.push_back(o); }
+    { Options o; o.name = "p2-rosetta-ad-occupied-slots"; o.port2 = Port::Converters; o.portCountProperty = 2;
+      o.port2Units = { U(0x57, 0x02), U(0x37, 0x02) }; o.shortFlow = true; v.push_back(o); }
 #ifdef TRACE_HAVE_UNITB_MIXER
     { Options o; o.name = "p2-symphony-plus-symphony"; o.port2 = Port::Symphony; o.portCountProperty = 2;
       o.shortFlow = true; v.push_back(o); }
@@ -3984,6 +4010,44 @@ static void RunConverterParityChecks()
         }
         CHECK(st.latencyIn == 36 && st.latencyOut == 35, "%s: latency %u/%u (want AD 36/35 at 44.1 kHz)", o.name, st.latencyIn, st.latencyOut);
         CHECK(r.card.port[0].units[3].addr == 4, "%s: unit 4 has address %u", o.name, r.card.port[0].units[3].addr);
+        Finish(o, r);
+    }
+    // A converter chain whose second unit kept address 2 across the reset:
+    // broadcast probing misses it, the addressed fallback finds it, and the
+    // normal converter routing is still applied to both units.
+    {
+        Options o; o.name = "converters: earlier address on port 1"; o.port1 = Port::Converters;
+        o.port1ConvertersHoldAddresses = true; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        const SymphonyConverterStateOutput st = ConvState(r);
+        CHECK(st.unitCount[0] == 2, "%s: %u units (want 2)", o.name, st.unitCount[0]);
+        CHECK(r.card.port[0].units[1].addr == 2 && r.card.port[0].units[1].passing,
+              "%s: unit 2 was not kept at address 2", o.name);
+        CHECK(st.hostInputs == 16 && st.hostOutputs == 16, "%s: routing was not applied to both units (%u/%u)",
+              o.name, st.hostInputs, st.hostOutputs);
+        bool addressedInquire = false;
+        for (uint32_t v : Commands(r.card, 0, kRegXLink1TX, 0x05))
+            if ((v >> 8) == 2) addressedInquire = true;
+        CHECK(addressedInquire, "%s: no addressed INQUIRE fallback to unit 2", o.name);
+        Finish(o, r);
+    }
+    // An addressed fallback with only INQUIRE is an incomplete identification.
+    // The chain ends at the last fully identified unit and stays on the
+    // converter path instead of being reclassified as a Symphony I/O.
+    {
+        Options o; o.name = "converters: earlier address without XTD ends chain"; o.port1 = Port::Converters;
+        o.port1ConvertersHoldAddresses = true; o.shortFlow = true;
+        o.port1Units = { U(0x30, 0x00), U(0xC0, 0x00) };
+        o.port1Units[1].answersXtd = false;
+        Run r;
+        RunScenario(o, r);
+        const SymphonyConverterStateOutput st = ConvState(r);
+        CHECK((st.flags & kSymphonyConvPort1Converters) && st.unitCount[0] == 1,
+              "%s: incomplete addressed unit was accepted (flags 0x%x units %u)",
+              o.name, st.flags, st.unitCount[0]);
+        CHECK(AfterIdentification(r.card) < r.card.lines.size(),
+              "%s: completed converter was not configured", o.name);
         Finish(o, r);
     }
     // 2. A Rosetta then an AD-16X: the AD's inputs sit on slots 17-32 and
@@ -6979,8 +7043,16 @@ int main(int argc, char **argv)
                     CHECK((s.w[2] & 2u) != 0 && s.w[6] == 1 && (((s.w[7] >> 8) & 0xF0) | ((s.w[7] & 0xF0) >> 4)) == 0xFF,
                           "%s: Symphony unit B not found on selecting 64 (flags 0x%x, %u units)", o.name, s.w[2], s.w[6]);
                 else
-                    CHECK((s.w[2] & 2u) != 0 && s.w[6] == 2 && (s.w[7] & 0xFF) == 0x30 && (s.w[8] & 0xFF) == 0xC0,
+                    CHECK((s.w[2] & 2u) != 0 && s.w[6] == 2 &&
+                          (strcmp(o.name, "p2-rosetta-ad-occupied-slots") == 0 ||
+                           ((s.w[7] & 0xFF) == 0x30 && (s.w[8] & 0xFF) == 0xC0)),
                           "%s: port 2 units not found on selecting 64 (flags 0x%x, %u units)", o.name, s.w[2], s.w[6]);
+                if (strcmp(o.name, "p2-converter-earlier-address") == 0) {
+                    bool addressedInquire = false;
+                    for (uint32_t v : Commands(r.card, 0, kRegXLink2TX, 0x05))
+                        if ((v >> 8) == 2) addressedInquire = true;
+                    CHECK(addressedInquire, "%s: no addressed INQUIRE fallback to unit 2", o.name);
+                }
             } else {
                 CHECK((s.w[14] & kSymphonyPort2AudioRefused) && AudioReason(s) == kSymphonyPort2ReasonNoUnit,
                       "%s: 64 with nothing on port 2 not refused (0x%08x)", o.name, s.w[14]);
@@ -7011,6 +7083,103 @@ int main(int argc, char **argv)
             CHECK(r.card.reg[kRegOutputRouting + 63 * 4] == (127u | kRoutingEnable),
                   "%s: unit-B output route 63 not written", o.name);
         }
+        const bool converterMixerGolden = strcmp(o.name, "p2-symphony-plus-converters") == 0
+            || strcmp(o.name, "p2-converters-both-ports") == 0;
+        if (converterMixerGolden && o.port2 == Port::Converters && o.port1 != Port::Empty) {
+            uint8_t level = 48;
+            int slot = -1;
+            for (int candidate = 32; candidate < 64; candidate++) {
+                if (r.drv->SendVendorCommand(0xB0, (1u << 16) | candidate, &level, 1) == kIOReturnSuccess) {
+                    slot = candidate;
+                    break;
+                }
+            }
+            CHECK(slot >= 32, "%s: no port-2 converter mixer slot accepted at 64", o.name);
+            if (slot < 32) slot = 32;
+            uint8_t unmute = 0;
+            CHECK(r.drv->SendVendorCommand(0xB3, (1u << 16) | slot, &unmute, 1) == kIOReturnSuccess,
+                  "%s: port-2 converter mixer mute slot %d rejected at 64", o.name, slot);
+            if (o.port1 == Port::Symphony)
+                CHECK(r.card.reg[MixerCoefOffset(0, slot)] == SymphonyMixerCoef(0, 64),
+                      "%s: port-2 converter mixer slot %d coefficient 0x%08x", o.name, slot,
+                      r.card.reg[MixerCoefOffset(0, slot)]);
+            if (o.port1 == Port::Symphony)
+                CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 48, &level, 1) == kIOReturnBadArgument,
+                      "%s: unoccupied port-2 converter mixer channel 48 accepted", o.name);
+
+            // Mixer channel is a 16-bit field on the wire. Every value past
+            // the 64-channel card width must be refused before either the
+            // occupied-slot mask or its channel-32 offset can shift by 32.
+            // Software Return (1000) is not an input: it is valid in every
+            // layout and must still be accepted with converters on port 2.
+            {
+                uint8_t unity = 48;
+                CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 1000, &unity, 1) == kIOReturnSuccess,
+                      "%s: Software Return refused in a converter layout", o.name);
+                HostPump();
+            }
+            for (uint32_t bad : {64u, 95u, 999u, 1003u, 0xFFFFu}) {
+                const size_t mark = r.card.lines.size();
+                CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | bad, &level, 1) == kIOReturnBadArgument,
+                      "%s: invalid converter mixer channel %u accepted", o.name, bad);
+                HostPump();
+                size_t coefficientWrites = 0;
+                for (size_t i = mark; i < r.card.lines.size(); i++) {
+                    unsigned reg = 0, value = 0;
+                    if (sscanf(r.card.lines[i].c_str(), "W 0x%x 0x%x", &reg, &value) == 2 &&
+                        reg >= kRegMixerCoeff && reg < kRegMixerCoeff + 0x1000)
+                        coefficientWrites++;
+                }
+                CHECK(coefficientWrites == 0,
+                      "%s: invalid converter mixer channel %u touched a register", o.name, bad);
+            }
+
+            // A 64 -> 32 -> 64 topology transition must clear a stale slot
+            // before port-2 audio starts. It stays silent until the next real
+            // mixer command repopulates the coefficient.
+            if (strcmp(o.name, "p2-symphony-plus-converters") == 0) {
+                CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 32, &level, 1) == kIOReturnSuccess,
+                      "%s: could not seed converter mixer slot 32", o.name);
+                uint8_t unmute = 0;
+                CHECK(r.drv->SendVendorCommand(0xB3, (1u << 16) | 32, &unmute, 1) == kIOReturnSuccess,
+                      "%s: could not unmute seeded converter mixer slot 32", o.name);
+                CHECK(r.card.reg[MixerCoefOffset(0, 32)] != kMixerMuteCoeff,
+                      "%s: seeded converter mixer slot 32 stayed muted", o.name);
+                CHECK(r.drv->SendVendorCommand(0xB3, 1u << 16, &unmute, 1) == kIOReturnSuccess,
+                      "%s: could not unmute port-1 mixer slot 0", o.name);
+                const uint32_t strip = r.card.reg[MixerCoefOffset(0, 0)];
+                const uint32_t softwareReturn = r.card.reg[MixerCoefOffset(0, 128)];
+                CHECK(strip != kMixerMuteCoeff && softwareReturn != kMixerMuteCoeff,
+                      "%s: port-1 strip and Software Return should be audible before solo", o.name);
+                uint8_t solo = 1;
+                CHECK(r.drv->SendVendorCommand(0xB2, (1u << 16) | 32, &solo, 1) == kIOReturnSuccess,
+                      "%s: could not solo seeded converter mixer slot 32", o.name);
+                CHECK(r.card.reg[MixerCoefOffset(0, 0)] == kMixerMuteCoeff
+                      && r.card.reg[MixerCoefOffset(0, 128)] == kMixerMuteCoeff,
+                      "%s: solo did not mute the port-1 strip and Software Return", o.name);
+                Select(r, 0, "return to 32 before converter topology transition");
+                CHECK(r.card.reg[MixerCoefOffset(0, 0)] == strip
+                      && r.card.reg[MixerCoefOffset(0, 128)] == softwareReturn,
+                      "%s: returning to 32 did not restore the non-solo port-1 and Software Return coefficients", o.name);
+                Select(r, 1, "start 64 again for converter topology transition");
+                CHECK(r.card.reg[MixerCoefOffset(0, 0)] == strip
+                      && r.card.reg[MixerCoefOffset(0, 128)] == softwareReturn,
+                      "%s: admitting the chain did not preserve the non-solo port-1 and Software Return coefficients", o.name);
+                CHECK(r.card.reg[MixerCoefOffset(0, 32)] == kMixerMuteCoeff,
+                      "%s: stale slot 32 coefficient survived the topology transition", o.name);
+                CHECK(r.drv->SendVendorCommand(0xB3, (1u << 16) | 32, &unmute, 1) == kIOReturnSuccess,
+                      "%s: converter mixer slot 32 write after transition was refused", o.name);
+                CHECK(r.card.reg[MixerCoefOffset(0, 32)] != kMixerMuteCoeff,
+                      "%s: slot 32 stayed muted after the next converter mixer command", o.name);
+            }
+        }
+        if (strcmp(o.name, "p2-rosetta-ad-occupied-slots") == 0) {
+            uint8_t level = 48;
+            CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 40, &level, 1) == kIOReturnBadArgument,
+                  "%s: occupied-slot mask admitted hole 40", o.name);
+            CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 48, &level, 1) == kIOReturnSuccess,
+                  "%s: occupied-slot mask refused slot 48", o.name);
+        }
 #endif
         const size_t back = Select(r, 0, "select Port 1: 32ch again");
         CheckAt32(o, r, back);
@@ -7019,6 +7188,11 @@ int main(int argc, char **argv)
             uint8_t route[3] = { 63, 127, 1 };
             CHECK(r.drv->SendVendorCommand(0xB5, 0, route, 3) == kIOReturnBadArgument,
                   "%s: unit-B output route 63 accepted at 32", o.name);
+        }
+        if (o.port2 == Port::Converters && o.port1 == Port::Symphony) {
+            uint8_t level = 48;
+            CHECK(r.drv->SendVendorCommand(0xB0, (1u << 16) | 32, &level, 1) == kIOReturnBadArgument,
+                  "%s: stale port-2 converter mixer channel 32 accepted at 32", o.name);
         }
 #endif
 #endif

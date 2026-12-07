@@ -8,6 +8,19 @@ import CoreGraphics
 import MaestroCore
 import MaestroDevice
 
+private struct ConverterConfigActivation: Equatable {
+    let routing: [[UInt8]]
+    let audioModeChanges: UInt32?
+    let port2Active: Bool
+
+    init(system: ConverterSystem, port2: SecondPortState?) {
+        // Device Type changes the layout, but does not replace the chain.
+        routing = [system.ports[0].map(\.routing), system.port2Counted ? system.ports[1].map(\.routing) : []]
+        audioModeChanges = port2?.audioModeChanges
+        port2Active = port2?.audioActive == true
+    }
+}
+
 /// Session-scroll preference shared by the three horizontally wide control tabs.
 /// Missing UserDefaults data means the feature is enabled by default.
 enum ControlTabScrollPreferences {
@@ -159,7 +172,7 @@ final class AppState: @unchecked Sendable {
     /// Which mixers the USB restore has written in full on this connection,
     /// since the unit last came back from a power cycle. Output Routing sends
     /// a route fed by a mixer only when that mixer is listed here.
-    @ObservationIgnored var usbMixersWritten: (generation: UUID, mixers: [Bool])?
+    @ObservationIgnored var usbMixersWritten: (generation: UUID, helperEpoch: UInt64, mixers: [Bool])?
     /// The connection generation whose ordered USB restore ran to the end.
     @ObservationIgnored var usbRestoredGeneration: UUID?
     /// The USB restore did not finish (a mixer or a route is still owed):
@@ -277,6 +290,15 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var cardMixerRestoreRun: CardMixerRestoreRun?
     @ObservationIgnored var cardMixerRestoreAwaitingIdentity = false
     @ObservationIgnored var cardMixerRestoreRequested = false
+    /// Port-2 converter mixer strips are restored after the driver reports
+    /// active 64-channel audio. A new activation, reconnect or wake replays
+    /// the saved chain state.
+    @ObservationIgnored var converterMixerRestoreActivation: ConverterMixerActivation?
+    @ObservationIgnored var converterMixerRestoreInFlight = false
+    @ObservationIgnored let converterMixerTopologyGeneration = MixerEditGeneration()
+    @ObservationIgnored var mixerResetsInFlight = 0
+    @ObservationIgnored private var converterConfigApplyTask: Task<Void, Never>?
+    @ObservationIgnored private var converterConfigApplyProgress: (activation: ConverterConfigActivation, sends: Int)?
 
     func retryFailedIdentityOnRecovery() {
         guard unitAIdentityState == .failed, !identityRecoveryRetried,
@@ -345,6 +367,9 @@ final class AppState: @unchecked Sendable {
                 cardMixerRestoreRun = nil
                 cardMixerRestoreAwaitingIdentity = false
                 cardMixerRestoreRequested = false
+                converterMixerTopologyGeneration.invalidate()
+                converterMixerRestoreActivation = nil
+                converterConfigApplyProgress = nil
                 identifyA.reset()
                 identifyB.reset()
                 invalidateUnitAIdentity()
@@ -379,6 +404,9 @@ final class AppState: @unchecked Sendable {
     var connectionMode: ConnectionMode = .disconnected {
         didSet {
             if connectionMode == .disconnected {
+                converterMixerTopologyGeneration.invalidate()
+                converterMixerRestoreActivation = nil
+                converterConfigApplyProgress = nil
                 invalidateUnitAIdentity()
                 invalidateUnitBIdentity()
                 identifyA.reset()
@@ -936,6 +964,7 @@ final class AppState: @unchecked Sendable {
                     // channels start, and forgotten when port 2 stops.
                     await self.refreshUnitBOffMain(tb)
                     await self.replayUnitBSettings()
+                    await self.servicePort2ConverterMixerRestore(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
                     if failures > 0 {
@@ -1044,6 +1073,8 @@ final class AppState: @unchecked Sendable {
         digitalOutputPeakHold = Array(repeating: -60.0, count: digitalOutputPeakHold.count)
         port2ConverterInputMeterLevels = Array(repeating: -60.0, count: port2ConverterInputMeterLevels.count)
         port2ConverterOutputMeterLevels = Array(repeating: -60.0, count: port2ConverterOutputMeterLevels.count)
+        port2ConverterMixerMeterLevels = Array(repeating: -60.0, count: port2ConverterMixerMeterLevels.count)
+        port2ConverterMixerPeakHold = Array(repeating: -60.0, count: port2ConverterMixerPeakHold.count)
     }
 
     // MARK: - I/O Card Types (P3G-15c)
@@ -1372,6 +1403,11 @@ final class AppState: @unchecked Sendable {
     var converterSystem: ConverterSystem? {
         didSet {
             if converterSystem != oldValue {
+                if converterSystem?.routingSignature != oldValue?.routingSignature {
+                    converterMixerTopologyGeneration.invalidate()
+                    converterMixerRestoreActivation = nil
+                    scheduleStoredConverterConfig()
+                }
                 // Converters on port 1 replace any Symphony I/O cards an
                 // earlier session cached: the card-type reads do not answer.
                 if converterSystem?.ports.first?.isEmpty == false {
@@ -1619,34 +1655,68 @@ final class AppState: @unchecked Sendable {
             return nil
         }
         if let state, state.port1Converters || state.port2Converters {
-            return ConverterSystem.withStoredConfig(simulated: false) {
-                ConverterSystem(state: state, config: $0)
-            }
+            return ConverterSystem(state: state)
         }
         return ConverterSystem.withStoredConfig(simulated: false) {
             ConverterSystem(probeWord: probeWord, config: $0)
         }
     }
 
-    /// At connect: send the stored Device Types and clock choice before the
-    /// layout is read, so the first report already has them. With no stored
-    /// clock choice the driver's current clock is kept. Older drivers reject
-    /// the call and nothing changes.
-    nonisolated static func applyStoredConverterConfig(_ tb: ThunderboltDeviceConnection) {
-        // Either port: port-2 converters behind a Symphony I/O need their
-        // Device Types too.
-        guard let state = tb.converterState(), state.port1Converters || state.port2Converters,
-              let system = ConverterSystem(state: state) else { return }
-        var word = ConverterConfig.load(for: system, simulated: false).word(currentClockExternal: state.clockExternal)
-        if !state.port1Converters {
-            // A Symphony I/O on port 1 owns the clock: keep the driver's bit
-            // (it applies the converter clock only with port-1 converters).
-            word = (word & ~ConverterConfig.clockExternalBit)
-                | (state.clockExternal ? ConverterConfig.clockExternalBit : 0)
+    private func scheduleStoredConverterConfig(force: Bool = false) {
+        guard connectionMode == .hardware, let tb = device as? ThunderboltDeviceConnection else { return }
+        Task { @MainActor [weak self] in await self?.sendConverterConfig(to: tb, force: force) }
+    }
+
+    /// Discovery, topology changes and Device Type edits share one operation.
+    /// Always read the chain after waiting so a queued edit cannot send a
+    /// word for a topology that has already gone away.
+    @MainActor
+    private func sendConverterConfig(to tb: ThunderboltDeviceConnection, publish: Bool = true,
+                                     force: Bool = false) async {
+        let previous = converterConfigApplyTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.device === tb, self.connectionMode == .hardware else { return }
+            let port2 = tb.secondPortState()
+            guard var state = tb.converterState(), var system = ConverterSystem(state: state) else {
+                self.converterConfigApplyProgress = nil
+                return
+            }
+            if publish, state.port1Converters, self.connectedUnitProbeWord == 0 { return }
+            let activation = ConverterConfigActivation(system: system, port2: port2)
+            if force || self.converterConfigApplyProgress?.activation != activation {
+                self.converterConfigApplyProgress = (activation, 0)
+            }
+            var sends = self.converterConfigApplyProgress?.sends ?? 0
+            while sends < (force ? 1 : 2) {
+                var word = ConverterConfig.load(for: system, simulated: false)
+                    .word(currentClockExternal: state.clockExternal)
+                if !state.port1Converters {
+                    word = (word & ~ConverterConfig.clockExternalBit)
+                        | (state.clockExternal ? ConverterConfig.clockExternalBit : 0)
+                }
+                guard force || word != state.config else { break }
+                guard ConverterConfigActivation(system: system, port2: tb.secondPortState()) == activation else { return }
+                let accepted = tb.setConverterConfig(word)
+                let refreshed = tb.converterState()
+                guard accepted else {
+                    print("[Maestro] Converter config 0x\(String(word, radix: 16)) was not accepted")
+                    return
+                }
+                sends += 1
+                self.converterConfigApplyProgress = (activation, sends)
+                guard let refreshed, let reported = ConverterSystem(state: refreshed),
+                      ConverterConfigActivation(system: reported, port2: tb.secondPortState()) == activation else { return }
+                state = refreshed
+                system = reported
+            }
+            if publish, ConverterConfigActivation(system: system, port2: tb.secondPortState()) == activation {
+                let refreshed = Self.converterSystem(state: state, probeWord: self.connectedUnitProbeWord)
+                if refreshed != self.converterSystem { self.converterSystem = refreshed }
+            }
         }
-        if word != state.config, !tb.setConverterConfig(word) {
-            print("[Maestro] Converter config 0x\(String(word, radix: 16)) was not accepted")
-        }
+        converterConfigApplyTask = task
+        await task.value
     }
 
     /// The user chose a converter clock source (bit 0 of the converter
@@ -1656,7 +1726,12 @@ final class AppState: @unchecked Sendable {
         if let system = converterSystem {
             ConverterConfig.saveClockExternal(external, for: system, simulated: connectionMode == .simulated)
         }
-        return sendConverterConfig()
+        guard let tb = device as? ThunderboltDeviceConnection else { return connectionMode == .simulated }
+        guard converterSystem != nil, let current = tb.converterState() else { return false }
+        let clock = external ? ConverterConfig.clockExternalBit : 0
+        let ok = tb.setConverterConfig((current.config & ~ConverterConfig.clockExternalBit) | clock)
+        refreshConverterSystem()
+        return ok
     }
 
     /// The user chose a Device Type for a unit whose routing does not say
@@ -1675,18 +1750,7 @@ final class AppState: @unchecked Sendable {
             } ?? system
             return
         }
-        sendConverterConfig()
-    }
-
-    @discardableResult
-    private func sendConverterConfig() -> Bool {
-        guard let tb = device as? ThunderboltDeviceConnection else { return connectionMode == .simulated }
-        guard let system = converterSystem else { return false }
-        let current = system.clockExternal
-        let ok = tb.setConverterConfig(
-            ConverterConfig.load(for: system, simulated: false).word(currentClockExternal: current))
-        refreshConverterSystem()
-        return ok
+        scheduleStoredConverterConfig(force: true)
     }
     /// The update channel in effect (mirrored from UpdateController), for the
     /// copied software report.
@@ -1703,7 +1767,16 @@ final class AppState: @unchecked Sendable {
     /// driver reports the two-port experiment on. Nil with every released
     /// driver, with the experiment off, over USB and in simulation, so nothing
     /// is shown or copied in those cases.
-    var secondPortState: SecondPortState?
+    var secondPortState: SecondPortState? {
+        didSet {
+            if secondPortState?.audioModeChanges != oldValue?.audioModeChanges
+                || secondPortState?.audioActive != oldValue?.audioActive {
+                converterMixerTopologyGeneration.invalidate()
+                converterMixerRestoreActivation = nil
+                if converterSystem != nil { scheduleStoredConverterConfig() }
+            }
+        }
+    }
 
     /// EXPERIMENT (64 channels, stage 2): the port selection (32 or 64
     /// channels) as the Core Audio device reports it. Empty (nothing
@@ -2102,7 +2175,11 @@ final class AppState: @unchecked Sendable {
     /// Read-only port-2 converter levels, in the section's channel order.
     var port2ConverterInputMeterLevels: [Double] = []
     var port2ConverterOutputMeterLevels: [Double] = []
+    /// Levels and held peaks for the editable port-2 converter mixer strips.
+    var port2ConverterMixerMeterLevels: [Double] = []
+    var port2ConverterMixerPeakHold: [Double] = []
     @ObservationIgnored var port2ConverterMeterSection: Port2ConverterSection?
+    @ObservationIgnored var port2ConverterMeterSignature: String?
     /// Displayed input peak marks.
     var inputPeakHold: [Double] = []
     /// Displayed output peak marks.
@@ -2700,6 +2777,7 @@ final class AppState: @unchecked Sendable {
             syncPort2ConverterMeterLevels()
             port2ConverterInputMeterLevels = port2ConverterInputMeterLevels.indices.map { -40.0 + Double($0) * 2 }
             port2ConverterOutputMeterLevels = port2ConverterOutputMeterLevels.indices.map { -10.0 - Double($0) * 2 }
+            port2ConverterMixerMeterLevels = port2ConverterMixerMeterLevels.indices.map { -40.0 + Double($0) * 2 }
         }
         installSleepWakeObservers()
     }
@@ -2948,7 +3026,7 @@ final class AppState: @unchecked Sendable {
         // guards that keep Symphony I/O commands away from them still hold.
         loggedConverterNotices = []
         if let tb = device as? ThunderboltDeviceConnection {
-            await Task.detached(priority: .utility) { Self.applyStoredConverterConfig(tb) }.value
+            await sendConverterConfig(to: tb, publish: false)
             guard self.device === device, unitAGeneration == generation, !Task.isCancelled else { return }
             let state = await Task.detached(priority: .utility) { tb.converterState() }.value
             guard self.device === device, !Task.isCancelled else { return }
@@ -3085,6 +3163,7 @@ final class AppState: @unchecked Sendable {
     func restoreAfterLinkRecovery(_ tb: ThunderboltDeviceConnection) async {
         // D5 never runs across an in-place recovery.
         cancelCardMixerRestore()
+        converterMixerRestoreActivation = nil
         // The recovery itself put the driver's table on
         // the unit, whether or not the replay below can
         // run (cards unread, identity unknown): until a
@@ -3241,7 +3320,9 @@ final class AppState: @unchecked Sendable {
     /// connection since the unit last came back (`usbMixersWritten`).
     @MainActor
     func usbMixerIsWritten(_ mixer: Int) -> Bool {
-        guard let record = usbMixersWritten, record.generation == unitAGeneration,
+        guard let usb = device as? XPCDeviceConnection,
+              let record = usbMixersWritten, record.generation == unitAGeneration,
+              record.helperEpoch == usb.helperEpoch,
               record.mixers.indices.contains(mixer) else { return false }
         return record.mixers[mixer]
     }
@@ -3548,6 +3629,13 @@ final class AppState: @unchecked Sendable {
         }
         peripheralRoutingCache(direction: "output").save(saved)
         outputRoutingSaved()
+        // Changing the speaker-set count rewrites output pairs. Reapply each
+        // saved headphone source after the cache is current so the crosspoint
+        // follows the pair's new source. Over USB this goes through the same
+        // mixer route gate used by the restore path.
+        if let usb = device as? XPCDeviceConnection {
+            _ = await syncUSBHeadphoneCrosspoints(usb)
+        }
     }
 
     /// Write the settings saved on this Mac back to the unit on connect/reconnect.
@@ -4484,6 +4572,11 @@ final class AppState: @unchecked Sendable {
                         let unitOutputs = self.freshUnitOutputMeterLevels()
                         let overSources = MeterOverSources.available(
                             card: true, build: self.servingDextBuild, unitOutputsFresh: unitOutputs != nil)
+                        if overSources.mixer, let section = self.port2ConverterSection {
+                            over[.port2ConverterMixer] = Set(section.inputs.enumerated().compactMap {
+                                isOver($0.element.meterWord) ? $0.offset : nil
+                            })
+                        }
                         if overSources.output, let unitOutputs, self.unitOutputMeterStamp != displayedUnitOutputStamp {
                             displayedUnitOutputStamp = self.unitOutputMeterStamp
                             let isB = self.activeUnit == .b

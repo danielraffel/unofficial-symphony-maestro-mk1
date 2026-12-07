@@ -265,6 +265,15 @@ struct InputControlsView: View {
                       + "Routing is not touched.")
                 .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
 
+                if let summary = appState.converterSystem?.summaryText(input: true),
+                   (appState.converterSystem?.channelRanges(input: true).count ?? 0) > 1 {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Spacer()
             }
             .padding(.horizontal, 16)
@@ -310,6 +319,12 @@ struct InputControlsView: View {
                         Color.clear.frame(width: rowCaptionWidth, height: 0)
                     }
                     ForEach(Array(0..<min(channels.count, analogInputStripCount)), id: \.self) { i in
+                        if let system = layout.converterLayout,
+                           let range = system.channelRanges(input: true).first(where: { $0.first == i + 1 }) {
+                            Divider().opacity(0.4)
+                            ConverterUnitLabelColumn(range: range, input: true,
+                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
+                        }
                         if i > 0 {
                             Divider()
                                 .frame(height: nil)
@@ -513,7 +528,9 @@ struct InputControlsView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
                 .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
-                .frame(minHeight: max(0, viewport.size.height - 16), alignment: .top)
+                // 34 = 16 pt of padding + room for an always-visible scroll bar
+                // (mouse users); filling the whole view hid the bar on this page.
+                .frame(minHeight: max(0, viewport.size.height - 34), alignment: .top)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
                 .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }

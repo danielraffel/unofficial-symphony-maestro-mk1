@@ -185,7 +185,8 @@ extension AppState {
         // carries what the driver knows at this moment. Empty unless the driver
         // reports the two-port experiment on.
         report.port2Lines = (currentSecondPortState()?.reportLines(
-            sixtyFourSelected: portSelection.sixtyFourSelected) ?? [])
+            sixtyFourSelected: portSelection.sixtyFourSelected,
+            convertersOnPort1: convertersOnPort1) ?? [])
             .map { SecondPortState.portLine($0, convertersOnPort1: convertersOnPort1) }
         // VBus: the size chosen for this card and what the driver last reported.
         report.vbusLine = vbusReportLine

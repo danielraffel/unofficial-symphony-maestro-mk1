@@ -279,14 +279,31 @@ extension AppState {
 
     // MARK: Mixer (both units' inputs while 64 channels run)
 
+    var port2ConverterMixerAvailable: Bool {
+        guard transportType == .thunderbolt,
+              let servingDextBuild,
+              case .build(let build) = servingDextBuild,
+              build >= 156,
+              let system = converterSystem,
+              system.port2Counted else { return false }
+        return !CardLayout.port2ConverterMixerChannels(system).isEmpty
+    }
+
+    var port2ConverterMixerChannels: [CardLayout.MixerChannel] {
+        guard port2ConverterMixerAvailable, let system = converterSystem else { return [] }
+        return CardLayout.port2ConverterMixerChannels(system)
+    }
+
     /// Every hardware-input strip on the Mixer: unit A's, then unit B's.
     var mixerStripChannels: [CardLayout.MixerChannel] {
-        guard unitBOnCard else { return cardLayout.mixerChannels }
-        guard let layoutB = unitBLayout else { return cardLayout.mixerChannels }
-        let bNumbers = (device is XPCDeviceConnection) ? nil : thunderboltMixerInputNumbers(unit: .b)
-        return TwoUnitMixer.unitBChannels(layout: layoutB, prefix: unitBPeripheralPrefix,
-                                          inputNumbers: bNumbers)
-            .reduce(into: cardLayout.mixerChannels) { result, channel in result.append(channel) }
+        var result = cardLayout.mixerChannels
+        if unitBOnCard, let layoutB = unitBLayout {
+            let bNumbers = (device is XPCDeviceConnection) ? nil : thunderboltMixerInputNumbers(unit: .b)
+            result.append(contentsOf: TwoUnitMixer.unitBChannels(layout: layoutB, prefix: unitBPeripheralPrefix,
+                                                                 inputNumbers: bNumbers))
+        }
+        result.append(contentsOf: port2ConverterMixerChannels)
+        return result
     }
 
     /// Resolve Mixer strips to the current ThunderBridge receive slots. This
@@ -347,30 +364,54 @@ extension AppState {
         TwoUnitMixer.softwareReturnPairCount(
             // The original offered every pair of the ports in use
             // (SymphonyCard.cpp:739-753): 32 with converters on port 2 too.
+            // As in 0.9.42: not for converters behind a Symphony I/O, where the
+            // driver does not put a Software Return back within 1-32 when the
+            // device returns to 32 channels.
             unitBActive: unitBOnCard || cardLayout.converterLayout?.port2Counted == true,
             oneUnitPairs: TwoUnitMixer.oneUnitPairs(card: transportType == .thunderbolt, build: servingDextBuild))
     }
 
+    /// A port-2 converter strip nobody has set yet starts muted: these
+    /// inputs were never in the mixers before, and a converter looped to an
+    /// output (a common test) would otherwise feed back the moment it appears.
+    static let newConverterMixerStrip = MixerChannelState(level: 0, pan: 0, isMuted: true, isSoloed: false)
+
     /// Mixer strip states for `mixer`: unit A's saved strips (`unitA`), then
     /// unit B's from unit B's own store.
     func mixerStripStates(unitA: [MixerChannelState], mixer: Int) -> [MixerChannelState] {
-        guard unitBOnCard, let layout = unitBLayout else { return unitA }
         let aCount = cardLayout.mixerChannels.count
-        let a = Array(unitA.prefix(aCount))
-        let b = MixerStateSnapshot(channelCount: layout.mixerChannels.count, mixer: mixer,
-                                   store: unitBChannelStateStore).channels
-        return a + b
+        var result = Array(unitA.prefix(aCount))
+        if unitBOnCard, let layout = unitBLayout {
+            result.append(contentsOf: MixerStateSnapshot(channelCount: layout.mixerChannels.count, mixer: mixer,
+                                                         store: unitBChannelStateStore).channels)
+        }
+        if let signature = converterSystem?.routingSignature, !port2ConverterMixerChannels.isEmpty {
+            let count = port2ConverterMixerChannels.count
+            let key = ChannelStateStore.converterMixerKey(signature: signature, mixer: mixer,
+                                                          simulated: connectionMode == .simulated)
+            let saved: [MixerChannelState] = channelStateStore.load(key) ?? []
+            result.append(contentsOf: Array(saved.prefix(count))
+                + Array(repeating: Self.newConverterMixerStrip, count: max(0, count - saved.count)))
+        }
+        return result
     }
 
     /// Save Mixer strips: unit A's under unit A's key, unit B's under unit B's.
     func saveMixerStrips(_ channels: [MixerChannelState], mixer: Int) {
-        guard unitBOnCard else {
-            channelStateStore.save(channels, for: ChannelStateStore.mixerKey(mixer))
-            return
-        }
         let aCount = cardLayout.mixerChannels.count
         channelStateStore.save(Array(channels.prefix(aCount)), for: ChannelStateStore.mixerKey(mixer))
-        unitBChannelStateStore.save(Array(channels.dropFirst(aCount)), for: ChannelStateStore.mixerKey(mixer))
+        var next = aCount
+        if unitBOnCard, let layout = unitBLayout {
+            let bCount = layout.mixerChannels.count
+            unitBChannelStateStore.save(Array(channels.dropFirst(next).prefix(bCount)),
+                                        for: ChannelStateStore.mixerKey(mixer))
+            next += bCount
+        }
+        if let signature = converterSystem?.routingSignature, !port2ConverterMixerChannels.isEmpty {
+            let key = ChannelStateStore.converterMixerKey(signature: signature, mixer: mixer,
+                                                          simulated: connectionMode == .simulated)
+            channelStateStore.save(Array(channels.dropFirst(next).prefix(port2ConverterMixerChannels.count)), for: key)
+        }
     }
 
     // MARK: Input Routing (unit B's own P2P table)

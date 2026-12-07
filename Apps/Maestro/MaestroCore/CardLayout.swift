@@ -652,12 +652,29 @@ public struct CardLayout: Sendable, Equatable {
         /// card's analog inputs first, then its digital ones (the order of the
         /// routing grid's columns and of the unit's IOBoard routing sources).
         public let channelOnBoard: Int
+        /// Card meter word for converter inputs. Symphony strips derive their
+        /// meter from the active capture route and leave this nil.
+        public let meterWord: Int?
+        /// Zero-based host channel for converter strips.
+        public let hostChannel: Int?
 
         public init(label: String, hardwareIndex: Int, boardIndex: Int = 0, channelOnBoard: Int? = nil) {
             self.label = label
             self.hardwareIndex = hardwareIndex
             self.boardIndex = boardIndex
             self.channelOnBoard = channelOnBoard ?? hardwareIndex
+            self.meterWord = nil
+            self.hostChannel = nil
+        }
+
+        public init(label: String, hardwareIndex: Int, boardIndex: Int = 0,
+                    channelOnBoard: Int? = nil, meterWord: Int?, hostChannel: Int? = nil) {
+            self.label = label
+            self.hardwareIndex = hardwareIndex
+            self.boardIndex = boardIndex
+            self.channelOnBoard = channelOnBoard ?? hardwareIndex
+            self.meterWord = meterWord
+            self.hostChannel = hostChannel
         }
     }
 
@@ -928,7 +945,33 @@ extension CardLayout {
         return (0..<system.hostInputCount).compactMap { host -> MixerChannel? in
             guard let channel = map[host], channel.port == 0 else { return nil }
             return MixerChannel(label: names[host], hardwareIndex: channel.slot,
-                                boardIndex: channel.slot / 16, channelOnBoard: channel.slot % 16)
+                                boardIndex: channel.slot / 16, channelOnBoard: channel.slot % 16,
+                                meterWord: channel.meterWord, hostChannel: host)
+        }
+    }
+
+    /// Port-2 converter strips are an additional group. Keeping them out of
+    /// `mixerChannels` preserves every Symphony strip index and saved key.
+    public static func port2ConverterMixerChannels(_ system: ConverterSystem) -> [MixerChannel] {
+        // `channel.unit` counts units along the whole chain, port 1's first.
+        // Behind a Symphony I/O (no converters on port 1) the Symphony is "A",
+        // so port 2's first converter is "B", as the driver names it.
+        let port1Units = system.ports[0].count
+        let prefixBase = port1Units == 0 ? 1 : 0
+        let hostOffset = port1Units == 0 ? ConverterRules.channelsPerPort : 0
+        return system.inputMap.enumerated().compactMap { host, channel in
+            guard let channel, channel.port == 1 else { return nil }
+            let local = channel.unit - port1Units
+            let unit = system.ports[1].indices.contains(local) ? system.ports[1][local] : nil
+            let name = unit.flatMap {
+                ConverterRules.channelName($0.kind, input: true,
+                                           prefix: ConverterRules.prefix(unitIndex: prefixBase + channel.unit),
+                                           n: channel.element + 1)
+            } ?? CardLayout.notApplicable
+            let bus = channel.meterWord
+            return MixerChannel(label: name, hardwareIndex: bus,
+                                boardIndex: 1, channelOnBoard: channel.slot,
+                                meterWord: bus, hostChannel: host + hostOffset)
         }
     }
 

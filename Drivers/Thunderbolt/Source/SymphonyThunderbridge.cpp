@@ -1419,6 +1419,42 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
     return false;
 }
 
+struct XLinkUnitProbeReply {
+    bool inquireOK = false;
+    bool xtdOK = false;
+    uint8_t inquire = 0;
+    uint8_t xtd = 0;
+};
+
+static bool ProbeRepliesAreConverters(const XLinkUnitProbeReply &reply)
+{
+    if (!reply.inquireOK || !reply.xtdOK || (reply.inquire >> 4) == 0) return false;
+    const uint8_t routing = ConverterRouting(reply.inquire, reply.xtd);
+    return routing == kConverterRoutingRosetta || routing == kConverterRoutingAD
+        || routing == kConverterRoutingDA || routing == kConverterRoutingDD;
+}
+
+// Probe one already-addressed unit with the same routing validity test used by
+// the broadcast enumeration path. The two reads are individually bounded by
+// XLinkInquireOn's 20 ms receive window.
+static bool ProbeXLinkUnitOn(IOPCIDevice *dev, uint8_t memIndex,
+                             uint64_t txRegister, uint64_t rxRegister,
+                             uint8_t addr, bool pcieOrder,
+                             SymphonyThunderbridge_IVars *ivars,
+                             XLinkUnitProbeReply *out)
+{
+    *out = XLinkUnitProbeReply{};
+    out->inquireOK = XLinkInquireOn(dev, memIndex, txRegister, rxRegister,
+                                    addr, kXLinkCmdInquire, &out->inquire,
+                                    pcieOrder, ivars);
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    out->xtdOK = XLinkInquireOn(dev, memIndex, txRegister, rxRegister,
+                                addr, kXLinkCmdXtdInquire, &out->xtd,
+                                pcieOrder, ivars);
+    if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    return ProbeRepliesAreConverters(*out);
+}
+
 // Port 1.
 static bool XLinkInquire(IOPCIDevice *dev, uint8_t memIndex, uint8_t addr,
                          uint8_t cmd, uint8_t *outReply, bool pcieOrder,
@@ -2240,6 +2276,7 @@ static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
                                IOPCIDevice *dev, uint8_t mi,
                                uint16_t mixerID);
 static void ApplyConverterTrim(SymphonyThunderbridge_IVars *ivars);
+static void ClearCardMixerPort2State(SymphonyThunderbridge_IVars *ivars, bool touchHardware = true);
 
 // Decide, once per bus init, whether the volume keys drive the converter trim.
 // All three must hold, so a Symphony I/O can never take this path:
@@ -2340,7 +2377,7 @@ static bool ConvPort1(const SymphonyThunderbridge_IVars *ivars)
     return __atomic_load_n(&ivars->convPort1, __ATOMIC_ACQUIRE);
 }
 static void ConvSetPort(SymphonyThunderbridge_IVars *ivars, uint32_t port, bool present,
-                        uint32_t count, const uint32_t *units)
+                        uint32_t count, const uint32_t *units, bool touchMixerHardware = true)
 {
     if (ivars->convLock) IOLockLock(ivars->convLock);
     // A different chain on this port: the user's routes were for other units.
@@ -2358,6 +2395,11 @@ static void ConvSetPort(SymphonyThunderbridge_IVars *ivars, uint32_t port, bool 
     for (uint32_t u = 0; u < 4; u++) ivars->convUnit[port][u] = (present && units) ? units[u] : 0;
     if (port == 0) __atomic_store_n(&ivars->convPort1, present, __ATOMIC_RELEASE);
     if (ivars->convLock) IOLockUnlock(ivars->convLock);
+    // A port-2 converter chain may replace a previous chain while 64-channel
+    // audio is running. The old chain's mixer state must not survive into the
+    // new slot map while routing is being rebuilt.
+    if (port == 1 && changed && __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == 64)
+        ClearCardMixerPort2State(ivars, touchMixerHardware);
 }
 static void ConvSnapshot(const SymphonyThunderbridge_IVars *ivars, ConvSnapshotData &d)
 {
@@ -2983,6 +3025,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                     bool nextAnswered = false;
                     const bool priorConverter = unit1Converter && UnitsAreConverters(&units[unitCount - 1], 1);
                     const int attempts = priorConverter ? kConverterDownstreamProbeRetries + 1 : 1;
+                    bool keptAddress = false;
+                    bool nextXtdOK = false;
                     for (int attempt = 0; attempt < attempts; attempt++) {
                         if (!XLinkTxAdmissible(ivars, false)) return false;
                         if (attempt) {
@@ -3003,12 +3047,24 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                             STLOG("Unit probe: downstream unit after address %u missed broadcast INQUIRE, retry %d/%d",
                                   addr - 1, attempt + 1, kConverterDownstreamProbeRetries);
                     }
+                    if (!nextAnswered && priorConverter) {
+                        XLinkUnitProbeReply earlier;
+                        if (ProbeXLinkUnitOn(ivars->pciDevice, ivars->barMemoryIndex,
+                                             kRegXLink1TX, kRegXLink1RX, addr,
+                                             ivars->isLegacyPCIe2100, ivars, &earlier)) {
+                            next = earlier.inquire;
+                            nextXtd = earlier.xtd;
+                            nextXtdOK = earlier.xtdOK;
+                            nextAnswered = true;
+                            keptAddress = true;
+                            STLOG("Unit probe: unit %u answered at its earlier address", addr);
+                        }
+                    }
                     if (!nextAnswered) {
                         STLOG("Unit probe: no further unit after address %u", addr - 1);
                         break;
                     }
-                    bool nextXtdOK = false;
-                    if (unit1Converter) {
+                    if (unit1Converter && !keptAddress) {
                         nextXtdOK = XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex,
                                                  kXLinkCmdAddrAll, kXLinkCmdXtdInquire, &nextXtd,
                                                  ivars->isLegacyPCIe2100, ivars);
@@ -3021,8 +3077,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                                      kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
                         if (!XLinkTxAdmissible(ivars, false)) return false;
                     }
-                    if (!SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
-                                          kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars)) {
+                    if (!keptAddress && !SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
+                                                           kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars)) {
                         STERR("Unit probe: could not address unit %u", addr);
                         break;
                     }
@@ -3045,8 +3101,9 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                     if (!XLinkTxAdmissible(ivars, false)) return false;
                     units[unitCount++] = word | kSymphonyConvUnitAddressed;
                     probe |= (uint32_t)(next >> 4) << (16 + 4 * (addr - 2));
-                    STLOG("Unit probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x, addressed",
-                          addr, next, nextXtdOK ? "replied" : "no reply", nextXtd);
+                    STLOG("Unit probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x, %s",
+                          addr, next, nextXtdOK ? "replied" : "no reply", nextXtd,
+                          keptAddress ? "answered at its earlier address" : "addressed");
                 }
             }
             ivars->unitProbeWord = probe;
@@ -3961,6 +4018,20 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
                     }
                 }
                 if (!XLinkTxAdmissible(ivars, false)) return;
+                const uint8_t channelsAfterBroadcast = (uint8_t)((xtd & 0xF0) |
+                                                                  ((inquire & 0xF0) >> 4));
+                if (addr > 1 && priorConverter && channelsAfterBroadcast == 0) {
+                    XLinkUnitProbeReply earlier;
+                    if (ProbeXLinkUnitOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
+                                         addr, ivars->isLegacyPCIe2100, ivars, &earlier)) {
+                        inquire = earlier.inquire;
+                        xtd = earlier.xtd;
+                        word = (earlier.inquireOK ? kSymphonyPort2UnitInquireOK | earlier.inquire : 0)
+                              | (earlier.xtdOK ? kSymphonyPort2UnitXtdOK | ((uint32_t)earlier.xtd << 8) : 0);
+                        keptAddress = true;
+                        STLOG("Port 2 probe: unit %u answered at its earlier address", addr);
+                    }
+                }
                 // The original's test for "a unit is here": any channel-group bit
                 // in either reply (CONVERT_ROUTING_COMMANDS_TO_NEW_FORMAT,
                 // XLinkRegisters.h:444; the low nibbles are not channel bits).
@@ -4051,7 +4122,7 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
 // disabled bus (PortEnabled(), XLink.cpp:125-129, :300). At 32 channels a
 // chain plugged into port 2 is found when 64 is selected, not before.
 static void Port2AudioFallBack(SymphonyThunderbridge_IVars *ivars, SymphonyThunderbridge *self,
-                               uint32_t reason, bool touchHardware);
+                               uint32_t reason, bool touchHardware, bool rebuildMixers = true);
 static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
                             int clockPolls);
 static bool Port2FoundUnit(const SymphonyThunderbridge_IVars *ivars);
@@ -4059,6 +4130,8 @@ static void RequestPortModeConfigChange(SymphonyThunderbridge_IVars *ivars,
                                         SymphonyThunderbridge *self, const char *why);
 
 static void LeaveTwoUnit(SymphonyThunderbridge_IVars *ivars, bool touchHardware);   // below
+static bool CardMixerUnitBActive(const SymphonyThunderbridge_IVars *iv);
+static uint32_t CardMixerPort2ConverterInputCount(const SymphonyThunderbridge_IVars *iv);
 
 static void ClearPort2Units(SymphonyThunderbridge_IVars *ivars, uint32_t clk)
 {
@@ -4146,7 +4219,7 @@ static void WatchSecondPort(SymphonyThunderbridge_IVars *ivars, SymphonyThunderb
     if ((clk & kXLinkClockEnable2) == 0) {
         // The card's registers are gone, and its DMA with them (a D3 power
         // cycle across sleep, the port-1 re-initialization not yet run).
-        // Record that 64 is no longer running; nothing is written for it.
+        // Record that 64 is no longer running.
         ivars->port2ClockingProblem = true;
         UpdateStatusLEDs(ivars, false, true);
         Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonCardReset, false);
@@ -5197,6 +5270,7 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
         ConvSetPort(ivars, 1, n != 0, n, p2units);
         if (n) {
             __atomic_or_fetch(&ivars->convFlags, kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
+            ClearCardMixerPort2State(ivars);
             ApplyConverterRouting(ivars, "64 channels");
         } else {
             __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
@@ -5232,14 +5306,17 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
 // units may be gone). outcome/reason as Port2AudioNote.
 static void DisablePort2Audio(SymphonyThunderbridge_IVars *ivars, uint32_t outcome, uint32_t reason)
 {
+    const bool converters = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE)
+                             & kSymphonyConvPort2Converters) != 0;
     // dext 131: port 2's converters stop counting (their routing entries are
     // disabled with the rest of port 2's below).
     __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
-    ConvSetPort(ivars, 1, false, 0, nullptr);
+    if (!converters) ConvSetPort(ivars, 1, false, 0, nullptr);
     LeaveTwoUnit(ivars, true);   // unit B is set up again when 64 starts
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
     const bool wasRunning = Port2StopBothEngines(dev, mi);
+    if (converters) ConvSetPort(ivars, 1, false, 0, nullptr);
     Port2ProgramRouting(ivars, false);
     RestorePort1InputRoutesAfter64(ivars);
     Port2ProgramBuffers(ivars, false);
@@ -5275,18 +5352,23 @@ static void RequestPortModeConfigChange(SymphonyThunderbridge_IVars *ivars,
 
 // The driver itself leaves 64 (port 2's clock went, the card was reset, port 2
 // did not follow a rate change). On xlinkQueue. With touchHardware the card is
-// put back to port 1 alone here and now; without, only the bookkeeping changes
-// (the caller has already left the card with port 2 off). Either way Core Audio
+// put back to port 1 alone here and now; without, the caller has already left
+// the card with port 2 off. The caller may also own rebuilding the mixer table.
+// Either way Core Audio
 // is asked for a configuration change so the streams return to 32 channels.
 // Does nothing unless 64 is running.
 static void Port2AudioFallBack(SymphonyThunderbridge_IVars *ivars, SymphonyThunderbridge *self,
-                               uint32_t reason, bool touchHardware)
+                               uint32_t reason, bool touchHardware, bool rebuildMixers)
 {
     if (ivars->portCount != 2 ||
         __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) != 64) return;
     if (touchHardware) {
         DisablePort2Audio(ivars, kSymphonyPort2AudioFellBack, reason);
     } else {
+        if ((__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0) {
+            __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
+            ConvSetPort(ivars, 1, false, 0, nullptr, rebuildMixers);
+        }
         LeaveTwoUnit(ivars, false);
         Port2SilenceBuffers(ivars);
         Port2SetCardMode(ivars, 32);
@@ -5871,12 +5953,16 @@ static void RunLinkRecoveryOnQueue(SymphonyThunderbridge_IVars *ivars, SymphonyT
     {
         uint32_t gcsr = 0;
         if (CardLostConfiguration(ivars, &gcsr)) {
+            // Drop the converter solos before reprogramming can restart DMA.
+            const bool converters = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE)
+                                     & kSymphonyConvPort2Converters) != 0;
+            if (converters) Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonCardReset, false, false);
             ReprogramCardAfterReset(ivars, gcsr);
             cardReprogrammed = true;
             // Two-port experiment, stage 2: the re-programming above is port 1
             // alone (port-2 buffer registers zero, port-2 DMA off). If 64 was
             // running, record that it no longer is and have the streams follow.
-            Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonCardReset, false);
+            if (!converters) Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonCardReset, false);
         }
     }
     // Re-enumerate at the rate the units last ran at so Core Audio's
@@ -6146,6 +6232,8 @@ static bool ConverterHealthCheck(SymphonyThunderbridge_IVars *ivars, SymphonyThu
     const bool p2 = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0;
     ivars->convHealthTicks++;
     bool reinit = false, realign = false;
+    ConvSnapshotData snap;
+    ConvSnapshot(ivars, snap);
     // A rate set at bring-up that did not lock: the original retried until
     // it did, with the outputs muted.
     if (p1 && ivars->convRateUnlocked) {
@@ -6153,8 +6241,9 @@ static bool ConverterHealthCheck(SymphonyThunderbridge_IVars *ivars, SymphonyThu
         reinit = true;
     }
     uint8_t extra = 0;
-    if (p1 && !reinit &&
-        XLinkInquire(dev, mi, kXLinkCmdAddrAll, kXLinkCmdInquire, &extra, pcie) && (extra >> 4) != 0) {
+    bool extraBroadcast = p1 && !reinit &&
+        XLinkInquire(dev, mi, kXLinkCmdAddrAll, kXLinkCmdInquire, &extra, pcie) && (extra >> 4) != 0;
+    if (extraBroadcast) {
         STLOG("Converter health: a unit answers after the last one (INQUIRE 0x%02x) — re-initialising", extra);
         reinit = true;
     }
@@ -6163,8 +6252,6 @@ static bool ConverterHealthCheck(SymphonyThunderbridge_IVars *ivars, SymphonyThu
     // are never held up for long while audio runs.
     uint32_t misses = 0;
     bool port2Changed = false;
-    ConvSnapshotData snap;
-    ConvSnapshot(ivars, snap);
     for (uint32_t port = 0; port < 2 && !reinit && misses < 2; port++) {
         if ((port == 0 && !p1) || (port == 1 && !p2)) continue;
         const uint64_t tx = port ? kRegXLink2TX : kRegXLink1TX;
@@ -6769,6 +6856,14 @@ kern_return_t SymphonyThunderbridge::SetConverterConfig(uint32_t config)
             RequestConverterReinit(ivars, self, "word clock changed");
             return;
         }
+        // An AD/DA Device Type change (routing 0x0F) can move which port-2 bus
+        // slots are occupied, and always changes the chain the app replays for.
+        // A Rosetta 800/200 choice is a name only and must not mute anything.
+        // The strips' meaning changes with it: silence them and rebuild both
+        // mixers; the app replays its saved state for the new chain.
+        if ((__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) &&
+            ((old ^ config) & (0xFFu << kSymphonyConvConfigDDAsDAShift)))
+            ClearCardMixerPort2State(ivars);
         ApplyConverterRouting(ivars, "converter config");
         ScheduleChannelNames(ivars, self);
     });
@@ -11046,8 +11141,8 @@ kern_return_t IMPL(SymphonyThunderbridge, NewUserClient)
 
 // Unit B contributes the second 32 hardware-input strips only while the card
 // is actually running 64 channels and the port-2 probe identified a Symphony
-// I/O (Port2UnitIsSymphony: its DEVICE_TYPE answer). Converters keep their existing
-// routing/mixer paths. Evidence: the original port-2 XLink probe and
+// I/O (Port2UnitIsSymphony: its DEVICE_TYPE answer), or an identified converter
+// chain with only its occupied slots. Evidence: the original port-2 XLink probe and
 // SymphonyPCIeCardMixer.cpp:1101-1130,1276-1330.
 static bool CardMixerUnitBActive(const SymphonyThunderbridge_IVars *iv)
 {
@@ -11056,11 +11151,61 @@ static bool CardMixerUnitBActive(const SymphonyThunderbridge_IVars *iv)
         iv->port2UnitCount == 0)
         return false;
     const uint32_t flags = __atomic_load_n(&iv->port2Flags, __ATOMIC_ACQUIRE);
-    return (flags & kSymphonyPort2FlagDataLinkUp) != 0 &&
-           (iv->port2Unit[0] & kSymphonyPort2UnitAddressed) != 0 &&
-           // Not the INQUIRE byte alone: a real unit's low nibble is its
-           // firmware (0xF8 in report 6F64285E), never 0xFF.
-           Port2UnitIsSymphony(iv->port2Unit[0]);
+    if ((flags & kSymphonyPort2FlagDataLinkUp) == 0 ||
+        (iv->port2Unit[0] & kSymphonyPort2UnitAddressed) == 0) return false;
+    if (Port2UnitIsSymphony(iv->port2Unit[0])) return true;
+    // A counted, positively identified converter chain also owns a compact
+    // range of the second 32 mixer slots while 64 channels run.
+    return (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0;
+}
+
+static uint32_t CardMixerPort2ConverterOccupiedMask(const SymphonyThunderbridge_IVars *iv);
+
+static uint32_t CardMixerPort2ConverterInputCount(const SymphonyThunderbridge_IVars *iv)
+{
+    const uint32_t occupied = CardMixerPort2ConverterOccupiedMask(iv);
+    if (!occupied) return 0;
+    return 32u - (uint32_t)__builtin_clz(occupied);
+}
+
+// The mixer follows the converter input slots, including the gaps created by
+// Apogee's placement rules. A highest-slot count is insufficient for command
+// admission because a hole must remain refused.
+static uint32_t CardMixerPort2ConverterOccupiedMask(const SymphonyThunderbridge_IVars *iv)
+{
+    if (!iv || (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) == 0)
+        return 0;
+    ConverterChain chain;
+    BuildConverterChain(const_cast<SymphonyThunderbridge_IVars *>(iv), chain);
+    ConverterChannel map[kConverterMaxHostChannels];
+    const uint32_t used = ConverterHostMap(chain, true, map);
+    uint32_t occupied = 0;
+    for (uint32_t host = 0; host < used; host++) {
+        if (map[host].valid && map[host].port == 1 && map[host].slot < 32)
+            occupied |= 1u << map[host].slot;
+    }
+    return occupied;
+}
+
+static uint32_t CardMixerInputCount(const SymphonyThunderbridge_IVars *iv)
+{
+    if (!CardMixerUnitBActive(iv)) return 32;
+    if (iv->port2UnitCount > 0 && Port2UnitIsSymphony(iv->port2Unit[0])) return 64;
+    return 32 + CardMixerPort2ConverterInputCount(iv);
+}
+
+static bool CardMixerInputActive(const SymphonyThunderbridge_IVars *iv, uint32_t channel)
+{
+    // The occupied-slot mask and the channel-32 offset are 32-bit values.
+    // Refuse arbitrary mixer IDs before either expression can shift by 32 or
+    // more.  The command path accepts a 32-bit channel field, so this is an
+    // externally reachable guard, not just a defensive assertion.
+    if (channel >= 64) return false;
+    if (channel >= 32 &&
+        (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0)
+        return (CardMixerPort2ConverterOccupiedMask(iv) & (1u << (channel - 32))) != 0;
+    const uint32_t count = CardMixerInputCount(iv);
+    return channel < count;
 }
 
 // A fader byte as the original read a fader: dB + 48, at or below -48 dB
@@ -11108,9 +11253,12 @@ static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
     ThunderboltMixerState &state = iv->mixer[mixerID - 1];
     const uint32_t physicalBase = ThunderboltMixerPhysicalBase(mixerID);
     bool anySolo = state.swReturnSoloed;
-    const int inputCount = CardMixerUnitBActive(iv) ? 64 : 32;
-    for (int c = 0; c < inputCount && !anySolo; c++)
-        if (state.inputSoloed[c]) anySolo = true;
+    const bool sparsePort2Converters =
+        (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0;
+    const int inputCount = (int)CardMixerInputCount(iv);
+    const int maxInputs = sparsePort2Converters ? 64 : inputCount;
+    for (int c = 0; c < maxInputs && !anySolo; c++)
+        if (CardMixerInputActive(iv, (uint32_t)c) && state.inputSoloed[c]) anySolo = true;
 
     // Converter volume keys: mixer 1 only, every source it carries, so the
     // mute key silences live inputs too. Zero and unmuted on a Symphony I/O.
@@ -11135,13 +11283,45 @@ static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
     WriteRegister(dev, mi, MixerCoefOffset(physicalBase + 1, 129), returnCoefR);
 
     // Fixed hardware inputs 0..31, plus unit B's XLink RX 32..63 at 64ch.
-    for (int c = 0; c < inputCount; c++) {
+    for (int c = 0; c < maxInputs; c++) {
+        if (sparsePort2Converters && !CardMixerInputActive(iv, (uint32_t)c)) {
+            WriteRegister(dev, mi, MixerCoefOffset(physicalBase, c), kMixerMuteCoeff);
+            WriteRegister(dev, mi, MixerCoefOffset(physicalBase + 1, c), kMixerMuteCoeff);
+            continue;
+        }
         bool play = !state.inputMuted[c] && !trimMuted && !state.masterMuted &&
                     (!anySolo || state.inputSoloed[c]);
         WriteMixerCoefPair(dev, mi, MixerCoefOffset(physicalBase, c),
                            MixerCoefOffset(physicalBase + 1, c),
                            state.inputByte[c], state.inputPanByte[c],
                            state.masterLeftByte, state.masterRightByte, play, trim);
+    }
+}
+
+// Clear every port-2 converter slot before recomputing. Rebuilding both
+// mixers restores port 1 and Software Return when a cleared strip was soloed.
+static void ClearCardMixerPort2State(SymphonyThunderbridge_IVars *ivars, bool touchHardware)
+{
+    if (!ivars || !ivars->pciDevice) return;
+    // With a chain counted, RecomputeCardMixer already writes all 64 slots.
+    const bool clearRegisters = touchHardware &&
+        (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) == 0;
+    for (uint16_t mixer = 0; mixer < 2; mixer++) {
+        ThunderboltMixerState &state = ivars->mixer[mixer];
+        const uint32_t base = ThunderboltMixerPhysicalBase(mixer + 1);
+        for (uint32_t slot = 32; slot < 64; slot++) {
+            state.inputByte[slot] = 48;
+            state.inputPanByte[slot] = 64;
+            state.inputMuted[slot] = true;
+            state.inputSoloed[slot] = false;
+            if (!clearRegisters) continue;
+            WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
+                          MixerCoefOffset(base, slot), kMixerMuteCoeff);
+            WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
+                          MixerCoefOffset(base + 1, slot), kMixerMuteCoeff);
+        }
+        if (touchHardware)
+            RecomputeCardMixer(ivars, ivars->pciDevice, ivars->barMemoryIndex, mixer + 1);
     }
 }
 
@@ -11526,10 +11706,13 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
                                command == kSIOCmd_MixerInputPan  ||
                                command == kSIOCmd_MixerInputSolo ||
                                command == kSIOCmd_MixerInputMute);
+            // Software Return (1000, 0x1001, 0x1002) and Master IDs are
+            // valid in every layout, converters included. Any other ID must be
+            // an active mixer input: CardMixerInputActive refuses 64 and up.
             bool isMixerCh = (ch == kMixerChSwReturn || ch == kMixerChMaster ||
                               ch == kMixerChSwReturnLeft || ch == kMixerChSwReturnRight ||
                               ch == kMixerChMasterLeft || ch == kMixerChMasterRight ||
-                              ch < (CardMixerUnitBActive(ivars) ? 64 : 32));
+                              CardMixerInputActive(ivars, ch));
             if ((mixerID == 1 || mixerID == 2) && isMixerCmd && isMixerCh && payload && payloadLen >= 1) {
                 ThunderboltMixerState &state = ivars->mixer[mixerID - 1];
                 uint8_t p0 = payload[0];

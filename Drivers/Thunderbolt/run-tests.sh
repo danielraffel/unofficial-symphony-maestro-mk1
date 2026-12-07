@@ -371,9 +371,10 @@ if $USE_REF; then
         # the base. Each is still compared byte-for-byte with its golden.
         if grep -q 'kConverterDownstreamProbeRetries' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
             converter_traces=(
-                p1-converter-chain-ends        # One port-1 converter and an unanswered downstream probe.
-                p1-converter-late-chain        # Port-1 converter answers on retry.
-                p1-converters                  # Port-1 converter startup and reinitialisation.
+                p1-converter-chain-ends        # Port-1 converter enumeration ends through the bounded addressed fallback.
+                p1-converter-earlier-address  # Port-1 converter enumeration keeps address 2 across the reset.
+                p1-converter-late-chain        # Port-1 converter enumeration answers on retry, then the end fallback runs.
+                p1-converters                  # Port-1 converter startup and reinitialisation differ from origin/dev.
                 p2-audio-enable                # 64-channel switch with converters on port 2.
                 p2-audio-late-chain            # Converters are plugged in on port 2 after startup.
                 p2-audio-phase                 # Phase alignment with converters on both ports.
@@ -385,6 +386,8 @@ if $USE_REF; then
                 p2-port2-powered-on-late       # Converters on port 2 are powered on after startup.
                 p2-rate-change                 # Port-2 converters are brought up before the rate changes.
                 p2-symphony-plus-converters    # Symphony I/O on port 1, converters on port 2.
+                p2-converter-earlier-address  # Port-2 converter enumeration keeps address 2 across the reset.
+                p2-rosetta-ad-occupied-slots  # Port-2 Rosetta + AD chain exercises sparse mixer slots.
             )
             for t in "${converter_traces[@]}"; do
                 rm -f "$TMP/ref/$t.trace"

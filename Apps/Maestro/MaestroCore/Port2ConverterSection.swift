@@ -9,13 +9,15 @@ public struct Port2ConverterSection: Sendable, Equatable {
     public struct Channel: Sendable, Equatable {
         /// The name published by the ThunderBridge driver for this channel.
         public let name: String
+        public let unitIndex: Int
         /// The 1-based Core Audio host channel number.
         public let hostChannel: Int
         /// The card meter word used by the ThunderBridge meter poll.
         public let meterWord: Int
 
-        public init(name: String, hostChannel: Int, meterWord: Int) {
+        public init(name: String, hostChannel: Int, meterWord: Int, unitIndex: Int = 0) {
             self.name = name
+            self.unitIndex = unitIndex
             self.hostChannel = hostChannel
             self.meterWord = meterWord
         }
@@ -56,7 +58,8 @@ public struct Port2ConverterSection: Sendable, Equatable {
                 let meterWord = input
                     ? mapped.meterWord
                     : ConverterRouting.pciOutBase + hostChannel - 1
-                return Channel(name: name, hostChannel: hostChannel, meterWord: meterWord)
+                return Channel(name: name, hostChannel: hostChannel, meterWord: meterWord,
+                               unitIndex: mapped.unit)
             }
         }
 

@@ -423,14 +423,29 @@ public struct ConverterSystem: Sendable, Equatable {
     /// port 2's units get their Device Info rows and Device Type choices.
     public init?(state: ConverterState, config: ConverterConfig? = nil) {
         guard state.port1Converters || state.port2Converters else { return nil }
+        // A selector-9 report is authoritative. `config` is retained for API
+        // compatibility, but a stored preference only decides what the app
+        // sends and cannot decide the label before the driver applies it.
+        _ = config
         let ports = (0..<2).map { port -> [ConverterUnit] in
             if port == 0 && !state.port1Converters { return [] }
             return (0..<state.unitCount[port]).map { n in
                 let address = n + 1
                 let word = state.units[port][n]
-                let stored = config?.deviceType(port: port, address: address)
+                let routing = ConverterRules.routing(inquire: UInt8(word & 0xFF),
+                                                     xtd: UInt8((word >> 8) & 0xFF))
+                let bit = UInt32(port * 4 + address - 1)
+                let applied: ConverterDeviceType?
+                switch routing {
+                case ConverterRules.routingDD:
+                    applied = state.config & (1 << (ConverterConfig.ddAsDAShift + bit)) != 0 ? .ddAsDA : .ddAsAD
+                case ConverterRules.routingRosetta:
+                    applied = state.config & (1 << (ConverterConfig.r200Shift + bit)) != 0 ? .rosetta200 : .rosetta800
+                default:
+                    applied = nil
+                }
                 return ConverterUnit(port: port, address: address, word: word,
-                                     selectedDeviceType: stored)
+                                     selectedDeviceType: applied)
             }
         }
         self.init(source: .driver, ports: ports, port2Counted: state.port2Converters, state: state)
@@ -544,6 +559,38 @@ public struct ConverterSystem: Sendable, Equatable {
     /// Host input channels used, at most the device's width.
     public var hostInputCount: Int { min(ConverterRules.hostMap(chain, input: true).used, hostCapacity) }
     public var hostOutputCount: Int { min(ConverterRules.hostMap(chain, input: false).used, hostCapacity) }
+
+    /// A converter's first and last DAW channel in one direction.
+    public struct UnitChannelRange: Sendable, Equatable {
+        public let unit: ConverterUnit
+        public let first: Int
+        public let last: Int
+        public let prefix: String
+
+        public var rangeText: String { first == last ? "\(first)" : "\(first)–\(last)" }
+    }
+
+    public func channelRanges(input: Bool) -> [UnitChannelRange] {
+        let map = input ? inputMap : outputMap
+        let base = hostBase
+        let units = countedUnits
+        return units.enumerated().compactMap { index, unit in
+            let hosts = map.enumerated().compactMap { host, channel in
+                channel?.unit == index ? base + host + 1 : nil
+            }
+            guard let first = hosts.first, let last = hosts.last else { return nil }
+            let scalar = UnicodeScalar(65 + index)!
+            return UnitChannelRange(unit: unit, first: first, last: last,
+                                    prefix: String(Character(scalar)))
+        }
+    }
+
+    public func summaryText(input: Bool) -> String {
+        let noun = input ? "DAW inputs" : "DAW outputs"
+        return channelRanges(input: input).map {
+            "\($0.prefix) \($0.unit.modelName): \(noun) \($0.rangeText)"
+        }.joined(separator: " · ")
+    }
 
     /// The names of the used host channels, "A Line 1" or "N.A.".
     public func hostChannelNames(input: Bool) -> [String] {

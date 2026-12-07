@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.43 (beta)
+
+More for Apogee's older converters on a ThunderBridge or Symphony 64 PCIe card, and two fixes for headphones over USB. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 156), so macOS may ask you to allow it again.
+
+### Fixed
+
+- **Symphony 64 PCIe card: a linked converter was not found after the Mac restarted** unless the converter was switched off and on. A converter that was left on can keep the address it had before the restart; the driver now also asks for it at that address. Not yet confirmed on hardware.
+- **A converter's Device Type could show a model the driver had not been told about** after switching between 32 and 64 channels. Maestro now sends the saved choice each time the unit appears and shows what the driver reports.
+- **The Input page had no scroll bar** when macOS shows scroll bars all the time (the usual case with a mouse), so inputs beyond the width of the window could not be reached. The Output page was not affected.
+- **USB: headphones did not follow when the number of speaker sets was reduced.** A headphone set to follow an output pair that had just been freed kept playing its old source. It now follows, as with Apogee's software.
+- **USB: choosing a headphone source could show the new source while the Symphony kept the old one**, if the change did not reach the unit. A mix's Software Return fader then seemed to do nothing. Maestro now sends it again until it is applied.
+
+### Added
+
+- **Converters: each unit is labelled on the Input and Output pages.** A label column where each converter's strips begin shows the unit, its model and its DAW channels, and a line above the strips lists every unit (for example "A DA-16X: DAW inputs 1–16 · B AD-16X: DAW inputs 17–32"), so a second unit is not missed off-screen.
+- **Converters on port 2 are now in the Mixer**, behind a Symphony I/O or with converters on both ports, when 64 channels (Ports 1 and 2) is chosen. Their strips come after the existing ones in both mixes, with level, pan, mute and solo. **They start muted**, so nothing new enters a mix until you unmute it. Not yet confirmed on hardware.
+
+### Known
+
+- Converters on port 2 behind a Symphony I/O are not in the routing pages yet.
+- USB with Maestro open: after the Symphony is switched off and on, an output fed from Mix 1 or Mix 2 can still pass a short burst. Outputs routed straight from the Mac do not.
+- USB with Maestro closed: after the Symphony is switched off and on, the mixers are at the Symphony's own defaults until Maestro is opened.
+
+### Changes that may affect your setup
+
+- The update replaces the ThunderBridge and PCIe driver. A Symphony I/O starts exactly as before. The USB helper and the audio plug-in are unchanged.
+- New Mixer strips for port-2 converters start muted. Nothing saved is changed, and existing strips keep their settings and positions.
+
+### Please test
+
+- **Symphony 64 PCIe card with two linked converters:** restart the Mac with both left on. Are both listed in Device Settings › Info without switching one off and on?
+- **Converters on port 2 at 64 channels:** in the Mixer, unmute one of the new strips. Does that converter's input reach the mix, and do level, pan, mute and solo act on the right channel? Are your existing strips exactly as before?
+- **Two converters:** on the Input page, is it clear which strips and DAW inputs belong to the second unit?
+
 ## 0.9.42 (beta)
 
 For Apogee's older converters (AD-16X, DA-16X, Rosetta) on a ThunderBridge or Symphony 64 PCIe card, alone, linked, on both ports, or behind a Symphony I/O. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 155), so macOS may ask you to allow it again.

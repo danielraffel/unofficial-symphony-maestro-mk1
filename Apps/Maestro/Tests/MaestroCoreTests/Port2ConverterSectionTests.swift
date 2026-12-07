@@ -21,7 +21,7 @@ struct Port2ConverterSectionTests {
         let system = try testerSystem()
         let section = try #require(Port2ConverterSection(system: system, port1IsSymphonyIO: true))
 
-        #expect(section.title == "Port 2: DD-16X / AD-16X (Advanced Routing)")
+        #expect(section.title == "Port 2: DA-16X (Advanced Routing)")
         #expect(section.inputs.count == 16)
         #expect(section.outputs.count == 16)
         #expect(section.inputs.map(\.hostChannel) == Array(33...48))
