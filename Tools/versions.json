@@ -3,5 +3,6 @@
   "buildNumber": 1173,
   "dextVersion": "0.11.23",
   "dextBuild": 156,
-  "dextPortCount": 2
+  "dextPortCount": 2,
+  "dextCDHash": "8f3d618121f227bf8413fc6c1464c7ffb51f8e82"
 }
