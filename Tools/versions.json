@@ -1,8 +1,7 @@
 {
-  "appVersion": "0.9.43",
-  "buildNumber": 1173,
+  "appVersion": "0.9.44",
+  "buildNumber": 1174,
   "dextVersion": "0.11.23",
-  "dextBuild": 156,
-  "dextPortCount": 2,
-  "dextCDHash": "8f3d618121f227bf8413fc6c1464c7ffb51f8e82"
+  "dextBuild": 159,
+  "dextPortCount": 2
 }

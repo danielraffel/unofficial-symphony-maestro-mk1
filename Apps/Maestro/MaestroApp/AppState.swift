@@ -296,6 +296,17 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var converterMixerRestoreActivation: ConverterMixerActivation?
     @ObservationIgnored var converterMixerRestoreInFlight = false
     @ObservationIgnored let converterMixerTopologyGeneration = MixerEditGeneration()
+    /// Converter routing is restored once per chain and serving driver
+    /// activation. The audio-mode counter catches a fresh 64-channel
+    /// activation, while the driver nonce catches a restart that reused the
+    /// same topology counters.
+    @ObservationIgnored var converterRoutingRestoreActivation: ConverterMixerActivation?
+    @ObservationIgnored var converterRoutingRestoreInFlight = false
+    @ObservationIgnored var converterRoutingRestoreOwed = false
+    @ObservationIgnored private var converterRoutingPendingEdits = 0
+    @ObservationIgnored private var converterRoutingRestoreNonce: UInt64?
+    @ObservationIgnored var converterRoutingNeedsDefaults: Set<String> = []
+    @ObservationIgnored let converterRoutingEditGeneration = MixerEditGeneration()
     @ObservationIgnored var mixerResetsInFlight = 0
     @ObservationIgnored private var converterConfigApplyTask: Task<Void, Never>?
     @ObservationIgnored private var converterConfigApplyProgress: (activation: ConverterConfigActivation, sends: Int)?
@@ -369,6 +380,8 @@ final class AppState: @unchecked Sendable {
                 cardMixerRestoreRequested = false
                 converterMixerTopologyGeneration.invalidate()
                 converterMixerRestoreActivation = nil
+                converterRoutingRestoreActivation = nil
+                converterRoutingRestoreOwed = true
                 converterConfigApplyProgress = nil
                 identifyA.reset()
                 identifyB.reset()
@@ -406,6 +419,8 @@ final class AppState: @unchecked Sendable {
             if connectionMode == .disconnected {
                 converterMixerTopologyGeneration.invalidate()
                 converterMixerRestoreActivation = nil
+                converterRoutingRestoreActivation = nil
+                converterRoutingRestoreOwed = true
                 converterConfigApplyProgress = nil
                 invalidateUnitAIdentity()
                 invalidateUnitBIdentity()
@@ -933,7 +948,7 @@ final class AppState: @unchecked Sendable {
                         if let seen = self.thunderboltSeenRecoveryCount, count != seen,
                            self.connectionMode == .hardware {
                             print("[Maestro] ThunderBridge link recovery \(seen) → \(count): re-reading cards, replaying output table, mixers and input routing")
-                            await self.restoreAfterLinkRecovery(tb)
+                            await self.restoreAfterLinkRecovery(tb, healthPass: true)
                         }
                         self.thunderboltSeenRecoveryCount = count
                     }
@@ -954,9 +969,8 @@ final class AppState: @unchecked Sendable {
                         self.inputRoutingReplayNeeded = false
                         await self.syncInputRoutingToHardware()
                     }
-                    // A new converter chain (32 <-> 64 channels, a Device
-                    // Type change): its saved routes go to the driver.
-                    if self.converterRoutingReplayNeeded, self.connectionMode == .hardware {
+                    if !self.mixedPort2ConverterRouting, self.converterRoutingReplayNeeded,
+                       self.connectionMode == .hardware {
                         self.converterRoutingReplayNeeded = false
                         await self.replayConverterRouting(resetFirst: true)
                     }
@@ -964,7 +978,7 @@ final class AppState: @unchecked Sendable {
                     // channels start, and forgotten when port 2 stops.
                     await self.refreshUnitBOffMain(tb)
                     await self.replayUnitBSettings()
-                    await self.servicePort2ConverterMixerRestore(tb)
+                    await self.serviceConverterRoutingAfterHealth(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
                     if failures > 0 {
@@ -1406,6 +1420,8 @@ final class AppState: @unchecked Sendable {
                 if converterSystem?.routingSignature != oldValue?.routingSignature {
                     converterMixerTopologyGeneration.invalidate()
                     converterMixerRestoreActivation = nil
+                    converterRoutingRestoreActivation = nil
+                    converterRoutingRestoreOwed = true
                     scheduleStoredConverterConfig()
                 }
                 // Converters on port 1 replace any Symphony I/O cards an
@@ -1454,6 +1470,30 @@ final class AppState: @unchecked Sendable {
         connectedUnit != nil || converterSystem?.ports[0].isEmpty == false
     }
 
+    /// Symphony I/O on port 1 with an identified converter chain on port 2.
+    /// The Symphony routing pages remain the primary surface in this layout,
+    /// with a separate converter group for host channels 33 and above.
+    var mixedPort2ConverterRouting: Bool {
+        guard transportType == .thunderbolt, connectedUnit == nil,
+              let system = converterSystem else { return false }
+        return system.port2Counted && system.ports[0].isEmpty
+            && (connectionMode == .simulated || secondPortState?.audioActive == true)
+            && !system.ports[1].isEmpty
+            && system.ports[1].allSatisfy { $0.kind != .unknown && $0.kind != .none }
+            && system.driverSupportsConverterControls
+            && servingDextSupportsMixedConverterRouting
+    }
+
+    /// Mixed port-2 routing was added with dext build 158. Simulation has no
+    /// serving dext, so it keeps the model available for deterministic tests.
+    private static let mixedRoutingBuild: UInt32 = 158
+
+    private var servingDextSupportsMixedConverterRouting: Bool {
+        if connectionMode == .simulated { return true }
+        guard case .build(let build)? = servingDextBuild else { return false }
+        return build >= Self.mixedRoutingBuild
+    }
+
     /// Read-only port-2 converter channels behind the Symphony on port 1.
     /// This is independent of card detection, identity restore and the
     /// editable Symphony layout.
@@ -1475,8 +1515,11 @@ final class AppState: @unchecked Sendable {
     /// Nil too with an older driver (converters from the probe word), which
     /// cannot route converters: nothing is shown, sent or replayed then.
     var converterRoutingLayout: ConverterRoutingLayout? {
-        guard let system = cardLayout.converterLayout, system.driverSupportsConverterControls else { return nil }
-        return ConverterRoutingLayout(system: system)
+        if let system = cardLayout.converterLayout, system.driverSupportsConverterControls {
+            return ConverterRoutingLayout(system: system)
+        }
+        guard mixedPort2ConverterRouting, let system = converterSystem else { return nil }
+        return ConverterRoutingLayout(system: system, hostOffset: ConverterRules.channelsPerPort)
     }
 
     /// Kept per chain; the converter simulation keeps its own (`sim:`).
@@ -1491,14 +1534,20 @@ final class AppState: @unchecked Sendable {
     }
 
     private func converterSystemChanged() {
-        let signature = converterSystem.flatMap { $0.layoutKnown ? $0.routingSignature : nil }
+        let signature = converterSystem.flatMap { system in
+            (system.layoutKnown || (system.port2Counted && system.ports[0].isEmpty
+                && !system.ports[1].isEmpty
+                && system.ports[1].allSatisfy { $0.kind != .unknown && $0.kind != .none }))
+                ? system.routingSignature : nil
+        }
         guard signature != converterRoutingSignature else { return }
         converterRoutingSignature = signature
         converterRoutingEdits = converterRoutingStore?.load() ?? ConverterRoutingEdits()
-        // A new chain while connected (32 <-> 64 channels, a Device Type
-        // change): the driver has dropped the old chain's routes; put this
-        // chain's saved ones on it (the ThunderBridge health loop sends them
-        // on its next pass). The connect-time replay covers connects.
+        // The driver can retain routes for an unchanged unit when its
+        // neighbour changes. Write the whole new signature's desired tables.
+        if let signature, let system = converterSystem, system.port2Counted, system.ports[0].isEmpty {
+            converterRoutingNeedsDefaults.insert(signature)
+        }
         if let signature, let replayed = converterRoutingReplayedSignature, replayed != signature,
            connectionMode == .hardware {
             converterRoutingReplayNeeded = true
@@ -1513,56 +1562,106 @@ final class AppState: @unchecked Sendable {
     /// it, so the card gets commands in the order they were made (two quick
     /// clicks, or a click racing a replay); the card has no readback to
     /// correct a reordered pair.
-    @ObservationIgnored private var converterRoutingTail: Task<Bool, Never>?
+    @ObservationIgnored private var converterRoutingTail: Task<ConverterRoutingResult, Never>?
+
+    private struct ConverterRoutingResult {
+        var refused: [ConverterRouting.Command] = []
+        var deferred = false
+        var complete: Bool { refused.isEmpty && !deferred }
+    }
 
     /// Send converter routing commands to the driver, in order, each batch
     /// off the main thread. True when every command was accepted (always in
     /// the simulation).
     @MainActor
-    func sendConverterRouting(_ commands: [ConverterRouting.Command]) async -> Bool {
-        await sendConverterRoutingRefused(commands).isEmpty
+    func sendConverterRouting(_ commands: [ConverterRouting.Command], port2Group: Bool = false) async -> Bool {
+        await queueConverterRouting(commands, port2Group: port2Group).value.complete
     }
 
     /// The same, returning the commands the driver refused (all of them
     /// without a ThunderBridge, none in the simulation).
     @MainActor
-    func sendConverterRoutingRefused(_ commands: [ConverterRouting.Command]) async -> [ConverterRouting.Command] {
-        guard !commands.isEmpty else { return [] }
+    private func queueConverterRouting(_ commands: [ConverterRouting.Command],
+                                     port2Group: Bool = false,
+                                     editGeneration: MixerEditGeneration? = nil,
+                                     expectedEditGeneration: UInt64? = nil) -> Task<ConverterRoutingResult, Never> {
+        guard !commands.isEmpty else { return Task { ConverterRoutingResult() } }
         let previous = converterRoutingTail
         let tb = device as? ThunderboltDeviceConnection
+        let activation = tb.flatMap { port2Group ? mixedRoutingActivation($0) : nil }
+        let topology = converterMixerTopologyGeneration
+        let generation = topology.capture()
         let simulated = connectionMode == .simulated
-        let send = Task<[ConverterRouting.Command], Never> {
+        let send = Task<ConverterRoutingResult, Never> {
             _ = await previous?.value
-            guard let tb else { return simulated ? [] : commands }
-            let failures = await Task.detached(priority: .userInitiated) { () -> [(ConverterRouting.Command, String)] in
-                var failed: [(ConverterRouting.Command, String)] = []
+            guard let tb else { return ConverterRoutingResult(refused: simulated ? [] : commands) }
+            guard device === tb, !hardwareWritesSuspended else { return ConverterRoutingResult(refused: commands) }
+            let ready = !converterMixerRestoreInFlight && (port2ConverterMixerChannels.isEmpty || converterMixerRestoreActivation == activation)
+            return await Task.detached(priority: .userInitiated) {
+                var result = ConverterRoutingResult()
                 for command in commands {
-                    do { try tb.sendConverterRouting(command) } catch { failed.append((command, "\(command): \(error)")) }
+                    if let editGeneration, let expectedEditGeneration,
+                       !editGeneration.isCurrent(expectedEditGeneration) {
+                        result.refused.append(command)
+                        break
+                    }
+                    if port2Group {
+                        guard let activation, topology.isCurrent(generation),
+                              let port = tb.secondPortState(), port.audioActive,
+                              port.audioModeChanges == activation.audioModeChanges,
+                              tb.linkState()?.mixerInstance?.nonce == activation.mixerInstanceNonce,
+                              let report = tb.converterState(), ConverterSystem(state: report)?.routingSignature == activation.signature
+                        else { result.refused.append(command); break }
+                    }
+                    do {
+                        try tb.sendConverterRouting(command, port2Group: port2Group, stripsReady: ready)
+                    } catch is CardMixerWriteDeferred where port2Group {
+                        result.deferred = true
+                    } catch {
+                        result.refused.append(command)
+                        print("[Maestro] Converter routing: \(command) refused: \(error)")
+                    }
                 }
-                return failed
+                return result
             }.value
-            if !failures.isEmpty {
-                print("[Maestro] Converter routing: \(failures.count) of \(commands.count) command(s) refused: \(failures.map(\.1))")
-            }
-            return failures.map(\.0)
         }
-        converterRoutingTail = Task { await send.value.isEmpty }
-        return await send.value
+        converterRoutingTail = send
+        return send
     }
 
-    /// The user changed converter routes. The grid shows them at once (so a
-    /// second click on the same cell undoes the first); they are saved for
-    /// this chain only once the driver has accepted every command, and put
-    /// back as they were if it refused (an older driver, or a Symphony I/O).
+    /// A Port 2 edit saves both desired channels before queueing their writes.
+    /// Port-1 converter layouts retain their per-command rollback behaviour.
     @MainActor
     func changeConverterRouting(_ edits: ConverterRoutingEdits, commands: [ConverterRouting.Command],
                                 completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        guard converterRoutingLayout != nil, !hardwareWritesSuspended else { completion(false); return }
+        if mixedPort2ConverterRouting {
+            guard let store = converterRoutingStore else { completion(false); return }
+            let connection = device
+            let generation = converterMixerTopologyGeneration.capture()
+            converterRoutingEditGeneration.invalidate()
+            converterRoutingPendingEdits += 1
+            converterRoutingEdits = edits
+            store.save(edits)
+            let send = queueConverterRouting(commands, port2Group: true)
+            Task { @MainActor in
+                defer { converterRoutingPendingEdits -= 1 }
+                let result = await send.value
+                let ok = result.refused.isEmpty && device === connection && converterMixerTopologyGeneration.isCurrent(generation)
+                if !ok || result.deferred {
+                    converterRoutingRestoreOwed = true
+                }
+                completion(ok)
+            }
+            return
+        }
         let previous = converterRoutingEdits
         let store = converterRoutingStore
+        converterRoutingEditGeneration.invalidate()
         converterRoutingEdits = edits
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let refused = await self.sendConverterRoutingRefused(commands)
+            let refused = await self.queueConverterRouting(commands).value.refused
             if refused.isEmpty {
                 store?.save(edits)
             } else {
@@ -1585,10 +1684,43 @@ final class AppState: @unchecked Sendable {
     @discardableResult
     func resetConverterRouting() async -> Bool {
         let store = converterRoutingStore
+        let signature = converterRoutingSignature
+        let connection = device as AnyObject?
+        guard let signature, converterRoutingLayout != nil, !hardwareWritesSuspended else { return false }
+        if mixedPort2ConverterRouting {
+            converterRoutingEditGeneration.invalidate()
+            converterRoutingPendingEdits += 1
+            defer { converterRoutingPendingEdits -= 1 }
+            converterRoutingEdits = .init()
+            store?.save(.init())
+            let ok = await sendConverterRouting([ConverterRouting.resetRoutingCommand], port2Group: true)
+            if !ok {
+                converterRoutingNeedsDefaults.insert(signature)
+                converterRoutingRestoreOwed = true
+            }
+            return ok && converterRoutingSignature == signature && (device as AnyObject?) === connection
+        }
+        converterRoutingEditGeneration.invalidate()
         guard await sendConverterRouting([ConverterRouting.resetRoutingCommand]) else { return false }
+        guard converterRoutingSignature == signature,
+              (device as AnyObject?) === connection else { return false }
         converterRoutingEdits = ConverterRoutingEdits()
         store?.save(ConverterRoutingEdits())
         return true
+    }
+
+    /// Confirm a reset against the connection and chain captured when its
+    /// prompt was shown. A changed target only dismisses the prompt.
+    @MainActor
+    @discardableResult
+    func resetConverterRouting(capturedConnection: (any DeviceConnection)?,
+                               capturedSignature: String?, capturedTopology: UInt64,
+                               capturedMixed: Bool) async -> Bool {
+        guard device === capturedConnection,
+              converterRoutingSignature == capturedSignature,
+              converterMixerTopologyGeneration.isCurrent(capturedTopology),
+              mixedPort2ConverterRouting == capturedMixed else { return false }
+        return await resetConverterRouting()
     }
 
     /// Put this chain's saved converter routes on the driver (connect, or a
@@ -1598,6 +1730,10 @@ final class AppState: @unchecked Sendable {
     /// whatever the driver kept.
     @MainActor
     func replayConverterRouting(resetFirst: Bool = false) async {
+        if mixedPort2ConverterRouting, let tb = device as? ThunderboltDeviceConnection {
+            await serviceConverterRoutingRestore(tb)
+            return
+        }
         guard !hardwareWritesSuspended else { return }
         guard let layout = converterRoutingLayout, let signature = converterRoutingSignature else { return }
         converterRoutingReplayedSignature = signature
@@ -1612,6 +1748,98 @@ final class AppState: @unchecked Sendable {
         let ok = await sendConverterRouting(commands)
         print("[Maestro] Converter routing: replayed \(commands.count) command(s) for \(signature)"
               + (ok ? "" : " (some refused)"))
+    }
+
+    @MainActor
+    func serviceConverterRoutingAfterHealth(_ tb: ThunderboltDeviceConnection) async {
+        if mixedPort2ConverterRouting {
+            await serviceConverterRoutingRestore(tb)
+            return
+        }
+        await servicePort2ConverterMixerRestore(tb)
+    }
+
+    /// Put the complete converter table on a running mixed-layout driver
+    /// before the Symphony card-mixer restore can raise a mixer-fed output.
+    @MainActor
+    private func preflightMixedConverterRouting(_ tb: ThunderboltDeviceConnection) async {
+        guard mixedPort2ConverterRouting, device === tb,
+              let activation = mixedRoutingActivation(tb),
+              let layout = converterRoutingLayout else { return }
+        let owed = converterRoutingRestoreOwed || converterRoutingRestoreActivation != activation
+        let firstContact = converterRoutingRestoreNonce != activation.mixerInstanceNonce
+        guard owed || firstContact else { return }
+        let generation = converterRoutingEditGeneration.capture()
+        let edits = converterRoutingStore?.load() ?? .init()
+        converterRoutingEdits = edits
+        if firstContact { converterRoutingRestoreNonce = activation.mixerInstanceNonce }
+        let result = await queueConverterRouting(layout.fullOutputCommands(edits) + layout.fullInputCommands(edits),
+                                                 port2Group: true,
+                                                 editGeneration: converterRoutingEditGeneration,
+                                                 expectedEditGeneration: generation).value
+        guard device === tb, mixedRoutingActivation(tb) == activation else { return }
+        if result.refused.isEmpty && converterRoutingEditGeneration.isCurrent(generation) {
+            converterRoutingNeedsDefaults.remove(activation.signature)
+            if !result.deferred { converterRoutingRestoreActivation = activation }
+        } else {
+            converterRoutingNeedsDefaults.insert(activation.signature)
+        }
+        converterRoutingRestoreOwed = !result.refused.isEmpty || result.deferred
+    }
+
+    private func mixedRoutingActivation(_ tb: ThunderboltDeviceConnection) -> ConverterMixerActivation? {
+        guard mixedPort2ConverterRouting, case let .build(build)? = tb.servingDriverBuild(),
+              build >= Self.mixedRoutingBuild, let signature = converterRoutingSignature,
+              let port = secondPortState, port.audioActive,
+              let nonce = tb.linkState()?.mixerInstance?.nonce else { return nil }
+        return ConverterMixerActivation(signature: signature, audioModeChanges: port.audioModeChanges,
+                                        mixerInstanceNonce: nonce)
+    }
+
+    @MainActor
+    func serviceConverterRoutingRestore(_ tb: ThunderboltDeviceConnection) async {
+        guard device === tb, connectionMode == .hardware, !hardwareWritesSuspended,
+              let activation = mixedRoutingActivation(tb), !converterRoutingRestoreInFlight,
+              let layout = converterRoutingLayout else { return }
+        guard converterRoutingPendingEdits == 0 else { converterRoutingRestoreOwed = true; return }
+        converterRoutingRestoreInFlight = true
+        defer { converterRoutingRestoreInFlight = false }
+        if !port2ConverterMixerChannels.isEmpty && converterMixerRestoreActivation != activation
+            && converterRoutingEdits.outputs.values.contains(where: { (128..<132).contains($0) }) {
+            converterRoutingRestoreOwed = true
+        }
+        let stripsReady = await servicePort2ConverterMixerRestore(tb)
+        guard device === tb, mixedRoutingActivation(tb) == activation else { return }
+        guard converterRoutingPendingEdits == 0 else { converterRoutingRestoreOwed = true; return }
+        guard converterRoutingRestoreOwed || converterRoutingRestoreActivation != activation else { return }
+        let generation = converterRoutingEditGeneration.capture()
+        let edits = converterRoutingStore?.load() ?? .init()
+        converterRoutingEdits = edits
+        // A fresh driver starts one-to-one. On app launch the same driver may
+        // still hold a disabled route. Send each desired value directly.
+        if converterRoutingRestoreNonce != activation.mixerInstanceNonce {
+            converterRoutingNeedsDefaults.insert(activation.signature)
+            converterRoutingRestoreNonce = activation.mixerInstanceNonce
+        }
+        let commands: [ConverterRouting.Command]
+        if converterRoutingNeedsDefaults.contains(activation.signature) {
+            commands = layout.fullOutputCommands(edits) + layout.fullInputCommands(edits)
+        } else {
+            commands = layout.replayCommands(edits)
+        }
+        let result = await queueConverterRouting(commands, port2Group: true,
+                                                 editGeneration: converterRoutingEditGeneration,
+                                                 expectedEditGeneration: generation).value
+        guard device === tb, mixedRoutingActivation(tb) == activation else { return }
+        converterRoutingRestoreOwed = !result.refused.isEmpty || !converterRoutingEditGeneration.isCurrent(generation)
+        if !converterRoutingRestoreOwed {
+            converterRoutingNeedsDefaults.remove(activation.signature)
+            converterRoutingRestoreActivation = activation
+        }
+        // A deferred mixer route was sent disabled; retry after its strips.
+        if result.deferred || (!stripsReady && edits.outputs.values.contains(where: { (128..<132).contains($0) })) {
+            converterRoutingRestoreOwed = true
+        }
     }
 
     /// The firmware notices already logged for this connection, so each is
@@ -1773,6 +2001,8 @@ final class AppState: @unchecked Sendable {
                 || secondPortState?.audioActive != oldValue?.audioActive {
                 converterMixerTopologyGeneration.invalidate()
                 converterMixerRestoreActivation = nil
+                converterRoutingRestoreActivation = nil
+                converterRoutingRestoreOwed = true
                 if converterSystem != nil { scheduleStoredConverterConfig() }
             }
         }
@@ -1892,6 +2122,10 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var keyboardVolumeDisplacedByLine: [DeviceUnit: KeyboardVolumeOutput] = [:]
     /// The USB helper's version, with the connection and helper epoch it was
     /// read for; nil until read.
+    @ObservationIgnored var usbPairPublication: Task<Void, Never>?
+    @ObservationIgnored var usbPairLastSuccess: (key: USBPairPublicationKey, mask: UInt32)?
+    @ObservationIgnored var usbPairLastFailure: (update: USBPairPublicationKey, mask: UInt32, retriedAt: UInt64?)?
+    @ObservationIgnored var usbPairFailureLogged: (ObjectIdentifier, UInt64)?
     var usbHelperVersion: UInt64?
     @ObservationIgnored var usbHelperVersionKnown = false
     @ObservationIgnored var usbHelperVersionKey: (connection: ObjectIdentifier, epoch: UInt64)?
@@ -3160,7 +3394,7 @@ final class AppState: @unchecked Sendable {
     /// replay): the driver has put its board-order capture table back on the
     /// unit. Everything the Mac owns goes back in the connect order.
     @MainActor
-    func restoreAfterLinkRecovery(_ tb: ThunderboltDeviceConnection) async {
+    func restoreAfterLinkRecovery(_ tb: ThunderboltDeviceConnection, healthPass: Bool = false) async {
         // D5 never runs across an in-place recovery.
         cancelCardMixerRestore()
         converterMixerRestoreActivation = nil
@@ -3199,7 +3433,7 @@ final class AppState: @unchecked Sendable {
             twoUnitReplayNeeded = true
         } else {
             await syncInputRoutingToHardware(restoreFollows: true)
-            await syncOutputRoutingToHardware()
+            await syncOutputRoutingToHardware(serviceMixedRouting: !healthPass)
         }
     }
 
@@ -3207,7 +3441,7 @@ final class AppState: @unchecked Sendable {
     /// Reads cached dual routing state and writes each (row, col) pair to USB.
     /// Called after readCardTypes() so board types are available for byte mapping.
     @MainActor
-    func syncOutputRoutingToHardware() async {
+    func syncOutputRoutingToHardware(serviceMixedRouting: Bool = true) async {
         guard !hardwareWritesSuspended else { return }
         if usesTwoUnitReplay { twoUnitReplayNeeded = true; return }
         guard let device = self.device else { return }
@@ -3222,6 +3456,15 @@ final class AppState: @unchecked Sendable {
             // From the default placement first, so no route the driver kept
             // from before stays on the card.
             await replayConverterRouting(resetFirst: true)
+            return
+        }
+        if mixedPort2ConverterRouting, let tb = device as? ThunderboltDeviceConnection {
+            tb.cardMixers.isBypassed = false
+            await preflightMixedConverterRouting(tb)
+            if cardOutputTableReplayNeeded || tb.cardMixers.needsRestore {
+                await restoreThunderboltOutputTable(tb)
+            }
+            if serviceMixedRouting { await serviceConverterRoutingRestore(tb) }
             return
         }
         // ThunderBridge: the restore checks the unit's identity itself, so
@@ -3572,6 +3815,8 @@ final class AppState: @unchecked Sendable {
         let analogColumns = cardLayout.outputRoutingColumns.filter { !$0.isDigital }
         guard analogColumns.count >= max(oldCount, newCount) else { return }
 
+        let publish = usbPairEditCompletion()
+        var routesWritten = true
         let hostBase = SymphonyIORoutingAddress.hostPlaybackBase(for: transportType ?? .usb)
         let firstDestination = analogColumns[0].routingByte
         let cached = cachedOutputRouteMap()
@@ -3605,10 +3850,12 @@ final class AppState: @unchecked Sendable {
                 let destination = analogColumns[pair].routingByte
                 guard let column = analogColumns.firstIndex(where: { $0.routingByte == destination }) else { continue }
                 do {
-                    _ = try await writeOutputRoutePair(destLeft: destination, srcLeft: source,
+                    let result = try await writeOutputRoutePair(destLeft: destination, srcLeft: source,
                                                         device: device)
+                    if result != .written { routesWritten = false }
                     addColumn(column, to: sourceRow)
                 } catch {
+                    routesWritten = false
                     print("[Maestro] speaker-set route (destination) failed: \(error)")
                 }
             }
@@ -3619,10 +3866,12 @@ final class AppState: @unchecked Sendable {
                 let row = Int(defaultSource - hostBase) / 2
                 guard let column = analogColumns.firstIndex(where: { $0.routingByte == destination }) else { continue }
                 do {
-                    _ = try await writeOutputRoutePair(destLeft: destination, srcLeft: defaultSource,
+                    let result = try await writeOutputRoutePair(destLeft: destination, srcLeft: defaultSource,
                                                         device: device)
+                    if result != .written { routesWritten = false }
                     addColumn(column, to: row)
                 } catch {
+                    routesWritten = false
                     print("[Maestro] speaker-set default route (destination) failed: \(error)")
                 }
             }
@@ -3634,7 +3883,7 @@ final class AppState: @unchecked Sendable {
         // follows the pair's new source. Over USB this goes through the same
         // mixer route gate used by the restore path.
         if let usb = device as? XPCDeviceConnection {
-            _ = await syncUSBHeadphoneCrosspoints(usb)
+            if await syncUSBHeadphoneCrosspoints(usb), routesWritten { publish?() }
         }
     }
 
@@ -6734,8 +6983,13 @@ final class AppState: @unchecked Sendable {
 
         // The rest are Symphony I/O commands: never to converters on port 1.
         if let dev = device, Self.presetWritesSymphonySettings(connectedUnit: connectedUnit) {
+            let publish = usbPairEditCompletion()
+            var selectorsWritten = true
             let write: (PropertyAddress, PropertyValue) async -> Void = { addr, value in
                 do { try await dev.setProperty(addr, value: value) } catch {
+                    if addr.selector == .headphone1RoutingID || addr.selector == .headphone2RoutingID {
+                        selectorsWritten = false
+                    }
                     print("[Maestro] applyPreset: \(addr.selector) write failed: \(error)")
                 }
             }
@@ -6755,6 +7009,7 @@ final class AppState: @unchecked Sendable {
                 recordMonitorMuteWritten(.headphone2, muted: preset.hp2Muted)
             } catch { print("[Maestro] applyPreset: headphone2Mute write failed: \(error)") }
             await write(PropertyAddress(selector: .headphone2RoutingID), .uint32(preset.hp2RoutingID))
+            if selectorsWritten { publish?() }
             // Device settings
             for digital in PresetDigitalWrites.writes(for: preset, layout: cardLayout) {
                 await write(digital.address, .uint32(digital.value))

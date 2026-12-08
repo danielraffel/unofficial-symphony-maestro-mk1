@@ -2,12 +2,23 @@ import SwiftUI
 import MaestroCore
 import MaestroDevice
 
+private struct ConverterResetTarget {
+    let connection: (any DeviceConnection)?
+    let signature: String?
+    let topology: UInt64
+    let mixed: Bool
+}
+
 /// The confirmation for Reset Routing with converters. One command (0xB7)
 /// puts both tables back, so it says so on either page.
-private func converterResetPrompt() -> RoutingResetPrompt {
+private func converterResetPrompt(port2Only: Bool = false) -> RoutingResetPrompt {
     RoutingResetPrompt(
-        title: "Reset Routing",
-        message: """
+        title: port2Only ? "Reset Port 2 Routing" : "Reset Routing",
+        message: port2Only ? """
+            The Port 2 converter outputs and DAW inputs 33 and above go back to their default placement.
+
+            The Symphony I/O routing grid is not changed.
+            """ : """
             Every converter output and every software input goes back to its default: \
             software output n plays on the converter output Apogee's software put it on, and software \
             input n records the converter input Apogee's software gave it.
@@ -26,20 +37,24 @@ struct ConverterOutputRoutingView: View {
     let appState: AppState
     let layout: ConverterRoutingLayout
     let system: ConverterSystem
+    var showPresets: Bool = true
+    var pageTitle: String = "Output Routing"
 
     @State private var hoverRow: Int?
     @State private var hoverCol: Int?
     @State private var errorMessage: String?
     @State private var resetPrompt: RoutingResetPrompt?
+    @State private var resetTarget: ConverterResetTarget?
     @State private var presetNames: [String] = []
 
     private var pairs: [ConverterRoutingLayout.Pair] { layout.outputPairs }
 
     private var rowLabels: [(number: String, name: String)] {
         var labels = layout.playbackRowNames(system: system).enumerated().map { i, name in
-            (number: "\(i * 2 + 1)-\(i * 2 + 2)", name: name)
+            let first = layout.hostOffset + i * 2 + 1
+            return (number: "\(first)-\(first + 1)", name: name)
         }
-        let mixerStart = layout.hostChannels + 1
+        let mixerStart = layout.hostOffset + layout.visibleHostChannels + 1
         for i in 0..<2 {
             labels.append((number: "\(mixerStart + i * 2)-\(mixerStart + i * 2 + 1)", name: "Mixer \(i + 1)"))
         }
@@ -50,20 +65,36 @@ struct ConverterOutputRoutingView: View {
         let sources = layout.outputSources(appState.converterRoutingEdits)
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button("Reset Routing") { resetPrompt = converterResetPrompt() }
+                Button("Reset Routing") {
+                    resetTarget = ConverterResetTarget(connection: appState.device,
+                                                       signature: appState.converterRoutingSignature,
+                                                       topology: appState.converterMixerTopologyGeneration.capture(),
+                                                       mixed: appState.mixedPort2ConverterRouting)
+                    resetPrompt = converterResetPrompt(port2Only: appState.mixedPort2ConverterRouting)
+                }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!appState.routingHardwareAvailable)
                     .maestroHelp("Put Output Routing back to the default placement across the converter chain.")
                     .routingResetPrompt($resetPrompt) {
+                        let target = resetTarget
                         Task {
-                            let ok = await appState.resetConverterRouting()
+                            guard let target, appState.device === target.connection,
+                                  appState.converterRoutingSignature == target.signature,
+                                  appState.converterMixerTopologyGeneration.isCurrent(target.topology),
+                                  target.mixed == appState.mixedPort2ConverterRouting else { return }
+                            let ok = await appState.resetConverterRouting(capturedConnection: target.connection,
+                                                                          capturedSignature: target.signature,
+                                                                          capturedTopology: target.topology,
+                                                                          capturedMixed: target.mixed)
                             errorMessage = ok ? nil : "The driver did not accept Reset Routing"
                         }
                     }
                 Spacer()
-                ConverterRoutingPresetButton(appState: appState, layout: layout, input: false,
-                                             presetNames: $presetNames, errorMessage: $errorMessage)
+                if showPresets {
+                    ConverterRoutingPresetButton(appState: appState, layout: layout, input: false,
+                                                 presetNames: $presetNames, errorMessage: $errorMessage)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -83,7 +114,8 @@ struct ConverterOutputRoutingView: View {
                         hoverCol: $hoverCol,
                         isEnabled: appState.routingHardwareAvailable,
                         onCellTap: { row, col in
-                            guard let change = layout.toggleOutput(row: row, column: col,
+                            guard layout == appState.converterRoutingLayout,
+                                  let change = layout.toggleOutput(row: row, column: col,
                                                                    edits: appState.converterRoutingEdits) else { return }
                             print("[Maestro] Converter output routing: row \(row) → column \(col): \(change.commands)")
                             appState.changeConverterRouting(change.edits, commands: change.commands) { ok in
@@ -100,7 +132,7 @@ struct ConverterOutputRoutingView: View {
 
             ConverterRoutingErrorLine(message: errorMessage)
         }
-        .navigationTitle("Output Routing")
+        .navigationTitle(pageTitle)
         .task(id: appState.converterRoutingSignature) {
             presetNames = appState.converterRoutingStore?.presetNames(input: false) ?? []
         }
@@ -113,11 +145,14 @@ struct ConverterOutputRoutingView: View {
 struct ConverterInputRoutingView: View {
     let appState: AppState
     let layout: ConverterRoutingLayout
+    var showPresets: Bool = true
+    var pageTitle: String = "Input Routing"
 
     @State private var hoverRow: Int?
     @State private var hoverCol: Int?
     @State private var errorMessage: String?
     @State private var resetPrompt: RoutingResetPrompt?
+    @State private var resetTarget: ConverterResetTarget?
     @State private var presetNames: [String] = []
 
     private var pairs: [ConverterRoutingLayout.Pair] { layout.inputPairs }
@@ -127,20 +162,36 @@ struct ConverterInputRoutingView: View {
         let names = layout.inputRowNames(sources: sources)
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button("Reset Routing") { resetPrompt = converterResetPrompt() }
+                Button("Reset Routing") {
+                    resetTarget = ConverterResetTarget(connection: appState.device,
+                                                       signature: appState.converterRoutingSignature,
+                                                       topology: appState.converterMixerTopologyGeneration.capture(),
+                                                       mixed: appState.mixedPort2ConverterRouting)
+                    resetPrompt = converterResetPrompt(port2Only: appState.mixedPort2ConverterRouting)
+                }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!appState.routingHardwareAvailable)
                     .maestroHelp("Put Input Routing back to the default placement across the converter chain.")
                     .routingResetPrompt($resetPrompt) {
+                        let target = resetTarget
                         Task {
-                            let ok = await appState.resetConverterRouting()
+                            guard let target, appState.device === target.connection,
+                                  appState.converterRoutingSignature == target.signature,
+                                  appState.converterMixerTopologyGeneration.isCurrent(target.topology),
+                                  target.mixed == appState.mixedPort2ConverterRouting else { return }
+                            let ok = await appState.resetConverterRouting(capturedConnection: target.connection,
+                                                                          capturedSignature: target.signature,
+                                                                          capturedTopology: target.topology,
+                                                                          capturedMixed: target.mixed)
                             errorMessage = ok ? nil : "The driver did not accept Reset Routing"
                         }
                     }
                 Spacer()
-                ConverterRoutingPresetButton(appState: appState, layout: layout, input: true,
-                                             presetNames: $presetNames, errorMessage: $errorMessage)
+                if showPresets {
+                    ConverterRoutingPresetButton(appState: appState, layout: layout, input: true,
+                                                 presetNames: $presetNames, errorMessage: $errorMessage)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -148,7 +199,8 @@ struct ConverterInputRoutingView: View {
             GeometryReader { geo in
                 ScrollView([.horizontal, .vertical]) {
                     let rowLabels: [(number: String, name: String)] = (0..<layout.inputPairCount).map { i in
-                        (number: "\(i * 2 + 1)-\(i * 2 + 2)", name: names[i])
+                        let first = layout.hostOffset + i * 2 + 1
+                        return (number: "\(first)-\(first + 1)", name: names[i])
                     }
                     RoutingGridView(
                         rowCount: rowLabels.count,
@@ -162,7 +214,8 @@ struct ConverterInputRoutingView: View {
                         hoverCol: $hoverCol,
                         isEnabled: appState.routingHardwareAvailable,
                         onCellTap: { row, col in
-                            guard let change = layout.toggleInput(row: row, column: col,
+                            guard layout == appState.converterRoutingLayout,
+                                  let change = layout.toggleInput(row: row, column: col,
                                                                   edits: appState.converterRoutingEdits) else { return }
                             print("[Maestro] Converter input routing: row \(row) → column \(col): \(change.commands)")
                             appState.changeConverterRouting(change.edits, commands: change.commands) { ok in
@@ -179,7 +232,7 @@ struct ConverterInputRoutingView: View {
 
             ConverterRoutingErrorLine(message: errorMessage)
         }
-        .navigationTitle("Input Routing")
+        .navigationTitle(pageTitle)
         .task(id: appState.converterRoutingSignature) {
             presetNames = appState.converterRoutingStore?.presetNames(input: true) ?? []
         }

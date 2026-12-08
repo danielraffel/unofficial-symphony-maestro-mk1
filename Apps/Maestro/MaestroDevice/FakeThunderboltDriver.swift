@@ -65,6 +65,9 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public var shouldFail: (@Sendable (Command) -> Bool)?
     /// Called after each write that landed, outside the driver's lock.
     public var onWrite: (@Sendable (Event) -> Void)?
+    /// Called before a vendor command is processed. Tests use this to hold a
+    /// lifecycle write while changing the AppState target.
+    public var beforeCommand: (@Sendable (Command) -> Void)?
     /// Called before each vendor read with its command, outside the lock
     /// (a test can make a read slow).
     public var onRead: (@Sendable (UInt8) -> Void)?
@@ -112,6 +115,10 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     // MARK: Test controls
 
     public var log: [Event] { lock.withLock { events } }
+    private var converterWords: [UInt16: Int] = [:]
+    public func converterRouteWord(command: UInt8, entry: UInt8) -> Int? {
+        lock.withLock { converterWords[UInt16(command) << 8 | UInt16(entry)] }
+    }
     public var sent: [Command] { lock.withLock { commands } }
     /// Which mixer each card channel plays now (absent: direct or disabled).
     public var mixerFeeds: [UInt8: Int] { lock.withLock { feeds } }
@@ -187,17 +194,46 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public func sendVendorCommand(command: UInt8, value: UInt32, payload: Data, port: UInt8) throws {
         try hardwareWriteGate.check()
         let sent = Command(command: command, value: value, payload: Array(payload), port: port)
+        beforeCommand?(sent)
         if let shouldFail, shouldFail(sent) {
             throw DeviceConnectionError.transportError("fake driver: write refused")
         }
-        let event: Event? = try lock.withLock {
+        let event: Event? = try lock.withLock { () -> Event? in
             guard connected else { throw DeviceConnectionError.notConnected }
-            if command == ThunderboltCardRouting.outputRouteCommand, port == 0 {
-                // kIOReturnBadArgument in the driver: nothing is written.
+            let routing = (0xB5...0xB7).contains(command)
+            let flagged = routing && value & ConverterRouting.port2GroupValue != 0
+            let system = routing ? converterStateValue.flatMap { ConverterSystem(state: $0) } : nil
+            let mixed = system?.port2Counted == true && system?.ports[0].isEmpty == true
+            if flagged {
+                guard port == 0, mixed, port2?.audioActive == true, let system else {
+                    throw DeviceConnectionError.transportError("Port 2 converters are inactive")
+                }
+                if command == 0xB7 {
+                    converterWords.removeAll()
+                    for channel in 32..<64 { feeds[UInt8(channel)] = nil }
+                } else {
+                    guard payload.count == 3, (32..<64).contains(payload[0]) else {
+                        throw DeviceConnectionError.transportError("invalid converter entry")
+                    }
+                    let output = command == 0xB5
+                    let map = output ? system.outputMap : system.inputMap
+                    let host = Int(output ? payload[1] : payload[0]) - (output ? 96 : 32)
+                    let hostValid = map.indices.contains(host) && map[host] != nil
+                    let physical = Int(output ? payload[0] : payload[1])
+                    let slotValid = map.contains { $0?.port == 1 && $0?.meterWord == physical }
+                    let enabled = payload[2] != 0
+                    let valid = output ? slotValid && (!enabled || hostValid || (128..<132).contains(payload[1]))
+                                       : hostValid && (!enabled || slotValid)
+                    guard valid else { throw DeviceConnectionError.transportError("invalid converter route") }
+                    converterWords[UInt16(command) << 8 | UInt16(payload[0])] = enabled ? Int(payload[1]) | 0x100 : 0
+                }
+            } else if mixed && command == 0xB6 && (payload.first ?? 0) < 32 {
+                throw DeviceConnectionError.transportError("mixed converter input must be above 31")
+            }
+            if command == ThunderboltCardRouting.outputRouteCommand, port == 0, !flagged {
                 guard payload.count == 3, sent.payload[0] < 64,
-                      sent.payload[0] < ThunderboltCardRouting.unitBChannelBase || unitBActiveLocked else {
-                    throw DeviceConnectionError.transportError(
-                        "fake driver: card output route refused (channel \(sent.payload.first ?? 0xFF))")
+                      sent.payload[0] < ThunderboltCardRouting.unitBChannelBase || unitBActiveLocked || mixed else {
+                    throw DeviceConnectionError.transportError("fake driver: card output route refused")
                 }
             }
             commands.append(sent)

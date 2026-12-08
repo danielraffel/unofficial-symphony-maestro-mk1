@@ -1592,13 +1592,9 @@ struct OutputControlsView: View {
             } catch { errorMessage = error.localizedDescription }
             return
         }
-        await writeMonitorProperty(selector, value: .uint32(sourceID))
-        // The crosspoint source is inherited from the app's own output-routing
-        // knowledge, never from a 0x31 readback (that returns residue, 0x20 for
-        // every destination — Docs/issue-1-research.md).
-        await HeadphoneCrosspoint.apply(headphone, sourceID: sourceID, device: device,
-                                        cachedRoutes: appState.cachedOutputRouteMap(),
-                                        transport: appState.transportType ?? .usb, state: appState)
+        await HeadphoneCrosspoint.select(headphone, sourceID: sourceID, device: device, state: appState) {
+            await writeMonitorProperty(selector, value: .uint32(sourceID))
+        }
     }
 
     /// Restore the monitor section to the daemon's defaults.
@@ -1697,15 +1693,17 @@ struct OutputControlsView: View {
         let modeWriteSucceeded = await writeMonitorProperty(.speakerOutputMode, value: .uint32(UInt32(mode.rawValue)))
         await writeMonitorProperty(.activeSpeakerSet,
                                    value: .uint32(SpeakerOutputLogic.defaultSpeakerSetMask))
-        await writeMonitorProperty(.headphone1RoutingID, value: .uint32(0))
-        await writeMonitorProperty(.headphone2RoutingID, value: .uint32(0))
+        let publish = appState.usbPairEditCompletion()
+        let selected1 = await writeMonitorProperty(.headphone1RoutingID, value: .uint32(0))
+        let selected2 = await writeMonitorProperty(.headphone2RoutingID, value: .uint32(0))
         if monitorTarget.unit == .a, let device = target.device {
-            await HeadphoneCrosspoint.apply(.headphone1, sourceID: 0, device: device,
+            let routed1 = await HeadphoneCrosspoint.apply(.headphone1, sourceID: 0, device: device,
                                              cachedRoutes: appState.cachedOutputRouteMap(),
                                              transport: appState.transportType ?? .usb, state: appState)
-            await HeadphoneCrosspoint.apply(.headphone2, sourceID: 0, device: device,
+            let routed2 = await HeadphoneCrosspoint.apply(.headphone2, sourceID: 0, device: device,
                                              cachedRoutes: appState.cachedOutputRouteMap(),
                                              transport: appState.transportType ?? .usb, state: appState)
+            if selected1, selected2, routed1, routed2 { publish?() }
         }
         if modeWriteSucceeded {
             await appState.applySpeakerSetRouting(from: oldSpeakerMode, to: UInt32(mode.rawValue),

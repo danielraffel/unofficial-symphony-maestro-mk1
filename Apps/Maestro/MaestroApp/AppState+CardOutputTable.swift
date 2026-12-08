@@ -312,6 +312,24 @@ extension AppState {
                 return .failed("XLink \(channel) disabled: \(error)")
             }
         }
+        if mixedPort2ConverterRouting {
+            let unwritten = Set((0..<2).filter { !ledger.isWritten($0) })
+            let channels = ledger.channelsFed(by: unwritten).filter { $0 >= 32 }
+            if !channels.isEmpty {
+                converterRoutingEditGeneration.invalidate()
+                converterRoutingRestoreOwed = true
+                let away = channels.map { ConverterRouting.outputCommand(bus: Int($0), source: nil) }
+                guard await sendConverterRouting(away, port2Group: true) else { return .failed("could not disable a Port 2 mixer route") }
+            }
+        } else if converterSystem?.port2Counted == true, converterSystem?.ports[0].isEmpty == true,
+                  secondPortState?.audioActive == false,
+                  tb.secondPortState()?.audioActive == false {
+            // The driver disabled the upper half on the switch to 32. A
+            // selector-9 report can still describe the last converter chain.
+            for channel in ledger.channelsFed(by: [0, 1]) where channel >= 32 {
+                ledger.recordRoute(channel: channel, mixer: nil)
+            }
+        }
         guard mixersAvailable else { return .waiting("saved mixer state is not available for this unit") }
         // Deferrals up to here are in the stores the mixers are read from next.
         let owed = ledger.owed
@@ -421,7 +439,8 @@ extension AppState {
             return
         }
         guard Date() >= cardOutputRetryAfter else { return }
-        await syncOutputRoutingToHardware()
+        // The health pass services the converter routes after refreshing port 2.
+        await syncOutputRoutingToHardware(serviceMixedRouting: false)
     }
 
     /// Whether the single-unit restore on this connection wrote the card
@@ -485,6 +504,11 @@ extension AppState {
     func recoverFromFailedRecall(_ tb: ThunderboltDeviceConnection) async {
         await Task.detached(priority: .utility) { tb.quarantineCardMixers() }.value
         guard device === tb else { return }
+        if mixedPort2ConverterRouting, let signature = converterRoutingSignature {
+            converterRoutingEditGeneration.invalidate()
+            converterRoutingNeedsDefaults.insert(signature)
+            converterRoutingRestoreOwed = true
+        }
         cardOutputTableReplayNeeded = true
         cardOutputRetryAfter = .distantPast
         inputRoutingReplayNeeded = true

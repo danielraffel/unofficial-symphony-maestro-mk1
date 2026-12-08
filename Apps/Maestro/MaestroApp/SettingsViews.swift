@@ -1036,8 +1036,8 @@ struct DeviceSettingsView: View {
                         if let system = appState.converterSystem {
                             // One row per unit, by port, in the order they are cabled.
                             ConverterUnitRows(appState: appState, system: system)
-                            if appState.port2ConverterSection != nil {
-                                Text("Maestro shows these channels on the Input and Output pages. They are not in the routing pages yet.")
+                            if let caption = appState.port2RoutingCaption {
+                                Text(caption)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

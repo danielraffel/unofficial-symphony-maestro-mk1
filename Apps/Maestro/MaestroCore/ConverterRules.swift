@@ -147,14 +147,14 @@ public enum ConverterRules {
         return hostChannelName(chain, map: map, input: input, host: host)
     }
 
-    static func hostChannelName(_ chain: Chain, map: [Channel?], input: Bool, host: Int) -> String {
+    static func hostChannelName(_ chain: Chain, map: [Channel?], input: Bool, host: Int, unitOffset: Int = 0) -> String {
         if host >= 0, host < map.count, let m = map[host] {
             var index = m.unit, port = 0
             let firstPort = chain.ports.first?.count ?? 0
             if index >= firstPort { index -= firstPort; port = 1 }
             if port < chain.ports.count, index < chain.ports[port].count,
                let name = channelName(chain.ports[port][index], input: input,
-                                      prefix: prefix(unitIndex: m.unit), n: m.element + 1) {
+                                      prefix: prefix(unitIndex: m.unit + unitOffset), n: m.element + 1) {
                 return name
             }
         }

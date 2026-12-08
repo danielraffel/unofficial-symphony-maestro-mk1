@@ -544,6 +544,9 @@ extension HelpSection {
                 .bullet("The headphone knobs control their own outputs", "independently of the mixer."),
                 .bullet("Hardware input faders affect the live inputs being monitored", "not your Mac's playback."),
             ]),
+            HelpItem(title: "Why is a USB output quiet after I switch my Symphony off and on?", blocks: [
+                .text("After Maestro has saved the mixer routing for this Symphony and its fitted cards, outputs and headphones you feed from a mixer stay silent until Maestro opens and restores your mix. This keeps them from playing the unmixed signal at full volume. Each time it starts, the helper checks which Symphony and cards are connected. If it cannot tell, it behaves as before and those outputs play straight from the Mac until Maestro restores the mix."),
+            ]),
         ])
     }
 
@@ -634,7 +637,7 @@ extension HelpSection {
             HelpItem(title: "How do I connect linked converters and find their DAW channels?", blocks: [
                 .text("Use one Symphony I/O per port. Never daisy-chain Symphony I/Os. When using a Symphony I/O with converters, connect the Symphony I/O to port 1 and the converters to port 2. You can link the converters to each other. Choose **64 channels (Ports 1 and 2)** in **Device Settings** to use port 2."),
                 .text("Each converter needs an **X-Symphony** card with firmware **2.7** or later. Run a word clock cable from the Symphony I/O's **Word Clock Out** to the first converter's **Word Clock In**. If you are using converters alone, start at the first converter's **Word Clock Out**. Carry word clock from each unit's output to the next unit's input. Set every converter after the first unit in the clock chain to **External Word Clock**."),
-                .text("The first converter on the cable gets the first DAW channels assigned to the chain. The next converter gets the channels that follow. A converter in Advanced Routing uses 16 inputs and 16 outputs. **Device Settings › Info** shows each unit's DAW channels. Choose each unit's **Device Type** there so its name matches. With a Symphony I/O on port 1, the converters start at DAW channel 33 and appear on the **Input**, **Output** and **Mixer** pages. Routing for them is not available yet."),
+                .text("The first converter on the cable gets the first DAW channels assigned to the chain. The next converter gets the channels that follow. A converter in Advanced Routing uses 16 inputs and 16 outputs. **Device Settings › Info** shows each unit's DAW channels. Choose each unit's **Device Type** there so its name matches. With a Symphony I/O on port 1, the converters start at DAW channel 33. With ThunderBridge driver build 158 or later, use the **Port 2** group on **Input Routing** and **Output Routing** to change or reset routes for this converter chain."),
             ]),
             HelpItem(title: "Can I put a Symphony I/O on port 2 behind converters?", blocks: [
                 .text(ConverterTopologyText.reverseMixed),

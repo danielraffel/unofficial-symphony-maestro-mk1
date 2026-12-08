@@ -369,7 +369,11 @@ if $USE_REF; then
         fi
         # Only these converter scenarios have intentional differences from
         # the base. Each is still compared byte-for-byte with its golden.
-        if grep -q 'kConverterDownstreamProbeRetries' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
+        if grep -q 'CardMixerPort2ConverterOccupiedMask' "$TMP/ref-src/Drivers/Thunderbolt/Source/SymphonyThunderbridge.cpp"; then
+            # Stage 1 already has all of the shipping converter fixtures.
+            # Only the new command scenario differs from that driver.
+            rm -f "$TMP/ref/p2-symphony-plus-converters-routing.trace"
+        elif grep -q 'kConverterDownstreamProbeRetries' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
             converter_traces=(
                 p1-converter-chain-ends        # Port-1 converter enumeration ends through the bounded addressed fallback.
                 p1-converter-earlier-address  # Port-1 converter enumeration keeps address 2 across the reset.
@@ -388,6 +392,7 @@ if $USE_REF; then
                 p2-symphony-plus-converters    # Symphony I/O on port 1, converters on port 2.
                 p2-converter-earlier-address  # Port-2 converter enumeration keeps address 2 across the reset.
                 p2-rosetta-ad-occupied-slots  # Port-2 Rosetta + AD chain exercises sparse mixer slots.
+                p2-symphony-plus-converters-routing # Mixed converter routing commands and converter-only reset.
             )
             for t in "${converter_traces[@]}"; do
                 rm -f "$TMP/ref/$t.trace"

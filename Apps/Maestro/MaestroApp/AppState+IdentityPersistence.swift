@@ -229,9 +229,14 @@ extension AppState {
             self.monitorMutesSettled = nil
             guard self.device === connection, self.unitAIdentityState != .pending,
                   !self.hardwareWritesSuspended, !Task.isCancelled else { return }
-            await self.performUSBRestore(connection, helperMixer: helperMixer, owedOnly: owedOnly)
-            if await connection.restoreUnlockNeedsRelease() {
-                await connection.releaseRestoreUnlock()
+            var restored: (UUID, UInt64)?
+            await self.performUSBRestore(connection, helperMixer: helperMixer, owedOnly: owedOnly) {
+                restored = ($0, $1)
+            }
+            if await connection.restoreUnlockNeedsRelease(), await !connection.releaseRestoreUnlock() { return }
+            if let (generation, epoch) = restored, self.unitAGeneration == generation,
+               connection.helperEpoch == epoch, !self.usbRestoreOwed, !Task.isCancelled {
+                self.publishUSBProtectedPairs(on: connection)
             }
         }
         usbRestoreTask = task
@@ -241,7 +246,8 @@ extension AppState {
     }
 
     @MainActor
-    private func performUSBRestore(_ connection: XPCDeviceConnection, helperMixer: Int, owedOnly: Bool) async {
+    private func performUSBRestore(_ connection: XPCDeviceConnection, helperMixer: Int, owedOnly: Bool,
+                                   completed: (UUID, UInt64) -> Void) async {
         let generation = unitAGeneration
         let preferences = mixerPreferences
         func isCurrent() -> Bool {
@@ -523,6 +529,9 @@ extension AppState {
                 print("[Maestro] USB restore: front panel reset not acknowledged (0xDB does not answer None); the reset stays applied once, not again")
             }
         }
+        if symphony, isCurrent(), !usbRestoreOwed, !levelsOwed, connection.helperEpoch == helperEpoch {
+            completed(generation, helperEpoch)
+        }
         updateRestoreStatus()
     }
 
@@ -532,7 +541,7 @@ extension AppState {
 
     /// The 1 Hz tick: the helper configured the unit again since the restore
     /// (a stale handle or a port reset it recovered from by itself; it then
-    /// puts every output and headphone back on the direct table, and the
+    /// rewrites the output and headphone routes, and the
     /// app's reads never fail long enough to call it a loss). The saved
     /// routing is owed; the retry asks the unit before each write, so only
     /// what the configure changed is sent.

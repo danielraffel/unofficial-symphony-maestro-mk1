@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.9.44 (beta)
+
+Two things: routing for Apogee converters behind a Symphony I/O, and a change to what happens over USB when the Symphony is switched off and on. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 159) and the USB helper, so macOS may ask you to allow the driver again.
+
+### Changes that may affect your setup
+
+- **USB: an output or headphone that you feed from a mixer now stays silent after the Symphony is switched off and on, until Maestro is open and has put your mix back.** Before, it played what the Mac was sending at full level for a moment (with Maestro open) or until Maestro was opened (with Maestro closed). Outputs that play straight from the Mac are not affected and come back as before.
+  - This starts once Maestro has saved your mixer routing for this Symphony and the cards fitted in it, which it does by itself the first time it restores your settings.
+  - If the USB helper cannot tell for certain which Symphony and cards are connected when it starts, it does exactly what it did before.
+- The update replaces the ThunderBridge and PCIe driver and the USB helper. A Symphony I/O starts exactly as before. The audio plug-in is unchanged.
+- Nothing saved is changed.
+
+### Added
+
+- **Symphony I/O on port 1 with converters on port 2 (64 channels): the converters are now on the Input Routing and Output Routing pages**, in their own Port 2 group beside the Symphony's. You can choose which converter input feeds each DAW input from 33 upward, and which DAW output or mixer feeds each converter output. The group has its own Reset. The Symphony's own routing, presets and Reset are untouched.
+
+### Fixed
+
+- **USB: with an output fed from Mix 1 or Mix 2, a short burst could still be heard after the Symphony was switched on with Maestro open.** See above: those outputs are now silent until your mix is back.
+
+### Known
+
+- Converter routes are kept by Maestro, not by the converters. After the Mac restarts, converter outputs play one-to-one until Maestro has opened and written your routes.
+- A mix's Software Return cannot take DAW pairs above 32 when converters are behind a Symphony I/O.
+- USB with Maestro closed: your mix itself does not come back until Maestro is opened; the outputs it feeds stay silent until then.
+- Port 2 is used only after you choose 64 channels (Ports 1 and 2) in Device Settings, as with Apogee's software.
+
+### Please test
+
+- **USB, an output or headphone fed from a mixer, Maestro open:** switch the Symphony off and on once. Is the burst gone on that output? Does your mix come back as you left it? Do outputs that play straight from the Mac come back as before?
+- **The same with Maestro closed:** the mixer-fed output should stay silent until you open Maestro, and then return with your mix.
+- **Symphony I/O on port 1, converters on port 2, 64 channels:** on Output Routing, send a DAW output or a mixer to a converter output; on Input Routing, change which converter input feeds a DAW input. Does the sound follow? After switching to 32 channels and back to 64, are your routes still as you set them?
+
 ## 0.9.43 (beta)
 
 More for Apogee's older converters on a ThunderBridge or Symphony 64 PCIe card, and two fixes for headphones over USB. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 156), so macOS may ask you to allow it again.

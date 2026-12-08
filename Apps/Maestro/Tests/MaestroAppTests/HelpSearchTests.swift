@@ -52,6 +52,13 @@ struct HelpSearchTests {
         #expect(section.items.count == 9)
     }
 
+    @Test("USB power-cycle Help starts with the saved-routing condition")
+    func usbPowerCycleQualification() throws {
+        let item = try #require(HelpSearch.filter(all, query: "unmixed").flatMap(\.items).first)
+        #expect(item.blocks.first?.markdown.hasPrefix("After Maestro has saved the mixer routing for this Symphony and its fitted cards") == true)
+        #expect(item.blocks.first?.markdown.contains("Each time it starts, the helper checks which Symphony and cards are connected") == true)
+    }
+
     @Test("Every word must match; they need not be together or in order")
     func severalWords() {
         #expect(titles("peaks infinite") == ["How long are Peaks and Overs held?"])
@@ -101,7 +108,7 @@ struct HelpSearchTests {
     @Test("Every question has an answer, and titles are not repeated")
     func content() {
         let questions = all.flatMap(\.items).compactMap(\.title)
-        #expect(questions.count == 50)
+        #expect(questions.count == 51)
         #expect(Set(questions).count == questions.count)
         #expect(Set(all.map(\.title)).count == all.count)
         for item in all.flatMap(\.items) {

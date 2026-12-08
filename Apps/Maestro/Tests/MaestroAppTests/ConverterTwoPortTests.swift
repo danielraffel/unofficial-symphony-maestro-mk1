@@ -11,6 +11,15 @@ extension StandardDefaultsSuites {
 @Suite("Converters on both ports at 64 channels", .serialized)
 @MainActor
 struct ConverterTwoPortTests {
+    private func waitForSignal(_ signal: DispatchSemaphore) async {
+        let signalled = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: signal.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        #expect(signalled)
+    }
+
     static let chain = "ad16x+da16x+ad16x+da16x|da16x"
 
     private func state(clearBoards: Bool = true) throws -> AppState {
@@ -57,11 +66,90 @@ struct ConverterTwoPortTests {
         return (s, tb, driver, system)
     }
 
+    private func mixedHardwareState(build: UInt32 = 158, driver: FakeThunderboltDriver = .init())
+        throws -> (AppState, ThunderboltDeviceConnection, FakeThunderboltDriver, ConverterSystem) {
+        let s = AppState()
+        let flags = ConverterState.unitInquireOK | ConverterState.unitXtdOK
+        let report = ConverterState(
+            flags: ConverterState.flagPort2Converters | ConverterState.flagHealthy,
+            unitCount: [1, 2],
+            units: [[0xFFFF | (0xFFFF << 8) | flags, 0, 0, 0],
+                    [0x37 | (0x02 << 8) | flags,
+                     0xC7 | (0x02 << 8) | flags, 0, 0]], config: 0)
+        let system = try #require(ConverterSystem(state: report))
+        driver.driverBuild = build
+        driver.converterStateOverride = report
+        driver.port2 = SecondPortState(portCount: 2,
+                                       audio: SecondPortState.audioStage2
+                                           | SecondPortState.audioActiveFlag
+                                           | SecondPortState.audioPublished64)
+        driver.portSelectionOverride = PortSelection.ports1And2.rawValue
+        let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                             audioDeviceID: 0, driver: driver)
+        s.connectionMode = .hardware
+        s.transportType = .thunderbolt
+        s.isHardwareInitialized = true
+        s.servingDextBuild = .build(build)
+        s.primaryBoardType = .analogADDA16
+        s.secondaryBoardType = .analogADDA16
+        s.device = tb
+        s.connectedUnit = nil
+        s.secondPortState = driver.port2
+        s.portSelection.deviceReported(dataSourceID: PortSelection.ports1And2.rawValue,
+                                       state: driver.port2)
+        s.converterSystem = system
+        s.primaryBoardSource = .detected
+        s.secondaryBoardSource = .detected
+        s.unitAIdentity = 0xF256_0001
+        s.unitAIdentityState = .known(0xF256_0001)
+        s.thunderboltAppliedChannelOrder = driver.readChannelOrder()
+        s.cardMixerCommandGap = .zero
+        s.cardMixerEditQuietWindow = .zero
+        #expect(!tb.cardMixers.isBypassed)
+        return (s, tb, driver, system)
+    }
+
+    @Test func bothPortChainChangeHealthOrder() async throws {
+        let (s, _, driver, _) = try hardwareState()
+        let word = ConverterState.unitInquireOK | ConverterState.unitXtdOK | 0x257
+        func report(both: Bool) -> ConverterState {
+            .init(flags: ConverterState.flagPort1Converters | (both ? ConverterState.flagPort2Converters : 0),
+                  unitCount: [1, both ? 1 : 0], units: [[word,0,0,0], [both ? word : 0,0,0,0]])
+        }
+        s.installedDexts = []
+        s.connectedUnitProbeWord = 0x257
+        s.cardMixerCommandGap = .zero
+        driver.converterStateOverride = report(both: false)
+        s.refreshConverterSystem()
+        await s.syncOutputRoutingToHardware()
+        driver.converterStateOverride = report(both: true)
+        s.refreshConverterSystem()
+        s.converterRoutingStore?.save(.init(inputs: [0: 1]))
+        try #require(s.converterRoutingReplayNeeded && s.port2ConverterMixerChannels.count == 8)
+        let mark = driver.sent.count
+        s.startThunderboltHealthCheck()
+        defer { s.stopThunderboltHealthCheck() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline && (s.converterMixerRestoreActivation == nil ||
+            !driver.sent.dropFirst(mark).contains { $0.command == 0xB6 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commands = Array(driver.sent.dropFirst(mark))
+        // Two Rosettas on origin/dev: reset and saved input, then the eight
+        // Port 2 strips on each mixer, in level/pan/mute/solo order.
+        let expected: [UInt8] = [0xB7, 0xB6] + Array(repeating: [0xB0, 0xB1, 0xB3, 0xB2], count: 16).flatMap { $0 }
+        #expect(commands.map(\.command) == expected)
+        #expect(commands.first(where: { $0.command == 0xB6 })?.payload == [0, 1, 1])
+        let strips = commands.filter { (0xB0...0xB3).contains($0.command) }
+        let stripValues = [1, 2].flatMap { mixer in
+            (32..<40).flatMap { channel in Array(repeating: UInt32(mixer << 16 | channel), count: 4) }
+        }
+        #expect(strips.map(\.value) == stripValues)
+    }
+
     @Test func counts() throws {
         let s = try state()
         let layout = s.cardLayout
-        if let r = s.converterRoutingLayout {
-        }
         #expect(layout.analogOutputStripCount == 48)
         #expect(layout.analogInputStripCount == 32)
         #expect(s.softwareReturnPairCount == 32)
@@ -72,6 +160,772 @@ struct ConverterTwoPortTests {
         let s = try state()
         s.servingDextBuild = .build(155)
         #expect(s.port2ConverterMixerChannels.isEmpty)
+    }
+
+    @Test("mixed routing lifecycle uses absolute entries, chain state and the driver build gate")
+    func mixedRoutingLifecycleAndBuildGate() async throws {
+        let (s, tb, driver, system) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        #expect(s.mixedPort2ConverterRouting)
+        #expect(layout.hostOffset == 32)
+        #expect(s.converterRoutingStore?.key.contains(system.routingSignature) == true)
+        #expect(s.converterRoutingStore?.key != "symphonyCardInputs.\(system.routingSignature)")
+
+        let outputBus = try #require(layout.outputs.first?.bus)
+        let inputBus = try #require(layout.inputs.dropFirst().first?.bus)
+        let edits = ConverterRoutingEdits(outputs: [outputBus: ConverterRouting.mixerSource(mixer: 0, side: 0)],
+                                          inputs: [32: inputBus])
+        s.converterRoutingStore?.save(edits)
+        s.converterRoutingEdits = edits
+        s.cardMixerCommandGap = .zero
+        await s.syncOutputRoutingToHardware()
+
+        let commands = driver.sent
+        let firstMixer = try #require(commands.firstIndex { 0xB0...0xB3 ~= $0.command })
+        #expect(!commands.contains { $0.command == 0xB7 })
+        let expectedOutputPayload: [UInt8] = [UInt8(outputBus), 128, 1]
+        let expectedInputPayload: [UInt8] = [32, UInt8(inputBus), 1]
+        let output = try #require(commands.firstIndex {
+            $0.command == 0xB5 && $0.payload == expectedOutputPayload
+        })
+        let input = try #require(commands.firstIndex {
+            $0.command == 0xB6 && $0.payload == expectedInputPayload
+        })
+        let disabled = try #require(commands.firstIndex {
+            $0.command == 0xB5 && $0.payload == [UInt8(outputBus), 0, 0]
+        })
+        #expect(disabled < firstMixer && input < firstMixer && firstMixer < output)
+        #expect(commands[output].value == 0x8000_0000 && commands[input].value == 0x8000_0000)
+
+        let beforeReset = driver.sent.count
+        #expect(await s.resetConverterRouting())
+        #expect(driver.sent.dropFirst(beforeReset).first?.command == 0xB7)
+        #expect(driver.sent.dropFirst(beforeReset).first?.value == ConverterRouting.port2GroupValue)
+        #expect(s.converterRoutingStore?.load().isEmpty == true)
+
+        s.servingDextBuild = .build(156)
+        #expect(!s.mixedPort2ConverterRouting)
+        #expect(s.converterRoutingLayout == nil)
+        let beforeOld = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        await s.syncOutputRoutingToHardware()
+        #expect(!driver.sent.dropFirst(beforeOld).contains { $0.value == 0x8000_0000 || $0.command == 0xB7 })
+    }
+
+    @Test("mixed converter detach and 32-channel mode hide the group but retain chain state")
+    func mixedRoutingStateSurvivesTopologyHide() throws {
+        let (s, _, _, system) = try mixedHardwareState()
+        let saved = ConverterRoutingEdits(outputs: [32: 128], inputs: [32: 32])
+        s.converterRoutingStore?.save(saved)
+        s.converterRoutingEdits = saved
+        s.converterSystem = ConverterSystem(source: .driver, ports: [[], system.ports[1]], port2Counted: false)
+        #expect(!s.mixedPort2ConverterRouting)
+        #expect(s.converterRoutingLayout == nil)
+        s.converterSystem = system
+        #expect(s.mixedPort2ConverterRouting)
+        #expect(s.converterRoutingEdits == saved)
+    }
+
+    @Test("mixed converter routing replays once per driver nonce with pages closed")
+    func mixedRoutingReplaysForFreshDriverActivation() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        let bus = try #require(layout.outputs.first?.bus)
+        let saved = ConverterRoutingEdits(outputs: [bus: ConverterRouting.mixerSource(mixer: 0, side: 0)])
+        s.converterRoutingStore?.save(saved)
+        s.converterRoutingEdits = saved
+
+        await s.syncOutputRoutingToHardware()
+        #expect(driver.sent.contains { $0.command == 0xB5 && $0.payload == [UInt8(bus), 128, 1] })
+        let mark = driver.sent.count
+        driver.linkReported = false
+        await s.serviceConverterRoutingRestore(tb)
+        driver.linkReported = true
+        await s.serviceConverterRoutingRestore(tb)
+        await s.syncOutputRoutingToHardware()
+        #expect(driver.sent.count == mark)
+        let active = try #require(driver.port2)
+        driver.port2 = SecondPortState(portCount: 2, audio: active.audio | (2 << 16))
+        s.secondPortState = driver.port2
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(driver.sent.dropFirst(mark).contains { $0.command == 0xB5 && $0.payload == [UInt8(bus),128,1] })
+        #expect(!driver.sent.dropFirst(mark).contains { $0.command == 0xB7 })
+        driver.simulateDriverRestart()
+        let restarted = driver.sent.count
+        _ = tb.probeEndpoint() // The health pass observes the new nonce before servicing the card table.
+        await s.serviceCardOutputTable(tb)
+        await s.syncOutputRoutingToHardware()
+        await s.serviceConverterRoutingAfterHealth(tb)
+        let replay = groupCommands(driver, since: restarted)
+        #expect(replay.contains(.init(command: 0xB5, payload: [32, 0, 0])))
+        for command in layout.fullOutputCommands(saved) + layout.fullInputCommands(saved) {
+            #expect(replay.contains(command))
+        }
+        #expect(driver.converterRouteWord(command: 0xB5, entry: 32) == 0x180)
+    }
+
+    @Test("converter replay yields to a user edit and leaves the edit as the saved route")
+    func mixedRoutingReplayUserEditFence() async throws {
+        let (s, _, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        let buses = Array(layout.outputs.prefix(2).map(\.bus))
+        #expect(buses.count == 2)
+        let saved = ConverterRoutingEdits(outputs: [buses[0]: 96, buses[1]: 98])
+        s.converterRoutingStore?.save(saved)
+        s.converterRoutingEdits = saved
+
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        driver.beforeCommand = { command in
+            if command.command == 0xB5 {
+                started.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        let replay = Task { @MainActor in await s.replayConverterRouting() }
+        await waitForSignal(started)
+
+        let user = ConverterRoutingEdits(outputs: [buses[0]: -1])
+        let userDone = DispatchSemaphore(value: 0)
+        s.changeConverterRouting(user,
+                                 commands: [ConverterRouting.outputCommand(bus: buses[0], source: nil)]) { _ in
+            userDone.signal()
+        }
+        release.signal()
+        release.signal()
+        await replay.value
+        await waitForSignal(userDone)
+
+        let sent = driver.sent
+        #expect(sent.contains { $0.payload == [UInt8(buses[0]), 0, 0] })
+        #expect(!sent.contains { $0.payload == [UInt8(buses[1]), 98, 1] })
+        #expect(s.converterRoutingStore?.load() == user)
+    }
+
+    @Test("a refused converter replay remains owed until a later healthy pass")
+    func mixedRoutingFailureRemainsOwed() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        let bus = try #require(layout.outputs.first?.bus)
+        let saved = ConverterRoutingEdits(outputs: [bus: 128])
+        s.converterRoutingStore?.save(saved)
+        s.converterRoutingEdits = saved
+        driver.shouldFail = { $0.command == 0xB5 && $0.value == 0x8000_0000 }
+
+        await s.syncOutputRoutingToHardware()
+        #expect(s.converterRoutingRestoreOwed)
+
+        driver.shouldFail = nil
+        let before = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(driver.sent.count > before)
+        #expect(!s.converterRoutingRestoreOwed)
+        #expect(driver.sent.dropFirst(before).contains {
+            $0.command == 0xB5 && $0.payload == [UInt8(bus), 128, 1]
+        })
+    }
+
+    @Test("converter reset keeps its captured connection and chain target")
+    func mixedRoutingResetCapturesTarget() async throws {
+        let (s, _, oldDriver, system) = try mixedHardwareState()
+        let newDriver = FakeThunderboltDriver()
+        let newTB = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                                 audioDeviceID: 0, driver: newDriver)
+        s.converterRoutingStore?.save(ConverterRoutingEdits(outputs: [32: 128]))
+        s.converterRoutingEdits = s.converterRoutingStore?.load() ?? .init()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        oldDriver.beforeCommand = { command in
+            if command.command == 0xB7 {
+                started.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        let reset = Task { @MainActor in await s.resetConverterRouting() }
+        await waitForSignal(started)
+        s.device = newTB
+        s.converterSystem = ConverterSystem(source: .driver,
+                                            ports: [[], system.ports[1]], port2Counted: false)
+        release.signal()
+        #expect(!(await reset.value))
+        #expect(newDriver.sent.isEmpty)
+        #expect(oldDriver.sent.contains { $0.command == 0xB7 })
+    }
+
+    @Test("a Port 2 reset prompt refuses when its chain changes before confirmation")
+    func mixedRoutingResetPromptTarget() async throws {
+        let (s, tb, driver, system) = try mixedHardwareState()
+        let signature = s.converterRoutingSignature
+        let topology = s.converterMixerTopologyGeneration.capture()
+        s.converterRoutingStore?.save(.init(outputs: [32: 128]))
+        s.converterRoutingEdits = s.converterRoutingStore?.load() ?? .init()
+        let oldStore = ConverterRoutingStore(signature: signature ?? "")
+        s.converterSystem = ConverterSystem(source: .driver, ports: [[], system.ports[1]], port2Counted: false)
+        let sent = driver.sent.count
+        #expect(!(await s.resetConverterRouting(capturedConnection: tb, capturedSignature: signature,
+                                                 capturedTopology: topology, capturedMixed: true)))
+        #expect(driver.sent.count == sent)
+        #expect(oldStore.load().outputs == [32: 128])
+    }
+
+    @Test("mixed layout keeps Software Return within DAW 1-32")
+    func mixedSoftwareReturnPairs() throws {
+        let (s, _, _, _) = try mixedHardwareState()
+        let prefs = s.mixerPreferences
+        let key = "mixerSoftwareReturnSource_0"
+        let previous = prefs.object(forKey: key)
+        defer { prefs.set(previous, forKey: key) }
+        prefs.set(15, forKey: key)
+        #expect(MixerEditorState(appState: s, selectedMixer: 0).softwareReturnSource == 15)
+        prefs.set(16, forKey: key)
+        #expect(MixerEditorState(appState: s, selectedMixer: 0).softwareReturnSource == 0)
+        #expect(prefs.integer(forKey: key) == 16)
+    }
+
+    @Test func mixedPairAndResetRetry() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        s.converterRoutingStore?.save(.init())
+        await s.syncOutputRoutingToHardware()
+        let pair = try #require(layout.toggleOutput(row: 0, column: 0, edits: .init()))
+        let right = pair.commands[1].payload
+        driver.shouldFail = { $0.command == 0xB5 && $0.payload == right }
+        let done = DispatchSemaphore(value: 0)
+        s.changeConverterRouting(pair.edits, commands: pair.commands) { _ in done.signal() }
+        #expect(s.converterRoutingStore?.load() == pair.edits)
+        await waitForSignal(done)
+        #expect(s.converterRoutingEdits == pair.edits)
+        driver.shouldFail = nil
+        let mark = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(driver.sent.dropFirst(mark).map(\.payload) == pair.commands.map(\.payload))
+        #expect(pair.commands.allSatisfy { driver.converterRouteWord(command: 0xB5, entry: $0.payload[0]) == 0 })
+        driver.shouldFail = { $0.command == 0xB7 }
+        #expect(!(await s.resetConverterRouting()))
+        #expect(s.converterRoutingEdits.isEmpty && s.converterRoutingStore?.load().isEmpty == true)
+        driver.shouldFail = nil
+        let retry = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(driver.sent.dropFirst(retry).contains { $0.command == 0xB5 && $0.payload == [right[0], 97, 1] })
+        #expect(!driver.sent.dropFirst(retry).contains { $0.command == 0xB7 })
+    }
+
+    @Test func mixedStripsGateAndRouteAway() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        let bus = try #require(layout.outputs.first?.bus)
+        let saved = ConverterRoutingEdits(outputs: [bus: 128])
+        s.converterRoutingStore?.save(saved)
+        driver.shouldFail = { $0.command == 0xB1 && $0.value == 0x10020 }
+        await s.syncOutputRoutingToHardware()
+        #expect(tb.cardMixers.isWritten(0))
+        let disabled = [UInt8(bus), 0, 0], enabled = [UInt8(bus), 128, 1]
+        #expect(driver.sent.contains { $0.command == 0xB5 && $0.payload == disabled && $0.value == 0x8000_0000 })
+        #expect(!driver.sent.contains { $0.command == 0xB5 && $0.payload == enabled })
+        driver.shouldFail = nil
+        let retry = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(groupCommands(driver, since: retry) == [ConverterRouting.outputCommand(bus: bus, source: 128)])
+        #expect(!driver.sent.dropFirst(retry).contains { $0.command == 0xB7 })
+        tb.cardMixers.clear(mixers: [0])
+        let mark = driver.sent.count
+        await s.syncOutputRoutingToHardware()
+        let routes = driver.sent.dropFirst(mark).filter { $0.command == 0xB5 && $0.payload.first == UInt8(bus) }
+        #expect(routes.map(\.payload) == [disabled, enabled])
+        #expect(routes.allSatisfy { $0.value == 0x8000_0000 })
+        #expect(tb.cardMixers.isWritten(0))
+
+        // The driver disables the upper table when port 2 goes away. A held
+        // mixer feed from that activation must not block a plain Symphony.
+        driver.port2 = SecondPortState(portCount: 2, audio: SecondPortState.audioStage2)
+        s.secondPortState = driver.port2
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        s.portSelection.deviceReported(dataSourceID: PortSelection.port1.rawValue, state: driver.port2)
+        #expect(s.converterSystem != nil)
+        tb.cardMixers.clear(mixers: [0])
+        let fallback = driver.sent.count
+        await s.syncOutputRoutingToHardware()
+        #expect(tb.cardMixers.isWritten(0))
+        #expect(!s.cardOutputTableReplayNeeded && !tb.cardMixers.needsRestore)
+        #expect(!driver.sent.dropFirst(fallback).contains { $0.value == ConverterRouting.port2GroupValue })
+    }
+
+    @Test func mixedDirectRouteDoesNotRepeatWhileStripsAreOwed() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        s.converterRoutingStore?.save(.init(outputs: [32: -1]))
+        driver.shouldFail = { $0.command == 0xB1 && $0.value == 0x10020 }
+        await s.syncOutputRoutingToHardware()
+        #expect(driver.converterRouteWord(command: 0xB5, entry: 32) == 0)
+        let mark = driver.sent.count
+        await s.serviceConverterRoutingAfterHealth(tb)
+        #expect(!driver.sent.dropFirst(mark).contains { $0.value == ConverterRouting.port2GroupValue })
+    }
+
+    private func groupCommands(_ driver: FakeThunderboltDriver, since mark: Int) -> [ConverterRouting.Command] {
+        driver.sent.dropFirst(mark).filter { $0.value == ConverterRouting.port2GroupValue }.map {
+            ConverterRouting.Command(command: $0.command, payload: $0.payload)
+        }
+    }
+
+    @Test func mixedFailedConnectRetriesFullTables() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        let saved = ConverterRoutingEdits(outputs: [32: -1])
+        s.converterRoutingStore?.save(saved)
+        driver.shouldFail = { $0.command == 0xB5 && $0.payload == [32, 0, 0] }
+        await s.syncOutputRoutingToHardware()
+        #expect(s.converterRoutingRestoreOwed)
+        let mark = driver.sent.count
+        driver.shouldFail = nil
+        await s.serviceConverterRoutingAfterHealth(tb)
+        #expect(groupCommands(driver, since: mark) == layout.fullOutputCommands(saved) + layout.fullInputCommands(saved))
+        #expect(!s.converterRoutingRestoreOwed)
+    }
+
+    @Test func relaunchKeepsDisabledOutputOnSameDriver() async throws {
+        let (first, _, driver, _) = try mixedHardwareState()
+        let saved = ConverterRoutingEdits(outputs: [32: -1])
+        first.converterRoutingStore?.save(saved)
+        await first.syncOutputRoutingToHardware()
+        try #require(driver.converterRouteWord(command: 0xB5, entry: 32) == 0)
+        let mark = driver.sent.count
+        let (next, tb, _, _) = try mixedHardwareState(driver: driver)
+        let layout = try #require(next.converterRoutingLayout)
+        await next.syncOutputRoutingToHardware()
+        await next.serviceConverterRoutingAfterHealth(tb)
+        let writes = groupCommands(driver, since: mark)
+        #expect(writes == layout.fullOutputCommands(saved) + layout.fullInputCommands(saved))
+        #expect(!driver.sent.dropFirst(mark).contains {
+            $0.command == 0xB7 || ($0.command == 0xB5 && $0.payload[0] == 32 && $0.payload[2] != 0)
+        })
+    }
+
+    @Test("mixed first contact disables saved mixer-fed converter outputs before card mixers")
+    func mixedFirstContactDisablesMixerFeedBeforeMixerRestore() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        s.converterRoutingStore?.save(.init(outputs: [32: 128]))
+        s.invalidateCardOutputTable(tb)
+        await s.syncOutputRoutingToHardware()
+        let disable = try #require(driver.sent.firstIndex { $0.command == 0xB5 && $0.payload == [32, 0, 0] })
+        let mixer = driver.sent.firstIndex { 0xB0...0xB3 ~= $0.command }
+        #expect(mixer == nil || disable < mixer!)
+    }
+
+    @Test("quarantine disables a card mixer route when the converter report is unavailable but bypassed")
+    func quarantineNilConverterReportWhileBypassed() throws {
+        let (_, tb, driver, _) = try mixedHardwareState()
+        tb.cardMixers.recordRoute(channel: 32, mixer: 0)
+        tb.cardMixers.isBypassed = true
+        driver.unitB = UnitBState(present: true,
+                                  boardType: [IOCardType.analogADDA16.rawValue, IOCardType.none.rawValue],
+                                  boardValid: [1, 1], prefix: 0x42, clockSource: 1,
+                                  setupFlags: 1, txErrors: 0, generation: 1)
+        driver.converterStateOverride = nil
+        let mark = driver.sent.count
+        tb.quarantineCardMixers([0])
+        #expect(driver.sent.dropFirst(mark).contains {
+            $0.command == ThunderboltCardRouting.outputRouteCommand &&
+            $0.payload == [32, 96, 0]
+        })
+    }
+
+    @Test(arguments: [false, true])
+    func mixedSignatureChangeReplacesRetainedRoutes(recount: Bool) async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        var report = try #require(driver.converterStateOverride)
+        let ddKey = ConverterConfig.deviceTypeKey(port: 1, address: 1, routing: ConverterRules.routingDD, simulated: false)
+        let previous = UserDefaults.standard.object(forKey: ddKey)
+        defer { UserDefaults.standard.set(previous, forKey: ddKey) }
+        let flags = ConverterState.unitInquireOK | ConverterState.unitXtdOK
+        // Recount moves the Rosetta from address 1 to 2; the Device Type case
+        // keeps it at address 2 behind a DD-16X.
+        report.units[1] = recount ? [flags | 0x257, flags | 0x2C7, 0, 0]
+                                  : [flags | 0x2F7, flags | 0x257, 0, 0]
+        driver.converterStateOverride = report
+        s.refreshConverterSystem()
+        let before = try #require(s.converterRoutingLayout)
+        try #require(before.outputs.contains { $0.bus == 48 })
+        s.converterRoutingStore?.save(.init(outputs: [48: -1]))
+        await s.serviceConverterRoutingRestore(tb)
+        let key = s.converterRoutingStore?.key
+        try #require(driver.converterRouteWord(command: 0xB5, entry: 48) == 0)
+        if recount {
+            report.units[1].swapAt(0, 1)
+        } else {
+            report.config |= 1 << (ConverterConfig.ddAsDAShift + 4)
+            report.units[1][0] |= ConverterState.unitTypeIsDA
+        }
+        let nextSystem = try #require(ConverterSystem(state: report))
+        let nextStore = ConverterRoutingStore(signature: nextSystem.routingSignature)
+        let previousRoutes = nextStore.load()
+        defer { nextStore.save(previousRoutes) }
+        nextStore.save(.init())
+        if recount {
+            driver.converterStateOverride = report
+            s.refreshConverterSystem()
+        } else {
+            s.setConverterDeviceType(.ddAsDA, port: 1, address: 1)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while s.converterRoutingStore?.key == key && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try #require(s.converterRoutingStore?.key != key && s.converterRoutingStore?.key == nextStore.key)
+        try #require(s.converterRoutingEdits.isEmpty)
+        try #require(driver.converterRouteWord(command: 0xB5, entry: 48) == 0)
+        let mark = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        await s.serviceConverterRoutingRestore(tb)
+        let page = try #require(s.converterRoutingLayout)
+        #expect(s.converterRoutingEdits.isEmpty)
+        #expect(groupCommands(driver, since: mark) == page.fullOutputCommands(.init()) + page.fullInputCommands(.init()))
+        for (bus, source) in page.outputSources(s.converterRoutingEdits) {
+            #expect(driver.converterRouteWord(command: 0xB5, entry: UInt8(bus)) == (0x100 | source))
+        }
+        for (host, bus) in page.inputSources(s.converterRoutingEdits) {
+            #expect(driver.converterRouteWord(command: 0xB6, entry: UInt8(host)) == (0x100 | bus))
+        }
+    }
+
+    @Test(arguments: ["recall", "output reset", "input reset"])
+    func mixedFailedSymphonyOperationRestoresConverterMixer(operation: String) async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let saved = ConverterRoutingEdits(outputs: [32: 128])
+        s.converterRoutingStore?.save(saved)
+        await s.syncOutputRoutingToHardware()
+        try #require(driver.mixerFeeds[32] == 0)
+        let mark = driver.sent.count
+        let generation = s.converterRoutingEditGeneration.capture()
+        if operation == "recall" {
+            let writes: [ThunderboltPreset.Write] = [.output(.init(channel: 0, slot: 64, enabled: true)),
+                .property(.init(selector: .mixerChannelMute, element: 1 << 16), .bool(true))]
+            // A Symphony recall can start before the driver reports the
+            // converter chain. Its next layout check aborts after one write.
+            let report = try #require(driver.converterStateOverride)
+            driver.converterStateOverride = nil
+            driver.beforeCommand = { command in
+                if command.command == 0xB5 && command.payload == [0, 64, 1] {
+                    driver.converterStateOverride = report
+                }
+            }
+            s.beginRecall()
+            #expect(throws: (any Error).self) { try tb.applyPresetWrites(writes, layout: s.cardLayout) }
+            driver.beforeCommand = nil
+            try #require(driver.sent.dropFirst(mark).contains { $0.command == 0xB5 && $0.payload == [0, 64, 1] })
+            await s.recoverFromFailedRecall(tb)
+            s.finishRecall()
+        } else if operation == "output reset" {
+            driver.shouldFail = { $0.command == 0xB5 && $0.payload.first == 0 }
+            await OutputRoutingView(appState: s).resetToDefaultRouting()
+        } else {
+            driver.shouldFail = { $0.command == 0x31 }
+            await InputRoutingView(appState: s).resetToDefaultRouting()
+        }
+        let writes = driver.sent.dropFirst(mark)
+        #expect(!s.converterRoutingEditGeneration.isCurrent(generation))
+        #expect(!writes.contains { $0.command == 0xB5 && $0.payload[0] >= 32 && $0.value == 0 })
+        #expect(groupCommands(driver, since: mark).contains(.init(command: 0xB5, payload: [32, 0, 0])))
+        #expect(s.converterRoutingRestoreOwed)
+        driver.shouldFail = nil
+        let recoveryStart = driver.sent.count
+        await s.serviceCardOutputTable(tb)
+        let recovery = groupCommands(driver, since: recoveryStart)
+        #expect(recovery.contains(.init(command: 0xB5, payload: [32, 0, 0])))
+        #expect(driver.converterRouteWord(command: 0xB5, entry: 32) == 0)
+        await s.serviceConverterRoutingAfterHealth(tb)
+        #expect(driver.mixerFeeds[32] == 0 && !s.converterRoutingRestoreOwed)
+        #expect(driver.converterRouteWord(command: 0xB5, entry: 32) == 0x180)
+        #expect(driver.sent.count > recoveryStart)
+    }
+
+    @Test func deferredPort2MixerClickAndRealRefusal() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        s.converterRoutingStore?.save(.init())
+        let change = try #require(layout.toggleOutput(row: layout.playbackPairCount, column: 0, edits: .init()))
+        func click() async -> Bool {
+            await withCheckedContinuation { done in
+                s.changeConverterRouting(change.edits, commands: change.commands) { done.resume(returning: $0) }
+            }
+        }
+        #expect(await click())
+        #expect(s.converterRoutingStore?.load() == change.edits && s.converterRoutingRestoreOwed)
+        #expect(driver.converterRouteWord(command: 0xB5, entry: 32) == 0)
+        driver.shouldFail = { $0.command == 0xB5 && $0.payload[0] == 33 }
+        #expect(!(await click()))
+        driver.shouldFail = nil
+        await s.syncOutputRoutingToHardware()
+        #expect(driver.mixerFeeds[32] == 0 && driver.mixerFeeds[33] == 0 && !s.converterRoutingRestoreOwed)
+        #expect(tb.cardMixers.isWritten(0))
+    }
+
+    @Test func sameTypeReplacementKeepsChainRoutes() async throws {
+        let (s, tb, driver, original) = try mixedHardwareState()
+        let saved = ConverterRoutingEdits(outputs: [32: -1], inputs: [33: 32])
+        s.converterRoutingStore?.save(saved)
+        await s.syncOutputRoutingToHardware()
+        let key = s.converterRoutingStore?.key
+        let active = driver.port2
+        driver.port2 = .init(portCount: 2, audio: SecondPortState.audioStage2)
+        s.secondPortState = driver.port2
+        var replacement = try #require(driver.converterStateOverride)
+        // Another DA-16X at address 2, with a different firmware minor.
+        replacement.units[1][1] -= 1
+        driver.converterStateOverride = replacement
+        s.refreshConverterSystem()
+        driver.port2 = active
+        s.secondPortState = active
+        try #require(s.converterSystem != original)
+        #expect(s.converterRoutingStore?.key == key)
+        let mark = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(s.converterRoutingEdits == saved)
+        #expect(groupCommands(driver, since: mark) == [
+            .init(command: 0xB5, payload: [32, 0, 0]), .init(command: 0xB6, payload: [33, 32, 1])])
+    }
+
+    @Test func refusedFlaggedDisableRecoversAt32WithConverterReport() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        s.converterRoutingStore?.save(.init(outputs: [32: 128]))
+        await s.syncOutputRoutingToHardware()
+        try #require(driver.mixerFeeds[32] == 0)
+        tb.cardMixers.clear(mixers: [0])
+        driver.shouldFail = { $0.value == ConverterRouting.port2GroupValue && $0.payload == [32, 0, 0] }
+        await s.restoreThunderboltOutputTable(tb)
+        #expect(s.cardOutputTableReplayNeeded && !tb.cardMixers.isWritten(0))
+        driver.port2 = .init(portCount: 2, audio: SecondPortState.audioStage2)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        s.secondPortState = driver.port2
+        s.portSelection.deviceReported(dataSourceID: PortSelection.port1.rawValue, state: driver.port2)
+        s.cardOutputRetryAfter = .distantPast
+        await s.serviceCardOutputTable(tb)
+        #expect(s.converterSystem != nil && !s.mixedPort2ConverterRouting)
+        #expect(!s.cardOutputTableReplayNeeded && !tb.cardMixers.needsRestore)
+        #expect(tb.cardMixers.writtenMixers == [0, 1])
+    }
+
+    @Test func mixedHealthPassAttemptsFailedRouteOnce() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        s.converterRoutingStore?.save(.init(inputs: [33: 32]))
+        let failFirst = DispatchSemaphore(value: 0)
+        failFirst.signal()
+        driver.shouldFail = { command in
+            guard command.command == 0xB6 && command.payload == [33, 32, 1] else { return false }
+            return failFirst.wait(timeout: .now()) == .success
+        }
+        await s.serviceCardOutputTable(tb)
+        #expect(driver.converterRouteWord(command: 0xB6, entry: 33) != 0x120)
+        #expect(s.converterRoutingRestoreOwed)
+        await s.serviceConverterRoutingAfterHealth(tb)
+        #expect(driver.converterRouteWord(command: 0xB6, entry: 33) == 0x120)
+        #expect(!s.converterRoutingRestoreOwed)
+    }
+
+    @Test func legacyConverterHealthDoesNotReplay() async throws {
+        for chain in ["ad16x", Self.chain] {
+            let (s, tb, driver, _) = try hardwareState()
+            let word = ConverterState.unitInquireOK | ConverterState.unitXtdOK | 0x237
+            let both = chain == Self.chain
+            let report = ConverterState(flags: ConverterState.flagPort1Converters | (both ? ConverterState.flagPort2Converters : 0),
+                                        unitCount: [1, both ? 1 : 0], units: [[word,0,0,0], [both ? word : 0,0,0,0]])
+            driver.converterStateOverride = report
+            s.connectedUnitProbeWord = 0x237
+            let system = try #require(ConverterSystem(state: report))
+            s.converterSystem = system
+            s.connectedUnit = system.connectedUnit
+            s.secondPortState = nil
+            s.converterRoutingStore?.save(.init())
+            await s.syncOutputRoutingToHardware()
+            #expect(driver.sent.contains { $0.command == 0xB7 })
+            let mark = driver.sent.count
+            s.secondPortState = driver.port2
+            await s.serviceConverterRoutingAfterHealth(tb)
+            driver.linkReported = false
+            await s.serviceConverterRoutingAfterHealth(tb)
+            #expect(driver.sent.dropFirst(mark).filter { (0xB5...0xB7).contains($0.command) }.isEmpty)
+        }
+    }
+
+    @Test func mixedVectorsThroughFake() throws {
+        let (_, _, driver, _) = try mixedHardwareState()
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../Drivers/Thunderbolt/Tests/RegisterTrace/MixedRoutingVectors.inc")
+        let vectors = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").filter { $0.first == "{" }
+        #expect(!vectors.isEmpty)
+        for line in vectors {
+            let v = line.split { !"0123456789-".contains($0) }.compactMap { Int($0) }
+            try #require(v.count == 6)
+            let flags = ConverterState.unitInquireOK | ConverterState.unitXtdOK
+            let units = v[0] == 1 ? [flags | 0x237,0,0,0] : [flags | 0x257,flags | 0x237,0,0]
+            driver.converterStateOverride = ConverterState(flags: ConverterState.flagPort2Converters,
+                unitCount: [0, v[0]], units: [[0,0,0,0],units])
+            let cmd = UInt8(v[1]), dest = UInt8(v[2])
+            let before = driver.sent.count
+            do {
+                try driver.sendVendorCommand(command: cmd, value: 0x8000_0000,
+                    payload: Data([dest, UInt8(v[3]), UInt8(v[4])]), port: 0)
+                #expect(v[5] >= 0 && driver.converterRouteWord(command: cmd, entry: dest) == v[5], "\(line)")
+            } catch {
+                #expect(v[5] == -1 && driver.sent.count == before, "\(line)")
+            }
+        }
+    }
+
+    @Test func mixedReplayWhileEditPending() async throws {
+        let (s, tb, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        s.converterRoutingStore?.save(.init())
+        await s.syncOutputRoutingToHardware()
+        let pair = try #require(layout.toggleOutput(row: 0, column: 0, edits: .init()))
+        let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        driver.beforeCommand = { cmd in
+            if cmd.command == 0xB5 && cmd.payload == pair.commands[0].payload {
+                started.signal()
+                _ = release.wait(timeout: .now() + 2)
+            }
+        }
+        let done = DispatchSemaphore(value: 0)
+        s.changeConverterRouting(pair.edits, commands: pair.commands) { _ in done.signal() }
+        await waitForSignal(started)
+        s.converterRoutingRestoreOwed = true
+        let mark = driver.sent.count
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(driver.sent.count == mark && s.converterRoutingRestoreOwed)
+        #expect(s.converterRoutingEdits == pair.edits && s.converterRoutingStore?.load() == pair.edits)
+        driver.beforeCommand = nil
+        release.signal()
+        await waitForSignal(done)
+        await s.serviceConverterRoutingRestore(tb)
+        #expect(!s.converterRoutingRestoreOwed)
+        #expect(driver.sent.suffix(2).map(\.payload) == pair.commands.map(\.payload))
+    }
+
+    @Test func mixedClickImmediatelyFollowedByReset() async throws {
+        let (s, _, driver, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        s.converterRoutingStore?.save(.init())
+        await s.syncOutputRoutingToHardware()
+        let pair = try #require(layout.toggleOutput(row: 0, column: 0, edits: .init()))
+        let mark = driver.sent.count
+        let done = DispatchSemaphore(value: 0)
+        s.changeConverterRouting(pair.edits, commands: pair.commands) { _ in done.signal() }
+        #expect(await s.resetConverterRouting())
+        await waitForSignal(done)
+        #expect(driver.sent.dropFirst(mark).map(\.command) == [0xB5, 0xB5, 0xB7])
+        #expect(s.converterRoutingEdits.isEmpty && s.converterRoutingStore?.load().isEmpty == true)
+    }
+
+    @Test func mixedResetAcrossFallbackOnSameConnection() async throws {
+        let (s, _, driver, _) = try mixedHardwareState()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        driver.beforeCommand = { cmd in
+            if cmd.command == 0xB7 {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        let mark = driver.sent.count
+        let reset = Task { await s.resetConverterRouting() }
+        await waitForSignal(entered)
+        driver.port2 = SecondPortState(portCount: 2, audio: SecondPortState.audioStage2)
+        s.secondPortState = driver.port2
+        release.signal()
+        #expect(!(await reset.value))
+        #expect(!driver.sent.dropFirst(mark).contains { $0.command == 0xB7 })
+    }
+
+    @Test func symphonyRoutingWithAndWithoutConverters() async throws {
+        let (plain, _, a, _) = try mixedHardwareState()
+        plain.converterSystem = nil
+        a.converterStateOverride = nil
+        a.port2 = nil
+        a.portSelectionOverride = PortSelection.port1.rawValue
+        plain.secondPortState = nil
+        plain.portSelection.deviceReported(dataSourceID: PortSelection.port1.rawValue, state: nil)
+        plain.unitAIdentity = 0xF256_0001
+        plain.unitAIdentityState = .known(0xF256_0001)
+        let (mixed, _, b, _) = try mixedHardwareState()
+        mixed.converterRoutingStore?.save(.init(outputs: [32: -1], inputs: [33: 32]))
+        #expect(plain.cardLayout.inputRoutingColumns == mixed.cardLayout.inputRoutingColumns)
+        #expect(plain.cardLayout.outputRoutingColumns == mixed.cardLayout.outputRoutingColumns)
+        for direction in ["input", "output"] {
+            #expect(plain.peripheralRoutingCache(direction: direction).key == mixed.peripheralRoutingCache(direction: direction).key)
+        }
+        let plainPage = OutputRoutingView(appState: plain), mixedPage = OutputRoutingView(appState: mixed)
+        #expect(plainPage.grid == mixedPage.grid)
+        #expect(plain.inputNamingLayout(for: .a).inputRoutingColumns == mixed.inputNamingLayout(for: .a).inputRoutingColumns)
+        let name = "stage 2 parity \(UUID())"
+        let previous = OutputRoutingPresetStore.load()
+        defer {
+            OutputRoutingPresetStore.store(previous, replacing: OutputRoutingPresetStore.load())
+            RoutingPresetChannelOrder.unmark(name: name, presetKey: OutputRoutingPresetStore.unitAKey)
+        }
+        plainPage.savePreset(name, unitARows: [1: [3], 16: [0]])
+        let plainPresets = OutputRoutingPresetStore.load()
+        OutputRoutingPresetStore.store(previous, replacing: plainPresets)
+        mixedPage.savePreset(name, unitARows: [1: [3], 16: [0]])
+        #expect(plainPresets.unitA[name] == [1: [3], 1000: [0], 1001: []])
+        #expect(OutputRoutingPresetStore.load() == plainPresets)
+        defer {
+            PresetManager.deleteRoutingPreset(name: name, key: "inputRoutingPresets")
+            RoutingPresetChannelOrder.unmark(name: name, presetKey: "inputRoutingPresets")
+        }
+        func run(_ s: AppState, _ driver: FakeThunderboltDriver) async -> [FakeThunderboltDriver.Command] {
+            let cache = s.peripheralRoutingCache(direction: "input")
+            _ = ThunderboltInputRoutingMigration.run(routingKey: cache.key)
+            cache.save([0: 1, 3: 0])
+            InputRoutingView(appState: s).savePreset(name, rows: cache.load() ?? [:])
+            RoutingMixerReset.clearPending(.thunderboltInputRouting)
+            let mark = driver.sent.count
+            await s.syncInputRoutingToHardware(restoreFollows: true)
+            await s.syncOutputRoutingToHardware()
+            return driver.sent.dropFirst(mark).filter { command in
+                let port2Strip = (0xB0...0xB3).contains(command.command)
+                    && (32..<64).contains(command.value & 0xffff)
+                return command.value != ConverterRouting.port2GroupValue && !port2Strip
+            }
+        }
+        let left = await run(plain, a)
+        #expect(PresetManager.loadRoutingPresets(key: "inputRoutingPresets")[name] == [0: 1, 3: 0])
+        PresetManager.deleteRoutingPreset(name: name, key: "inputRoutingPresets")
+        let right = await run(mixed, b)
+        #expect(left.filter { $0.command == 0x31 }.count == 4)
+        #expect(left.contains { $0.command == 0xB5 } && left.contains { $0.command == 0xB0 })
+        #expect(left == right)
+        let beforeA = a.sent.count, beforeB = b.sent.count
+        await plainPage.resetToDefaultRouting()
+        await mixedPage.resetToDefaultRouting()
+        let resetA = Array(a.sent.dropFirst(beforeA)), resetB = Array(b.sent.dropFirst(beforeB))
+        #expect(resetA.contains { $0.command == 0xB5 })
+        #expect(resetA == resetB)
+        let inputStartA = a.sent.count, inputStartB = b.sent.count
+        await InputRoutingView(appState: plain).resetToDefaultRouting()
+        let inputA = Array(a.sent.dropFirst(inputStartA))
+        await InputRoutingView(appState: mixed).resetToDefaultRouting()
+        let inputB = Array(b.sent.dropFirst(inputStartB))
+        // Shipping single-Symphony reset also resets the card capture table.
+        // Sending that unflagged B7 on a mixed chain would reset its converters.
+        #expect(inputA.filter { $0.command == 0xB7 }.count == 1)
+        #expect(inputB.filter { $0.command == 0x31 }.count == 32)
+        #expect(inputA.filter { $0.command != 0xB7 } == inputB)
+        #expect(PresetManager.loadRoutingPresets(key: "inputRoutingPresets")[name] == [0: 1, 3: 0])
+        #expect(mixed.converterRoutingStore?.load() == .init(outputs: [32: -1], inputs: [33: 32]))
+    }
+
+    @Test func mixedDeviceInfoAndNames() throws {
+        let (s, _, _, system) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        #expect(layout.inputs.first?.name == "B Line 1")
+        #expect(layout.outputs.first?.name == "C Line 1")
+        #expect(layout.playbackRowNames(system: system).first?.hasPrefix("C Line") == true)
+        #expect(s.port2RoutingCaption?.contains("Port 2 group") == true)
+        let active = s.secondPortState
+        s.secondPortState = SecondPortState(portCount: 2, audio: SecondPortState.audioStage2)
+        #expect(s.converterRoutingLayout == nil)
+        #expect(s.port2RoutingCaption?.contains("not in the routing pages yet") == true)
+        s.secondPortState = active
+        s.servingDextBuild = .build(156)
+        #expect(s.port2RoutingCaption == "Maestro shows these channels on the Input and Output pages. They are not in the routing pages yet.")
     }
 
     @Test("new converter strips retain the muted reset default")
@@ -492,6 +1346,26 @@ struct ConverterTwoPortTests {
         let expected = MeterReading.card(word: seeded).level
         #expect(s.mixerInputMeterPresentation(strip: strip).level == expected)
         #expect(s.mixerInputMeterPresentation(strip: strip + 1).level == -60)
+    }
+
+    @Test("mixed output meters follow direct and mixer Output Routing sources")
+    func mixedOutputMetersFollowRouting() throws {
+        let (s, _, _, _) = try mixedHardwareState()
+        let layout = try #require(s.converterRoutingLayout)
+        s.syncPort2ConverterMeterLevels()
+        let first = try #require(layout.outputs.first)
+
+        var mixerWords = Array(repeating: UInt32(0), count: 132)
+        mixerWords[128] = 0x8000_0000
+        s.converterRoutingEdits = ConverterRoutingEdits(outputs: [first.bus: 128])
+        s.updatePort2ConverterCardMeters(mixerWords)
+        #expect(s.port2ConverterOutputMeterLevels.first == MeterReading.card(word: mixerWords[128]).level)
+
+        var directWords = Array(repeating: UInt32(0), count: 132)
+        directWords[96] = 0x8000_0000
+        s.converterRoutingEdits = ConverterRoutingEdits(outputs: [first.bus: 96])
+        s.updatePort2ConverterCardMeters(directWords)
+        #expect(s.port2ConverterOutputMeterLevels.first == MeterReading.card(word: directWords[96]).level)
     }
 
     private func host(_ view: AnyView) -> (NSWindow, NSHostingView<AnyView>) {

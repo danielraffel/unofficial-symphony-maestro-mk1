@@ -7200,6 +7200,139 @@ int main(int argc, char **argv)
         accesses += r.card.lines.size();
         if (!WriteFile(outDir, o.name, r.card.lines)) return 2;
     }
+    // Each vector exercises the real command handler. A refusal must leave
+    // the register trace untouched, even when the entry belongs to unit A.
+    constexpr uint32_t group = 0x80000000u;
+    const int vectors[][6] = {
+#include "MixedRoutingVectors.inc"
+    };
+    for (int chain : {1, 2, 3}) {
+        Options o; o.name = "p2-symphony-plus-converters-routing";
+        o.port2 = Port::Converters; o.portCountProperty = 2; o.shortFlow = true;
+        if (chain == 1) o.port2Units = { U(0x37, 2) };
+        if (chain == 2) o.port2Units = { U(0x57, 2), U(0x37, 2) };
+        if (chain == 3) o.port2Units = { U(0xF7, 2), U(0x57, 2) };
+        Run r; RunScenario(o, r);
+        const size_t activation = Select(r, 1, "select 64 for mixed routing assertions");
+        if (chain == 2) {
+            // A fresh instance has no retained bits. The default for output 33
+            // is DAW 34 until the app can replay its saved disabled route.
+            bool direct = false, dma = false;
+            for (size_t i = activation; i < r.card.lines.size(); ++i) {
+                unsigned long long off; unsigned val;
+                if (sscanf(r.card.lines[i].c_str(), "W 0x%llx 0x%x", &off, &val) != 2) continue;
+                if (off == kRegOutputRouting + 33*4) direct = val == 0x161;
+                if (off == kRegGCSR2 && (val & kGCSR2_DMAEnableMask)) {
+                    CHECK(direct, "fresh driver: direct output 33 must precede DMA");
+                    dma = true;
+                }
+            }
+            CHECK(dma && r.card.reg[kRegOutputRouting+33*4] == 0x161,
+                  "fresh driver: expected one-to-one until app replay");
+            uint8_t saved[] = {33,0,0};
+            CHECK(r.drv->SendVendorCommand(0xB5, group, saved, 3) == kIOReturnSuccess &&
+                  r.card.reg[kRegOutputRouting+33*4] == 0, "fresh driver: saved disable did not land");
+        }
+        for (const auto &v : vectors) {
+            if (v[0] != chain) continue;
+            uint8_t bytes[] = {uint8_t(v[2]), uint8_t(v[3]), uint8_t(v[4])};
+            const auto mark = r.card.lines.size();
+            auto rc = r.drv->SendVendorCommand(v[1], group, bytes, 3);
+            const uint32_t reg = (v[1] == 182 ? kRegInputRouting : kRegOutputRouting) + 4*v[2];
+            CHECK(v[5] < 0 ? rc != kIOReturnSuccess && std::none_of(r.card.lines.begin()+mark, r.card.lines.end(),
+                           [](const std::string &line){ return line.compare(0,2,"W ") == 0; })
+                           : rc == kIOReturnSuccess && r.card.reg[reg] == uint32_t(v[5]),
+                  "mixed routing vector chain %d cmd %d [%d,%d,%d] expected %d", chain,v[1],v[2],v[3],v[4],v[5]);
+        }
+        if (chain == 2) {
+            uint8_t lower[] = {0, 1, 1};
+            CHECK(r.drv->SendVendorCommand(0xB6, 0, lower, 3) == kIOReturnBadArgument, "legacy mixed B6 lower half");
+            uint8_t reset = 0;
+            CHECK(r.drv->SendVendorCommand(0xB7, group, &reset, 0) == kIOReturnSuccess &&
+                  r.card.reg[kRegInputRouting+33*4] == 0x121 && r.card.reg[kRegOutputRouting+33*4] == 0x161,
+                  "flagged reset restores both non-default converter routes");
+            uint8_t disabled[] = {33,0,0};
+            CHECK(r.drv->SendVendorCommand(0xB5, group, disabled, 3) == kIOReturnSuccess, "disable output");
+            // The Rosetta 800/200 preference changes only the label. Its
+            // identical routing must still be retained across a deactivation.
+            r.drv->SetConverterConfig(1u << (kSymphonyConvConfigR200Shift + 4));
+            HostPump();
+            auto queuedReset = [&] { return r.drv->SendVendorCommand(0xB7, group, &reset, 0); };
+            uint8_t input[] = {33,32,1};
+            CHECK(r.drv->SendVendorCommand(0xB6, group, input, 3) == kIOReturnSuccess, "remap input");
+            // Older apps send a slot even for a disabled output. Build 158
+            // retains the slot with its enable bit clear across 64 -> 32 -> 64.
+            uint8_t legacyOff[] = {34,98,0};
+            const auto legacyReg = kRegOutputRouting + 34*4;
+            CHECK(r.drv->SendVendorCommand(0xB5, 0, legacyOff, 3) == kIOReturnSuccess &&
+                  r.card.reg[legacyReg] == 98, "legacy disable must retain its disabled slot");
+            Select(r, 0, "deactivate with output disabled");
+            CHECK(!(r.card.reg[legacyReg] & kRoutingEnable), "legacy disable enabled at 32");
+            // A replacement Rosetta reporting the same type in the same
+            // position belongs to the same chain signature and saved routes.
+            r.card.port[1].units[0] = U(0x57, 2);
+            r.drv->SendVendorCommand(0xB6, 0, lower, 3);
+            const auto mark = r.card.lines.size();
+            CHECK(queuedReset() != kIOReturnSuccess &&
+                  std::none_of(r.card.lines.begin()+mark, r.card.lines.end(),
+                           [](const std::string &line){ return line.compare(0,2,"W ") == 0; }) && r.card.reg[kRegInputRouting] == 0x101,
+                  "queued Port 2 reset dispatched at 32 wrote a Symphony register");
+            const auto start = Select(r, 1, "reactivate with a same-type replacement");
+            CHECK(r.card.reg[kRegInputRouting+33*4] == 0x120, "same-type replacement lost saved input");
+            CHECK(r.card.reg[legacyReg] == 98, "legacy disabled slot lost on reactivation");
+            bool disabledBeforeStart = false, started = false;
+            for (size_t i = start; i < r.card.lines.size(); ++i) {
+                unsigned long long off; unsigned val;
+                if (sscanf(r.card.lines[i].c_str(), "W 0x%llx 0x%x", &off, &val) != 2) continue;
+                if (off == legacyReg) CHECK(!(val & kRoutingEnable), "legacy disable briefly enabled");
+                if (off == kRegOutputRouting + 33 * 4) {
+                    CHECK(!(val & kRoutingEnable), "identity pass briefly reopened the disabled destination");
+                    disabledBeforeStart = !(val & kRoutingEnable);
+                }
+                if (off == kRegGCSR2 && (val & kGCSR2_DMAEnableMask)) {
+                    CHECK(disabledBeforeStart, "saved disabled output reopened before DMA"); started = true;
+                }
+            }
+            CHECK(started && r.card.reg[kRegOutputRouting+33*4] == 0, "saved disabled output lost");
+            CHECK(r.drv->SendVendorCommand(0xB7, 0, &reset, 0) == kIOReturnSuccess &&
+                  r.card.reg[kRegOutputRouting+33*4] == 0x161 && r.card.reg[kRegInputRouting] == 0x101,
+                  "legacy unflagged reset changed ownership");
+        }
+        if (chain == 3) {
+            uint8_t mix[] = {32,128,1}, input[] = {33,32,1};
+            r.drv->SendVendorCommand(0xB5, group, mix, 3);
+            r.drv->SendVendorCommand(0xB6, group, input, 3);
+            uint8_t other[] = {48, 0, 0};
+            CHECK(r.drv->SendVendorCommand(0xB5, group, other, 3) == kIOReturnSuccess, "disable downstream Rosetta");
+            // A stored AD/DA preference for address 2 has no effect on a Rosetta.
+            r.drv->SetConverterConfig(1u << (5 + kSymphonyConvConfigDDAsDAShift));
+            HostPump();
+            CHECK(r.card.reg[kRegOutputRouting+48*4] == 0 &&
+                  r.card.reg[kRegOutputRouting+32*4] == 0x180,
+                  "a preference that changes no Device Type disturbed the routes");
+            const auto typeChange = r.card.lines.size();
+            r.drv->SetConverterConfig(1u << (4 + kSymphonyConvConfigDDAsDAShift));
+            HostPump();
+            for (size_t i = typeChange; i < r.card.lines.size(); ++i) {
+                unsigned long long off; unsigned val;
+                if (sscanf(r.card.lines[i].c_str(), "W 0x%llx 0x%x", &off, &val) == 2 &&
+                    (off == kRegOutputRouting + 32 * 4 || off == kRegOutputRouting + 48 * 4))
+                    CHECK(!(val & kRoutingEnable), "Device Type change briefly enabled the cleared output");
+            }
+            CHECK(r.card.reg[kRegInputRouting+33*4] == 0x121 && r.card.reg[kRegOutputRouting+32*4] == 0,
+                  "Device Type kept the changed output disabled while preserving the input override");
+            CHECK(r.card.reg[kRegOutputRouting+48*4] == 0, "an unrelated unit lost its override");
+            Select(r, 0, "disconnect DD and Rosetta");
+            r.card.port[1].units = { U(0x57, 2), U(0xF7, 2) };
+            Select(r, 1, "different units at the same addresses");
+            CHECK(r.card.reg[kRegOutputRouting+48*4] == 0x168, "replacement chain inherited the old destination");
+        }
+        Finish(o, r);
+        if (chain == 2) {
+            accesses += r.card.lines.size();
+            if (!WriteFile(outDir, o.name, r.card.lines)) return 2;
+        }
+    }
     {
         Options o; o.name = "p2-rate-change"; o.port2 = Port::Converters; o.portCountProperty = 2;
         o.shortFlow = true;

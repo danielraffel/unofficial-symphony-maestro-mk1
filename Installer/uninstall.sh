@@ -254,7 +254,8 @@ echo "[4/8] Removing LaunchDaemon plist..."
 rm -f /Library/LaunchDaemons/com.danielraffel.Maestro.volumeproxy.plist
 # The helper's saved state and its abandoned atomic-write files.
 rm -f "/Library/Application Support/Maestro/volume-state" "/Library/Application Support/Maestro/digital-settings" \
-    "/Library/Application Support/Maestro"/.volume-state.*
+    "/Library/Application Support/Maestro"/.volume-state.* \
+    "/Library/Application Support/Maestro/protected-pairs" "/Library/Application Support/Maestro"/.protected-pairs.*
 rmdir "/Library/Application Support/Maestro" 2>/dev/null || true
 
 # ── 5. Remove AudioServerPlugin ─────────────────────────────────────────────

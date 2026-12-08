@@ -173,6 +173,25 @@ struct InputRoutingView: View {
     }
 
     var body: some View {
+        if appState.mixedPort2ConverterRouting {
+            VStack(spacing: 0) {
+                if appState.showsSymphonyCardInputGrid {
+                    SymphonyCardInputRoutingView(appState: appState)
+                } else {
+                    routingGrid
+                }
+                Divider()
+                if let layout = appState.converterRoutingLayout {
+                    Text("Port 2 converters")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                    ConverterInputRoutingView(appState: appState, layout: layout,
+                                              showPresets: false, pageTitle: "Port 2 Input Routing")
+                }
+            }
+        } else {
         // Converters: the card's input routing (0xB6) over their channels.
         // The Symphony I/O grid below writes the unit's own router (P2P
         // routes), which a converter does not have.
@@ -201,6 +220,8 @@ struct InputRoutingView: View {
         }
     }
 
+    }
+
     private var routingGrid: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -217,11 +238,7 @@ struct InputRoutingView: View {
                 Spacer()
                 PresetMenuButton(
                     presetNames: presetNames,
-                    onSave: { name in
-                        PresetManager.saveRoutingPreset(name: name, routes: routes, key: presetKey)
-                        RoutingPresetChannelOrder.mark(name: name, presetKey: presetKey, order: presetSavingOrder)
-                        presetNames = Array(PresetManager.loadRoutingPresets(key: presetKey).keys.sorted())
-                    },
+                    onSave: { name in savePreset(name, rows: routes) },
                     onLoad: { name in
                         if presetIsStale(name) {
                             errorMessage = RoutingPresetChannelOrder.refusalMessage
@@ -335,6 +352,12 @@ struct InputRoutingView: View {
             showLoadingIndicator = false
             indicatorTask.cancel()
         }
+    }
+
+    func savePreset(_ name: String, rows: [Int: Int]) {
+        PresetManager.saveRoutingPreset(name: name, routes: rows, key: presetKey)
+        RoutingPresetChannelOrder.mark(name: name, presetKey: presetKey, order: presetSavingOrder)
+        presetNames = Array(PresetManager.loadRoutingPresets(key: presetKey).keys.sorted())
     }
 
     /// Read current input routing from hardware via USB command 0x31.
@@ -515,7 +538,7 @@ struct InputRoutingView: View {
     ///
     /// Only reachable through ``requestRoutingReset()``, which refuses unless both
     /// slots were genuinely detected this session.
-    private func resetToDefaultRouting() async {
+    func resetToDefaultRouting() async {
         let previousRoutes = appState.thunderboltCaptureRoutes(unit: unit)
         if appState.unitBOnCard {
             do {
@@ -585,6 +608,12 @@ struct InputRoutingView: View {
             newRoutes[Int(route.destination - SymphonyIORoutingAddress.p2pBase) / 2] = col
         }
 
+        if failures > 0, appState.mixedPort2ConverterRouting,
+           let tb = device as? ThunderboltDeviceConnection, appState.device === tb {
+            await appState.recoverFromFailedRecall(tb)
+            errorMessage = "\(failures) of \(routeList.count) routes failed to write"
+            return
+        }
         // A partial B reset must not discard the choices needed for retry.
         if unit == .b && failures > 0 {
             errorMessage = "\(failures) of \(routeList.count) routes failed to write"
@@ -735,6 +764,22 @@ struct OutputRoutingView: View {
     }
 
     var body: some View {
+        if appState.mixedPort2ConverterRouting {
+            VStack(spacing: 0) {
+                routingGrid
+                Divider()
+                if let layout = appState.converterRoutingLayout,
+                   let system = appState.converterSystem {
+                    Text("Port 2 converters")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                    ConverterOutputRoutingView(appState: appState, layout: layout, system: system,
+                                               showPresets: false, pageTitle: "Port 2 Output Routing")
+                }
+            }
+        } else {
         // Converters have their own grid (their channels, the card's routing).
         // The Symphony I/O grid below must never reach them: its clicks would
         // become converter routes on unrelated channels.
@@ -749,6 +794,7 @@ struct OutputRoutingView: View {
         } else {
             routingGrid
                 .onChange(of: appState.unitBOnCard) { _, _ in presetNames = loadPresetNames() }
+        }
         }
     }
 
@@ -778,7 +824,7 @@ struct OutputRoutingView: View {
                 Spacer()
                 PresetMenuButton(
                     presetNames: presetNames,
-                    onSave: { name in savePreset(name) },
+                    onSave: { name in savePreset(name, unitARows: routes) },
                     onLoad: { name in loadPreset(name) },
                     onDelete: { name in deletePreset(name) },
                     label: { RoutingPresetChannelOrder.label($0, stale: presetIsStale($0)) },
@@ -824,6 +870,7 @@ struct OutputRoutingView: View {
                             let col = cell.column
                             // Toggle: if this (row,col) is active, remove it; otherwise add it.
                             // Each column can only have one source row — clear other rows' claim.
+                            let publish = appState.usbPairEditCompletion()
                             let removing = routes[row]?.contains(col) == true
                             if removing {
                                 routes[row]?.remove(col)
@@ -839,7 +886,7 @@ struct OutputRoutingView: View {
                             userChosenRows.insert(row)
                             persistChosenRows()
                             appState.markSetupEdited(.routing)
-                            Task { await writeRoute(row: row, col: col, clear: removing) }
+                            Task { await writeRoute(row: row, col: col, clear: removing, completed: publish) }
                         }
                     )
                     .padding(.leading, 16)
@@ -894,7 +941,7 @@ struct OutputRoutingView: View {
 
     /// The grid's columns: this unit's alone, or with two units unit A's
     /// block then unit B's (``OutputRoutingGrid``).
-    private var grid: OutputRoutingGrid {
+    var grid: OutputRoutingGrid {
         guard appState.unitBOnCard, let layoutB = appState.unitBLayout else {
             return .singleUnit(columns: columns, unitAPairs: swOutputPairCount)
         }
@@ -935,7 +982,7 @@ struct OutputRoutingView: View {
         return RoutingPresetChannelOrder.isStale(name: at.name, presetKey: at.key, current: units)
     }
 
-    private func savePreset(_ name: String) {
+    func savePreset(_ name: String, unitARows: [Int: Set<Int>]) {
         var unitB: OutputRoutingPresets.UnitBHalf?
         if appState.unitBOnCard {
             guard let scope = appState.unitBOutputPresetScope else {
@@ -949,7 +996,7 @@ struct OutputRoutingView: View {
         // Mixer rows are stored under fixed sentinels so a preset
         // survives a change in DAW pair count (USB 8, ThunderBridge 16).
         presets.save(name: name,
-                     unitA: RoutingPresetRows.encode(routes, dawPairCount: swOutputPairCount,
+                     unitA: RoutingPresetRows.encode(unitARows, dawPairCount: swOutputPairCount,
                                                      unitBActive: appState.unitBOnCard),
                      unitB: unitB)
         OutputRoutingPresetStore.store(presets, replacing: old)
@@ -998,6 +1045,7 @@ struct OutputRoutingView: View {
             plan = planned
         }
         let targetB = appState.unitBWriteTarget
+        let publish = appState.usbPairEditCompletion()
         var writesA: [(row: Int, col: Int, clear: Bool)] = []
         if let stored = plan.unitA {
             let preset = RoutingPresetRows.decode(stored, dawPairCount: swOutputPairCount, unitBActive: twoUnits)
@@ -1019,14 +1067,17 @@ struct OutputRoutingView: View {
             }
         }
         Task {
+            var writtenA = 0
             var failedA = 0
-            for write in writesA where await !writeRoute(row: write.row, col: write.col, clear: write.clear) {
+            for write in writesA where await !writeRoute(row: write.row, col: write.col, clear: write.clear,
+                                                        completed: { writtenA += 1 }) {
                 failedA += 1
             }
             if plan.unitA != nil, let device = appState.device {
-                await HeadphoneCrosspoint.reapplyAll(
+                let headphones = await HeadphoneCrosspoint.reapplyAll(
                     device: device, cachedRoutes: appState.cachedOutputRouteMap(),
                     transport: appState.transportType ?? .usb, state: appState)
+                if headphones, writtenA == writesA.count { publish?() }
             }
             var problems: [String] = []
             if failedA > 0 { problems.append("Unit A: \(failedA) of \(writesA.count) routes failed to write.") }
@@ -1269,7 +1320,8 @@ struct OutputRoutingView: View {
     /// Evidence: `og_source/maestrolink/Software/SymphonyIO/SymphonyIORouting.h`
     /// Returns whether the route was written.
     @discardableResult
-    private func writeRoute(row: Int, col: Int, clear: Bool = false) async -> Bool {
+    private func writeRoute(row: Int, col: Int, clear: Bool = false,
+                            completed: (@MainActor () -> Void)? = nil) async -> Bool {
         guard !isLoadingRoutes else { return false }
         guard let device = appState.device else { return false }
         let board1 = appState.primaryBoardType
@@ -1314,7 +1366,7 @@ struct OutputRoutingView: View {
 
         do {
             // Symphony 0x31 table over USB; card output routing on ThunderBridge.
-            try await appState.writeOutputRoutePair(destLeft: destLeft, srcLeft: srcLeft, device: device)
+            let result = try await appState.writeOutputRoutePair(destLeft: destLeft, srcLeft: srcLeft, device: device)
             errorMessage = nil
             userChosenRows.insert(row)
             persistChosenRows()
@@ -1327,7 +1379,8 @@ struct OutputRoutingView: View {
             // Without this the headphone keeps feeding on the previous source.
             await HeadphoneCrosspoint.reapplyAll(
                 device: device, cachedRoutes: appState.cachedOutputRouteMap(),
-            transport: appState.transportType ?? .usb, state: appState)
+                transport: appState.transportType ?? .usb, state: appState,
+                completed: result == .written ? completed : nil)
             return true
         } catch {
             errorMessage = "Error: \(error.localizedDescription)"
@@ -1378,7 +1431,7 @@ struct OutputRoutingView: View {
     ///
     /// Only reachable through ``requestRoutingReset()``, which refuses unless both
     /// slots were genuinely detected this session.
-    private func resetToDefaultRouting() async {
+    func resetToDefaultRouting() async {
         if appState.unitBOnCard {
             do {
                 try await appState.resetTwoUnitRouting(input: false)
@@ -1409,6 +1462,7 @@ struct OutputRoutingView: View {
         // On ThunderBridge/PCIe, Reset writes Apogee's reset layout (every software
         // output on the matching output, the main pair on Software 1-2, no mixer
         // routed), which is also the default.
+        let publish = appState.usbPairEditCompletion()
         let routeList = defaultOutputRouteList(board1: b1.card, board2: b2.card)
 
         var newRoutes: [Int: Set<Int>] = [:]
@@ -1430,6 +1484,12 @@ struct OutputRoutingView: View {
             newRoutes[row, default: []].insert(col)
         }
 
+        if failures > 0, appState.mixedPort2ConverterRouting,
+           let tb = device as? ThunderboltDeviceConnection, appState.device === tb {
+            await appState.recoverFromFailedRecall(tb)
+            errorMessage = "\(failures) of \(routeList.count) routes failed to write"
+            return
+        }
         routes = newRoutes
         // The defaults are now on the hardware; there are no overrides left.
         // (On ThunderBridge Maestro writes the default table on every connect.)
@@ -1439,9 +1499,10 @@ struct OutputRoutingView: View {
         appState.syncUSBHelperSoftwareReturn()
         errorMessage = failures == 0 ? nil : "\(failures) of \(routeList.count) routes failed to write"
         print("[Maestro] OutputRouting: reset to legacy defaults (\(routeList.count) routes, \(failures) failed)")
-        await HeadphoneCrosspoint.reapplyAll(
+        let headphones = await HeadphoneCrosspoint.reapplyAll(
             device: device, cachedRoutes: appState.cachedOutputRouteMap(),
             transport: appState.transportType ?? .usb, state: appState)
+        if failures == 0, headphones { publish?() }
     }
 }
 
@@ -1857,6 +1918,18 @@ enum HeadphoneCrosspoint {
         }
     }
 
+    @MainActor
+    static func select(_ headphone: SymphonyIOHeadphoneRouting.Headphone, sourceID: UInt32,
+                       device: any DeviceConnection, state: AppState,
+                       writeSelector: () async -> Bool) async {
+        let publish = state.usbPairEditCompletion()
+        let selected = await writeSelector()
+        let routed = await apply(headphone, sourceID: sourceID, device: device,
+                                 cachedRoutes: state.cachedOutputRouteMap(),
+                                 transport: state.transportType ?? .usb, state: state)
+        if selected, routed { publish?() }
+    }
+
     /// Re-apply both headphones after an Output Routing change, mirroring legacy
     /// (`SymphonyIOUSBAudioRoutingController.cpp:1005-1008`, `:1193-1196`).
     ///
@@ -1864,14 +1937,18 @@ enum HeadphoneCrosspoint {
     /// are touched. Nothing is guessed: without a known source this writes no
     /// crosspoint at all, because guessing would silently re-point a jack.
     @MainActor
+    @discardableResult
     static func reapplyAll(device: any DeviceConnection, cachedRoutes: [UInt8: UInt8],
-                           transport: TransportType = .usb, state: AppState) async {
+                           transport: TransportType = .usb, state: AppState,
+                           completed: (@MainActor () -> Void)? = nil) async -> Bool {
         let known = recalled()
-        guard !known.isEmpty else { return }
+        var written = true
         for headphone in SymphonyIOHeadphoneRouting.Headphone.allCases {
             guard let id = known[headphone.rawValue] else { continue }
-            await apply(headphone, sourceID: id, device: device, cachedRoutes: cachedRoutes,
-                        transport: transport, state: state)
+            if await !apply(headphone, sourceID: id, device: device, cachedRoutes: cachedRoutes,
+                            transport: transport, state: state) { written = false }
         }
+        if written { completed?() }
+        return written
     }
 }

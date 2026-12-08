@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 #define kSymphonyUCMagic        0x53594D50u  // 'SYMP'
+// In the 32-bit value of card commands B5/B6/B7, target the converter group
+// behind a Symphony on port 1. Refused unless that group is active.
+#define kSymphonyPort2ConverterGroup 0x80000000u
 #define kSelectorSendVendor     0            // ExternalMethod selector: write command
 #define kSelectorReadMeters     1            // ExternalMethod selector: read meter buffer
 #define kSelectorReadBoardTypes 2            // ExternalMethod selector: read fitted option boards

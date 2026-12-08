@@ -28,6 +28,9 @@ public enum ConverterRouting {
     public static let inputRouteCommand: UInt8 = 0xB6
     public static let resetCommand: UInt8 = 0xB7
 
+    /// kSymphonyPort2ConverterGroup in SymphonyThunderbridgeShared.h.
+    public static let port2GroupValue: UInt32 = 0x8000_0000
+
     /// TDM slot of host playback channel 0 (`kTDM_PCIOut0`).
     public static let pciOutBase = 64
     /// TDM slot of card mixer 0 left (`kTDM_Mixer0Out`).
@@ -118,20 +121,29 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
     public let inputs: [Channel]
     /// DAW channels each way: 32, or 64 while port 2 carries converters.
     public let hostChannels: Int
+    /// First host channel shown by this layout. Mixed Symphony + port-2
+    /// pages expose only DAW channels 33 and up while retaining their
+    /// absolute command numbers.
+    public let hostOffset: Int
     /// Converter output bus position → its default source (TDM slot).
     public let defaultOutputSources: [Int: Int]
     /// DAW input (0-based) → its default converter input bus position.
     public let defaultInputSources: [Int: Int]
 
-    public init(system: ConverterSystem) {
+    public init(system: ConverterSystem, hostOffset: Int = 0) {
         let chain = system.chain
-        hostChannels = system.hostCapacity
+        let capacity = system.hostCapacity
+        hostChannels = capacity
+        let boundedOffset = max(0, min(hostOffset, capacity))
+        self.hostOffset = boundedOffset
+        let visibleOffset = boundedOffset
         func channels(input: Bool) -> [Channel] {
             let map = ConverterRules.hostMap(chain, input: input).map
-            return map.indices.compactMap { host in
-                guard let m = map[host] else { return nil }
+            return map.indices.compactMap { localHost in
+                let host = visibleOffset + localHost
+                guard host < capacity, let m = map[localHost] else { return nil }
                 return Channel(bus: m.meterWord,
-                               name: ConverterRules.hostChannelName(chain, map: map, input: input, host: host),
+                               name: ConverterRules.hostChannelName(chain, map: map, input: input, host: localHost, unitOffset: visibleOffset == 0 ? 0 : 1),
                                unit: m.unit, element: m.element)
             }
         }
@@ -141,12 +153,13 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
         var inDefaults: [Int: Int] = [:]
         let outMap = ConverterRules.hostMap(chain, input: false).map
         let inMap = ConverterRules.hostMap(chain, input: true).map
-        for host in 0..<min(hostChannels, ConverterRules.maxHostChannels) {
+        for host in visibleOffset..<min(capacity, ConverterRules.maxHostChannels) {
+            let localHost = host - visibleOffset
             // Every DAW output straight to its converter output, 1-2 included:
             // the original's ResetRouting cleared both mixers, so no mixer is
             // routed until the user routes one.
-            if let m = outMap[host] { outDefaults[m.meterWord] = ConverterRouting.playbackSource(host: host) }
-            if let m = inMap[host] { inDefaults[host] = m.meterWord }
+            if let m = outMap[localHost] { outDefaults[m.meterWord] = ConverterRouting.playbackSource(host: host) }
+            if let m = inMap[localHost] { inDefaults[host] = m.meterWord }
         }
         defaultOutputSources = outDefaults
         defaultInputSources = inDefaults
@@ -174,14 +187,17 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
     }
 
     /// DAW playback pairs (rows before the two mixer rows).
-    public var playbackPairCount: Int { hostChannels / 2 }
+    public var playbackPairCount: Int { hostOffset == 0 ? visibleHostChannels / 2 : (outputs.count + 1) / 2 }
     /// DAW input pairs (input grid rows).
-    public var inputPairCount: Int { hostChannels / 2 }
+    public var visibleHostChannels: Int { max(0, hostChannels - hostOffset) }
+    public var inputPairCount: Int { hostOffset == 0 ? visibleHostChannels / 2 : (inputs.count + 1) / 2 }
 
     /// The left TDM slot an output-grid row stands for: DAW playback pair
     /// rows, then Mixer 1 and Mixer 2. Nil past the last row.
     public func outputRowSource(row: Int) -> Int? {
-        if row >= 0 && row < playbackPairCount { return ConverterRouting.playbackSource(host: row * 2) }
+        if row >= 0 && row < playbackPairCount {
+            return ConverterRouting.playbackSource(host: hostOffset + row * 2)
+        }
         if row == playbackPairCount { return ConverterRouting.mixerSource(mixer: 0, side: 0) }
         if row == playbackPairCount + 1 { return ConverterRouting.mixerSource(mixer: 1, side: 0) }
         return nil
@@ -189,8 +205,8 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
 
     /// The output-grid row a source slot belongs to.
     public func outputRow(forSource source: Int) -> Int? {
-        let playback = source - ConverterRouting.pciOutBase
-        if playback >= 0 && playback < hostChannels { return playback / 2 }
+        let playback = source - ConverterRouting.pciOutBase - hostOffset
+        if playback >= 0 && playback < playbackPairCount * 2 { return playback / 2 }
         let mixer = source - ConverterRouting.mixerOutBase
         if mixer >= 0 && mixer < 4 { return playbackPairCount + mixer / 2 }
         return nil
@@ -209,7 +225,7 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
     /// Every DAW input's converter input in effect. A missing key means none.
     public func inputSources(_ edits: ConverterRoutingEdits) -> [Int: Int] {
         var sources = defaultInputSources
-        for (host, bus) in edits.inputs where host >= 0 && host < hostChannels {
+        for (host, bus) in edits.inputs where host >= hostOffset && host < hostChannels && (hostOffset == 0 || defaultInputSources[host] != nil) {
             if bus < 0 { sources.removeValue(forKey: host) } else { sources[host] = bus }
         }
         return sources
@@ -225,7 +241,7 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
 
     /// The input-grid column a DAW input pair records from, by its left input.
     public func inputColumn(row: Int, sources: [Int: Int]) -> Int? {
-        guard let bus = sources[row * 2] else { return nil }
+        guard let bus = sources[hostOffset + row * 2] else { return nil }
         return inputPairs.firstIndex { $0.left.bus == bus }
     }
 
@@ -241,11 +257,14 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
     /// The output grid's DAW row names: the converter channels the default
     /// placement plays each DAW pair to, as the driver names them in Core Audio.
     public func playbackRowNames(system: ConverterSystem) -> [String] {
-        let names = system.hostChannelNames(input: false)
+        let chain = system.chain
+        let map = ConverterRules.hostMap(chain, input: false).map
         return (0..<playbackPairCount).map { pair in
-            let l = pair * 2 < names.count ? names[pair * 2] : CardLayout.notApplicable
-            let r = pair * 2 + 1 < names.count ? names[pair * 2 + 1] : CardLayout.notApplicable
-            return CardLayout.stereoName(left: l, right: r)
+            func name(_ side: Int) -> String {
+                ConverterRules.hostChannelName(chain, map: map, input: false, host: pair * 2 + side,
+                                               unitOffset: hostOffset == 0 ? 0 : 1)
+            }
+            return CardLayout.stereoName(left: name(0), right: name(1))
         }
     }
 
@@ -262,7 +281,12 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
         var commands: [ConverterRouting.Command] = []
         for (side, channel) in pairs[column].channels.enumerated() {
             let value: Int? = clearing ? nil : source + side
-            edits.setOutput(bus: channel.bus, source: value, default: defaultOutputSources[channel.bus])
+            if hostOffset == 0 {
+                edits.setOutput(bus: channel.bus, source: value, default: defaultOutputSources[channel.bus])
+            } else {
+                // Keep a clicked pair replayable even when it selects the default.
+                edits.outputs[channel.bus] = value ?? -1
+            }
             commands.append(ConverterRouting.outputCommand(bus: channel.bus, source: value))
         }
         return (edits, commands)
@@ -279,9 +303,13 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
         var commands: [ConverterRouting.Command] = []
         let channels = pairs[column].channels
         for side in 0..<2 {
-            let host = row * 2 + side
+            let host = hostOffset + row * 2 + side
             let bus: Int? = clearing || side >= channels.count ? nil : channels[side].bus
-            edits.setInput(host: host, bus: bus, default: defaultInputSources[host])
+            if hostOffset == 0 {
+                edits.setInput(host: host, bus: bus, default: defaultInputSources[host])
+            } else {
+                edits.inputs[host] = bus ?? -1
+            }
             commands.append(ConverterRouting.inputCommand(host: host, bus: bus))
         }
         return (edits, commands)
@@ -297,7 +325,7 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
         for (bus, source) in edits.outputs.sorted(by: { $0.key < $1.key }) where outBuses.contains(bus) {
             commands.append(ConverterRouting.outputCommand(bus: bus, source: source < 0 ? nil : source))
         }
-        for (host, bus) in edits.inputs.sorted(by: { $0.key < $1.key }) where host >= 0 && host < hostChannels {
+        for (host, bus) in edits.inputs.sorted(by: { $0.key < $1.key }) where host >= hostOffset && host < hostChannels && (hostOffset == 0 || defaultInputSources[host] != nil) {
             commands.append(ConverterRouting.inputCommand(host: host, bus: bus < 0 ? nil : bus))
         }
         return commands
@@ -312,7 +340,9 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
     /// Every DAW input written explicitly (a preset load).
     public func fullInputCommands(_ edits: ConverterRoutingEdits) -> [ConverterRouting.Command] {
         let sources = inputSources(edits)
-        return (0..<hostChannels).map { ConverterRouting.inputCommand(host: $0, bus: sources[$0]) }
+        return (hostOffset..<hostOffset + inputPairCount * 2).map {
+            ConverterRouting.inputCommand(host: $0, bus: sources[$0])
+        }
     }
 }
 
@@ -427,7 +457,8 @@ public struct ConverterRoutingStore {
 extension ConverterSystem {
     /// The chain the converter routes belong to: port, address, routing byte
     /// (and DA use of a 0x0F unit) of every unit carrying audio, e.g.
-    /// `p1u1r03-p1u2r0c`. Port 2's units count only while 64 channels run.
+    /// `p1u1r03-p1u2r0c`. A same-type replacement at the same address
+    /// keeps the chain's routes. Port 2 counts only while 64 channels run.
     public var routingSignature: String {
         countedUnits.map { unit in
             let hex = String(unit.routing, radix: 16)

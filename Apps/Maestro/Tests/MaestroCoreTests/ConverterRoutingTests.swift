@@ -215,6 +215,48 @@ struct ConverterRoutingTests {
         }
     }
 
+    @Test("mixed port-2 layout keeps absolute DAW 33+ command numbers")
+    func mixedPort2HostOffset() throws {
+        var units = [[UInt32](repeating: 0, count: 4), [UInt32](repeating: 0, count: 4)]
+        units[1][0] = 0x37 | (0x02 << 8) | ConverterState.unitInquireOK | ConverterState.unitXtdOK
+        let state = ConverterState(flags: ConverterState.flagPort2Converters,
+                                   unitCount: [0, 1], units: units)
+        let system = try #require(ConverterSystem(state: state))
+        let layout = ConverterRoutingLayout(system: system, hostOffset: 32)
+        #expect(layout.hostChannels == 64)
+        #expect(layout.hostOffset == 32)
+        #expect(layout.inputPairCount == 8 && layout.playbackPairCount == 0)
+        #expect(layout.inputs.allSatisfy { $0.bus >= 32 })
+        #expect(layout.outputs.allSatisfy { $0.bus >= 32 })
+        #expect(layout.outputPairs.isEmpty)
+        #expect(layout.toggleInput(row: 8, column: 0, edits: .init()) == nil)
+        #expect(layout.inputSources(ConverterRoutingEdits())[32] == 32)
+        let input = try #require(layout.toggleInput(row: 0, column: 1, edits: ConverterRoutingEdits()))
+        #expect(input.commands.first?.payload.first == 32)
+        #expect(layout.fullInputCommands(ConverterRoutingEdits()).allSatisfy { $0.payload[0] >= 32 })
+    }
+
+    @Test("mixed routing edits encode input, direct output, mixer output and reset bytes")
+    func mixedRoutingCommandBytes() throws {
+        let allConverters = try #require(ConverterSystem(simulationName: "dd16x|dd16x"))
+        let system = ConverterSystem(source: .simulation, ports: [[], allConverters.ports[1]],
+                                     port2Counted: true)
+        let layout = ConverterRoutingLayout(system: system, hostOffset: 32)
+        let input = try #require(layout.toggleInput(row: 0, column: 1,
+                                                     edits: ConverterRoutingEdits()))
+        #expect(input.commands == [.init(command: 0xB6, payload: [32, 34, 1]),
+                                   .init(command: 0xB6, payload: [33, 35, 1])])
+        let direct = try #require(layout.toggleOutput(row: 0, column: 1,
+                                                       edits: ConverterRoutingEdits()))
+        #expect(direct.commands == [.init(command: 0xB5, payload: [34, 96, 1]),
+                                    .init(command: 0xB5, payload: [35, 97, 1])])
+        let mixer = try #require(layout.toggleOutput(row: layout.playbackPairCount,
+                                                      column: 1, edits: ConverterRoutingEdits()))
+        #expect(mixer.commands == [.init(command: 0xB5, payload: [34, 128, 1]),
+                                   .init(command: 0xB5, payload: [35, 129, 1])])
+        #expect(ConverterRouting.resetRoutingCommand == .init(command: 0xB7, payload: []))
+    }
+
     @Test("A refused route goes back alone; accepted and newer ones stay")
     func revertRefusedOnly() {
         let previous = ConverterRoutingEdits(outputs: [0: 70], inputs: [2: 5])

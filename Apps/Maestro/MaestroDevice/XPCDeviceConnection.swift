@@ -112,6 +112,10 @@ public protocol XPCTransport: Sendable {
     /// a helper from before the question existed, or one that is not there.
     func helperVersion() async -> UInt64?
 
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                           intersect: Bool) async -> Bool
+
     /// One compatibility reply containing both the helper epoch's version and
     /// the confirmed front-panel-follow value.
     func helperVersionInfo() async -> XPCHelperVersionReply?
@@ -198,13 +202,15 @@ public enum USBHeadphoneMuteAtConnectResult: Int64, Sendable {
 /// Only the routes of audible destinations (outputs 32-63, headphones
 /// 224-227) and the digital settings are ever skipped.
 public struct USBWriteShadow: Sendable, Equatable {
+    /// Output and headphone pairs silenced by this configure (zero before helper 7).
+    public var silencedPairs: UInt32 = 0
     /// Destination to source.
     public var routes: [UInt8: UInt8]
     /// `(request << 8) | board` to value.
     public var digital: [UInt16: UInt8]
     /// How many times the helper has configured a unit since it started
-    /// (every configure puts all outputs and headphones back on the direct
-    /// table); nil from a helper that does not say.
+    /// (each configure rewrites the output and headphone routes); nil from
+    /// a helper that does not say.
     public var configures: UInt64?
     /// Whether each headphone's saved level and mute were verified during the
     /// most recent configure, with the identity the helper read in that configure.
@@ -275,6 +281,11 @@ public extension XPCTransport {
     func getSoftwareOutputPeaks() async -> [Float]? { nil }
 
     /// Transports that do not model configure reports use the legacy path.
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool { false }
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                           intersect: Bool) async -> Bool {
+        await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask)
+    }
     func helperVersion() async -> UInt64? { XPCDeviceConnection.audioOutputHelperVersion }
     func helperVersionInfo() async -> XPCHelperVersionReply? {
         guard let version = await helperVersion() else { return nil }
@@ -564,7 +575,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_string(msg, "command", "muteHeadphoneAtConnect")
         setHeadphoneConfiguration(configuration, on: msg)
         xpc_dictionary_set_uint64(msg, "index", index)
-        return USBHeadphoneMuteAtConnectResult(rawValue: await sendHeadphoneCommand(msg)) ?? .failed
+        return USBHeadphoneMuteAtConnectResult(rawValue: await sendStatusCommand(msg)) ?? .failed
     }
 
     public func writeShadow() async -> USBWriteShadow? {
@@ -580,6 +591,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 return nil
             }
             var shadow = USBWriteShadow()
+            shadow.silencedPairs = UInt32(exactly: xpc_dictionary_get_uint64(reply, "silencedPairs")) ?? 0
             for destination in 0..<256 where routesKnown[destination] != 0 {
                 shadow.routes[UInt8(destination)] = routes[destination]
             }
@@ -677,7 +689,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(msg, "index", index)
         if let attenuation { xpc_dictionary_set_uint64(msg, "attenuation", attenuation) }
         if let muted { xpc_dictionary_set_bool(msg, "muted", muted) }
-        return USBHeadphoneNoteResult(rawValue: await sendHeadphoneCommand(msg)) ?? .failed
+        return USBHeadphoneNoteResult(rawValue: await sendStatusCommand(msg)) ?? .failed
     }
 
     public func muteHeadphoneAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64) async -> Bool {
@@ -686,7 +698,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_string(msg, "command", "muteHeadphoneAtConnect")
         setHeadphoneConfiguration(configuration, on: msg)
         xpc_dictionary_set_uint64(msg, "index", index)
-        return await sendHeadphoneCommand(msg) == 0
+        return await sendStatusCommand(msg) == 0
     }
 
     public func syncHeadphoneMuteAtConnect(configuration: USBHeadphoneConfiguration, index: UInt64,
@@ -697,7 +709,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         setHeadphoneConfiguration(configuration, on: msg)
         xpc_dictionary_set_uint64(msg, "index", index)
         xpc_dictionary_set_bool(msg, "muted", muted)
-        return await sendHeadphoneCommand(msg) == 0
+        return await sendStatusCommand(msg) == 0
     }
 
     private func setHeadphoneConfiguration(_ configuration: USBHeadphoneConfiguration, on message: xpc_object_t) {
@@ -706,7 +718,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(message, "configures", configuration.configures)
     }
 
-    private func sendHeadphoneCommand(_ msg: xpc_object_t) async -> Int64 {
+    private func sendStatusCommand(_ msg: xpc_object_t) async -> Int64 {
         let once = ResumeOnce<Int64>()
         return await withCheckedContinuation { continuation in
             once.set(continuation)
@@ -720,11 +732,27 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         }
     }
 
+    public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool {
+        await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask, intersect: false)
+    }
+
+    public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                                  intersect: Bool = false) async -> Bool {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "setProtectedPairs")
+        xpc_dictionary_set_uint64(msg, "identity", identity)
+        xpc_dictionary_set_uint64(msg, "card0", UInt64(card0))
+        xpc_dictionary_set_uint64(msg, "card1", UInt64(card1))
+        xpc_dictionary_set_uint64(msg, "mask", UInt64(mask))
+        if intersect { xpc_dictionary_set_bool(msg, "intersect", true) }
+        return await sendStatusCommand(msg) == 0
+    }
+
     public func holdUnlockForRestore(_ enabled: Bool) async -> Bool {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "holdUnlockForRestore")
         xpc_dictionary_set_bool(msg, "enabled", enabled)
-        return await sendHeadphoneCommand(msg) == 0
+        return await sendStatusCommand(msg) == 0
     }
 
     public func releaseUnlockAfterRestore() async -> Bool? {
@@ -950,6 +978,13 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     public static let frontPanelFollowHelperVersion: UInt64 = 5
 
     public static let restoreUnlockHoldHelperVersion: UInt64 = 6
+    public static let protectedPairsHelperVersion: UInt64 = 7
+
+    public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                                  intersect: Bool = false) async -> Bool {
+        await transport.setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask,
+                                          intersect: intersect)
+    }
 
     @MainActor
     @discardableResult
@@ -996,11 +1031,12 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         return owed ?? (supportsRestoreUnlock(at: helperEpoch) == true)
     }
 
-    public func releaseRestoreUnlock() async {
+    @discardableResult
+    public func releaseRestoreUnlock() async -> Bool {
         print("[Maestro] USB restore: asking helper to release the configure unlock")
-        if await transport.releaseUnlockAfterRestore() == false {
-            await confirmDeferredMicPreUnlock()
-        }
+        guard await transport.releaseUnlockAfterRestore() == false else { return false }
+        await confirmDeferredMicPreUnlock()
+        return true
     }
 
     /// The status the helper's "getProperty" replies with when it has no
@@ -1458,6 +1494,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// Of the held ones, those skipped because a read showed the unit had it.
     public var restoreReadComparedSkips: Int { lock.withLock { readComparedCount } }
     /// The helper's configure count when the last restore began.
+    public var restoreSilencedPairs: UInt32 { lock.withLock { elisionShadow?.silencedPairs ?? 0 } }
     public var restoreHelperConfigures: UInt64? { lock.withLock { elisionConfigures } }
     /// Whether the restore since `beginRestoreElision` reached the unit: a
     /// read answered with status 0 or a write landed.

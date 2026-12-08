@@ -570,6 +570,16 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         presetLock.lock()
         defer { presetLock.unlock() }
         for channel in cardMixers.channelsFed(by: mixers) {
+            if channel >= 32 {
+                let report = converterState()
+                if report?.port2Converters == true, report?.port1Converters == false {
+                    try? sendConverterRouting(ConverterRouting.outputCommand(bus: Int(channel), source: nil), port2Group: true)
+                    continue
+                }
+                // Without a report, only a confirmed second Symphony can
+                // identify this destination for an unflagged write.
+                if report == nil && !cardMixers.isBypassed && !unitBStripsOnCard() { continue }
+            }
             let off = ThunderboltCardRouting.Route(channel: channel,
                                                    slot: ThunderboltCardRouting.pciOutBase &+ channel, enabled: false)
             _ = try? setCardOutputRoute(off)
@@ -1297,10 +1307,11 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// Send one converter routing command (0xB5 / 0xB6 / 0xB7, see
     /// ``ConverterRouting``). Handled by the dext (build 131+) when converters
     /// are on the cable. B1b also accepts 0xB6/0xB7 for Symphony inputs.
-    public func sendConverterRouting(_ command: ConverterRouting.Command) throws {
+    public func sendConverterRouting(_ command: ConverterRouting.Command, port2Group: Bool = false, stripsReady: Bool = false) throws {
         presetLock.lock()
         defer { presetLock.unlock() }
         guard isConnected, dextClient.isConnected else { throw DeviceConnectionError.notConnected }
+        let target: UInt32 = port2Group ? ConverterRouting.port2GroupValue : 0
         // A card output route (0xB5) in a converter command is the same
         // register as `setCardOutputRoute` and takes the same rule.
         if command.command == ThunderboltCardRouting.outputRouteCommand, command.payload.count == 3 {
@@ -1308,14 +1319,27 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
                                                      enabled: command.payload[2] != 0)
             let mixer = CardOutputTableOrder.mixer(of: route)
             observeDriverState()
-            guard cardMixers.admitRoute(mixer: mixer) else {
+            guard cardMixers.admitRoute(mixer: mixer), !port2Group || mixer == nil || stripsReady else {
+                if port2Group {
+                    try dextClient.sendVendorCommand(command: command.command, value: target,
+                        payload: Data([route.channel, 0, 0]))
+                    cardMixers.recordRoute(channel: route.channel, mixer: nil)
+                }
                 throw CardMixerWriteDeferred(mixer: mixer ?? 0)
             }
-            try dextClient.sendVendorCommand(command: command.command, value: 0, payload: Data(command.payload))
+            try dextClient.sendVendorCommand(command: command.command, value: target, payload: Data(command.payload))
             cardMixers.recordRoute(channel: route.channel, mixer: mixer)
             return
         }
-        try dextClient.sendVendorCommand(command: command.command, value: 0, payload: Data(command.payload))
+        try dextClient.sendVendorCommand(command: command.command, value: target, payload: Data(command.payload))
+        if port2Group {
+            if command == ConverterRouting.resetRoutingCommand {
+                for channel in cardMixers.channelsFed(by: [0, 1]) where channel >= 32 {
+                    cardMixers.recordRoute(channel: channel, mixer: nil)
+                }
+            }
+            return
+        }
         if command == ConverterRouting.resetRoutingCommand {
             presetCardInputRoutes = Dictionary(uniqueKeysWithValues: (0..<32).map { ($0, $0) })
         } else {

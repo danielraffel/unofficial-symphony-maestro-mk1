@@ -154,18 +154,20 @@ extension AppState {
     /// active. It uses the same paced, serialized write path and bounded retry
     /// rule as the existing card-mixer restore.
     @MainActor
-    func servicePort2ConverterMixerRestore(_ tb: ThunderboltDeviceConnection) async {
+    @discardableResult
+    func servicePort2ConverterMixerRestore(_ tb: ThunderboltDeviceConnection) async -> Bool {
         guard device === tb, connectionMode == .hardware,
               let system = converterSystem,
               system.port2Counted,
               let port2 = secondPortState, port2.audioActive,
-              !port2ConverterMixerChannels.isEmpty,
-              !converterMixerRestoreInFlight else { return }
+              !converterMixerRestoreInFlight else { return false }
+        if port2ConverterMixerChannels.isEmpty { return true }
         let signature = system.routingSignature
         let activation = ConverterMixerActivation(signature: signature,
                                                    audioModeChanges: port2.audioModeChanges,
                                                    mixerInstanceNonce: tb.linkState()?.mixerInstance?.nonce)
-        guard converterMixerRestoreActivation != activation else { return }
+        if mixedPort2ConverterRouting && activation.mixerInstanceNonce == nil { return false }
+        guard converterMixerRestoreActivation != activation else { return true }
         let channels = port2ConverterMixerChannels
         let edits = tb.mixerEdits
         let topology = converterMixerTopologyGeneration
@@ -181,7 +183,7 @@ extension AppState {
                   topology.isCurrent(topologyGeneration),
                   edits.isCurrent(editGeneration) else {
                 converterMixerRestoreActivation = nil
-                return
+                return false
             }
             // Read the saved state at the start of each attempt. If a Mixer
             // page edit happens during the transaction, the generation fence
@@ -192,7 +194,7 @@ extension AppState {
                 let states = port2ConverterMixerStates(mixer: mixer, count: channels.count, signature: signature)
                 writes += ConverterMixerReplay.writes(mixer: mixer, channels: channels, states: states)
             }
-            guard !writes.isEmpty else { return }
+            guard !writes.isEmpty else { return false }
             do {
                 try await tb.writeCardMixerEdits(writes, shouldContinue: {
                     tb.isConnected && edits.isCurrent(editGeneration) && topology.isCurrent(topologyGeneration)
@@ -200,11 +202,11 @@ extension AppState {
                 guard edits.isCurrent(editGeneration), topology.isCurrent(topologyGeneration),
                       converterSystem?.routingSignature == signature else {
                     converterMixerRestoreActivation = nil
-                    return
+                    return false
                 }
                 converterMixerRestoreActivation = activation
                 print("[Maestro] Port-2 converter card mixers restored: \(writes.count) commands")
-                return
+                return true
             } catch {
                 print("[Maestro] Port-2 converter card mixer restore attempt \(attempt + 1) failed: \(error)")
                 if attempt + 1 < CardMixerReplay.maxAttempts {
@@ -212,6 +214,7 @@ extension AppState {
                 }
             }
         }
+        return false
     }
 
     /// Input routing changes the receive slots under the card mixer. Rebuild

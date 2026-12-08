@@ -76,7 +76,8 @@ let package = Package(
         .testTarget(
             name: "MaestroAppTests",
             dependencies: ["MaestroApp", "MaestroCore"],
-            path: "Tests/MaestroAppTests"
+            path: "Tests/MaestroAppTests",
+            resources: [.copy("USBRestore-v6.trace"), .copy("USBRouteScenarios-v6.trace")]
         ),
         .testTarget(
             name: "MaestroDeviceTests",

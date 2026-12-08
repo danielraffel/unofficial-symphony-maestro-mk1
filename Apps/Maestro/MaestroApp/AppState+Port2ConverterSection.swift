@@ -2,6 +2,14 @@ import Foundation
 import MaestroCore
 
 extension AppState {
+    var port2RoutingCaption: String? {
+        guard port2ConverterSection != nil else { return nil }
+        if !mixedPort2ConverterRouting {
+            return "Maestro shows these channels on the Input and Output pages. They are not in the routing pages yet."
+        }
+        return "Maestro shows these channels in the Port 2 group on the Input Routing and Output Routing pages."
+    }
+
     /// Keep the separate read-only meter bank aligned with topology changes.
     /// A changed section starts silent, and a disconnected section has no rows
     /// or retained levels.
@@ -36,9 +44,16 @@ extension AppState {
             port2ConverterInputMeterLevels = smoothMeterLevels(
                 port2ConverterInputMeterLevels,
                 raw: section.inputs.map { level($0.meterWord) })
+            let routedOutputWords: [Int?]
+            if let layout = converterRoutingLayout {
+                let sources = layout.outputSources(converterRoutingEdits)
+                routedOutputWords = layout.outputs.map { sources[$0.bus] }
+            } else {
+                routedOutputWords = section.outputs.map { $0.meterWord }
+            }
             port2ConverterOutputMeterLevels = smoothMeterLevels(
                 port2ConverterOutputMeterLevels,
-                raw: section.outputs.map { level($0.meterWord) })
+                raw: routedOutputWords.map { $0.map(level) ?? -60.0 })
         }
     }
 
@@ -61,9 +76,20 @@ extension AppState {
             }
         }
         if let section = port2ConverterSection, let outputPeaks {
+            let outputIndices: [Int?]
+            if let layout = converterRoutingLayout {
+                let sources = layout.outputSources(converterRoutingEdits)
+                outputIndices = layout.outputs.map { source in
+                    guard let slot = sources[source.bus], slot >= ConverterRouting.pciOutBase,
+                          slot < ConverterRouting.mixerOutBase else { return nil }
+                    return slot - ConverterRouting.pciOutBase
+                }
+            } else {
+                outputIndices = section.outputs.map { $0.hostChannel - 1 }
+            }
             port2ConverterOutputMeterLevels = smoothMeterLevels(
                 port2ConverterOutputMeterLevels,
-                raw: section.outputs.map { level($0.hostChannel - 1, from: outputPeaks) })
+                raw: outputIndices.map { $0.map { level($0, from: outputPeaks) } ?? -60.0 })
         }
     }
 }

@@ -26,7 +26,7 @@ clang -o "$OUT" "$SRC" \
     -I "$SCRIPT_DIR/../Shared" \
     -arch arm64 \
     -mmacosx-version-min=15.0 \
-    -framework Foundation \
+    -framework Security -framework Foundation \
     -framework CoreAudio \
     -framework AudioToolbox \
     -framework IOKit \

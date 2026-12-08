@@ -49,6 +49,7 @@
 #include <mach/mach_time.h>
 
 #include "MaestroAudioShm.h"
+#include "USBProtectionAuthority.h"
 #include <stdlib.h>
 #include <signal.h>
 #include <errno.h>
@@ -256,8 +257,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    them under PreferenceLoadLock, and binds headphone observations and
    connect mutes to its instance and configure. 5: the optional background
    front-panel follow setting and poll. 6: app-owned configure unlock.
+   7: signed publication of mixer-fed stereo pairs.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 6u
+#define MAESTRO_HELPER_VERSION 7u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -317,7 +319,7 @@ static MonitorKeyWrite monitor_restore_write(uint32_t output, bool mute)
 }
 
 
-/* The routes every configure writes: each audible destination from a USB
+/* The default table for configure: each audible destination from a USB
    playback channel, none from a mixer.
      IOBoard0 ch0-15 and IOBoard1 ch0-15 <- USB 1-16 (see step 4 / 4b below);
      Headphone 1 and 2 <- USB 1-2, the firmware's own power-on default
@@ -821,13 +823,13 @@ static int open_volume_state_directory(void)
 }
 
 /* A reader sees either the previous file or the complete new one. */
-static bool replace_volume_state(const char *text, size_t length)
+static bool replace_state_file(const char *name, const char *text, size_t length)
 {
     if (mkdir(gVolumeStateDirectory, 0755) != 0 && errno != EEXIST) return false;
     int dir = open_volume_state_directory();
     if (dir < 0) return false;
     char temp[64];
-    snprintf(temp, sizeof temp, ".volume-state.%ld.%08x", (long)getpid(), arc4random());
+    snprintf(temp, sizeof temp, ".%s.%ld.%08x", name, (long)getpid(), arc4random());
     int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     int error = fd < 0 ? errno : 0;
     if (fd >= 0) {
@@ -843,13 +845,15 @@ static bool replace_volume_state(const char *text, size_t length)
         }
         if (!error && fsync(fd) != 0) error = errno;
         if (close(fd) != 0 && !error) error = errno;
-        if (!error && renameat(dir, temp, dir, VOLUME_STATE_NAME) != 0) error = errno;
+        if (!error && renameat(dir, temp, dir, name) != 0) error = errno;
         if (error) unlinkat(dir, temp, 0);
     }
     close(dir);
     errno = error;
     return error == 0;
 }
+
+#include "USBProtectionStore.h"
 
 static bool save_volume_state(void)
 {
@@ -862,7 +866,7 @@ static bool save_volume_state(void)
     int length = format_volume_state(text, sizeof text, &st);
     bool formatted = length >= 0 && (size_t)length < sizeof text;
     if (!formatted) errno = EOVERFLOW;
-    gVolumeStateDirty = !formatted || !replace_volume_state(text, (size_t)length);
+    gVolumeStateDirty = !formatted || !replace_state_file(VOLUME_STATE_NAME, text, (size_t)length);
     if (gVolumeStateDirty)
         LOG_ERR("Could not save volume state in %s: %s", gVolumeStateDirectory, strerror(errno));
     return !gVolumeStateDirty;
@@ -2689,7 +2693,7 @@ static void shadow_note_write(uint8_t bRequest, uint32_t nValue, const uint8_t *
 }
 
 static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue, void *data, uint16_t len,
-                                bool allowRecovery);
+                                int configurePair);
 
 static int usb_vendor_write(uint8_t bRequest, uint32_t nValue,
                             void *data, uint16_t len)
@@ -2698,9 +2702,23 @@ static int usb_vendor_write(uint8_t bRequest, uint32_t nValue,
     bool hpMute = bRequest == VCMD_HEADPHONE_MUTE;
     bool headphone = nValue <= 1 && (hpLevel || hpMute);
     if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
-    const int err = usb_vendor_write_raw(bRequest, nValue, data, len, true);
+    const int err = usb_vendor_write_raw(bRequest, nValue, data, len, -1);
     if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
     shadow_note_write(bRequest, nValue, (const uint8_t *)data, len, err == 0);
+    /* Configure writes use usb_vendor_write_raw directly.  A successful
+       0x31 write through this wrapper therefore comes from Maestro's app
+       path and consumes protection for either channel of the pair. */
+    if (!err && bRequest == VCMD_AUDIO_ROUTING && data) {
+        const uint8_t *route = data;
+        for (uint16_t i = 0; i + 1 < len; i += 2) {
+            unsigned destination = route[i];
+            unsigned bit = silenced_channel_bit(destination);
+            if (bit < 36) {
+                gSilencedChannels &= ~(1ull << bit);
+                refresh_silenced_pairs();
+            }
+        }
+    }
     return err;
 }
 
@@ -2728,7 +2746,7 @@ static int set_property_write(uint8_t bRequest, uint32_t nValue, void *data, uin
 }
 
 static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
-                                void *data, uint16_t len, bool allowRecovery)
+                                void *data, uint16_t len, int configurePair)
 {
     if (!gUSBDev) return -1;
 
@@ -2741,10 +2759,17 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     req.pData         = data;
     req.wLenDone      = 0;
 
+    /* Configure may re-enter on another unit. Its mask governs both the
+       retried transfer and the remainder of the outer table. */
+    uint8_t *route = data;
+    uint8_t direct = configurePair >= 0 ? route[1] : 0;
+    if (configurePair >= 0 && (gConfigurePairMask & (1u << configurePair))) route[1] = ROUTE_SRC_NONE;
     IOReturn kr = usb_control_request(&req);
-    if (kr != kIOReturnSuccess && allowRecovery && is_stale_handle_error(kr)) {
+    if (kr != kIOReturnSuccess && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
+            if (configurePair >= 0)
+                route[1] = (gConfigurePairMask & (1u << configurePair)) ? ROUTE_SRC_NONE : direct;
             req.wLenDone = 0;
             kr = usb_control_request(&req);
         }
@@ -2850,6 +2875,9 @@ static int open_usb_device(void)
 
 static void close_usb_device(void)
 {
+    gConfigurePairMask = gSilencedPairs = 0;
+    gSilencedChannels = 0;
+    gEmptyCardConfirmAt = 0;
     gUnitIdentity = 0;
     reset_follow_unit_state();
     gHeadphoneRestoreReady = false;
@@ -3126,15 +3154,14 @@ static bool set_follow_front_panel(bool enabled)
     return true;
 }
 
-static bool wait_for_headphone_restore(void)
+static bool wait_for_headphone_restore_until(uint64_t deadline)
 {
     /* 0xDB = WaitForInit (0) until the firmware is ready. Evidence: og_source/
        symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/generic/Products/
        SymphonyIO/SymphonyIOVendorSpecific.h:640. A missing reply uses the same
        deadline. Allow 1.35 s to start the last request, plus its 150 ms
        timeout, for a 1.5 s readiness budget (40 ms between attempts). */
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
-        (1500 - HEADPHONE_TRANSFER_TIMEOUT_MS) * NSEC_PER_MSEC;
+    if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) return false;
     do {
         uint8_t reset;
         if (headphone_read((HeadphoneRead){0xDB, 0, 1}, &reset) && reset >= 1 && reset <= 4) return true;
@@ -3143,6 +3170,12 @@ static bool wait_for_headphone_restore(void)
     } while (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline);
     LOG("Headphone restore: unit readiness wait expired");
     return false;
+}
+
+static bool wait_for_headphone_restore(void)
+{
+    return wait_for_headphone_restore_until(clock_gettime_nsec_np(CLOCK_MONOTONIC) +
+                                            (1500 - HEADPHONE_TRANSFER_TIMEOUT_MS) * NSEC_PER_MSEC);
 }
 
 /* XMOS shares the EP0 reply buffer between commands. As in Maestro's
@@ -3258,13 +3291,18 @@ static int sync_headphone_mute_at_connect(HeadphoneConfiguration configuration, 
     return 0;
 }
 
-static void configure_headphones(bool locked)
+static void configure_headphones(bool locked, bool readEarly, uint64_t readinessDeadline)
 {
     /* At most 10.83 s under transfer timeouts for this part of configure:
        readiness (1.5 s), identity plus six value proofs (7 x 750 ms),
        four writes (4 x 150 ms) and four confirmations (4 x 870 ms).
        The surrounding legacy routing and lock/unlock are unchanged. */
-    gHeadphoneRestoreReady = locked && wait_for_headphone_restore();
+    /* A readiness wait already spent before the card reads (a stored row)
+       and expired is not repeated: the rest runs as version 6 did. */
+    if (!readEarly && !(readinessDeadline && !gHeadphoneRestoreReady)) {
+        gHeadphoneRestoreReady = locked && (readinessDeadline ?
+            wait_for_headphone_restore_until(readinessDeadline) : wait_for_headphone_restore());
+    }
     /* Read the speaker mode only after the readiness wait.  Once 0xDB has
        answered, it is a usable decoy for the believed 0x25 read. */
     if (gFollowFrontPanel && gHeadphoneRestoreReady) {
@@ -3278,7 +3316,7 @@ static void configure_headphones(bool locked)
             LOG("SpeakerMode read during configure: unknown");
         }
     }
-    gUnitIdentity = locked ? read_headphone_unit_identity() : 0;
+    if (!readEarly) gUnitIdentity = locked ? read_headphone_unit_identity() : 0;
     const bool restore = gUnitIdentity && gHeadphones.identity == gUnitIdentity;
     if (gUnitIdentity) select_headphone_block(gUnitIdentity);
 
@@ -3363,11 +3401,34 @@ static bool proxy_boot_sends_optical_format(int boardType)
 
 /* The option board fitted on a slot (OptionBoardType 0xA1, board in wIndex),
    -1 when the read fails. */
-static int current_board_type(uint32_t board)
+static int read_card_type(uint32_t board)
 {
     uint8_t type = 0;
     if (usb_vendor_read(0xA1, 0, (uint16_t)board, &type, 1) != 1) return -1;
-    return (type >= 1 && type <= 7) ? type : -1;
+    return type <= 7 ? type : -1;
+}
+
+/* A single zero can be residue or a fitted card still starting up. Both
+   slots share the same separation. Each confirmation has a bounded timeout. */
+static void confirm_empty_cards(int cards[2], uint64_t confirmAt, uint64_t lastStart)
+{
+    for (unsigned b = 0; b < 2; ++b) {
+        if (cards[b] != 0) continue;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now < confirmAt && confirmAt <= lastStart)
+            usleep((useconds_t)((confirmAt - now + 999) / 1000));
+        now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        uint8_t type;
+        if (now < confirmAt || now > lastStart ||
+            !headphone_read((HeadphoneRead){0xA1, b, 1}, &type) || type != 0)
+            cards[b] = -1;
+    }
+}
+
+static int current_board_type(uint32_t board)
+{
+    int type = read_card_type(board);
+    return type > 0 ? type : -1;
 }
 
 static void power_unlock_retry(unsigned generation);
@@ -3424,6 +3485,9 @@ static int configure_fpga_routing(void)
     }
     flush_volume_state();
     const uint64_t configure = ++gConfigureCount;
+    gConfigurePairMask = gSilencedPairs = 0;
+    gSilencedChannels = 0;
+    gEmptyCardConfirmAt = 0;
     gUnitIdentity = 0;
     reset_follow_unit_state();
     gHeadphoneRestoreReady = false;
@@ -3524,6 +3588,10 @@ static int configure_fpga_routing(void)
     /* The format is the one last chosen for each board (ADAT/SMUX, 0, until
        one is), and the remembered S/PDIF Coax Replaces / Mirrors go back too;
        see "Per-board digital settings" above. */
+    ProtectedFile savedPairs = load_protected_pairs(NULL);
+    bool readEarly = locked && savedPairs.count && configure == gConfigureCount && gUSBDev;
+    int cards[2];
+    uint64_t confirmAt = 0;
     {
         for (uint32_t b = 0; b < 2; b++) {
             /* Remembered values go back only on the type of card they were
@@ -3531,7 +3599,9 @@ static int configure_fpga_routing(void)
             bool replay = false;
             /* Read once: the type decides both the replay and whether the
                optical format goes out at all. */
-            int type = current_board_type(b);
+            cards[b] = read_card_type(b);
+            if (cards[b] == 0) confirmAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 100 * NSEC_PER_MSEC;
+            int type = cards[b] > 0 ? cards[b] : -1;
             if (digital_has_replay(b)) {
                 replay = digital_replay_allowed(gSavedDigitalBoardType[b], type);
                 if (!replay)
@@ -3562,7 +3632,17 @@ static int configure_fpga_routing(void)
         }
     }
 
-    /* ── Step 4: Output routing — every output direct ─────────────────── */
+    /* With no rows, preserve the v6 transfer sequence exactly. Otherwise
+       spend its single readiness wait here, AFTER the card reads above and
+       never before them. A Symphony that has just been switched on holds its
+       first request for seconds (3.4 s measured, 2026-12-08) and answers it;
+       the short-timeout readiness polls sent in that window instead left its
+       control endpoint dead until the next power-cycle. */
+    uint64_t lastCardStart = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
+        (1500 - HEADPHONE_TRANSFER_TIMEOUT_MS) * NSEC_PER_MSEC;
+    if (readEarly) gHeadphoneRestoreReady = wait_for_headphone_restore();
+
+    /* ── Step 4: Default routes, with silence for saved mixer-fed pairs ── */
     /* USB ch0-15 straight to IOBoard0 ch0-15, Line 1/2 included, and no
        mixer routed to any output. This is the original's default: its reset
        routes every hardware output from a USB playback channel and no mixer
@@ -3579,22 +3659,39 @@ static int configure_fpga_routing(void)
        Evidence: og_source SymphonyIORouting.h IOBoard0Ch0=0x20 .. Ch15=0x2F */
     {
         uint8_t table[DIRECT_ROUTE_COUNT][2];
+        if (configure == gConfigureCount) {
+            if (readEarly && confirmAt) confirm_empty_cards(cards, confirmAt, lastCardStart);
+            // With no saved rows keep the v6 configure trace. The first signed
+            // enrollment can confirm its empty slots once the samples are apart.
+            gEmptyCardConfirmAt = readEarly ? 0 : confirmAt;
+            memcpy(gConfigureCards, cards, sizeof cards);
+            if (readEarly && gHeadphoneRestoreReady) {
+                gUnitIdentity = read_headphone_unit_identity();
+                gConfigurePairMask = protected_mask(&savedPairs, gUnitIdentity, cards);
+            }
+        }
         unsigned count = direct_route_table(table);
         int ok[3] = {0, 0, 0}, fail[3] = {0, 0, 0};
         for (unsigned i = 0; i < count; i++) {
             int group = i < 16 ? 0 : i < 32 ? 1 : 2;
-            int rerr = usb_vendor_write(VCMD_AUDIO_ROUTING, 0, table[i], 2);
+            int rerr = usb_vendor_write_raw(VCMD_AUDIO_ROUTING, 0, table[i], 2, (int)(i / 2));
+            shadow_note_write(VCMD_AUDIO_ROUTING, 0, table[i], 2, rerr == 0);
+            if (configure == gConfigureCount && table[i][1] == ROUTE_SRC_NONE) {
+                unsigned bit = silenced_channel_bit(table[i][0]);
+                if (bit < 36) gSilencedChannels |= 1ull << bit;
+            }
             if (rerr) fail[group]++; else ok[group]++;
         }
-        LOG("IOBoard0 direct routes (USB 1-16 → outputs 1-16): %d OK, %d failed", ok[0], fail[0]);
+        if (configure == gConfigureCount) refresh_silenced_pairs();
+        LOG("IOBoard0 routes: %d OK, %d failed", ok[0], fail[0]);
         /* Step 4b: the same USB channels feed IOBoard1 ch0-15 (ADAT 9-24);
            the FPGA crosspoint allows several destinations per source, as the
            original's two-X-per-row pattern
            (og_source SymphonyIOUSBAudioRoutingController.cpp:681-689).
            Harmless if the slot is empty. */
-        LOG("IOBoard1 dual routes (ADAT 9-24): %d OK, %d failed", ok[1], fail[1]);
+        LOG("IOBoard1 routes: %d OK, %d failed", ok[1], fail[1]);
         /* Step 4c: both headphones direct (USB 1-2), never left on a mixer. */
-        LOG("Headphone direct routes (USB 1-2 → headphones 1 and 2): %d OK, %d failed", ok[2], fail[2]);
+        LOG("Headphone routes: %d OK, %d failed", ok[2], fail[2]);
     }
 
     /* No mixer strip is muted here. All 32 hardware inputs of Mixer 1 used to
@@ -3615,7 +3712,9 @@ static int configure_fpga_routing(void)
     uint8_t beforeHeadphoneLevel = gCachedAttenuation;
     bool beforeHeadphoneMute = gCachedMuted;
     if (configure == gConfigureCount) {
-        configure_headphones(locked && gUSBDev);
+        configure_headphones(locked && gUSBDev,
+                             readEarly && gHeadphoneRestoreReady && gUnitIdentity,
+                             readEarly ? lastCardStart : 0);
         if (gMonitorOutput != MONITOR_OUTPUT_SPEAKERS) {
             vol = gCachedAttenuation;
             muteVal = gCachedMuted ? 1 : 0;
@@ -3643,8 +3742,8 @@ static int configure_fpga_routing(void)
             err ? "STILL MUTED" : "UNLOCKED, audio should flow");
     }
 
-    LOG("Hardware init complete — %s, vol=%ddB, clock=Internal/Master, outputs direct",
-        muteVal ? "muted" : "unmuted", vol);
+    LOG("Hardware init complete — %s, vol=%ddB, clock=Internal/Master, protected pairs=0x%05x",
+        muteVal ? "muted" : "unmuted", vol, gConfigurePairMask);
     if (configure == gConfigureCount) {
         if (err && !gUnlockOwed) {
             gLockedForPower = true;
@@ -4959,6 +5058,7 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_dictionary_set_data(reply, "digital", digital, sizeof digital);
                 xpc_dictionary_set_data(reply, "digitalKnown", digitalKnown, sizeof digitalKnown);
                 xpc_dictionary_set_uint64(reply, "configures", gConfigureCount);
+                xpc_dictionary_set_uint64(reply, "silencedPairs", gSilencedPairs);
                 xpc_dictionary_set_uint64(reply, "helperInstance", gHelperInstance);
                 xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
                 if (gUnitIdentity) xpc_dictionary_set_uint64(reply, "headphoneUnitIdentity", gUnitIdentity);
@@ -4966,6 +5066,58 @@ static void handle_peer(xpc_connection_t peer) {
                                         sizeof gHeadphoneLevelVerified);
                 xpc_dictionary_set_data(reply, "headphoneMuteVerified", gHeadphoneMuteVerified,
                                         sizeof gHeadphoneMuteVerified);
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+                xpc_release(peer);
+            });
+
+        } else if (strcmp(cmd, "setProtectedPairs") == 0) {
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (!reply) return;
+            bool valid = true;
+            bool intersect = false;
+            const char *fields[] = {"identity", "card0", "card1", "mask"};
+            uint64_t values[4] = {0};
+            for (unsigned i = 0; valid && i < 4; ++i) {
+                xpc_object_t value = xpc_dictionary_get_value(msg, fields[i]);
+                valid = value && xpc_get_type(value) == XPC_TYPE_UINT64;
+                if (valid) values[i] = xpc_uint64_get_value(value);
+            }
+            valid = valid && values[0] && values[1] <= 7 && values[2] <= 7 && values[3] <= PROTECTED_MASK;
+            xpc_object_t intersectValue = xpc_dictionary_get_value(msg, "intersect");
+            if (intersectValue) {
+                valid = valid && xpc_get_type(intersectValue) == XPC_TYPE_BOOL;
+                if (valid) intersect = xpc_bool_get_value(intersectValue);
+            }
+            ProtectedRow row = {values[0], {values[1], values[2]}, values[3]};
+            valid = valid && fitted_pair_mask(row);
+            xpc_retain(msg);
+            xpc_retain(peer);
+            dispatch_async(protected_file_queue(), ^{
+                __block bool matches = false;
+                bool authorized = valid && signed_maestro_message(msg);
+                if (authorized) {
+                    dispatch_sync(gQueue, ^{
+                        if (!gUSBDev || !gHeadphoneRestoreReady || row.identity != gUnitIdentity ||
+                            !usb_enumeration_matches_open_handle()) return;
+                        if (gEmptyCardConfirmAt) {
+                            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                            if (now < gEmptyCardConfirmAt) return;
+                            confirm_empty_cards(gConfigureCards, gEmptyCardConfirmAt,
+                                                now + HEADPHONE_TRANSFER_TIMEOUT_MS * NSEC_PER_MSEC);
+                            gEmptyCardConfirmAt = 0;
+                        }
+                        /* A 0.9.43 app paired with this helper and a row left
+                           by a newer app is an unsupported mixed install.
+                           The app and helper ship together, so this match is
+                           intentionally not extended with an older-app path. */
+                        matches = gConfigureCards[0] == row.cards[0] && gConfigureCards[1] == row.cards[1];
+                    });
+                }
+                xpc_release(msg);
+                bool ok = authorized && (intersect ? save_protected_pairs(row, false, true)
+                                                   : save_protected_pairs(row, matches, false));
+                xpc_dictionary_set_int64(reply, "status", ok ? 0 : -1);
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
                 xpc_release(peer);

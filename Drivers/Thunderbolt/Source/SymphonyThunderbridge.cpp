@@ -528,8 +528,14 @@ struct SymphonyThunderbridge_IVars {
     // 0xB7 and whenever the chain of units changes. xlinkQueue only.
     uint32_t  convOutRoute[64];        // by XLink TX slot: register word
     uint32_t  convInRoute[64];         // by host input: register word
+    // Last counted mixed chain, kept while port 2 is inactive. The live
+    // converter report still goes empty at 32 channels.
+    ConverterKind mixedRouteUnits[kConverterMaxUnitsPerPort];
     uint64_t  convOutRouteSet;         // bit n: convOutRoute[n] chosen by the user
     uint64_t  convInRouteSet;
+    // A chain/type change clears a saved route. Keep the affected outputs
+    // disabled until Maestro writes the new chain's desired table.
+    uint64_t  convOutRouteDisabled;
     uint32_t  convRouteChain[2][4];    // the units the routes were chosen for
     bool      convRateUnlocked;        // xlinkQueue; bring-up rate set did not lock (units muted)
     uint64_t  convLastRecoveryNs;      // watch-local
@@ -2386,7 +2392,23 @@ static void ConvSetPort(SymphonyThunderbridge_IVars *ivars, uint32_t port, bool 
         if (ConverterRouting((uint8_t)(ivars->convUnit[port][u] & 0xFF), (uint8_t)(ivars->convUnit[port][u] >> 8))
             != ((present && units) ? ConverterRouting((uint8_t)(units[u] & 0xFF), (uint8_t)(units[u] >> 8)) : 0))
             changed = true;
-    if (changed && (ivars->convOutRouteSet || ivars->convInRouteSet)) {
+    bool routesChanged = changed;
+    if (port == 1 && !ivars->convPort1) {
+        routesChanged = false;
+        if (present && count && units) {
+            ConverterKind chain[kConverterMaxUnitsPerPort] = {};
+            const uint32_t config = __atomic_load_n(&ivars->convConfig, __ATOMIC_ACQUIRE);
+            for (uint32_t u = 0; u < count && u < kConverterMaxUnitsPerPort; ++u) {
+                const uint8_t routing = ConverterRouting((uint8_t)units[u], (uint8_t)(units[u] >> 8));
+                const bool ddAsDA = config & (1u << (kSymphonyConvConfigDDAsDAShift + 4 + u));
+                chain[u] = ConverterKindForRouting(routing, !ddAsDA);
+            }
+            routesChanged = memcmp(chain, ivars->mixedRouteUnits, sizeof(chain)) != 0;
+            memcpy(ivars->mixedRouteUnits, chain, sizeof(chain));
+        }
+    }
+    if (routesChanged) ivars->convOutRouteDisabled = 0;
+    if (routesChanged && (ivars->convOutRouteSet || ivars->convInRouteSet)) {
         ivars->convOutRouteSet = 0;
         ivars->convInRouteSet = 0;
         STLOG("Converter routing: the units changed — your converter routes are back to the default placement");
@@ -2520,7 +2542,8 @@ static void WriteCardInputRoute(SymphonyThunderbridge_IVars *iv, uint32_t host, 
 // there. With a Symphony I/O on port 1 and converters on port 2 (the mix
 // Apogee supported), only port 2's entries are written, its host channels
 // following the Symphony I/O's 32. A Symphony I/O alone never reaches this.
-static void ApplyConverterRouting(SymphonyThunderbridge_IVars *ivars, const char *why)
+static void ApplyConverterRouting(SymphonyThunderbridge_IVars *ivars, const char *why,
+                                  bool mixerStripsCleared = false)
 {
     const bool port2 = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0;
     if (!ivars->convPort1 && !port2) return;
@@ -2554,10 +2577,18 @@ static void ApplyConverterRouting(SymphonyThunderbridge_IVars *ivars, const char
     for (uint32_t n = first; n < last; n++) {
         if (ivars->convInRouteSet & (1ull << n)) { inSrc[n] = ivars->convInRoute[n]; edited++; }
         if (ivars->convOutRouteSet & (1ull << n)) { outSrc[n] = ivars->convOutRoute[n]; edited++; }
+        else if (ivars->convOutRouteDisabled & (1ull << n)) outSrc[n] = 0;
     }
     for (uint32_t n = first; n < last; n++) {
         WriteCardInputRoute(ivars, n, inSrc[n]);
-        WriteRegister(dev, mi, kRegOutputRouting + n * 4, outSrc[n]);
+        if (!ivars->convPort1 && outSrc[n] >= (kTDM_Mixer0Out | kRoutingEnable) &&
+            outSrc[n] < ((kTDM_Mixer0Out + 4) | kRoutingEnable)) {
+            // Keep the saved word. A fresh mixer starts silent until the
+            // app admits the route again; a name-only update leaves it alone.
+            if (mixerStripsCleared) WriteRegister(dev, mi, kRegOutputRouting + n * 4, 0);
+        } else {
+            WriteRegister(dev, mi, kRegOutputRouting + n * 4, outSrc[n]);
+        }
     }
     if (edited) STLOG("Converter routing: %u route(s) chosen in Maestro kept", edited);
     ivars->convHostIn = hostIn;
@@ -4529,16 +4560,21 @@ static void Port2StartBothEngines(SymphonyThunderbridge_IVars *ivars)
 // Port 2's routing entries (32..63): input n <- XLink RX slot n, output n <-
 // PCI OUT slot 64+n, with or without the enable bit (og Sym64Routing::init and
 // DisableXLinkPortChannels). Whole values are written, not read-modify-write.
-static void Port2ProgramRouting(SymphonyThunderbridge_IVars *ivars, bool enable)
+static void Port2ProgramRouting(SymphonyThunderbridge_IVars *ivars, bool enable, bool mixedConverters = false)
 {
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
     const uint32_t en = enable ? kRoutingEnable : 0;
     for (uint32_t n = kPort2FirstChannel; n < kPort2FirstChannel + kMaxChannelsPerPort; n++) {
-        WriteCardInputRoute(ivars, n, (kTDM_XLinkRX0 + n) | en);
+        // The converter placement is written below before DMA starts. Keep
+        // managed entries disabled during the preliminary identity pass.
+        if (mixedConverters && (ivars->convInRouteSet & (1ull << n))) WriteCardInputRoute(ivars, n, 0);
+        else WriteCardInputRoute(ivars, n, (kTDM_XLinkRX0 + n) | en);
         const uint32_t output = (enable && ivars->cardOutputRouteSet[n])
             ? ivars->cardOutputRoute[n] : ((kTDM_PCIOut0 + n) | en);
-        WriteRegister(dev, mi, kRegOutputRouting + n * 4, output);
+        const bool managed = mixedConverters &&
+            ((ivars->convOutRouteSet | ivars->convOutRouteDisabled) & (1ull << n));
+        WriteRegister(dev, mi, kRegOutputRouting + n * 4, managed ? 0 : output);
     }
 }
 
@@ -5248,7 +5284,7 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
         Port2AudioNote(ivars, kSymphonyPort2AudioRefused, kSymphonyPort2ReasonRegisters);
         return false;
     }
-    Port2ProgramRouting(ivars, true);
+    Port2ProgramRouting(ivars, true, converterBringUp && !ivars->convPort1);
     // The units on port 2 were never unmuted in stage 1 (og EnableDeviceRouting).
     for (uint8_t addr = 1; addr <= ivars->port2UnitCount && addr <= kXLinkMaxDevices; addr++) {
         if (!(ivars->port2Unit[addr - 1] & kSymphonyPort2UnitAddressed)) continue;
@@ -5271,9 +5307,15 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
         if (n) {
             __atomic_or_fetch(&ivars->convFlags, kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
             ClearCardMixerPort2State(ivars);
-            ApplyConverterRouting(ivars, "64 channels");
+            ApplyConverterRouting(ivars, "64 channels", true);
         } else {
             __atomic_and_fetch(&ivars->convFlags, ~kSymphonyConvPort2Converters, __ATOMIC_RELEASE);
+            if (!ivars->convPort1 && Port2UnitIsSymphony(ivars->port2Unit[0])) {
+                // A positively identified Symphony has replaced the chain.
+                memset(ivars->mixedRouteUnits, 0, sizeof(ivars->mixedRouteUnits));
+                ivars->convOutRouteSet = ivars->convInRouteSet = 0;
+                ivars->convOutRouteDisabled = 0;
+            }
         }
     }
     // A Symphony I/O on port 2 is unit B: set it up as the original did.
@@ -5847,7 +5889,7 @@ static void ReprogramCardAfterReset(SymphonyThunderbridge_IVars *ivars, uint32_t
         WriteCardInputRoute(ivars, n, (kTDM_XLinkRX0 + n) | kRoutingEnable);
     }
     // dext 131: converters keep the routing layer's placement.
-    ApplyConverterRouting(ivars, "card reprogrammed after reset");
+    ApplyConverterRouting(ivars, "card reprogrammed after reset", true);
     // Meter DMA registers (buffer retained).
     if (ivars->meterDMAActive) {
         WriteRegister(dev, mi, kRegMeterTimer, kMeterTimerValue);
@@ -6837,16 +6879,8 @@ kern_return_t SymphonyThunderbridge::ReadConverterState(uint32_t *outWords)
 kern_return_t SymphonyThunderbridge::SetConverterConfig(uint32_t config)
 {
     if (!ivars || !ivars->xlinkQueue) return kIOReturnNotReady;
-    const uint32_t old = __atomic_exchange_n(&ivars->convConfig, config, __ATOMIC_ACQ_REL);
-    STLOG("Converter config: 0x%08x (was 0x%08x)", config, old);
-    if (old == config) return kIOReturnSuccess;
-    // The Core Audio clock selector follows a choice made in Maestro.
-    if (ivars->convPort1 && ivars->clockSourceControl && ((old ^ config) & kSymphonyConvConfigClockExternal)) {
-        IOUserAudioSelectorValue sel = (config & kSymphonyConvConfigClockExternal) ? 2 : 1;
-        ivars->clockSourceControl->SetCurrentSelectedValues(&sel, 1);
-    }
     SymphonyThunderbridge *self = this;
-    ivars->xlinkQueue->DispatchAsync(^{
+    auto apply = ^(uint32_t old) {
         const bool converters = ivars->convPort1 ||
             (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters);
         if (!converters || !XLinkTxAdmissible(ivars)) return;
@@ -6861,12 +6895,70 @@ kern_return_t SymphonyThunderbridge::SetConverterConfig(uint32_t config)
         // A Rosetta 800/200 choice is a name only and must not mute anything.
         // The strips' meaning changes with it: silence them and rebuild both
         // mixers; the app replays its saved state for the new chain.
-        if ((__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) &&
-            ((old ^ config) & (0xFFu << kSymphonyConvConfigDDAsDAShift)))
-            ClearCardMixerPort2State(ivars);
-        ApplyConverterRouting(ivars, "converter config");
+        bool clearStrips = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters)
+            && ((old ^ config) & (0xFFu << kSymphonyConvConfigDDAsDAShift));
+        if (clearStrips && !ivars->convPort1) {
+            ConverterChain chain;
+            BuildConverterChain(ivars, chain);
+            uint32_t changed = 0;
+            for (uint32_t u = 0; u < chain.count[1]; ++u) {
+                if (chain.kind[1][u] != ivars->mixedRouteUnits[u]) changed |= 1u << u;
+            }
+            clearStrips = changed != 0;
+            if (clearStrips) {
+                for (unsigned direction = 0; direction < 2; ++direction) {
+                    const bool input = direction == 1;
+                    ConverterChannel map[kConverterMaxHostChannels];
+                    ConverterHostMap(chain, input, map);
+                    uint64_t slots = 0, hosts = 0;
+                    for (uint32_t h = 0; h < 32; ++h) {
+                        if (!map[h].valid || !(changed & (1u << map[h].unit))) continue;
+                        slots |= 1ull << (32 + map[h].slot);
+                        hosts |= 1ull << (32 + h);
+                    }
+                    if (input) {
+                        ivars->convInRouteSet &= ~hosts;
+                        for (uint32_t h = 32; h < 64; ++h) {
+                            const uint32_t word = ivars->convInRoute[h];
+                            if ((word & kRoutingEnable) && (slots & (1ull << (word & 63))))
+                                ivars->convInRouteSet &= ~(1ull << h);
+                        }
+                    } else {
+                        // Only a chain the app can route (every unit a known
+                        // type) gets these outputs written again.
+                        bool known = true;
+                        for (uint32_t u = 0; u < chain.count[1]; ++u)
+                            known = known && chain.kind[1][u] != kConverterNone &&
+                                chain.kind[1][u] != kConverterUnknown;
+                        if (known) ivars->convOutRouteDisabled |= slots;
+                        ivars->convOutRouteSet &= ~slots;
+                    }
+                }
+                memcpy(ivars->mixedRouteUnits, chain.kind[1], sizeof(ivars->mixedRouteUnits));
+            }
+        }
+        if (clearStrips) ClearCardMixerPort2State(ivars);
+        ApplyConverterRouting(ivars, "converter config", clearStrips);
         ScheduleChannelNames(ivars, self);
-    });
+    };
+    if (ConvPort1(ivars)) {
+        // The clock control also calls this on xlinkQueue. Keep the shipping
+        // port-1 path and its immediate readback.
+        const uint32_t old = __atomic_exchange_n(&ivars->convConfig, config, __ATOMIC_ACQ_REL);
+        if (old == config) return kIOReturnSuccess;
+        if (ivars->clockSourceControl && ((old ^ config) & kSymphonyConvConfigClockExternal)) {
+            IOUserAudioSelectorValue sel = (config & kSymphonyConvConfigClockExternal) ? 2 : 1;
+            ivars->clockSourceControl->SetCurrentSelectedValues(&sel, 1);
+        }
+        ivars->xlinkQueue->DispatchAsync(^{ apply(old); });
+    } else {
+        // Only selector 10 sets converter config behind a Symphony. Publish
+        // the new type and discard the previous type's routes on one queue.
+        ivars->xlinkQueue->DispatchSync(^{
+            const uint32_t old = __atomic_exchange_n(&ivars->convConfig, config, __ATOMIC_ACQ_REL);
+            if (old != config) apply(old);
+        });
+    }
     return kIOReturnSuccess;
 }
 
@@ -11610,6 +11702,13 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
         {
             const bool p2conv = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0;
             const bool conv = ivars->convPort1 || p2conv;
+            const bool group = (value & kSymphonyPort2ConverterGroup) &&
+                (command == kThunderboltCardOutputRouteCommand || command == kThunderboltCardInputRouteCommand ||
+                 command == kThunderboltConverterRoutingResetCommand);
+            if (group && (port != 0 || ivars->convPort1 || !p2conv || ivars->portMode != 64)) {
+                result = kIOReturnBadArgument;
+                return;
+            }
             if (!conv && (command == kThunderboltConverterRoutingResetCommand ||
                           command == kThunderboltCardInputRouteCommand)) {
                 // The source peripheral port is independent of the software destination.
@@ -11642,6 +11741,7 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             if (conv && command == kThunderboltConverterRoutingResetCommand) {
                 ivars->convOutRouteSet = 0;
                 ivars->convInRouteSet = 0;
+                ivars->convOutRouteDisabled = 0;
                 ApplyConverterRouting(ivars, "Reset Routing");
                 result = kIOReturnSuccess;
                 return;
@@ -11650,23 +11750,45 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             // routes (0-31) are the Symphony grid's and take the normal path below.
             const bool symphonyEntry = !ivars->convPort1 && command == kThunderboltCardOutputRouteCommand &&
                                        payload && payloadLen == 3 && payload[0] < 32;
-            if (conv && !symphonyEntry &&
+            if (conv && (group || !symphonyEntry) &&
                 (command == kThunderboltCardOutputRouteCommand || command == kThunderboltCardInputRouteCommand)) {
                 const bool in = command == kThunderboltCardInputRouteCommand;
                 // Entries a converter port owns: 0-31 with converters on port 1,
                 // 32-63 while port 2 carries converters.
                 const uint32_t lo = ivars->convPort1 ? 0 : 32, hi = p2conv ? 64 : 32;
                 if (!payload || payloadLen != 3 || payload[0] < lo || payload[0] >= hi ||
-                    (in && payload[1] >= 64)) {
+                    (in && payload[1] >= 64 && (!group || payload[2]))) {
                     STERR("Converter route: bad request cmd=0x%02x payload=%u entry=%u", command, payloadLen,
                           payload ? payload[0] : 0xFF);
                     result = kIOReturnBadArgument;
                     return;
                 }
+                if (group) {
+                    ConverterChain chain;
+                    BuildConverterChain(ivars, chain);
+                    ConverterChannel map[kConverterMaxHostChannels];
+                    ConverterHostMap(chain, in, map);
+                    const uint8_t entry = payload[0], source = payload[1];
+                    bool physical = false;
+                    for (uint32_t h = 0; h < 32; ++h)
+                        if (map[h].valid && 32 + map[h].slot == (in ? source : entry)) physical = true;
+                    const bool playback = source >= 96 && source < 128 && map[source - 96].valid;
+                    const bool mixer = source >= 128 && source < 132;
+                    if (in ? !map[entry - 32].valid || (payload[2] && !physical)
+                           : !physical || (payload[2] && !playback && !mixer)) {
+                        result = kIOReturnBadArgument;
+                        return;
+                    }
+                }
                 const uint8_t entry = payload[0];
-                const uint32_t word = (in ? (kTDM_XLinkRX0 + payload[1]) : payload[1]) | (payload[2] ? kRoutingEnable : 0u);
+                const uint32_t source = in ? (kTDM_XLinkRX0 + payload[1]) : payload[1];
+                const uint32_t word = payload[2] ? (source | kRoutingEnable) : (group ? 0u : source);
                 if (in) { ivars->convInRoute[entry] = word; ivars->convInRouteSet |= 1ull << entry; }
-                else    { ivars->convOutRoute[entry] = word; ivars->convOutRouteSet |= 1ull << entry; }
+                else    {
+                    ivars->convOutRoute[entry] = word;
+                    ivars->convOutRouteSet |= 1ull << entry;
+                    ivars->convOutRouteDisabled &= ~(1ull << entry);
+                }
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
                               (in ? kRegInputRouting : kRegOutputRouting) + entry * 4, word);
                 STLOG("Converter route: %{public}s %u <- %{public}s %u (%{public}s)",

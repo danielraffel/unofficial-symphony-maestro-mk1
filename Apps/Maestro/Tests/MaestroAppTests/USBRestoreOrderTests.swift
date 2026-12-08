@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MaestroApp
 import MaestroCore
-import MaestroDevice
+@testable import MaestroDevice
 
 /// A fake unit: records every write in order, can fail chosen writes, and can
 /// run a hook when a chosen write arrives (an edit made mid-restore).
@@ -37,6 +37,36 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     var version: UInt64? = XPCDeviceConnection.requiredHelperVersion
     func helperVersion() async -> UInt64? { version }
     /// What the helper says the unit holds; nil: an older helper, nothing said.
+    var refusesProtection = false
+    var pauseProtection: (@Sendable () async -> Void)?
+    struct Publication: Equatable {
+        var identity: UInt64
+        var card0, card1: UInt8
+        var mask: UInt32
+    }
+    private var releaseCountsAtPublication: [Int] = []
+    var releaseCountsWhenSent: [Int] { lock.withLock { releaseCountsAtPublication } }
+    private var finished = 0
+    var completedPublications: Int { lock.withLock { finished } }
+    private var sent: [Publication] = []
+    private var storedProtectionMask: UInt32 = 0
+    var publications: [Publication] { lock.withLock { sent } }
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool {
+        await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask, intersect: false)
+    }
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                           intersect: Bool) async -> Bool {
+        lock.withLock { #expect(!Thread.isMainThread) }
+        let effective = lock.withLock { intersect ? mask & storedProtectionMask : mask }
+        lock.withLock {
+            sent.append(.init(identity: identity, card0: card0, card1: card1, mask: effective))
+            releaseCountsAtPublication.append(releases.count)
+        }
+        await pauseProtection?()
+        lock.withLock { finished += 1 }
+        if !refusesProtection { lock.withLock { storedProtectionMask = effective } }
+        return !refusesProtection
+    }
     var shadow: USBWriteShadow?
     func writeShadow() async -> USBWriteShadow? { lock.withLock { shadow } }
     private var omitOwedReply = false
@@ -101,7 +131,14 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         let write = Write(request: bRequest, value: wValue, index: wIndex, data: Array(data))
         if shouldFail?(write) == true { throw DeviceConnectionError.transportError("unit refused") }
-        lock.withLock { recorded.append(write) }
+        lock.withLock {
+            recorded.append(write)
+            if write.isOutputRoute {
+                shadow?.silencedPairs &= ~(1 << ((write.data[0] - 32) / 2))
+            } else if write.isHeadphoneRoute {
+                shadow?.silencedPairs &= ~(1 << (16 + (write.data[0] - 224) / 2))
+            }
+        }
         await onWrite?(write)
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
@@ -248,6 +285,437 @@ struct USBRestoreOrderTests {
     private func armHold(_ unit: RecordingUnit) {
         unit.shadow = USBWriteShadow(configures: 42, helperInstance: 7)
         unit.setOwed(true)
+    }
+
+    @Test("USB restores and routing edits match the 0.9.43 recordings")
+    func shippingUSBRouteScenarios() async throws {
+        // 0x54 packs both headphone selectors. Scope the recording to a
+        // fresh register image, and put the previous test's nibbles back.
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        _ = register.request(settingHP1: 0, settingHP2: 0)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        var trace = ""
+        func record(_ name: String, _ writes: ArraySlice<RecordingUnit.Write>) {
+            trace += "[\(name)]\n"
+            for w in writes {
+                trace += ([String(w.request), String(w.value), String(w.index)] + w.data.map(String.init))
+                    .joined(separator: " ") + "\n"
+            }
+        }
+        for scenario in ["slot2-mix2", "speaker-sets", "saved-direct"] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "oracle-" + scenario, identity: 0xF2A0_0059,
+                                                   routeMixer1ToLine12: false)
+            armHold(unit)
+            unit.version = 6
+            if scenario == "slot2-mix2" { state.secondaryBoardType = .analogADDA16 }
+            let cache = state.peripheralRoutingCache(direction: "output")
+            switch scenario {
+            case "slot2-mix2":
+                let col = try #require(state.cardLayout.outputRoutingColumns.firstIndex { $0.routingByte == 48 })
+                cache.save([9: Set([col])])
+                saveHeadphone1Source(0, usb)
+                usb.settingsStore.record(.uint32(8), for: PropertyAddress(selector: .headphone2RoutingID))
+            case "speaker-sets":
+                cache.save([8: Set([0, 1])])
+                usb.settingsStore.record(.uint32(SpeakerOutputLogic.twoSpeakerSets),
+                                         for: PropertyAddress(selector: .speakerOutputMode))
+            default:
+                cache.save([3: Set([0])])
+            }
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            #expect(!state.usbRestoreOwed)
+            record(scenario, unit.writes[...])
+            switch scenario {
+            case "slot2-mix2":
+                #expect(unit.writes.contains { $0.isOutputRoute && $0.data == [48, 96] })
+                #expect(unit.writes.contains { $0.isHeadphoneRoute && $0.data == [226, 96] })
+                let start = unit.writes.count
+                var routes = cache.loadMulti() ?? [:]
+                routes[9, default: []].insert(0)
+                cache.save(routes)
+                state.outputRoutingSaved()
+                _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 96, device: usb)
+                await HeadphoneCrosspoint.reapplyAll(device: usb, cachedRoutes: state.cachedOutputRouteMap(),
+                                                     state: state)
+                record("mix2-edit", unit.writes[start...])
+            case "speaker-sets":
+                let start = unit.writes.count
+                await state.applySpeakerSetRouting(from: SpeakerOutputLogic.twoSpeakerSets,
+                                                  to: SpeakerOutputLogic.stereo, device: usb)
+                record("speaker-edit", unit.writes[start...])
+            default:
+                #expect(unit.writes.contains { $0.isOutputRoute && $0.data == [32, 198] })
+            }
+        }
+        let url = try #require(Bundle.module.url(forResource: "USBRouteScenarios-v6", withExtension: "trace"))
+        #expect(trace == (try String(contentsOf: url, encoding: .utf8)))
+    }
+
+    @Test("A helper-silenced pair recovers its implicit, saved direct or mixer route")
+    func restoreSilencedPairs() async throws {
+        let oracle = try String(contentsOf: #require(Bundle.module.url(forResource: "USBRestore-v6",
+                                                                        withExtension: "trace")), encoding: .utf8)
+        for row in [-1, 0, 8] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "usb7-shadow", identity: 0xF2A0_0055,
+                                                   routeMixer1ToLine12: false)
+            RoutingMixerReset.clearPending(.usbOutputRouting)
+            if row >= 0 { state.peripheralRoutingCache(direction: "output").save([row: Set([0])]) }
+            unit.version = 7
+            armHold(unit)
+            unit.shadow?.silencedPairs = 0x10001
+            unit.shadow?.routes = [32: 236, 33: 236, 224: 236, 225: 236]
+            if row == 8 { saveHeadphone1Source(0, usb) }
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.usbPairPublication?.value
+            #expect(!state.usbRestoreOwed)
+            if row == 8 {
+                let elided = Set(["49 0 0 32 236", "49 0 0 33 236", "49 0 0 224 236", "49 0 0 225 236"])
+                let expected = oracle.components(separatedBy: .newlines).filter { !$0.isEmpty && !elided.contains($0) }
+                let actual = unit.writes.map { w in
+                    ([String(w.request), String(w.value), String(w.index)] + w.data.map(String.init)).joined(separator: " ")
+                }
+                #expect(actual == expected)
+                #expect(unit.writes.suffix(4).map(\.data) == [[32,64], [33,65], [224,64], [225,65]])
+            } else {
+                #expect(unit.writes.filter(\.isOutputRoute).map(\.data) == [[32,192], [33,193]])
+            }
+        }
+    }
+
+    @Test("Every fitted output pair may be published for each card type")
+    func allCardOutputPairsFit() async throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Drivers/VolumeProxy/USBCardOutputPairs.inc")
+        let text = try String(contentsOf: fixture, encoding: .utf8)
+        let counts = try text.split(separator: ",").map { try #require(Int($0.trimmingCharacters(in: .whitespacesAndNewlines))) }
+        #expect(counts == IOCardType.allCases.map { $0.totalOutputChannels / 2 })
+        for card in IOCardType.allCases {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "usb7-card-\(card.rawValue)", identity: 0xF2A0_0063,
+                                                   routeMixer1ToLine12: false)
+            state.primaryBoardType = card
+            state.secondaryBoardType = .analogADDA16 // Keep the layout known when the first slot is empty.
+            unit.version = 7
+            armHold(unit)
+            let columns = state.cardLayout.outputRoutingColumns
+            let cache = state.peripheralRoutingCache(direction: "output")
+            cache.save([8: Set(columns.indices.filter { columns[$0].boardIndex == 0 })])
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.usbPairPublication?.value
+            try #require(counts.indices.contains(Int(card.rawValue)))
+            let count = counts[Int(card.rawValue)]
+            let fitted = (UInt32(1) << count) - 1
+            #expect(unit.publications.last?.mask == fitted)
+            if card == .optical {
+                let adat = try #require(columns.firstIndex { $0.routingByte == 40 && $0.isDigital })
+                cache.save([8: Set([adat])])
+                await state.restoreUSBUnit(usb, helperMixer: 0)
+                await state.usbPairPublication?.value
+                let mask = try #require(unit.publications.last?.mask)
+                #expect(mask == 1 << 4 && mask & ~fitted == 0)
+            }
+        }
+    }
+
+    @Test("A second restore leaves the output the user disabled silent")
+    func disabledPairAfterRestore() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "usb7-disable", identity: 0xF2A0_0064,
+                                               routeMixer1ToLine12: false)
+        unit.version = 7
+        armHold(unit)
+        unit.shadow?.silencedPairs = 1 << 1
+        unit.shadow?.routes = [34: 236, 35: 236]
+        RoutingMixerReset.clearPending(.usbOutputRouting)
+        let cache = state.peripheralRoutingCache(direction: "output")
+        cache.save([8: Set([1])])
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(unit.writes.contains { $0.isOutputRoute && $0.data == [34, 64] })
+        cache.save([Int: Set<Int>]())
+        state.outputRoutingSaved()
+        let result = try await state.writeOutputRoutePair(destLeft: 34, srcLeft: 236, device: usb)
+        #expect(result == .written)
+        #expect(unit.writes.suffix(2).map(\.data) == [[34, 236], [35, 236]])
+        let start = unit.writes.count
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(!state.usbRestoreOwed)
+        #expect(!unit.writes[start...].contains { $0.isOutputRoute && [34, 35].contains($0.data[0]) })
+    }
+
+    @Test("A power cycle and restore leave helper 6 and 7 on identical routes")
+    func powerCycleRouteParity() async throws {
+        for row in [8, 3, -1] {
+            var legacy: [UInt8: UInt8]?
+            for version: UInt64 in [6, 7] {
+                let reset = restoringDefaults()
+                defer { reset() }
+                let (state, usb, unit) = try makeState(uid: "usb-cycle-\(row)-\(version)",
+                                                       identity: 0xF2A0_0065, routeMixer1ToLine12: false)
+                RoutingMixerReset.clearPending(.usbOutputRouting)
+                let cache = state.peripheralRoutingCache(direction: "output")
+                cache.save(row < 0 ? [:] : [row: Set([1])])
+                unit.version = version
+                armHold(unit)
+                unit.shadow?.routes = RecordingUnit.helperDirectTable.routes
+                if version == 7 {
+                    unit.shadow?.silencedPairs = 1 << 1
+                    unit.shadow?.routes[34] = 236
+                    unit.shadow?.routes[35] = 236
+                }
+                var routes = try #require(unit.shadow?.routes)
+                await state.restoreUSBUnit(usb, helperMixer: 0)
+                #expect(!state.usbRestoreOwed)
+                for write in unit.writes where write.isAudibleRoute { routes[write.data[0]] = write.data[1] }
+                let expected: UInt8 = row == 8 ? 64 : row == 3 ? 198 : 194
+                #expect(routes[34] == expected && routes[35] == expected + 1)
+                if let legacy { #expect(routes == legacy) } else { legacy = routes }
+            }
+        }
+    }
+
+    @Test("An edit can clear protection while an unrelated route remains owed")
+    func publishesOnlyClearsWhileOwed() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "usb7-clear", identity: 0xF2A0_0066)
+        let cache = state.peripheralRoutingCache(direction: "output")
+        cache.save([8: Set([0, 2])])
+        unit.version = 7
+        armHold(unit)
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.publications.map(\.mask) == [5])
+        cache.save([8: Set([0, 1, 2])])
+        state.outputRoutingSaved()
+        unit.refusesProtection = true
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(!state.usbRestoreOwed && unit.publications.map(\.mask) == [5, 7])
+        unit.refusesProtection = false
+        unit.shouldFail = { $0.isOutputRoute && $0.data == [35, 65] }
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(state.usbRestoreOwed)
+        let complete = try #require(state.usbPairEditCompletion())
+        cache.save([0: Set([0]), 8: Set([1, 2])])
+        state.outputRoutingSaved()
+        let result = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 192, device: usb)
+        #expect(result == .written)
+        await HeadphoneCrosspoint.reapplyAll(device: usb, cachedRoutes: state.cachedOutputRouteMap(),
+                                             state: state, completed: complete)
+        await state.usbPairPublication?.value
+        #expect(state.usbRestoreOwed && state.usbProtectedPairMask() == 6)
+        #expect(unit.publications.map(\.mask) == [5, 7, 4])
+        unit.shouldFail = nil
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(!state.usbRestoreOwed && unit.publications.map(\.mask) == [5, 7, 4, 6])
+    }
+
+    @Test("A failed saved grid edit waits for a successful restore before publication")
+    func failedGridEditBeforePublish() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "usb7-grid-failure", identity: 0xF2A0_0060,
+                                               routeMixer1ToLine12: false)
+        unit.version = 7
+        armHold(unit)
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        let cache = state.peripheralRoutingCache(direction: "output")
+        let first = state.usbPairEditCompletion()
+        cache.save([8: Set([0])])
+        state.outputRoutingSaved()
+        unit.shouldFail = { $0.isOutputRoute && $0.data == [33,65] }
+        do {
+            _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 64, device: usb)
+            first?()
+            Issue.record("the second channel should have failed")
+        } catch {}
+        unit.shouldFail = nil
+        let second = state.usbPairEditCompletion()
+        cache.save([8: Set([0]), 9: Set([1])])
+        state.outputRoutingSaved()
+        let result = try await state.writeOutputRoutePair(destLeft: 34, srcLeft: 96, device: usb)
+        #expect(result == .written)
+        await HeadphoneCrosspoint.reapplyAll(device: usb, cachedRoutes: state.cachedOutputRouteMap(),
+                                              state: state, completed: second)
+        await state.usbPairPublication?.value
+        #expect(state.usbRestoreOwed)
+        #expect(unit.publications.map(\.mask) == [0])
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(!state.usbRestoreOwed && unit.publications.map(\.mask) == [0, 3])
+    }
+
+    @Test("A restore whose helper still owes the unlock does not publish")
+    func owedUnlockSuppressesPublication() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "usb7-unlock", identity: 0xF2A0_0062)
+        unit.version = 7
+        armHold(unit)
+        unit.releaseLeavesOwed = true
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.releasedAtWriteCounts == [unit.writes.count])
+        #expect(unit.publications.isEmpty)
+    }
+
+    @Test("A refused mask is retried at the next configure without additional USB writes")
+    func retryPublicationAfterConfigure() async throws {
+        var control: [RecordingUnit.Write]?
+        for refuses in [false, true] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "usb7-configure", identity: 0xF2A0_0061)
+            unit.version = 7
+            armHold(unit)
+            unit.refusesProtection = refuses
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.usbPairPublication?.value
+            for _ in 0..<2 { await state.serviceHelperReconfigure(usb) }
+            #expect(unit.publications.map(\.mask) == [1])
+            // Two independent successful restores in the same configure give
+            // a refused row one retry; successful publications follow each restore.
+            for _ in 0..<2 {
+                await state.restoreUSBUnit(usb, helperMixer: 0)
+                await state.usbPairPublication?.value
+            }
+            #expect(unit.publications.count == (refuses ? 2 : 3))
+            unit.refusesProtection = false
+            unit.shadow?.configures = 43
+            await state.serviceHelperReconfigure(usb)
+            state.serviceUSBRestore(usb)
+            await state.usbRestoreServiceTask?.value
+            await state.usbPairPublication?.value
+            await state.serviceHelperReconfigure(usb)
+            #expect(!state.usbRestoreOwed && unit.publications.map(\.mask) == Array(repeating: 1, count: refuses ? 3 : 4))
+            if let control { #expect(control == unit.writes) } else { control = unit.writes }
+        }
+    }
+
+    @Test("Complete mixer-fed USB restore matches shipping helper 6")
+    func shippingUSBRestoreTrace() async throws {
+        let oracle = try String(contentsOf: #require(Bundle.module.url(forResource: "USBRestore-v6",
+                                                                       withExtension: "trace")), encoding: .utf8)
+        for (version, refuses) in [(6, false), (7, false), (7, true)] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "usb7-oracle", identity: 0xF2A0_0055)
+            unit.version = UInt64(version)
+            unit.refusesProtection = refuses
+            armHold(unit)
+            saveHeadphone1Source(0, usb)
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.usbPairPublication?.value
+            let trace = unit.writes.map { w in
+                ([String(w.request), String(w.value), String(w.index)] + w.data.map { String($0) }).joined(separator: " ")
+            }.joined(separator: "\n") + "\n"
+            #expect(trace == oracle)
+            #expect(!state.usbRestoreOwed)
+            #expect(unit.publications == (version == 6 ? [] : [
+                .init(identity: 0xF2A0_0055, card0: 3, card1: 0, mask: 0x10001)]))
+            #expect(unit.releasedAtWriteCounts == [unit.writes.count])
+            #expect(unit.releaseCountsWhenSent == (version == 6 ? [] : [1]))
+        }
+    }
+
+    @Test("Saved mixer destinations cover both cards and the headphones following them")
+    func savedUSBProtectedPairs() throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, _) = try makeState(uid: "usb7-cards", identity: 0xF2A0_0056)
+        state.primaryBoardType = .analogADDA16
+        state.secondaryBoardType = .analogADDA16
+        let last = try #require(state.cardLayout.outputRoutingColumns.firstIndex { $0.routingByte == 62 })
+        let cache = state.peripheralRoutingCache(direction: "output")
+        cache.save([8: Set([0, 1]), 9: Set([last])])
+        saveHeadphone1Source(1, usb)
+        usb.settingsStore.record(.uint32(15), for: PropertyAddress(selector: .headphone2RoutingID))
+        #expect(state.usbProtectedPairMask() == 0x38003)
+        cache.save([0: Set([0, 1, last])])
+        #expect(state.usbProtectedPairMask() == 0)
+    }
+
+    @Test("Restore and routing edits finish while the signed publication reply is pending")
+    func publishesAfterSuccessfulUSBEdits() async throws {
+        var legacy: [RecordingUnit.Write]?
+        for (version, refuses) in [(6, false), (7, true), (7, false)] {
+            let reset = restoringDefaults()
+            defer { reset() }
+            let (state, usb, unit) = try makeState(uid: "usb7-edit", identity: 0xF2A0_0057)
+            // An empty USB slot can have unknown display provenance.
+            state.secondaryBoardSource = .unknown
+            unit.version = UInt64(version)
+            unit.refusesProtection = refuses
+            armHold(unit)
+            saveHeadphone1Source(0, usb)
+            let gate = AsyncStream<Void>.makeStream()
+            unit.pauseProtection = { for await _ in gate.stream {} }
+            let watchdog = Task {
+                try await Task.sleep(for: .seconds(4))
+                gate.continuation.finish()
+            }
+            defer { watchdog.cancel(); gate.continuation.finish() }
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.applySpeakerSetRouting(from: SpeakerOutputLogic.stereo,
+                                               to: SpeakerOutputLogic.twoSpeakerSets, device: usb)
+            await HeadphoneCrosspoint.select(.headphone1, sourceID: 2, device: usb, state: state) {
+                do {
+                    try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(2))
+                    return true
+                } catch { return false }
+            }
+            // The routing grid saves its choice before the writes and signals
+            // completion only when the stereo pair and headphone reapply succeed.
+            let complete = state.usbPairEditCompletion()
+            state.peripheralRoutingCache(direction: "output").save([0: Set([0]), 8: Set([1])])
+            state.outputRoutingSaved()
+            let result = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 192, device: usb)
+            await HeadphoneCrosspoint.reapplyAll(device: usb, cachedRoutes: state.cachedOutputRouteMap(),
+                                                 state: state, completed: result == .written ? complete : nil)
+            await state.applySpeakerSetRouting(from: SpeakerOutputLogic.twoSpeakerSets,
+                                               to: SpeakerOutputLogic.stereo, device: usb)
+            // Moving from one direct headphone source to another changes no bits.
+            await HeadphoneCrosspoint.select(.headphone1, sourceID: 3, device: usb, state: state) {
+                do {
+                    try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(3))
+                    return true
+                } catch { return false }
+            }
+            #expect(unit.completedPublications == 0)
+            #expect(!state.usbRestoreOwed)
+            gate.continuation.finish()
+            await state.usbPairPublication?.value
+            #expect(unit.publications.map(\.mask) == (version == 6 ? [] : [0x10001, 0x10003, 3, 2, 0]))
+            if let legacy { #expect(unit.writes == legacy) } else { legacy = unit.writes }
+        }
+    }
+
+    @Test("A failed USB restore or a superseded edit cannot publish its saved mask")
+    func unsuccessfulUSBProtection() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "usb7-failure", identity: 0xF2A0_0058)
+        unit.version = 7
+        unit.shouldFail = { $0.isMixer }
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(state.usbRestoreOwed)
+        let complete = try #require(state.usbPairEditCompletion())
+        state.invalidateUnitAIdentity()
+        state.peripheralRoutingCache(direction: "output").save([Int: Set<Int>]())
+        complete()
+        await state.usbPairPublication?.value
+        #expect(unit.publications.isEmpty)
     }
 
     @Test("Mic Pre skips the handshake only while helper 6 owes an unlock")
@@ -812,7 +1280,7 @@ struct USBRestoreOrderTests {
         let line = try #require(text.split(separator: "\n").first { $0.hasPrefix("#define MAESTRO_HELPER_VERSION ") })
         let number = try #require(UInt64(line.split(separator: " ").last?.dropLast() ?? ""))
         // The helper this app ships has everything the app can ask for.
-        #expect(number == XPCDeviceConnection.restoreUnlockHoldHelperVersion)
+        #expect(number == XPCDeviceConnection.protectedPairsHelperVersion)
         #expect(number >= XPCDeviceConnection.frontPanelFollowHelperVersion)
         #expect(number >= XPCDeviceConnection.headphoneStateHelperVersion)
         #expect(XPCDeviceConnection.requiredHelperVersion == 2)

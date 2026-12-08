@@ -235,9 +235,58 @@ static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 #define IOObjectRelease test_release_usb_service
 #define IOCreatePlugInInterfaceForService test_create_usb_plugin
 #define IODestroyPlugInInterface test_destroy_usb_plugin
+#include "USBProtectionAuthority.h"
+#include <sys/stat.h>
+#include <assert.h>
+/* Exercise the real sender check with this locally signed binary. The
+   production requirement must reject the same sender. */
+static bool useFixtureRequirement;
+static bool fixture_authority(xpc_object_t message)
+{
+    return useFixtureRequirement ? signed_message_matches(message, CFSTR("identifier \"maestro.pairs.fixture\""))
+                                 : signed_maestro_message(message);
+}
+static bool diskFull, renameFails, wrongOwner;
+static int pairReadError;
+static ssize_t pair_test_read(int fd, void *data, size_t size)
+{
+    if (pairReadError) {
+        errno = pairReadError;
+        pairReadError = 0;
+        return -1;
+    }
+    return read(fd, data, size);
+}
+static ssize_t pair_test_write(int fd, const void *data, size_t size)
+{
+    if (diskFull) { errno = ENOSPC; return -1; }
+    return write(fd, data, size);
+}
+static int pair_test_rename(int a, const char *from, int b, const char *to)
+{
+    if (renameFails) { errno = EIO; return -1; }
+    return renameat(a, from, b, to);
+}
+static int pair_test_stat(int fd, struct stat *st)
+{
+    int result = fstat(fd, st);
+    if (!result && wrongOwner && S_ISREG(st->st_mode)) ++st->st_uid;
+    return result;
+}
+#define read pair_test_read
+#define write pair_test_write
+#define renameat pair_test_rename
+#define fstat pair_test_stat
+#define signed_maestro_message fixture_authority
+#define PROTECTED_UID geteuid()
 #define main maestro_proxy_daemon_main
 #include "MaestroVolumeProxy.c"
 #undef main
+#undef read
+#undef write
+#undef renameat
+#undef fstat
+#undef signed_maestro_message
 #undef xpc_connection_set_event_handler
 #undef xpc_connection_resume
 #undef xpc_connection_send_message
@@ -832,9 +881,81 @@ static size_t restoreLength, restorePosition;
 static bool startupStaysAtZero, strictRestoreScript;
 static unsigned startupZeroReads;
 
+/* Endpoint state belongs to an attachment. Tests may swap the endpoint at a
+   transfer boundary, independently of the helper's route shadow. */
+typedef struct {
+    RestoreTransfer trace[160];
+    uint64_t unit;
+    uint8_t cards[2], startup, routes[256], atUnlock[256], residue[8];
+    uint8_t hpLevel[2], hpMute[2];
+    unsigned hpLevelWrites, hpMuteWrites;
+    bool locked;
+    unsigned unlocks, transfers;
+    bool selectedDirect[256];
+} RestoreEndpoint;
+typedef enum { EndNormal, EndTimeout, EndUnplug } EndpointResult;
+static RestoreEndpoint *endpoint;
+static EndpointResult (^endpointFault)(IOUSBDevRequest *);
+static IOReturn endpoint_control(IOUSBDevRequest *r)
+{
+    RestoreEndpoint *unit = endpoint;
+    assert(unit->transfers < 160);
+    RestoreTransfer *trace = &unit->trace[unit->transfers++];
+    *trace = (RestoreTransfer){.read = r->bmRequestType == 0xc0, .request = r->bRequest,
+                               .index = r->wIndex, .length = r->wLength};
+    CHECK(r->wValue == 0 && r->wLength <= sizeof trace->bytes, "configure request bounds");
+    if (r->wLength > sizeof trace->bytes) return trace->status = kIOReturnError;
+    if (!trace->read) memcpy(trace->bytes, r->pData, r->wLength);
+    EndpointResult result = endpointFault ? endpointFault(r) : EndNormal;
+    uint8_t *bytes = r->pData;
+    bool read = r->bmRequestType == 0xc0;
+    CHECK(read || r->bmRequestType == 0x40, "vendor device recipient");
+    if (result == EndUnplug) return trace->status = kIOReturnNoDevice;
+    if (result == EndTimeout) return trace->status = kIOReturnTimeout;
+    if (read) {
+        if (r->wLength > sizeof unit->residue) return kIOReturnError;
+        memset(unit->residue, 0, sizeof unit->residue);
+        switch (r->bRequest) {
+        case 0xc0:
+            for (unsigned i = 0; i < 8; ++i)
+                unit->residue[7-i] = (uint8_t)(unit->unit >> (8*i));
+            break;
+        case 0xa0: memcpy(unit->residue, (uint8_t[]){7,2,3}, 3); break;
+        case 0xa1: if (r->wIndex < 2) unit->residue[0] = unit->cards[r->wIndex]; break;
+        case 0xdb: unit->residue[0] = unit->startup; break;
+        case 0x23: if (r->wIndex < 2) unit->residue[0]=unit->hpLevel[r->wIndex]; break;
+        case 0x24: if (r->wIndex < 2) unit->residue[0]=unit->hpMute[r->wIndex]; break;
+        case 0x26: unit->residue[0] = 20; break;
+        case 0x31: if (r->wIndex < 256) unit->residue[0] = unit->routes[r->wIndex]; break;
+        }
+        memcpy(bytes, unit->residue, r->wLength);
+        memcpy(trace->bytes, bytes, r->wLength);
+    } else {
+        if (r->bRequest == 0x31) {
+            for (unsigned i = 0; i+1 < r->wLength; i+=2) {
+                unit->routes[bytes[i]] = bytes[i+1];
+                if (bytes[i+1] >= 0xc0 && bytes[i+1] <= 0xcf) unit->selectedDirect[bytes[i]] = true;
+            }
+        } else if (r->bRequest == 0x23 && r->wIndex < 2) {
+            unit->hpLevel[r->wIndex]=bytes[0]; ++unit->hpLevelWrites;
+        } else if (r->bRequest == 0x24 && r->wIndex < 2) {
+            unit->hpMute[r->wIndex]=bytes[0]; ++unit->hpMuteWrites;
+        } else if (r->bRequest == 0xdd && r->wLength == 1) {
+            unit->locked = bytes[0] != 0;
+            if (!unit->locked) {
+                ++unit->unlocks;
+                memcpy(unit->atUnlock, unit->routes, sizeof unit->routes);
+            }
+        }
+    }
+    r->wLenDone = r->wLength;
+    return kIOReturnSuccess;
+}
+
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
+    if (endpoint) return endpoint_control(request);
     bool read = (request->bmRequestType & 0x80) != 0;
     if (testingDeviceChange && scriptedOpens == 1 && read && request->bRequest == VCMD_SPEAKER_VOL) {
         if (++listenerProbes <= listenerProbeFailures) return kIOReturnNotResponding;
@@ -1286,6 +1407,26 @@ static void tick_owed_unlock(void)
     dispatch_sync(gQueue, unlockTick);
 }
 
+#define OUTPUT(dest, source) {false, 0x31, 0, 2, kIOReturnSuccess, {dest, source}}
+#define DIRECT_OUTPUTS(base) \
+    OUTPUT(base, 192), OUTPUT(base+1, 193), OUTPUT(base+2, 194), OUTPUT(base+3, 195), \
+    OUTPUT(base+4, 196), OUTPUT(base+5, 197), OUTPUT(base+6, 198), OUTPUT(base+7, 199), \
+    OUTPUT(base+8, 200), OUTPUT(base+9, 201), OUTPUT(base+10, 202), OUTPUT(base+11, 203), \
+    OUTPUT(base+12, 204), OUTPUT(base+13, 205), OUTPUT(base+14, 206), OUTPUT(base+15, 207)
+static const RestoreTransfer legacy[] = {
+        READ_ONE(VCMD_SPEAKER_VOL, 0, 20), LOCK,
+        WRITE_ONE(VCMD_SPEAKER_VOL, 0, 20, kIOReturnSuccess),
+        WRITE_ONE(VCMD_SPEAKER_MUTE, 0, 0, kIOReturnSuccess),
+        {false, VCMD_CLOCK_MODE, 0, 4, kIOReturnSuccess, {1,1,0,0}},
+        READ_ONE(0xA1, 0, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 0, 0, kIOReturnSuccess),
+        READ_ONE(0xA1, 1, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 1, 0, kIOReturnSuccess),
+        DIRECT_OUTPUTS(32), DIRECT_OUTPUTS(48),
+        OUTPUT(224, 192), OUTPUT(225, 193), OUTPUT(226, 192), OUTPUT(227, 193),
+        READY, BELIEVED_IDENTITY(42), UNLOCK
+    };
+#undef DIRECT_OUTPUTS
+#undef OUTPUT
+
 static void test_configure_unlock_hold(void)
 {
     char directory[] = "/tmp/maestro-restore-hold-XXXXXX";
@@ -1303,29 +1444,11 @@ static void test_configure_unlock_hold(void)
     scriptedRegistryID = 12;
 
     send_test_event(test_restore_command("helperVersion"));
-    CHECK(xpc_dictionary_get_uint64(testVolumeState, "helperVersion") == 6, "hold protocol is helper 6");
+    CHECK(xpc_dictionary_get_uint64(testVolumeState, "helperVersion") == 7, "existing version reply advertises protected pairs");
 
     /* This is the full 0.9.39 sequence for an uninitialized, empty slot
        fixture with the follow option disabled. */
-#define OUTPUT(dest, source) {false, 0x31, 0, 2, kIOReturnSuccess, {dest, source}}
-#define DIRECT_OUTPUTS(base) \
-    OUTPUT(base, 192), OUTPUT(base+1, 193), OUTPUT(base+2, 194), OUTPUT(base+3, 195), \
-    OUTPUT(base+4, 196), OUTPUT(base+5, 197), OUTPUT(base+6, 198), OUTPUT(base+7, 199), \
-    OUTPUT(base+8, 200), OUTPUT(base+9, 201), OUTPUT(base+10, 202), OUTPUT(base+11, 203), \
-    OUTPUT(base+12, 204), OUTPUT(base+13, 205), OUTPUT(base+14, 206), OUTPUT(base+15, 207)
-    static const RestoreTransfer legacy[] = {
-        READ_ONE(VCMD_SPEAKER_VOL, 0, 20), LOCK,
-        WRITE_ONE(VCMD_SPEAKER_VOL, 0, 20, kIOReturnSuccess),
-        WRITE_ONE(VCMD_SPEAKER_MUTE, 0, 0, kIOReturnSuccess),
-        {false, VCMD_CLOCK_MODE, 0, 4, kIOReturnSuccess, {1,1,0,0}},
-        READ_ONE(0xA1, 0, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 0, 0, kIOReturnSuccess),
-        READ_ONE(0xA1, 1, 0), WRITE_ONE(VCMD_OPTICAL_FORMAT, 1, 0, kIOReturnSuccess),
-        DIRECT_OUTPUTS(32), DIRECT_OUTPUTS(48),
-        OUTPUT(224, 192), OUTPUT(225, 193), OUTPUT(226, 192), OUTPUT(227, 193),
-        READY, BELIEVED_IDENTITY(42), UNLOCK
-    };
-#undef DIRECT_OUTPUTS
-#undef OUTPUT
+
     static const RestoreTransfer held[] = {LOCK, READY, BELIEVED_IDENTITY(42)};
     static const RestoreTransfer unlock[] = {UNLOCK};
     static const RestoreTransfer sleepWake[] = {LOCK, UNLOCK};
@@ -2087,8 +2210,11 @@ static void check_reset_output_once(void)
     CHECK(!reset_output_still_needed(6, 7), "an output rebuilt while the request waited is not restarted again");
 }
 
+#include "USBProtectedPairsTests.h"
+
 int main(void)
 {
+    test_protected_pairs();
     check_write_shadow();
     check_digital_write_held();
     check_reset_output_once();

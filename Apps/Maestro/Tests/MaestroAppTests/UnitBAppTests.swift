@@ -178,15 +178,28 @@ struct UnitBAppTests {
     }
 
     @Test("Converters: simulation keeps its own routes, presets spare converters, connect resets first")
+    @MainActor
     func converterApp() throws {
         #expect(AppState.converterRoutingStoreSignature("p1u1r03", simulated: true) == "sim:p1u1r03")
         #expect(AppState.converterRoutingStoreSignature("p1u1r03", simulated: false) == "p1u1r03")
         #expect(AppState.presetWritesSymphonySettings(connectedUnit: nil))
         #expect(!AppState.presetWritesSymphonySettings(connectedUnit: .ad16x))
-        let state = try source("AppState.swift")
-        #expect(state.contains("await replayConverterRouting(resetFirst: true)\n            return"))
-        #expect(state.contains("system.driverSupportsConverterControls else { return nil }"))
-        #expect(state.contains("isSimulatingCards: cardSimulation != nil || connectionMode == .simulated"))
+        let app = AppState()
+        let allConverters = try #require(ConverterSystem(simulationName: "dd16x|dd16x"))
+        let mixed = ConverterSystem(source: .simulation, ports: [[], allConverters.ports[1]],
+                                    port2Counted: true)
+        app.connectionMode = .hardware
+        app.transportType = .thunderbolt
+        app.servingDextBuild = .build(156)
+        app.converterSystem = mixed
+        #expect(!app.mixedPort2ConverterRouting)
+        #expect(app.converterRoutingLayout == nil)
+        app.servingDextBuild = .build(157)
+        #expect(!app.mixedPort2ConverterRouting)
+        app.servingDextBuild = .build(158)
+        app.secondPortState = SecondPortState(portCount: 2, audio: SecondPortState.audioActiveFlag)
+        #expect(app.mixedPort2ConverterRouting)
+        #expect(app.converterRoutingLayout?.hostOffset == 32)
     }
 
     @Test("Software Return 1-2 is saved only when the driver says unit B is gone")

@@ -22,19 +22,29 @@ extension AppState {
     func writeUSBRoute(destination: UInt8, source: UInt8, device: any DeviceConnection,
                        restoring: Bool = false) async throws -> CardWriteResult {
         let address = PropertyAddress(selector: .routing, scope: .output, element: UInt32(destination))
-        if let mixer = CardOutputTableOrder.mixer(ofSource: source),
-           device is XPCDeviceConnection, !usbMixerIsWritten(mixer) {
-            try await device.setProperty(address, value: .uint32(UInt32(SymphonyIORoutingAddress.none)))
-            usbRestoreOwed = true
-            if !restoring {
-                outputRouteDeferredSinceSave = true
+        let generation = unitAGeneration
+        do {
+            if let mixer = CardOutputTableOrder.mixer(ofSource: source),
+               device is XPCDeviceConnection, !usbMixerIsWritten(mixer) {
+                try await device.setProperty(address, value: .uint32(UInt32(SymphonyIORoutingAddress.none)))
+                usbRestoreOwed = true
+                if !restoring {
+                    outputRouteDeferredSinceSave = true
+                    usbRestoreRetryAfter = .distantPast
+                }
+                updateRestoreStatus()
+                return .deferred
+            }
+            try await device.setProperty(address, value: .uint32(UInt32(source)))
+            return .written
+        } catch {
+            if !restoring, self.device === device, unitAGeneration == generation,
+               device is XPCDeviceConnection, (usbHelperVersion ?? 0) >= XPCDeviceConnection.protectedPairsHelperVersion {
+                usbRestoreOwed = true
                 usbRestoreRetryAfter = .distantPast
             }
-            updateRestoreStatus()
-            return .deferred
+            throw error
         }
-        try await device.setProperty(address, value: .uint32(UInt32(source)))
-        return .written
     }
 
     /// Whether the Mixer page may send a mixer's strips to the unit. Over
@@ -99,11 +109,14 @@ extension AppState {
         }
         let outputs = SymphonyIORoutingAddress.ioBoard0Base..<(SymphonyIORoutingAddress.ioBoard1Base
             &+ UInt8(SymphonyIORoutingAddress.channelsPerIOBoard))
+        let silenced = device.restoreSilencedPairs
         for destination in outputs {
+            let pair = (destination - outputs.lowerBound) / 2
             if let source = saved[destination] {
                 add(destination, source)
-            } else if unknown, let direct = SymphonyIOHeadphoneRouting.bootTableSource(
+            } else if unknown || silenced & (1 << pair) != 0, let direct = SymphonyIOHeadphoneRouting.bootTableSource(
                 forDestination: destination, transport: .usb) {
+                // With no saved route, helper 6 already left this output on boot direct.
                 add(destination, direct)
             }
         }
