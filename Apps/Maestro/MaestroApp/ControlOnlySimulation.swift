@@ -1,0 +1,198 @@
+import Foundation
+import MaestroCore
+import MaestroDevice
+
+struct ControlOnlySimulation {
+    static let argument = "--simulate-control-only"
+    static var isRequested: Bool { CommandLine.arguments.contains(argument) }
+    let mode: USBMode
+    let cards: CardConfiguration
+
+    static func request(in arguments: [String]) throws -> Self? {
+        guard arguments.contains(argument) else { return nil }
+        func operand(_ option: String) throws -> String {
+            guard let index = arguments.firstIndex(of: option), index + 1 < arguments.count,
+                  arguments.lastIndex(of: option) == index else { throw invalidArguments }
+            return arguments[index + 1]
+        }
+        let mode: USBMode
+        switch try operand(argument) {
+        case "hd": mode = .proToolsHD
+        case "standalone": mode = .standalone
+        default: throw invalidArguments
+        }
+        let pair = arguments.contains("--simulate-cards") ? try operand("--simulate-cards") : "3,4"
+        let slots = pair.split(separator: ",", omittingEmptySubsequences: false)
+        guard slots.count == 2, let first = UInt8(slots[0]).flatMap(IOCardType.init(rawValue:)),
+              let second = UInt8(slots[1]).flatMap(IOCardType.init(rawValue:)) else { throw invalidArguments }
+        let cards = CardConfiguration(slot1: first, slot2: second)
+        try cards.validate()
+        return Self(mode: mode, cards: cards)
+    }
+
+    private static var invalidArguments: DeviceConnectionError {
+        .transportError("Expected --simulate-control-only hd|standalone [--simulate-cards 3,4].")
+    }
+}
+
+/// A volatile register file behind the same flagged reads and edits used on USB.
+/// The app's control-only row providers supply the legal choices and build the
+/// requests. Nothing here forwards a request or implements helper admission.
+actor SimulatedControlOnlyTransport: XPCTransport {
+    private struct Register: Hashable {
+        let command: SymphonyIOCommand
+        let value, index: UInt16
+        init(_ command: SymphonyIOCommand, _ value: UInt16 = 0, _ index: UInt16 = 0) {
+            self.command = command
+            self.value = value
+            self.index = index
+        }
+    }
+
+    let report: XPCHelperVersionReply
+    let isConnected = true
+    private let cards: [UInt8]
+    private var settings: [Register: UInt8] = [:]
+    private var meterFrame = 0
+    private var types: [Register: UInt8] = [:]
+    private var trims: [Register: UInt8] = [:]
+    private var preferences: [UInt8]
+    private(set) var lastWrite: USBControlRequest?
+    private(set) var headphoneRoutes: [UInt8: UInt8] = [:]
+
+    init(_ simulation: ControlOnlySimulation) {
+        let pair = simulation.cards
+        let layout = CardLayout(slot1: pair.slot1, slot2: pair.slot2)
+        let inputBank = SymphonyIOMonitorDefaults.meterSourceBank1(hasAnalogInputs: pair.analogInputChannels > 0)
+        let outputBank = SymphonyIOMonitorDefaults.meterSourceBank2(hasAnalogOutputs: pair.analogOutputChannels > 0)
+        preferences = [inputBank.rawValue, outputBank.rawValue, 2, 1]
+        cards = [pair.slot1.rawValue, pair.slot2.rawValue]
+        report = XPCHelperVersionReply(version: 13, followFrontPanel: false,
+            controlOnlyProductID: simulation.mode.productID, controlOnlyMode: simulation.mode,
+            controlOnlyIdentity: 0x1234, controlOnlyHeadphonesAndInserts: true,
+            controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
+            controlOnlyMonitor: true, controlOnlyMeters: true, token: 1, firmware: "4.5.6")
+        if simulation.mode == .proToolsHD {
+            settings[Register(.proToolsStarSync)] = 1
+            let source = UInt8(layout.headphoneSources.first?.id ?? 0)
+            settings[Register(.headphoneAssignments)] = source | (source << 4)
+        }
+        settings[Register(.speakerOutputMode)] = SymphonyIOMonitorDefaults.speakerMode(analogOutputChannels: pair.analogOutputChannels).rawValue
+        settings[Register(.speakerOutputVolume)] = SymphonyIOMonitorDefaults.levelAttenuationDB
+        settings[Register(.speakerOutputMute)] = 0
+        settings[Register(.activeSpeakerSet)] = 1
+        for index: UInt16 in 0...2 {
+            settings[Register(.monitorOutputDim, 0, index)] = index == 2 ? 1 : 0
+            settings[Register(.monitorSumToMono, 0, index)] = 0
+            if index < 2 {
+                settings[Register(.headphoneVolume, 0, index)] = 24 + UInt8(index)
+                settings[Register(.headphoneMute, 0, index)] = 0
+            }
+        }
+        for (slot, card) in [pair.slot1, pair.slot2].enumerated() {
+            let index = UInt16(slot)
+            if card.hasOpticalPorts { settings[Register(.opticalFormat, 0, index)] = 0 }
+            if card.hasSPDIFCoax {
+                settings[Register(.spdifCoaxReplaceInput, 0, index)] = 0
+                settings[Register(.spdifCoaxMirrorOutput, 0, index)] = 1
+            }
+        }
+        for input in [true, false] {
+            let count = input ? pair.analogInputChannels : pair.analogOutputChannels
+            for channel in 0..<count {
+                let index = UInt16(channel)
+                let direction = USBValueEncoding.split(USBValueEncoding.channelValue(channel: index, isOutput: !input)).wValue
+                let preamp = input && pair.hasMicPre && channel < 8
+                let level: AnalogInputLevel = switch (preamp, channel) {
+                case (true, 0): .mic
+                case (true, 1): .instrument
+                default: .plus4dBu
+                }
+                types[Register(.currentAnalogInputType, direction, index)] = UInt8(level.rawValue)
+                settings[Register(.digitalReferenceLevel, direction, index)] = 2
+                if input { settings[Register(.softLimit, 0, index)] = 0 }
+                if preamp {
+                    for command: SymphonyIOCommand in [.phaseInverse, .highPassFilter, .phantomPower, .channelGroup, .insert, .insertEnable] {
+                        settings[Register(command, 0, index)] = 0
+                    }
+                    if channel == 0 {
+                        settings[Register(.insert, 0, index)] = 1 // insert 1 assigned to mic 1
+                        settings[Register(.insertEnable, 0, index)] = 1
+                    }
+                    settings[Register(.micGain, 0, index)] = 37
+                    settings[Register(.instrumentGain, 0, index)] = 18
+                }
+            }
+        }
+    }
+
+    func helperVersionInfo() async -> XPCHelperVersionReply? { report }
+
+    func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        guard let command = SymphonyIOCommand(rawValue: bRequest) else { throw DeviceConnectionError.notConnected }
+        let key = Register(command, wValue, wIndex)
+        let bytes: [UInt8]
+        switch (command, wValue, wIndex) {
+        case (.optionBoardType, 0, 0...1): bytes = [cards[Int(wIndex)]]
+        case (.clockRateAndLock, 0, 0): bytes = [1, 0, 1, 0x77, 0] // locked at 96 kHz
+        case (.getCurrentPreferenceSettings, 0, 0): bytes = preferences
+        case (.tdmMeterData, 0, 0...1):
+            meterFrame = (meterFrame + 1) % 1000
+            bytes = (0..<32).flatMap { channel -> [UInt8] in
+                let phase = Double(meterFrame + 5 * channel + Int(wIndex) * 3) * 0.13
+                let level = UInt16(12000 * pow((1 + sin(phase)) / 2, 2))
+                let word = level | (level >= 11980 ? 0x8000 : 0)
+                return [UInt8(truncatingIfNeeded: word), UInt8(word >> 8)]
+            }
+        case (.analogReferenceLevel, _, _):
+            let direction = wValue & 0x8000
+            guard let type = types[Register(.currentAnalogInputType, direction, wIndex)],
+                  wValue == direction | UInt16(type) else { throw DeviceConnectionError.notConnected }
+            bytes = [1, trims[key] ?? 0]
+        default:
+            guard let byte = types[key] ?? settings[key] else { throw DeviceConnectionError.notConnected }
+            bytes = [byte]
+        }
+        guard bytes.count == dataLength else { throw DeviceConnectionError.notConnected }
+        return XPCPropertyReply(status: 0, data: Data(bytes))
+    }
+
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        guard let command = SymphonyIOCommand(rawValue: bRequest), let byte = data.first else {
+            throw DeviceConnectionError.notConnected
+        }
+        let key = Register(command, wValue, wIndex)
+        switch (command, wValue, wIndex, data.count) {
+        case (.frontPanelMeterShow, 0, 0...1, 1): preferences[Int(wIndex)] = byte
+        case (.overHold, 0, 0, 1): preferences[2] = byte
+        case (.peakHold, 0, 0, 1): preferences[3] = byte
+        case (.analogReferenceLevel, _, _, 2):
+            let level = Register(.currentAnalogInputType, wValue, wIndex)
+            guard types[level] != nil else { throw DeviceConnectionError.notConnected }
+            types[level] = byte
+            if data[1] != SymphonyIOConstants.doNotSetTrimValue {
+                trims[Register(command, wValue | UInt16(byte), wIndex)] = data[1]
+            }
+        case (.audioRouting, 0, 0, 2) where report.controlOnlyMode == .proToolsHD:
+            guard SymphonyIOHeadphoneRouting.Headphone.allCases.contains(where: {
+                $0.destinations.left == byte || $0.destinations.right == byte
+            }) else { throw DeviceConnectionError.notConnected }
+            headphoneRoutes[byte] = data[1]
+        case (.clearMeters, 0, 0, 1) where byte == 1: break
+        default:
+            guard data.count == 1, settings[key] != nil else { throw DeviceConnectionError.notConnected }
+            settings[key] = byte
+        }
+        lastWrite = USBControlRequest(direction: .write, request: bRequest, value: wValue, index: wIndex, data: data)
+    }
+
+    // Audio-mode entry points have no backing device.
+    func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws { throw DeviceConnectionError.notConnected }
+    func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply { throw DeviceConnectionError.notConnected }
+    func getSoftwareMeterLevels() async -> (Float, Float)? { nil }
+    nonisolated func setSwReturnMute(_ muted: Bool) {}
+    nonisolated func setSwReturnLevel(_ dB: Double) {}
+    nonisolated func setSwReturnProcessing(_ enabled: Bool) {}
+    nonisolated func resetAudioOutput() {}
+    nonisolated func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) {}
+}

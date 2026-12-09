@@ -1,0 +1,331 @@
+import SwiftUI
+import MaestroCore
+import MaestroDevice
+
+enum ControlOnlyChannelField: String, CaseIterable {
+    case level = "analog level", digital = "digital reference", trim
+    case softLimit = "soft limit", gain, phase = "polarity invert", hpf = "high-pass filter"
+    case phantom = "phantom power", group = "gain group", insert = "Insert", insertReturn = "Insert return"
+}
+
+enum ControlOnlySpeakerSwitch: String, CaseIterable {
+    // SymphonyIO.cpp:6116-6118 clears the speaker switches in this order.
+    case sum = "Sum to Mono", dim = "Dim", mute = "Mute"
+
+    var address: PropertyAddress {
+        switch self {
+        case .sum: PropertyAddress(selector: .outputSumToMono)
+        case .dim: PropertyAddress(selector: .outputDim)
+        case .mute: PropertyAddress(selector: .outputMute)
+        }
+    }
+}
+
+enum ControlOnlyKey: Hashable {
+    case monitor(AudioPropertySelector)
+    case speakerSwitch(ControlOnlySpeakerSwitch)
+    case channel(NavigationArea, Int, ControlOnlyChannelField)
+    case coax(NavigationArea, Int), optical(Int), headphone(Int), bank(Int)
+    case mainFormat, peakHold, overHold, loopSync
+
+    var label: String {
+        switch self {
+        case let .channel(area, index, field): "\(area.rawValue) \(index + 1) \(field.rawValue)"
+        case let .coax(area, slot): "Module \(slot + 1) coax \(area == .input ? "replaces" : "mirrors")"
+        case let .optical(slot): "Module \(slot + 1) optical format"
+        case let .headphone(number): "Headphone \(number) source"
+        case let .bank(number): "Meter bank \(number)"
+        case let .monitor(selector): ControlOnlyMonitor.label(selector)
+        case let .speakerSwitch(control): control.rawValue
+        case .mainFormat: "Analog Out Format"
+        case .peakHold: "Peak hold"
+        case .overHold: "Over hold"
+        case .loopSync: "Use Loop Sync"
+        }
+    }
+}
+
+/// A snapshot of the controls read on one attachment. Menus capture this
+/// snapshot so a selection can't be delivered to a replacement unit.
+@MainActor
+struct ControlOnlyPage {
+    let state: AppState
+    let unit: ControlOnlyConnection
+    let layout: CardLayout?
+    let settings: [ControlOnlyKey: ControlOnlySetting]
+
+    init?(_ state: AppState) {
+        guard state.isControlOnlyUnit, let unit = state.controlOnly else { return nil }
+        self.state = state
+        self.unit = unit
+        let rows = Dictionary(uniqueKeysWithValues: state.controlOnlyRows.map { ($0.key, $0) })
+        settings = rows
+        if let first = state.controlOnlyCards.0, let second = state.controlOnlyCards.1 {
+            let coax = (0..<2).map { slot in
+                UInt32(rows[.coax(.input, slot)]?.value ?? 0)
+            }
+            layout = CardLayout(slot1: first, slot2: second, naming: .init(spdifReplace: coax))
+        } else {
+            layout = nil
+        }
+    }
+
+    @discardableResult
+    func edit(_ row: ControlOnlySetting, to value: UInt8) -> Task<Void, Never> {
+        Task { await state.editControlOnly(row, to: value, on: unit) }
+    }
+
+    var monitorRows: [ControlOnlySetting] {
+        let keys: [ControlOnlyKey] = [.mainFormat] + ControlOnlySpeakerSwitch.allCases.map(ControlOnlyKey.speakerSwitch)
+            + [.headphone(1), .headphone(2)]
+        return keys.compactMap { settings[$0] }
+    }
+
+    func strips(for area: NavigationArea) -> [ControlOnlyStrip] {
+        guard let layout else { return [] }
+        let count = area == .input ? layout.analogInputStripCount : layout.analogOutputStripCount
+        return (0..<count).compactMap { ControlOnlyStrip(page: self, area: area, index: $0) }
+    }
+}
+
+/// Projects wire values into the same channel models the audio strips render.
+/// Missing controls have no callback and never display a model default.
+@MainActor
+struct ControlOnlyStrip: Identifiable {
+    let page: ControlOnlyPage
+    let area: NavigationArea
+    let id: Int
+    let level: AnalogInputLevel
+
+    init?(page: ControlOnlyPage, area: NavigationArea, index: Int) {
+        guard let byte = page.settings[.channel(area, index, .level)]?.value,
+              let level = AnalogInputLevel(rawValue: UInt32(byte)) else { return nil }
+        self.page = page
+        self.area = area
+        self.id = index
+        self.level = level
+    }
+
+    subscript(_ field: ControlOnlyChannelField) -> ControlOnlySetting? {
+        page.settings[.channel(area, id, field)]
+    }
+
+    var fixedInputLevelLabel: String? {
+        guard area == .input, let row = self[.level], row.choices.count == 1 else { return nil }
+        return row.displayed
+    }
+
+    var showsSignalMeter: Bool { page.unit.supportsMeters && !page.state.controlOnlyMetersUnavailable }
+
+    var trimStep: Double { InputChannelLogic.trimRange(for: level)?.step ?? 0.1 }
+    var trim: Double { Double(Int8(bitPattern: self[.trim]?.value ?? 0)) * trimStep }
+
+    var input: InputChannelState {
+        InputChannelState(gain: Double(self[.gain]?.value ?? 0), phantom: self[.phantom]?.value == 1,
+                          phase: self[.phase]?.value == 1, hpf: self[.hpf]?.value == 1,
+                          softLimit: UInt32(self[.softLimit]?.value ?? 0), inputType: level.rawValue, trim: trim,
+                          digitalRefLevel: UInt32(self[.digital]?.value ?? 0), group: UInt32(self[.group]?.value ?? 0),
+                          insert: UInt32(self[.insert]?.value ?? 0), insertReturn: self[.insertReturn]?.value == 1)
+    }
+
+    var output: OutputChannelState {
+        OutputChannelState(analogRefLevel: level.rawValue, digitalRefLevel: UInt32(self[.digital]?.value ?? 0), trim: trim)
+    }
+
+    func action<T>(_ field: ControlOnlyChannelField, encode: @escaping (T) -> UInt8) -> ((T) -> Void)? {
+        guard let row = self[field] else { return nil }
+        return { page.edit(row, to: encode($0)) }
+    }
+
+    var trimAction: ((Double) -> Void)? {
+        action(.trim) { UInt8(bitPattern: Int8(($0 / trimStep).rounded())) }
+    }
+}
+
+struct ControlOnlyRack: View {
+    let page: ControlOnlyPage
+    let area: NavigationArea
+    @State private var showTrims = false
+    /// Measured height of an analog strip, so the digital meters match it as on the normal pages.
+    @State private var analogStripHeight: CGFloat = 0
+    @State private var confirmReset = false
+    @State private var windowVisible = false
+    @State private var editing: Int?
+    @FocusState private var focus: Int?
+
+    var body: some View {
+        let strips = page.strips(for: area)
+        VStack(alignment: .leading, spacing: 0) {
+            if strips.contains(where: { $0[.trim] != nil }) {
+                HStack {
+                    Button(showTrims ? "Hide Trims" : "Show Trims") { showTrims.toggle() }
+                    Button("Reset Trims") { confirmReset = true }
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .alert("Reset All \(area.rawValue) Trims?", isPresented: $confirmReset) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Reset All Trims", role: .destructive) {
+                        Task { await page.state.resetControlOnlyTrims(area, on: page.unit) }
+                    }
+                }
+            }
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {   // horizontal only, as Input/Output
+                        // As Input/Output: strips and dividers are as tall as the
+                        // strips' content; the rack fills the page so the scroll
+                        // bar sits flush at the bottom.
+                        rack(strips, height: StripRackSizing.height(in: viewport.size.height))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .frame(minHeight: StripRackSizing.height(in: viewport.size.height), alignment: .top)
+                            .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 8)
+                    }
+                    .defaultScrollAnchor(.topLeading, for: .alignment)
+                    .onChange(of: editing) { _, id in if let id { proxy.scrollTo(id) } }
+                }
+            }
+        }
+        .onAppear { windowVisible = page.state.usbMeterWindowVisible() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification))) { _ in
+            windowVisible = page.state.usbMeterWindowVisible()
+        }
+        .task(id: windowVisible && !page.state.hardwareWritesSuspended ? area : nil) {
+            guard windowVisible, !page.state.hardwareWritesSuspended, let poll = page.state.controlOnlyMeterPoll else { return }
+            defer {
+                if page.state.controlOnlyMeterPoll === poll {
+                    poll.stop(page.state, area: area)
+                }
+            }
+            let clock = ContinuousClock()
+            while !Task.isCancelled, page.state.controlOnly === page.unit {
+                let next = clock.now + ControlOnlyMeterPoll.interval
+                await poll.tick(page.state, unit: page.unit, area: area)
+                let retry = poll.secondsUntilEligible(now: page.state.controlOnlyNow())
+                try? await clock.sleep(until: max(next, clock.now + .seconds(retry)))
+            }
+        }
+        .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
+            ForEach(page.state.controlOnlyRows.filter { $0.area == area && page.state.controlOnlyFailedEdits[$0.id] != nil }) { row in
+                if let target = page.state.controlOnlyFailedEdits[row.id], !row.unavailable.contains(target),
+                   let choice = row.choices.first(where: { $0.0 == target }) {
+                    Button("Retry \(row.id) (\(choice.1))") { page.edit(row, to: target) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .disabled(page.state.hardwareWritesSuspended)
+        .allowsHitTesting(!page.state.controlOnlyBusy)   // no grey flash on every edit
+    }
+
+    private func rack(_ strips: [ControlOnlyStrip], height: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            AnalogChannelStrips(indices: strips, before: { _ in EmptyView() }) { strip in
+                let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: $focus) { current, forward in
+                    LevelEntry.neighbour(of: current, in: strips.map(\.id), forward: forward) { index in
+                        page.settings[.channel(area, index, .gain)] != nil ||
+                        (showTrims && page.settings[.channel(area, index, .trim)] != nil)
+                    }
+                }
+                if area == .input {
+                    InputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry)
+                        .background(GeometryReader { geo in
+                            Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
+                        })
+                        .id(strip.id)
+                } else {
+                    OutputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry)
+                        .background(GeometryReader { geo in
+                            Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
+                        })
+                        .id(strip.id)
+                }
+            }
+            if area == .output {
+                if page.unit.supportsMonitor {
+                    Divider().opacity(0.4)
+                    AudioOutputControlsView(appState: page.state, monitorFor: page)
+                } else { monitorColumn }
+            }
+            let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
+            if !coax.isEmpty {
+                Divider().opacity(0.4)
+                DigitalCoaxColumn(isInput: area == .input) {
+                    ForEach(coax) { row in coaxMenu(row) }
+                }
+            }
+            if page.unit.supportsMeters, let layout = page.layout {
+                let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
+                ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                    Divider().opacity(0.4)
+                    ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
+                        .opacity(page.state.controlOnlyMetersUnavailable ? 0 : 1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var monitorColumn: some View {
+        let rows = page.monitorRows.filter { $0.edit != nil }
+        if !rows.isEmpty {
+            Divider().opacity(0.4)
+            VStack(spacing: 6) { ForEach(rows) { row in menu(row) } }
+                .frame(width: 128).padding(.horizontal, 8).padding(.vertical, 6)
+        }
+    }
+
+    @ViewBuilder private func coaxMenu(_ row: ControlOnlySetting) -> some View {
+        if case let .coax(area, slot) = row.key {
+            let pair = slot == 0 ? "1-2" : "3-4"
+            VStack(alignment: .leading, spacing: 2) {
+                Text("SPDIF Coax\n\(pair) \(area == .input ? "Replaces" : "Mirrors")")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                PillMenu(text: row.displayed, fontSize: 9, pillHeight: 20, toolTip: row.id,
+                         options: row.choices.map { value, name in (name, { page.edit(row, to: value) }) })
+                    .accessibilityLabel(row.id)
+                    .accessibilityValue(row.displayed)
+            }
+        }
+    }
+
+    private func menu(_ row: ControlOnlySetting) -> some View {
+        VStack(spacing: 3) {
+            Text(row.key == .mainFormat ? "Main Output" : row.id).font(.caption.bold())
+            DisablablePillMenu(text: row.displayed, toolTip: row.id,
+                               options: row.choices.map { byte, name in
+                (name, !row.unavailable.contains(byte), { page.edit(row, to: byte) })
+            })
+            .disabled(row.choices.count < 2)
+            .accessibilityLabel(row.id)
+            .accessibilityValue(row.displayed)
+        }
+    }
+}
+
+private struct ControlOnlyDigitalMeter: View {
+    let state: AppState
+    let pair: CardLayout.DigitalPair
+    let input: Bool
+    let height: CGFloat
+
+    var body: some View {
+        let levels = input ? state.digitalInputMeterLevels : state.digitalOutputMeterLevels
+        let peaks = input ? state.digitalInputPeakHold : state.digitalOutputPeakHold
+        let bank: DisplayMeterBank = input ? .digitalInput : .digitalOutput
+        func sample(_ values: [Double], _ offset: Int) -> Double {
+            guard let i = pair.meterIndex, values.indices.contains(i + offset) else { return -60 }
+            return values[i + offset]
+        }
+        return ADATStereoPairView(label: pair.label, leftLevel: sample(levels, 0), rightLevel: sample(levels, 1),
+                                  leftPeak: sample(peaks, 0), rightPeak: sample(peaks, 1), matchHeight: height,
+                                  alignInputMeter: input, alignOutputMeter: !input,
+                                  showZoneColoring: state.showMeterZoneColoring,
+                                  leftOver: state.meterIsOver(bank, pair.meterIndex),
+                                  rightOver: state.meterIsOver(bank, pair.meterIndex, offset: 1), onClear: state.clearMeters)
+    }
+}

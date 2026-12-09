@@ -194,7 +194,7 @@ extension AppState {
     }
 
     var followFrontPanelAvailable: Bool {
-        connectionMode == .hardware && device is XPCDeviceConnection && connectedUnit == nil &&
+        !isControlOnlyUnit && connectionMode == .hardware && device is XPCDeviceConnection && connectedUnit == nil &&
             usbHelperVersionKnown && followFrontPanelHelperKnown &&
             (usbHelperVersion ?? 0) >= XPCDeviceConnection.frontPanelFollowHelperVersion
     }
@@ -220,6 +220,15 @@ extension AppState {
         let answered = info?.version ?? 0
         usbHelperVersionKnown = info != nil
         if usbHelperVersion != answered { usbHelperVersion = answered }
+        if answered >= XPCDeviceConnection.restorePlanHelperVersion {
+            xpc.planWriteCompleted = { [weak self, weak xpc] in
+                if let self, let xpc { self.scheduleUSBPlanPublish(on: xpc) }
+            }
+            xpc.savedSettingDidChange = { [weak self, weak xpc] in
+                guard let self, let xpc, self.device === xpc else { return }
+                self.usbSavedPlanChanged()
+            }
+        }
         followFrontPanelHelperKnown = info?.followFrontPanel != nil
         followFrontPanelHelperValue = info?.followFrontPanel ?? false
         if usbKeysMoveSpeakerOnly {
@@ -230,7 +239,7 @@ extension AppState {
 
     @MainActor
     func requestFollowFrontPanelChange(_ enabled: Bool) {
-        guard followFrontPanelAvailable, !followFrontPanelWriteInProgress,
+        guard !isControlOnlyUnit, followFrontPanelAvailable, !followFrontPanelWriteInProgress,
               enabled != followFrontPanelHelperValue,
               let xpc = device as? XPCDeviceConnection else { return }
         let connection = ObjectIdentifier(xpc)

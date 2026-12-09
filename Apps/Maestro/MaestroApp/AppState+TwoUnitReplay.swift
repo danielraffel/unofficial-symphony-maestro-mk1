@@ -490,6 +490,13 @@ extension AppState {
     func validateHardwareAfterWake(_ connection: any DeviceConnection) async -> Bool {
         guard hardwareSleepState == .validating, device === connection else { return false }
         let generation = wakeValidationGeneration
+        if let unit = connection as? ControlOnlyConnection {
+            guard let info = await unit.transport.helperVersionInfo(), info.token == controlOnlyReport?.token,
+                  hardwareSleepState == .validating, device === unit, generation == wakeValidationGeneration else { return false }
+            finishWakeValidation(unit)
+            await refreshControlOnlySettings(unit)
+            return true
+        }
         let valid = await WakeReadDeadline.validate(connection, timeout: wakeReadTimeout)
         guard valid, !Task.isCancelled, hardwareSleepState == .validating,
               generation == wakeValidationGeneration, device === connection else { return false }

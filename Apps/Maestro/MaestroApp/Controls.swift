@@ -537,6 +537,8 @@ struct FaderView: View {
     /// Called for user-driven changes with the value before the gesture.
     var onUserChangeWithOld: ((Double, Double) -> Void)? = nil
 
+    var onDragStateChange: ((Bool) -> Void)? = nil
+
     @Environment(\.colorScheme) private var colorScheme
 
     /// See `RotaryKnobView.faceScheme`.
@@ -673,6 +675,7 @@ struct FaderView: View {
                             .onChanged { gesture in
                                 if !isDragging {
                                     isDragging = true
+                                    onDragStateChange?(true)
                                     // A whole-step fader holding a fraction
                                     // (a level saved before it stepped in
                                     // whole dB) starts from the step below,
@@ -700,6 +703,7 @@ struct FaderView: View {
                             }
                             .onEnded { gesture in
                                 isDragging = false
+                                onDragStateChange?(false)
                                 onBatchDragEnd?()
                                 // A double-click that did not move: reset, read
                                 // from the mouse event itself (the drag above
@@ -964,15 +968,22 @@ struct LEDMeterView: View {
 
     /// Canvas-drawn dB scale aligned to the very top and bottom of the meter.
     /// The canvas is slightly taller than the meter to prevent label clipping at extremes.
-    private let scalePad: CGFloat = 5  // extra space top/bottom for label text
+    private static let scaleWidth: CGFloat = 30
+    private static let scalePad: CGFloat = 5  // extra space top/bottom for label text
+
+    // Keep gain, trim and the preamp rows on the audio strip grid when USB carries no meters.
+    static func emptyScaledLane(height: CGFloat, width: CGFloat) -> some View {
+        Color.clear.frame(width: width + scaleWidth, height: height + 2 * scalePad)
+            .accessibilityHidden(true)
+    }
 
     @ViewBuilder
     private func meterScaleCanvas(leftSide: Bool) -> some View {
         Canvas { context, size in
             let h = size.height
             // Inset by scalePad so labels at 0 dB (top) and -rangeDB (bottom) aren't clipped
-            let topY: CGFloat = scalePad + indicatorSpace + segmentHeight / 2
-            let bottomY: CGFloat = h - scalePad - segmentHeight / 2
+            let topY: CGFloat = Self.scalePad + indicatorSpace + segmentHeight / 2
+            let bottomY: CGFloat = h - Self.scalePad - segmentHeight / 2
 
             // Major marks — labeled
             for db in majorMarks {
@@ -1029,8 +1040,8 @@ struct LEDMeterView: View {
                 }
             }
         }
-        .frame(width: 30, height: height + scalePad * 2)
-        .offset(y: -scalePad)  // center the padded canvas on the meter
+        .frame(width: Self.scaleWidth, height: height + Self.scalePad * 2)
+        .offset(y: -Self.scalePad)  // center the padded canvas on the meter
     }
 
     private var segmentHeight: CGFloat {
@@ -1071,7 +1082,8 @@ struct LevelReadoutEntry<ID: Hashable> {
 
 /// Scroll identity of an Input or Output channel strip, so Tab can bring the
 /// strip whose trim value is being edited into view.
-struct TrimStripID: Hashable {
+struct TrimStripID: Hashable, Identifiable {
+    var id: Int { strip }
     let strip: Int
 }
 
@@ -1177,5 +1189,47 @@ struct EditableLevelReadout<ID: Hashable>: View {
             .onDisappear {
                 if isEditing { entry.editing.wrappedValue = nil }
             }
+    }
+}
+
+enum StripRackSizing {
+    static func height(in viewport: CGFloat) -> CGFloat {
+        max(0, viewport - 34) // vertical rack padding and the non-overlay scrollbar
+    }
+}
+
+/// Analog strips and the intervening unit labels share one grid on both I/O pages.
+struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View {
+    let indices: [Item]
+    @ViewBuilder var before: (Item) -> Before
+    @ViewBuilder var strip: (Item) -> Strip
+
+    var body: some View {
+        ForEach(indices) { item in
+            before(item)
+            if item.id != indices.first?.id { Divider().opacity(0.4) }
+            strip(item)
+        }
+    }
+}
+
+struct DigitalCoaxColumn<Menus: View>: View {
+    let isInput: Bool
+    @ViewBuilder var menus: () -> Menus
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("DIGITAL")
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+            menus()
+        }
+        .frame(width: isInput ? 96 : 110)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 5)
     }
 }

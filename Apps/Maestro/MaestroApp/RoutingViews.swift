@@ -408,6 +408,7 @@ struct InputRoutingView: View {
     /// the cache outranks the default, so a guess made while the card layout was
     /// still unknown would outlive the cards themselves. See ``RoutingStateCache``.
     private func persistChosenRows() {
+        appState.usbSavedPlanChanged()
         routingCache?.save(routes.filter { userChosenRows.contains($0.key) })
         appState.symphonyCardInputNamingRevision += 1
     }
@@ -1253,6 +1254,7 @@ struct OutputRoutingView: View {
     /// grid's twin of this and ``RoutingStateCache`` for why the derived table
     /// must never be written here.
     private func persistChosenRows() {
+        appState.usbSavedPlanChanged()
         routingCache?.save(routes.filter { userChosenRows.contains($0.key) })
         // A restore in progress (or one that deferred this route until its
         // mixer is written) starts again from what was just saved.
@@ -1806,6 +1808,21 @@ enum HeadphoneCrosspoint {
         lastApplied[headphone.rawValue] = id
     }
 
+    @MainActor
+    static func seedAfterReplay(_ plan: USBRecordedRestorePlan, device: XPCDeviceConnection, state: AppState) {
+        let packed = plan.seedHeadphoneRegister()
+        var followed: [Int: UInt32] = [:]
+        let routes = state.cachedOutputRouteMap()
+        for hp in SymphonyIOHeadphoneRouting.Headphone.allCases {
+            let selector: AudioPropertySelector = hp == .headphone1 ? .headphone1RoutingID : .headphone2RoutingID
+            if let packed, let saved = device.settingsStore.value(for: PropertyAddress(selector: selector))?.asUInt32,
+               UInt32((packed >> (4 * hp.rawValue)) & 15) == saved, state.usbHeadphoneSources(hp, cachedRoutes: routes) != nil {
+                followed[hp.rawValue] = saved
+            }
+        }
+        lock.withLock { lastApplied = followed }
+    }
+
     private static func recalled() -> [Int: UInt32] {
         lock.lock(); defer { lock.unlock() }
         return lastApplied
@@ -1842,13 +1859,14 @@ enum HeadphoneCrosspoint {
         cachedRoutes: [UInt8: UInt8],
         transport: TransportType = .usb,
         state: AppState,
-        restoring: Bool = false
+        restoring: Bool = false,
+        recordingTo recorder: XPCDeviceConnection? = nil
     ) async -> Bool {
         guard let pair = SymphonyIOHeadphoneRouting.outputPairDestinations(sourceID: sourceID) else {
             print("[Maestro] HP routing: source ID \(sourceID) is out of range 0-15 — skipping crosspoint")
             return false
         }
-        remember(headphone, sourceID)
+        if recorder == nil { remember(headphone, sourceID) }
 
         if transport == .thunderbolt, let reason = state.thunderboltChannelOrderUnknownReason {
             // Written once the order is known (`thunderboltChannelOrderDidChange`).
@@ -1877,9 +1895,9 @@ enum HeadphoneCrosspoint {
             let dest = SymphonyIOHeadphoneRouting.headphoneDestinations(headphone)
             if device is XPCDeviceConnection {
                 let left = try await state.writeUSBRoute(destination: dest.left, source: srcLeft,
-                                                         device: device, restoring: restoring)
+                                                         device: device, restoring: restoring, recordingTo: recorder)
                 let right = try await state.writeUSBRoute(destination: dest.right, source: srcRight,
-                                                          device: device, restoring: restoring)
+                                                          device: device, restoring: restoring, recordingTo: recorder)
                 guard left == .written, right == .written else {
                     print("[Maestro] HP\(headphone.rawValue + 1) crosspoint: outputs \(pair.left)/\(pair.right) are fed by a mixer that is not set yet; headphone disabled until it is")
                     return false

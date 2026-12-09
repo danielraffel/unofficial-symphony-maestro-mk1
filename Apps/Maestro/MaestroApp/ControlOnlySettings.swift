@@ -1,0 +1,535 @@
+import Foundation
+import MaestroCore
+import MaestroDevice
+import SwiftUI
+
+/// The existing 0x51 reply carries the lock byte and a big-endian measured rate.
+struct ControlOnlyClock {
+    let locked: Bool
+    let measuredRate: Int?
+
+    init?(_ reply: Data?) {
+        guard let reply, reply.count == 5, reply[0] <= 1 else { return nil }
+        locked = reply[0] == 1
+        let hz = reply.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+        measuredRate = (32_000...200_000).contains(hz) ? hz : nil
+    }
+}
+
+/// Values live for one helper attachment. Options are the bytes accepted by
+/// this particular module/channel. A row exists only after a successful read.
+struct ControlOnlySetting: Identifiable {
+    let key: ControlOnlyKey
+    var id: String { key.label }
+    let revision = UUID()
+    let area: NavigationArea
+    let choices: [(UInt8, String)]
+    var value: UInt8
+    var frontPanelRead: USBControlRequest?
+    var unavailable: Set<UInt8> = []
+    var retryOnFailure = false
+    let edit: (@MainActor (UInt8, ControlOnlyEdit) async throws -> Void)?
+
+    var displayed: String { choices.first { $0.0 == value }?.1 ?? "" }
+}
+
+/// Recheck the attachment and wake generation between transfers in a user edit.
+@MainActor
+struct ControlOnlyEdit {
+    let unit: ControlOnlyConnection
+    let current: () -> Bool
+    let didRoute: (USBControlRequest) -> Void
+
+    func write(_ request: USBControlRequest) async throws {
+        guard current() else { throw DeviceConnectionError.notConnected }
+        try await unit.userWrite(request)
+    }
+
+    func changeMainFormat(to selected: UInt8, validModes: [UInt8]) async throws {
+        let query = SymphonyIORequestBuilder.getSpeakerMode()
+        guard let mode = try await unit.read(query).first, validModes.contains(mode) else {
+            throw DeviceConnectionError.transportError("Main Output format could not be confirmed.")
+        }
+        guard mode != selected else { return }
+
+        // SymphonyIO.cpp:5733-5790,6111-6118. Only a user format change
+        // clears these switches. A failed read leaves that switch alone.
+        if unit.supportsMainOutputClears {
+            var enabled: [ControlOnlySpeakerSwitch] = []
+            for control in ControlOnlySpeakerSwitch.allCases {
+                guard current() else { throw DeviceConnectionError.notConnected }
+                let request = try SymphonyIOPropertyMapper.buildReadRequest(for: control.address)
+                guard (try? await unit.read(request).first) == 1 else { continue }
+                if control == .mute {
+                    guard current() else { throw DeviceConnectionError.notConnected }
+                    let level = try SymphonyIOPropertyMapper.buildReadRequest(for: PropertyAddress(selector: .outputLevel))
+                    guard let attenuation = try? await unit.read(level).first,
+                          attenuation < SymphonyIOConstants.speakerVolumeMaximum else { continue }
+                }
+                enabled.append(control)
+            }
+            for control in enabled {
+                try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: control.address, value: .bool(false)))
+            }
+        }
+        let format = PropertyAddress(selector: .speakerOutputMode)
+        try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: format, value: .uint32(UInt32(selected))))
+    }
+
+    func setHeadphone(_ hp: SymphonyIOHeadphoneRouting.Headphone, pair: UInt8) async throws {
+        // A verified read first: the helper's single-read check compares with
+        // the previous reply, which with meters running is a meter word (often
+        // zero, the same byte as "both headphones on the first pair").
+        _ = try await unit.read(SymphonyIORequestBuilder.getHeadphoneAssignments())
+        let saved = try await unit.headphoneAssignmentForEdit()
+        try await write(SymphonyIORequestBuilder.setHeadphoneAssignments(
+            hp1: hp == .headphone1 ? pair : saved & 15,
+            hp2: hp == .headphone2 ? pair : saved >> 4))
+        for route in hdHeadphoneRoutes(hp, pair: pair) {
+            try await write(route)
+            didRoute(route)
+        }
+    }
+
+    func changeType(_ request: USBControlRequest, previous: UInt8, preamp: Bool,
+                    inserts: [UInt32]?) async throws {
+        let channel = request.index
+        let mic = UInt8(AnalogInputLevel.mic.rawValue)
+        let instrument = UInt8(AnalogInputLevel.instrument.rawValue)
+        let target = request.data[0]
+        if preamp, target != mic {
+            let address = PropertyAddress(selector: .analogIOType, scope: .input, element: UInt32(channel))
+            let old = previous == mic ? mic : try await unit.read(SymphonyIOPropertyMapper.buildReadRequest(for: address))[0]
+            if old == mic {
+                let phantom = PropertyAddress(selector: .phantom, element: UInt32(channel))
+                try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: phantom, value: .bool(false)))
+                guard current(), try await unit.read(SymphonyIOPropertyMapper.buildReadRequest(for: phantom))[0] == 0 else {
+                    throw DeviceConnectionError.transportError("48 V could not be confirmed off.")
+                }
+            }
+            if unit.supportsHeadphonesAndInserts, target != instrument, old == mic || old == instrument {
+                guard let inserts else { throw DeviceConnectionError.transportError("Insert assignments are unavailable.") }
+                // As the original: free the insert, then the type write. Its
+                // line-type branch returns before the group reset
+                // (SymphonyIOBoard_MicPre8ch.cpp:454-466), so no group write here.
+                try await setInsert(0, channel: Int(channel), assignments: inserts)
+            }
+        }
+        try await write(request)
+    }
+
+    func setInsert(_ value: UInt8, channel: Int, assignments: [UInt32]) async throws {
+        var updated = assignments
+        updated[channel] = UInt32(value)
+        for request in SymphonyIORequestBuilder.setInsertAssignments(insertPerChannel: updated) {
+            try await write(request)
+        }
+        try await write(SymphonyIORequestBuilder.setInsertReturnEnable(channel: UInt16(channel), enabled: value != 0))
+    }
+}
+
+private typealias Headphone = SymphonyIOHeadphoneRouting.Headphone
+
+private func hdHeadphoneRoutes(_ hp: Headphone, pair: UInt8) -> [USBControlRequest] {
+    let source = 2 * pair
+    return [
+        SymphonyIORequestBuilder.setAudioRoute(destination: hp.destinations.left, source: source),
+        SymphonyIORequestBuilder.setAudioRoute(destination: hp.destinations.right, source: source + 1)
+    ]
+}
+
+extension AppState {
+    @MainActor
+    func refreshControlOnlySettings(_ unit: ControlOnlyConnection, recallHeadphones: Bool = true) async {
+        guard device === unit, !hardwareWritesSuspended else { return }
+        let generation = unitAGeneration
+        let wake = wakeValidationGeneration
+        controlOnlyBusy = true
+        defer { if device === unit, unitAGeneration == generation, wakeValidationGeneration == wake { controlOnlyBusy = false } }
+
+        func current() -> Bool {
+            device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+        }
+        var missing = false
+        func read(_ request: USBControlRequest) async -> Data? {
+            guard current() else { return nil }
+            let data = try? await unit.read(request)
+            if data == nil { missing = true }
+            return data
+        }
+        func card(_ slot: UInt16) async -> IOCardType? {
+            guard let byte = await read(SymphonyIORequestBuilder.getOptionBoardType(slot: slot))?.first else { return nil }
+            return IOCardType(rawValue: byte)
+        }
+        let first = await card(0)
+        let second = await card(1)
+        guard current() else { return }
+        controlOnlyCards = (first, second)
+        missing = missing || first == nil || second == nil
+        let layout = CardLayout(slot1: first ?? .none, slot2: second ?? .none)
+        var rows: [ControlOnlySetting] = []
+        typealias Choices = [(UInt8, String)]
+        let switches: Choices = [(0, "Off"), (1, "On")]
+        func appendEdit(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
+                        frontPanelRead: USBControlRequest? = nil, unavailable: Set<UInt8> = [], retryOnFailure: Bool = true,
+                        edit: @escaping @MainActor (UInt8, ControlOnlyEdit) async throws -> Void) {
+            guard let value else { missing = true; return }
+            guard choices.contains(where: { $0.0 == value }) else { return }
+            rows.append(ControlOnlySetting(key: key, area: area, choices: choices, value: value,
+                                           frontPanelRead: frontPanelRead, unavailable: unavailable, retryOnFailure: retryOnFailure, edit: edit))
+        }
+        func append(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
+                    frontPanelRead: USBControlRequest? = nil,
+                    write: @escaping (UInt8, ControlOnlyConnection) async throws -> USBControlRequest) {
+            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, retryOnFailure: false) { value, edit in
+                try await edit.write(write(value, edit.unit))
+            }
+        }
+        @discardableResult
+        func property(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ address: PropertyAddress,
+                      bool: Bool = false, frontPanel: Bool = false) async -> UInt8? {
+            guard let query = try? SymphonyIOPropertyMapper.buildReadRequest(for: address),
+                  let data = await read(query),
+                  let decoded = try? SymphonyIOPropertyMapper.decodeResponse(
+                    USBControlResponse(data: data, bytesTransferred: data.count), for: address) else { missing = true; return nil }
+            let value = bool ? data.first : decoded.asUInt32.flatMap(UInt8.init(exactly:))
+            guard let value else { missing = true; return nil }
+            guard choices.contains(where: { $0.0 == value }) else { return nil }
+            append(area, key, choices, value, frontPanelRead: frontPanel ? query : nil) { value, _ in
+                try SymphonyIOPropertyMapper.buildWriteRequest(for: address,
+                    value: bool ? .bool(value == 1) : .uint32(UInt32(value)))
+            }
+            return value
+        }
+
+        let rate = await read(SymphonyIORequestBuilder.getClockRateAndLock())
+        if current() { controlOnlyClock = ControlOnlyClock(rate) }
+
+        if unit.identifier.mode == .proToolsHD {
+            let op = SymphonyIOCommand.proToolsStarSync.rawValue
+            let star = await read(USBControlRequest(direction: .read, request: op, data: Data(count: 1)))?.first
+            // SymphonyIO.cpp:1272,1863-1874 and SymphonyIOControl.cpp:922-955.
+            append(.deviceSettings, .loopSync, [(0, "On"), (1, "Off")], star) { byte, _ in
+                USBControlRequest(direction: .write, request: op, data: Data([byte]))
+            }
+        }
+        let holds: Choices = [(0, "Off"), (1, "2 seconds"), (2, "Infinite")]
+        await property(.deviceSettings, .peakHold, holds, PropertyAddress(selector: .peakHoldMode))
+        await property(.deviceSettings, .overHold, holds + [(3, "Auto clear")], PropertyAddress(selector: .oversHoldMode))
+
+        var savedHeadphones: [(Headphone, UInt8)] = []
+        if unit.supportsMainOutputFormat {
+            let mode = await read(SymphonyIORequestBuilder.getSpeakerMode())?.first
+            if first != nil && second != nil {
+                let modes = SpeakerOutputLogic.availableModes(analogOutputChannels: layout.analogOutputStripCount,
+                                                             module1IsTwoBySix: layout.slot1 == .twoBySix)
+                let choices = modes.map { (UInt8($0), SpeakerOutputLogic.name($0)) }
+                appendEdit(.output, .mainFormat, choices, mode, retryOnFailure: false) { selected, edit in
+                    try await edit.changeMainFormat(to: selected, validModes: choices.map { $0.0 })
+                }
+            }
+            if unit.supportsMainOutputClears && !unit.supportsMonitor {
+                for control in ControlOnlySpeakerSwitch.allCases {
+                    guard let query = try? SymphonyIOPropertyMapper.buildReadRequest(for: control.address),
+                          // Status only: an unanswered switch read must not start the 15 s
+                          // re-read cycle. The format change reads these fresh itself.
+                          let byte = await read(query)?.first, byte <= 1 else { continue }
+                    rows.append(ControlOnlySetting(key: .speakerSwitch(control), area: .output,
+                                                   choices: switches, value: byte, edit: nil))
+                }
+            }
+        }
+        if unit.supportsMonitor {
+            let levels = ControlOnlyMonitor.levels
+            let mutes = ControlOnlyMonitor.mutes
+            let speaker: [AudioPropertySelector] = [.outputLevel, .outputMute, .outputDim, .outputSumToMono, .activeSpeakerSet]
+            for selector in levels + ControlOnlyMonitor.switches + [.activeSpeakerSet] {
+                if speaker.contains(selector) && layout.analogOutputStripCount == 0 { continue }
+                let address = PropertyAddress(selector: selector)
+                guard let query = try? SymphonyIOPropertyMapper.buildReadRequest(for: address) else { continue }
+                let isLevel = levels.contains(selector)
+                let choices: Choices
+                if isLevel { choices = (0...64).map { (UInt8($0), "\(-$0) dB") } }
+                else if selector == .activeSpeakerSet { choices = (1...7).map { (UInt8($0), String($0)) } }
+                else { choices = switches }
+                let value = await read(query)?.first
+                appendEdit(.output, ControlOnlyMonitor.key(selector), choices, value,
+                           frontPanelRead: isLevel || mutes.contains(selector) ? query : nil,
+                           retryOnFailure: false) { selected, edit in
+                    if let output = mutes.firstIndex(of: selector) {
+                        let level = levels[output]
+                        let levelRead = try SymphonyIOPropertyMapper.buildReadRequest(for: PropertyAddress(selector: level))
+                        guard try await edit.unit.read(levelRead)[0] < 64 else { return }
+                    }
+                    let property: PropertyValue = isLevel || selector == .activeSpeakerSet
+                        ? .uint32(UInt32(selected)) : .bool(selected != 0)
+                    try await edit.write(SymphonyIOPropertyMapper.buildWriteRequest(for: address, value: property))
+                }
+            }
+        }
+        // A missing slot reply is unknown, so never derive strips from the audio-mode cache.
+        if first != nil && second != nil {
+            var assignments: [UInt32]?
+            if unit.supportsHeadphonesAndInserts, layout.slot2 == .micPre8 {
+                var table = Array(repeating: UInt32(0), count: 8)
+                var complete = true
+                for insert in 0..<8 {
+                    let address = PropertyAddress(selector: .insertID, element: UInt32(insert))
+                    guard let request = try? SymphonyIOPropertyMapper.buildReadRequest(for: address, controlOnlyInserts: true),
+                          let mask = await read(request)?.first, mask.nonzeroBitCount <= 1 else {
+                        complete = false
+                        missing = true
+                        continue
+                    }
+                    if mask != 0 { table[mask.trailingZeroBitCount] = UInt32(insert + 1) }
+                }
+                if complete { assignments = table }
+            }
+            let sources: Choices = SymphonyIOFrontPanelMeterSource.allCases.compactMap { source in
+                guard layout.hasMeterSource(UInt32(source.rawValue)) else { return nil }
+                return (source.rawValue, "\(source.isAnalog ? "Analog" : "Digital") \(source.isInput ? "in" : "out") \(source.firstChannel)–\(source.firstChannel + 7)")
+            }
+            if SymphonyIOPropertyMapper.allowFrontPanelMeterWrites {
+                for bank in 1...2 {
+                    await property(.deviceSettings, .bank(bank), sources,
+                                   PropertyAddress(selector: .metersShowInput, element: UInt32(bank)))
+                }
+            }
+            for (slot, board) in [layout.slot1, layout.slot2].enumerated() {
+                let number = UInt32(slot)
+                if board.hasOpticalPorts {
+                    await property(.deviceSettings, .optical(slot), [(0, "ADAT"), (1, "S/PDIF")],
+                                   PropertyAddress(selector: .opticalInFormat, element: number))
+                }
+                if board.hasSPDIFCoax {
+                    let inputs = layout.spdifOptions(slot: slot, isInput: true)
+                    let outputs = OutputChannelLogic.mirrorOptions(layout.spdifOptions(slot: slot, isInput: false))
+                    await property(.input, .coax(.input, slot), inputs.map { (UInt8($0.id), $0.name) },
+                                   PropertyAddress(selector: .spdifReplaceID, scope: .input, element: number))
+                    await property(.output, .coax(.output, slot), outputs.map { (UInt8($0.id), $0.name) },
+                                   PropertyAddress(selector: .spdifMirrorID, scope: .output, element: number))
+                }
+            }
+            for input in [true, false] {
+                let area: NavigationArea = input ? .input : .output
+                let count = input ? layout.analogInputStripCount : layout.analogOutputStripCount
+                for channel in 0..<count {
+                    guard current() else { return }
+                    func key(_ field: ControlOnlyChannelField) -> ControlOnlyKey { .channel(area, channel, field) }
+                    func addr(_ selector: AudioPropertySelector) -> PropertyAddress {
+                        PropertyAddress(selector: selector, scope: input ? .input : .output, element: UInt32(channel))
+                    }
+                    let pre = input && layout.slot2 == .micPre8 && channel < min(8, layout.slot1.analogInputChannels)
+                    let levels = input ? InputChannelLogic.analogLevelOptions(number: channel + 1, micPreBacked: pre)
+                                       : [.plus4dBu, .minus10dBV]
+                    let analog = addr(.analogIOType)
+                    let levelRead = try? SymphonyIOPropertyMapper.buildReadRequest(for: analog)
+                    guard let levelRead, let byte = await read(levelRead)?.first else { missing = true; continue }
+                    guard let level = AnalogInputLevel(rawValue: UInt32(byte)), levels.contains(level) else { continue }
+                    appendEdit(area, key(.level), levels.map { (UInt8($0.rawValue), $0.displayName) }, byte,
+                               retryOnFailure: pre && unit.supportsHeadphonesAndInserts) { [assignments] v, edit in
+                        let request = SymphonyIORequestBuilder.setAnalogReferenceLevel(channel: UInt16(channel), isOutput: !input, type: v)
+                        try await edit.changeType(request, previous: byte, preamp: pre, inserts: assignments)
+                    }
+                    var digital: UInt8?
+                    if !input || InputChannelLogic.digitalRefVisibility(for: level) == .enabled {
+                        digital = await property(area, key(.digital),
+                            (0...5).map { (UInt8($0), "\(-20 + 2 * $0) dBFS") }, addr(.digitalRefLevel))
+                    }
+                    if let spec = InputChannelLogic.trimRange(for: level), input || digital != nil {
+                        let range = input ? spec.range : OutputChannelLogic.trimRange(digitalRefLevel: UInt32(digital ?? 0)).range
+                        let query = USBControlRequest(direction: .read, request: SymphonyIOCommand.analogReferenceLevel.rawValue,
+                            value: levelRead.value | UInt16(byte), index: levelRead.index, data: Data(count: 2))
+                        let trimReply = await read(query)
+                        if trimReply == nil { missing = true }
+                        if let trim = trimReply, trim[0] == 1 {
+                            let choices: Choices = stride(from: range.lowerBound, through: range.upperBound,
+                                                          by: spec.step).map { db in
+                                (UInt8(bitPattern: Int8((db / spec.step).rounded())), String(format: "%.1f dB", db))
+                            }
+                            append(area, key(.trim), choices, trim[1]) { value, connection in
+                                guard try await connection.read(levelRead).first == byte else { throw DeviceConnectionError.notConnected }
+                                return SymphonyIORequestBuilder.setAnalogReferenceLevel(channel: UInt16(channel),
+                                    isOutput: !input, type: byte, trimValue: value)
+                            }
+                        }
+                    }
+                    guard input else { continue }
+                    let soft = InputChannelLogic.softLimitOptions(card: layout.cardForAnalogInputStrip(channel))
+                    await property(area, key(.softLimit), soft.map { (UInt8($0.value), $0.name) }, addr(.softLimit))
+                    if pre && level.isPreampLevel {
+                        if unit.supportsHeadphonesAndInserts {
+                            if let assignments {
+                                let occupied = Set(assignments.enumerated().compactMap { index, id in
+                                    index != channel && id != 0 ? UInt8(id) : nil
+                                })
+                                let choices: Choices = [(0, "None")] + (1...8).map { (UInt8($0), String($0)) }
+                                appendEdit(area, key(.insert), choices, UInt8(assignments[channel]), unavailable: occupied) { v, edit in
+                                    try await edit.setInsert(v, channel: channel, assignments: assignments)
+                                }
+                            }
+                            await property(area, key(.insertReturn), switches, addr(.insertReturnEnable), bool: true)
+                        }
+                        let maxGain = level == .mic ? 85 : 65
+                        await property(area, key(.gain), (0...maxGain).map { (UInt8($0), "\($0) dB") },
+                                       addr(InputChannelLogic.gainSelector(for: level)), frontPanel: true)
+                        await property(area, key(.phase), switches, addr(.phaseReverse), bool: true)
+                        await property(area, key(.hpf), switches, addr(.highPassFilter), bool: true)
+                        if level == .mic {
+                            await property(area, key(.phantom), switches, addr(.phantom), bool: true)
+                        }
+                        await property(area, key(.group), InputChannelLogic.groupOptions().map { (UInt8($0.0), $0.1) },
+                                       addr(.groupID))
+                    }
+                }
+            }
+            if unit.supportsHeadphonesAndInserts, unit.identifier.mode == .proToolsHD,
+               layout.slot1.totalOutputChannels + layout.slot2.totalOutputChannels > 0,
+               let packed = await read(SymphonyIORequestBuilder.getHeadphoneAssignments())?.first {
+                let choices: Choices = layout.headphoneSources.map { (UInt8($0.id), $0.name) }
+                for hp in Headphone.allCases {
+                    let pair = hp == .headphone1 ? packed & 15 : packed >> 4
+                    let fitted = choices.contains { $0.0 == pair }
+                    if fitted { savedHeadphones.append((hp, pair)) }
+                    let options = fitted ? choices : choices + [(pair, "Unavailable output pair \(pair + 1)")]
+                    appendEdit(.output, .headphone(hp.rawValue + 1), options, pair,
+                               unavailable: fitted ? [] : [pair]) { selected, edit in
+                        try await edit.setHeadphone(hp, pair: selected)
+                    }
+                }
+            }
+        }
+        guard current() else { return }
+        controlOnlyRows = rows
+        for (hp, pair) in savedHeadphones {
+            if controlOnlyAppliedRoutes[hp.destinations.left] != nil &&
+               controlOnlyAppliedRoutes[hp.destinations.right] != nil { continue }
+            // Needs only the card reads and this headphone's 0x54 read (both
+            // behind savedHeadphones), as the original: an unrelated setting
+            // the unit does not answer must not keep the saved source from
+            // being put back.
+            guard recallHeadphones else { missing = true; continue }
+            for route in hdHeadphoneRoutes(hp, pair: pair) {
+                guard current() else { return }
+                let destination = route.data[0], source = route.data[1]
+                if controlOnlyAppliedRoutes[destination] == source { continue }
+                do {
+                    try await unit.userWrite(route)
+                    noteHDHeadphoneRoute(route, token: unit.token)
+                } catch {
+                    missing = true
+                    break
+                }
+            }
+        }
+        guard current() else { return }
+        if missing || rows.isEmpty {
+            controlOnlyRetryDelay = min(15, max(2, 2 * controlOnlyRetryDelay))
+            controlOnlyRetryAt = controlOnlyNow() + Double(controlOnlyRetryDelay)
+        } else {
+            controlOnlyRetryDelay = 0
+            controlOnlyRetryAt = .infinity
+        }
+        controlOnlyPanelPollAt = controlOnlyNow() + 10
+    }
+
+    private func noteHDHeadphoneRoute(_ route: USBControlRequest, token: UInt64) {
+        guard controlOnlyHeadphoneToken == token else { return }
+        controlOnlyAppliedRoutes[route.data[0]] = route.data[1]
+    }
+
+    @MainActor
+    func refreshControlOnlyFrontPanel(_ unit: ControlOnlyConnection) async {
+        let wake = wakeValidationGeneration
+        func current() -> Bool {
+            device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+        }
+        controlOnlyBusy = true
+        defer { if device === unit && wakeValidationGeneration == wake { controlOnlyBusy = false } }
+        controlOnlyPanelPollAt = controlOnlyNow() + 10
+        let area = selectedArea
+        guard area == .input || area == .output else { return }
+        let gains = controlOnlyRows.filter { $0.frontPanelRead != nil && ($0.area == area || $0.area == .output) }
+        for row in gains {
+            guard current(), selectedArea == area, usbMeterWindowVisible(), let query = row.frontPanelRead else { return }
+            let value = try? await unit.read(query).first
+            guard current(), let index = controlOnlyRows.firstIndex(where: { $0.revision == row.revision }) else { return }
+            if let value, row.choices.contains(where: { $0.0 == value }) {
+                controlOnlyRows[index].value = value
+            } else {
+                controlOnlyRows.remove(at: index)
+                controlOnlyRetryAt = min(controlOnlyRetryAt, controlOnlyNow() + 2)
+            }
+        }
+        if unit.identifier.mode == .standalone, current(), selectedArea == .input, usbMeterWindowVisible() {
+            let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
+            if current() { controlOnlyClock = ControlOnlyClock(rate) }
+        }
+    }
+
+    @MainActor
+    func editControlOnly(_ row: ControlOnlySetting, to value: UInt8, on unit: ControlOnlyConnection) async {
+        guard device === unit, !controlOnlyBusy, controlOnlyLevelGesture == nil, !hardwareWritesSuspended, isControlOnlyUnit,
+              controlOnlyRows.contains(where: { $0.revision == row.revision }),
+              let apply = row.edit, !row.unavailable.contains(value), row.choices.contains(where: { $0.0 == value }) else { return }
+        if let selector = (ControlOnlyMonitor.levels + ControlOnlyMonitor.switches + [.activeSpeakerSet])
+            .first(where: { ControlOnlyMonitor.key($0) == row.key }) {
+            guard let page = ControlOnlyPage(self),
+                  ControlOnlyMonitor.permits(selector, value: value, format: page.reading(.speakerOutputMode),
+                                             analog: page.layout?.analogOutputStripCount ?? 0) else { return }
+        }
+        controlOnlyBusy = true
+        let wake = wakeValidationGeneration
+        let generation = unitAGeneration
+        func current() -> Bool {
+            device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
+        }
+        do {
+            let edit = ControlOnlyEdit(unit: unit, current: current) { route in
+                self.noteHDHeadphoneRoute(route, token: unit.token)
+            }
+            try await apply(value, edit)
+            if current() { controlOnlyFailedEdits[row.id] = nil }
+        } catch {
+            // The saved assignment may already match the menu even if a later
+            // crosspoint failed. Leave the user a way to finish the operation.
+            if current(), row.retryOnFailure { controlOnlyFailedEdits[row.id] = value }
+        }
+        guard current() else { return }
+        await refreshControlOnlySettings(unit, recallHeadphones: false)
+    }
+
+    @MainActor
+    func resetControlOnlyTrims(_ area: NavigationArea, on unit: ControlOnlyConnection) async {
+        guard device === unit, !hardwareWritesSuspended, !controlOnlyBusy, controlOnlyLevelGesture == nil else { return }
+        let wake = wakeValidationGeneration
+        let edit = ControlOnlyEdit(unit: unit, current: {
+            self.device === unit && self.wakeValidationGeneration == wake && !self.hardwareWritesSuspended
+        }, didRoute: { _ in })
+        let changed = controlOnlyRows.filter {
+            if case let .channel(side, _, .trim) = $0.key { return side == area && $0.value != 0 }
+            return false
+        }
+        guard !changed.isEmpty else { return }
+        controlOnlyBusy = true
+        for row in changed {
+            do { try await row.edit?(0, edit) }
+            catch { break }
+        }
+        if edit.current() { await refreshControlOnlySettings(unit, recallHeadphones: false) }
+    }
+
+    var controlOnlyDiagnostics: String? {
+        guard isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport else { return nil }
+        var lines = ["Mode: \(unit.identifier.mode.modeDescription)",
+                     String(format: "USB product ID: 0x%02X", unit.identifier.productID),
+                     "Firmware: \(report.firmware ?? "unavailable")",
+                     "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
+                     "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
+        if let hz = controlOnlyMeasuredRate { lines.append("Measured rate: \(hz) Hz") }
+        lines += controlOnlyRows.map { "\($0.id): \($0.displayed)" }
+        lines.append("Refused helper requests since launch: \(report.controlOnlyRefusedRequests)")
+        lines += report.refusals.keys.sorted().map { "\($0): \(report.refusals[$0] ?? 0)" }
+        return lines.joined(separator: "\n")
+    }
+}

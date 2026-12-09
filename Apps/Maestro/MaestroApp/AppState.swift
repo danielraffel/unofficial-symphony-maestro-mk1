@@ -362,7 +362,22 @@ final class AppState: @unchecked Sendable {
     var device: (any DeviceConnection)? {
         willSet {
             if device !== newValue {
-                if !(newValue is XPCDeviceConnection) {
+                if newValue is XPCDeviceConnection || newValue is ThunderboltDeviceConnection {
+                    USBPlanRow.retryDiscards(on: (newValue as? XPCDeviceConnection) ?? lastUSBPlanConnection)
+                }
+                usbPlanDebounce?.cancel()
+                if device is ControlOnlyConnection {
+                    controlOnlyCards = (nil, nil)
+                    controlOnlyMeterPoll?.stop(self)
+                    controlOnlyMeterPoll = nil
+                    controlOnlyLevelGesture = nil
+                    controlOnlyRows = []
+                    controlOnlyReport = nil
+                    controlOnlyClock = nil
+                    controlOnlyBusy = false
+                }
+                if !(newValue is XPCDeviceConnection || newValue is ControlOnlyConnection),
+                   !(device is ControlOnlyConnection && newValue == nil) {
                     usbRestoreHoldPeer = nil
                 }
                 lastMacMonitorWrite = nil
@@ -396,7 +411,9 @@ final class AppState: @unchecked Sendable {
         }
     }
     /// Currently selected navigation area.
-    var selectedArea: NavigationArea = .launchDefault
+    var selectedArea: NavigationArea = .launchDefault {
+        didSet { if oldValue != selectedArea { controlOnlyMeterPoll?.stop(self) } }
+    }
     /// Which mix the Mixer tab was last showing (0 = Mix 1, 1 = Mix 2), so
     /// leaving the tab and coming back does not silently return to Mix 1 and
     /// put someone's hands on the wrong mixer. Kept until Maestro quits; a
@@ -445,6 +462,47 @@ final class AppState: @unchecked Sendable {
     var transportPresent: Bool = false
     /// Status message for the user.
     var statusMessage: String = "Initializing..."
+    /// USB control-only Symphony modes have no Core Audio device. The helper's
+    /// status reply identifies the attachment for signed property requests.
+    var controlOnly: ControlOnlyConnection? { device as? ControlOnlyConnection }
+    var isControlOnlyUnit: Bool { controlOnly != nil && (connectionMode == .hardware || controlOnlySimulation != nil) }
+    let controlOnlySimulation: ControlOnlySimulation?
+    var controlOnlyStatusLine: String? {
+        guard isControlOnlyUnit else { return nil }
+        return controlOnly?.identifier.mode == .proToolsHD
+            ? "Pro Tools HD mode" : "Standalone mode"
+    }
+    var controlOnlySettingsCaption: String {
+        controlOnly?.identifier.mode == .proToolsHD
+            ? "Pro Tools controls clock, sample rate and routing."
+            : "Set clock and sample rate on the front panel. Headphone sources follow the routing stored in the unit."
+    }
+    var controlOnlyRows: [ControlOnlySetting] = []
+    var controlOnlyFailedEdits: [String: UInt8] = [:]
+    var controlOnlyCards: (IOCardType?, IOCardType?) = (nil, nil)
+    // Kept across reconnect/wake when the helper reports the same attachment.
+    @ObservationIgnored var controlOnlyHeadphoneToken: UInt64 = 0
+    @ObservationIgnored var controlOnlyAppliedRoutes: [UInt8: UInt8] = [:]
+    @ObservationIgnored var controlOnlyRetryDelay = 0
+    @ObservationIgnored var controlOnlyRetryAt: TimeInterval = .infinity
+    @ObservationIgnored var controlOnlyPanelPollAt: TimeInterval = .infinity
+    @ObservationIgnored private var oldHelperProbeAt: TimeInterval = 0
+    /// One probe connection reused until it binds to a unit, so a unit that
+    /// has not answered yet does not cost a new helper connection per poll.
+    @ObservationIgnored private var controlOnlyProbe: (any XPCTransport)?
+    var controlOnlyBusy = false
+    var controlOnlyReport: XPCHelperVersionReply?
+    var controlOnlyMetersUnavailable = false
+    @ObservationIgnored var controlOnlyMeterPoll: ControlOnlyMeterPoll?
+    var controlOnlyLevelGesture: ControlOnlyLevelGesture?
+    var controlOnlyClock: ControlOnlyClock?
+    var controlOnlyMeasuredRate: Int? { controlOnlyClock?.measuredRate }
+    @ObservationIgnored private var controlOnlyMonitor: Task<Void, Never>?
+    @ObservationIgnored var reconnectUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
+    @ObservationIgnored var controlOnlyNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    @ObservationIgnored var bridgeWatchProbe: (@Sendable (AudioDeviceID) -> Bool)?
+    @ObservationIgnored var controlOnlyDiscovery: () -> Bool = { IOUSBHostDiscovery.hasControlOnlyUnit() }
+    @ObservationIgnored var controlOnlyTransport: @Sendable () -> any XPCTransport = { MachXPCTransport() }
     /// The debug card-simulation request this process was launched with, or nil.
     ///
     /// Non-nil means: no hardware discovery, no reconnects, no device-list
@@ -460,7 +518,7 @@ final class AppState: @unchecked Sendable {
                           isSimulatingCards: cardSimulation != nil || connectionMode == .simulated,
                           identity: unitAIdentity,
                           awaitingIdentity: connectionMode == .hardware && unitAIdentityState == .pending && device != nil && cardLayout.converterLayout == nil && cardLayout.converter == nil,
-                          allowLegacyMigration: allowsLegacyUnitState(unit: .a))
+                          allowLegacyMigration: allowsLegacyUnitState(unit: .a), willSave: externalChannelSave)
     }
     /// Whether hardware initialization is complete. Views must wait for this
     /// before reading from the device to avoid racing with initializeDevice().
@@ -499,12 +557,18 @@ final class AppState: @unchecked Sendable {
     }
 
     var showInputTrims: Bool {
-        get { unitBoolPreference("inputShowTrims", unit: activeUnit) }
-        set { setUnitBoolPreference(newValue, "inputShowTrims", unit: activeUnit) }
+        get { isControlOnlyUnit ? false : unitBoolPreference("inputShowTrims", unit: activeUnit) }
+        set {
+            guard !isControlOnlyUnit else { return }
+            setUnitBoolPreference(newValue, "inputShowTrims", unit: activeUnit)
+        }
     }
     var showOutputTrims: Bool {
-        get { unitBoolPreference("outputShowTrims", unit: activeUnit) }
-        set { setUnitBoolPreference(newValue, "outputShowTrims", unit: activeUnit) }
+        get { isControlOnlyUnit ? false : unitBoolPreference("outputShowTrims", unit: activeUnit) }
+        set {
+            guard !isControlOnlyUnit else { return }
+            setUnitBoolPreference(newValue, "outputShowTrims", unit: activeUnit)
+        }
     }
 
     func insertLabelsJSON(for unit: DeviceUnit) -> String {
@@ -605,7 +669,14 @@ final class AppState: @unchecked Sendable {
 
     @MainActor
     func markSetupEdited(_ kind: SetupEditKind) {
-        guard kind.marksDocumentEdited, setupRecallDepth == 0 else { return }
+        guard kind.marksDocumentEdited else { return }
+        switch kind {
+        case .mixer: usbSavedPlanChanged(identity: ChannelStateStore.identity(in: mixerPreferences.storageKey) ?? 0)
+        case .inputChannelSettings, .outputChannelSettings:
+            if device is XPCDeviceConnection { usbSavedPlanChanged() }
+        default: usbSavedPlanChanged(identity: unitChannelStateStore.identity ?? 0)
+        }
+        guard setupRecallDepth == 0 else { return }
         // Over USB a setup file holds only channel names: nothing in it to
         // save, so no edited mark and no save prompt.
         guard transportType != .usb else { return }
@@ -1337,6 +1408,7 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func reapplyDigitalSettings() async {
         guard !hardwareWritesSuspended else { return }
+        guard !isControlOnlyUnit else { return }
         if usesTwoUnitReplay { twoUnitReplayNeeded = true; return }
         guard let device else { return }
         for write in rememberedDigitalSettings.writes(layout: cardLayout) {
@@ -2013,6 +2085,8 @@ final class AppState: @unchecked Sendable {
     /// shown) unless a two-port driver publishes the selector.
     var portSelection = PortSelectionModel()
     private var portSelectionTask: Task<Void, Never>?
+    @ObservationIgnored private var portSearchNonce: UInt64?
+    @ObservationIgnored private var portSearchTask: Task<Void, Never>?
 
     // MARK: Unit B (a second Symphony I/O on port 2, while 64 channels run)
     // See AppState+UnitB.swift. All nil / empty with one unit, so nothing
@@ -2036,7 +2110,13 @@ final class AppState: @unchecked Sendable {
     enum HardwareSleepState { case awake, sleeping, validating }
     var hardwareSleepState: HardwareSleepState = .awake {
         // The wake generation advances before sleep, which can last well past the overlay delay.
-        didSet { if hardwareSleepState == .validating && oldValue != .validating { suppressMacVolumeOverlay() } }
+        didSet {
+            if hardwareSleepState != .awake {
+                controlOnlyLevelGesture = nil
+                controlOnlyMeterPoll?.stop(self)
+            }
+            if hardwareSleepState == .validating && oldValue != .validating { suppressMacVolumeOverlay() }
+        }
     }
     var hardwareWritesSuspended: Bool { hardwareSleepState != .awake }
     /// Why hardware edits are unavailable right now, or nil when they are. The
@@ -2122,10 +2202,18 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var keyboardVolumeDisplacedByLine: [DeviceUnit: KeyboardVolumeOutput] = [:]
     /// The USB helper's version, with the connection and helper epoch it was
     /// read for; nil until read.
+    @ObservationIgnored weak var lastUSBPlanConnection: XPCDeviceConnection?
+    @ObservationIgnored var refusedUSBPlan: (key: USBPairPublicationKey, revision: UInt64, stamp: String?)?
+    @ObservationIgnored var usbPlanRetryAttempts = 0
+    @ObservationIgnored var usbPlanRetryAfter: Date?
+    @ObservationIgnored var usbPlanPublicationSequence: UInt64 = 0
+    @ObservationIgnored var usbPlanCompletedRestore: USBPairPublicationKey?
+    @ObservationIgnored var usbPlanEditRevision: UInt64 = 0
+    @ObservationIgnored var usbPlanDebounce: Task<Void, Never>?
     @ObservationIgnored var usbPairPublication: Task<Void, Never>?
     @ObservationIgnored var usbPairLastSuccess: (key: USBPairPublicationKey, mask: UInt32)?
-    @ObservationIgnored var usbPairLastFailure: (update: USBPairPublicationKey, mask: UInt32, retriedAt: UInt64?)?
-    @ObservationIgnored var usbPairFailureLogged: (ObjectIdentifier, UInt64)?
+    @ObservationIgnored var usbPairLastFailure: (update: USBPairPublicationKey, mask: UInt32, retriedAt: UInt64?, revision: UInt64)?
+    @ObservationIgnored var usbPairFailureLogged: USBPairPublicationKey?
     var usbHelperVersion: UInt64?
     @ObservationIgnored var usbHelperVersionKnown = false
     @ObservationIgnored var usbHelperVersionKey: (connection: ObjectIdentifier, epoch: UInt64)?
@@ -2184,7 +2272,7 @@ final class AppState: @unchecked Sendable {
     /// after the Mac is only found by the driver's later probe.
     func refreshSecondPortState() {
         let shown = currentSecondPortState()
-        if shown != secondPortState { secondPortState = shown }
+        if (shown != nil || !portSelection.driverSearching), shown != secondPortState { secondPortState = shown }
         refreshUnitB()
         if let tb = device as? ThunderboltDeviceConnection,
            let selection = portSelection.selection,
@@ -2207,6 +2295,8 @@ final class AppState: @unchecked Sendable {
     /// Does nothing unless the driver reports the two-port experiment on.
     @MainActor
     func startPortSelectionObservation() {
+        portSearchTask?.cancel()
+        portSearchTask = nil
         portSelectionTask?.cancel()
         portSelectionTask = nil
         guard let connection = device as? ThunderboltDeviceConnection,
@@ -2220,13 +2310,13 @@ final class AppState: @unchecked Sendable {
                 let observation = try connection.observePortSelection()
                 defer { observation.stop() }
                 for await id in observation.selections {
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, self.device === connection else { return }
                     self.applyPortSelection(id: id)
                     // The driver performs the switch a moment after the selector
                     // changes; its verdict (running, or refused and why) is
                     // ready shortly afterwards.
-                    try? await Task.sleep(for: .seconds(2))
-                    guard !Task.isCancelled else { return }
+                    try await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, self.device === connection else { return }
                     self.applyPortSelection(id: connection.portSelectionID())
                 }
             } catch {
@@ -2237,20 +2327,44 @@ final class AppState: @unchecked Sendable {
 
     @MainActor
     func stopPortSelectionObservation() {
+        portSearchNonce = nil
+        portSearchTask?.cancel()
+        portSearchTask = nil
         portSelectionTask?.cancel()
         portSelectionTask = nil
         if portSelection != PortSelectionModel() { portSelection = PortSelectionModel() }
     }
 
     @MainActor
-    private func applyPortSelection(id: UInt32?) {
+    func applyPortSelection(id: UInt32?) {
         let was64 = portSelection.selection?.channelCount == 64
+        let connection = device as? ThunderboltDeviceConnection
         let shown = currentSecondPortState()
+        let nonce = (portSearchNonce != nil || shown?.search == .pending) ? connection?.linkState()?.mixerInstance?.nonce : nil
+        if let previous = portSearchNonce, let nonce, previous != nonce {
+            portSelection = PortSelectionModel()
+            portSearchTask?.cancel()
+            portSearchTask = nil
+        }
+        if let nonce { portSearchNonce = nonce }
+        // A failed read is inconclusive. Retain the last valid report so this
+        // connection's pending search schedules its next read below.
+        if portSelection.driverSearching, let connection, connection.isConnected, shown == nil || id == nil {
+            schedulePortSearchRead(connection)
+            return
+        }
         if shown != secondPortState { secondPortState = shown }
         var model = portSelection
+        let supportsSearch: Bool
+        if case .build(let number) = (device as? ThunderboltDeviceConnection)?.servingDriverBuild() {
+            supportsSearch = number >= SecondPortState.searchDriverBuild
+        } else {
+            supportsSearch = false
+        }
         model.deviceReported(dataSourceID: id, state: secondPortState,
                              card: PortStatusMessage.cardPhrase(
-                                pciIdentifier: SystemExtensionInstaller.shared.presentThunderBridgePCIIdentifier()))
+                                pciIdentifier: SystemExtensionInstaller.shared.presentThunderBridgePCIIdentifier()),
+                             supportsSearch: supportsSearch)
         if model != portSelection {
             if model.selection != portSelection.selection {
                 twoUnitReplayNeeded = model.selection == .ports1And2
@@ -2260,6 +2374,13 @@ final class AppState: @unchecked Sendable {
             portSelection = model
             print("[Maestro] Port selection: \(model.selection?.name ?? "none")"
                   + (model.notice.map { " (\($0))" } ?? ""))
+        }
+        if model.driverSearching, let connection {
+            schedulePortSearchRead(connection)
+        } else {
+            portSearchNonce = nil
+            portSearchTask?.cancel()
+            portSearchTask = nil
         }
         if was64, model.selection?.channelCount != 64 {
             // No card mixer replay here (D5 runs only on a fresh driver). The
@@ -2280,6 +2401,21 @@ final class AppState: @unchecked Sendable {
         refreshSecondPortState()
     }
 
+    @MainActor
+    private func schedulePortSearchRead(_ connection: ThunderboltDeviceConnection) {
+        // Expiry leaves the HAL selector at 32, so it need not notify us.
+        // Schedule one read at a time, only while this connection is looking.
+        if portSearchTask == nil {
+            portSearchTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self else { return }
+                self.portSearchTask = nil
+                guard self.device === connection else { return }
+                self.applyPortSelection(id: connection.portSelectionID())
+            }
+        }
+    }
+
     /// The user picked an entry in Maestro: write it to the device, the way
     /// Audio MIDI Setup does. What is shown changes when the device reports it.
     @MainActor
@@ -2290,6 +2426,7 @@ final class AppState: @unchecked Sendable {
         portSelection = model
         do {
             try connection.setPortSelection(choice)
+            if model.supportsSearch, choice == .ports1And2 { portSearchNonce = connection.linkState()?.mixerInstance?.nonce }
         } catch {
             print("[Maestro] Port selection write failed: \(error)")
             model.writeFailed()
@@ -2299,9 +2436,9 @@ final class AppState: @unchecked Sendable {
         // If the device never answers, do not leave the picker disabled.
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self else { return }
+            guard let self, self.device === connection else { return }
             self.applyPortSelection(id: connection.portSelectionID())
-            if self.portSelection.pending != nil {
+            if self.portSelection.pending != nil && !self.portSelection.driverSearching {
                 var expired = self.portSelection
                 expired.requestExpired()
                 self.portSelection = expired
@@ -2830,15 +2967,23 @@ final class AppState: @unchecked Sendable {
     /// change would re-run the selection.
     @MainActor
     func startThunderboltWatchWhileOnUSB(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) {
+        guard let tb = discovered.first(where: { $0.transportType == .thunderbolt }) else {
+            thunderboltWatchTask?.cancel()
+            return
+        }
+        startThunderboltWatch(identifier: tb.identifier, audioDeviceID: tb.audioDeviceID)
+    }
+
+    @MainActor
+    private func startThunderboltWatch(identifier: USBDeviceIdentifier, audioDeviceID: AudioDeviceID) {
         thunderboltWatchTask?.cancel()
-        guard let tb = discovered.first(where: { $0.transportType == .thunderbolt }) else { return }
-        let identifier = tb.identifier
-        let audioDeviceID = tb.audioDeviceID
         thunderboltWatchTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.transportType == .usb else { break }
+                let probeOverride = self.bridgeWatchProbe
                 let live = await Task.detached(priority: .utility) {
+                    if let probeOverride { return probeOverride(audioDeviceID) }
                     // A throwaway probe: no settings store to load every tick.
                     let probe = ThunderboltDeviceConnection(identifier: identifier, audioDeviceID: audioDeviceID)
                     let verdict = probe.probeEndpoint()
@@ -2884,7 +3029,28 @@ final class AppState: @unchecked Sendable {
         stride(from: 1, to: outputPeakHold.count, by: 2).map { outputPeakHold[$0] }.max() ?? -60.0
     }
 
-    init() {
+    init(arguments: [String] = CommandLine.arguments) {
+        do {
+            controlOnlySimulation = try ControlOnlySimulation.request(in: arguments)
+        } catch {
+            print("[Maestro] Invalid control-only simulation request: \(error)")
+            exit(EXIT_FAILURE)
+        }
+        if let simulation = controlOnlySimulation {
+            cardSimulation = simulation.cards
+            primaryBoardType = simulation.cards.slot1
+            secondaryBoardType = simulation.cards.slot2
+            primaryBoardSource = .simulated
+            secondaryBoardSource = .simulated
+            let transport = SimulatedControlOnlyTransport(simulation)
+            let report = transport.report
+            guard let unit = ControlOnlyConnection(info: report, transport: transport) else {
+                preconditionFailure("Invalid simulated attachment")
+            }
+            bindControlOnly(unit, report: report)
+            launchDiscoveryPending = true
+            return
+        }
         // Pair migration runs only after selecting the physical mixer scope.
         // Load cached board types so routing labels are correct before USB reads complete.
         // Card simulation (debug only). Lets us run the app as hardware we do not
@@ -3029,12 +3195,14 @@ final class AppState: @unchecked Sendable {
     }
 
     deinit {
+        controlOnlyMonitor?.cancel()
         let center = NSWorkspace.shared.notificationCenter
         for observer in sleepWakeObservers { center.removeObserver(observer) }
     }
 
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
+    private var launchDiscoveryInProgress = false
     /// What the launch discovery found, reused by the device-list listener and the
     /// ThunderBridge watch so they do not ask Core Audio again straight away.
     private(set) var lastLaunchDiscovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]?
@@ -3051,6 +3219,13 @@ final class AppState: @unchecked Sendable {
     func completeLaunchDiscovery() async {
         guard launchDiscoveryPending else { return }
         launchDiscoveryPending = false
+        if controlOnlySimulation != nil {
+            if let unit = controlOnly { await refreshControlOnlySettings(unit) }
+            return
+        }
+        USBPlanRow.retryDiscards(on: (device as? XPCDeviceConnection) ?? lastUSBPlanConnection)
+        launchDiscoveryInProgress = true
+        defer { launchDiscoveryInProgress = false }
         let generation = wakeValidationGeneration
         print("[Maestro] Launch: discovering Symphony IO via CoreAudio (background)...")
         let slowNotice = Task { @MainActor [weak self] in
@@ -3077,10 +3252,136 @@ final class AppState: @unchecked Sendable {
             return
         }
         if connectAtLaunch(discovered) {
+            if let usb = device as? XPCDeviceConnection { await refreshUSBRestoreHold(usb) }
+            viewReloadToken = UUID()
+        } else if await connectControlOnlyIfPresent() {
             viewReloadToken = UUID()
         } else {
             print("[Maestro] AppState.init: No Symphony IO device found via CoreAudio")
             statusMessage = AppState.simulatedStatusMessage(configuration: nil)
+        }
+    }
+
+    /// Control-only PIDs intentionally have no Core Audio object. A helper 8
+    /// status reply is therefore the discovery surface for the new app. Older
+    /// helpers have no mode fields and remain invisible, preserving the old
+    /// app/helper compatibility boundary.
+    @MainActor
+    func connectControlOnlyIfPresent() async -> Bool {
+        if controlOnlySimulation != nil { return isControlOnlyUnit }
+        let generation = unitAGeneration
+        guard controlOnlyNow() >= oldHelperProbeAt, controlOnlyDiscovery() else { return false }
+        let previous = device
+        let transport: any XPCTransport
+        if let bound = controlOnly?.transport { transport = bound }
+        else if let probe = controlOnlyProbe { transport = probe }
+        else { transport = controlOnlyTransport(); controlOnlyProbe = transport }
+        guard let info = await transport.helperVersionInfo() else {
+            // No reply: the helper may have gone. Probe on a new connection next time.
+            if controlOnly == nil { controlOnlyProbe = nil }
+            return false
+        }
+        guard generation == unitAGeneration,
+              device === previous, admitConnectionWork(), !Task.isCancelled else {
+            // The transport binds to the first token it sees; do not reuse it for a later unit.
+            if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
+            return false
+        }
+        guard info.version >= ControlOnlyConnection.minimumHelperVersion else {
+            oldHelperProbeAt = controlOnlyNow() + 30
+            return false
+        }
+        if let unit = controlOnly, isControlOnlyUnit,
+           controlOnlyReport?.token == info.token, controlOnly?.identifier.productID == info.controlOnlyProductID,
+           controlOnly?.identifier.mode == info.controlOnlyMode {
+            controlOnlyReport = info
+            unitAIdentity = info.controlOnlyIdentity
+            if !controlOnlyBusy, controlOnlyLevelGesture == nil {
+                if controlOnlyNow() >= controlOnlyRetryAt { await refreshControlOnlySettings(unit) }
+                else if controlOnlyNow() >= controlOnlyPanelPollAt, (selectedArea == .input || (unit.supportsMonitor && selectedArea == .output)), usbMeterWindowVisible() {
+                    await refreshControlOnlyFrontPanel(unit)
+                }
+            }
+            return true
+        }
+        // A Mach transport binds once to an enumeration. Replacing it also
+        // prevents an edit queued for the old unit reaching its successor.
+        let fresh = controlOnly == nil ? transport : controlOnlyTransport()
+        let report = controlOnly == nil ? info : await fresh.helperVersionInfo()
+        guard let report, report.token == info.token, generation == unitAGeneration, device === previous,
+              admitConnectionWork(), !Task.isCancelled,
+              let connection = ControlOnlyConnection(info: report, transport: fresh) else {
+            if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
+            return false
+        }
+        controlOnlyProbe = nil   // now bound to this unit
+        if let bridge = device as? ThunderboltDeviceConnection, let id = activeAudioDeviceID {
+            startThunderboltWatch(identifier: bridge.identifier, audioDeviceID: id)
+        }
+        device?.hardwareWriteGate?.retire()
+        stopMeterPolling()
+        stopASPVolumeSync()
+        bindControlOnly(connection, report: report)
+        await refreshControlOnlySettings(connection)
+        return device === connection
+    }
+
+    private func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply) {
+        device = connection
+        controlOnlyRows = []
+        controlOnlyBusy = false
+        controlOnlyClock = nil
+        controlOnlyCards = (nil, nil)
+        controlOnlyRetryDelay = 0
+        controlOnlyRetryAt = .infinity
+        deviceInfoSnapshot = nil
+        activeAudioDeviceID = nil
+        controlOnlyReport = report
+        controlOnlyMetersUnavailable = false
+        controlOnlyMeterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
+        inputMeterLevels = []
+        outputMeterLevels = []
+        digitalInputMeterLevels = []
+        digitalOutputMeterLevels = []
+        clearDisplayedMeterHolds()
+        if controlOnlyHeadphoneToken != report.token {
+            controlOnlyHeadphoneToken = report.token
+            controlOnlyAppliedRoutes.removeAll()
+            controlOnlyFailedEdits.removeAll()
+        }
+        unitAIdentity = report.controlOnlyIdentity
+        transportType = .usb
+        transportPresent = true
+        connectionMode = controlOnlySimulation == nil ? .hardware : .simulated
+        isHardwareInitialized = true
+        statusMessage = controlOnlySimulation == nil ? "Connected via USB" : "Simulated"
+    }
+
+    @MainActor
+    func startControlOnlyMonitoring() {
+        guard controlOnlyMonitor == nil, cardSimulation == nil else { return }
+        controlOnlyMonitor = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pollControlOnlyPresence()
+                let remaining = self.controlOnlyRetryAt - self.controlOnlyNow()
+                let delay = self.isControlOnlyUnit && remaining > 0 ? min(2, remaining) : 2
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+    }
+
+    @MainActor
+    func pollControlOnlyPresence() async {
+        guard cardSimulation == nil, !isReconnecting, !hardwareWritesSuspended,
+              !launchDiscoveryPending, !launchDiscoveryInProgress, connectionMode == .disconnected || isControlOnlyUnit else { return }
+        let previous = controlOnly
+        if await connectControlOnlyIfPresent() { return }
+        if let previous, device === previous, isControlOnlyUnit, !isReconnecting, !Task.isCancelled, !hardwareWritesSuspended {
+            previous.hardwareWriteGate?.retire()
+            device = nil
+            markHardwareDisconnected()
+            transportPresent = false
         }
     }
 
@@ -3089,7 +3390,7 @@ final class AppState: @unchecked Sendable {
     @MainActor
     private func connectAtLaunch(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) -> Bool {
         if let pref = Self.preferredDevice(in: discovered) {
-        let best = pref.device
+            let best = pref.device
             let audioDeviceID = best.audioDeviceID
             let identifier = best.identifier
             print("[Maestro] AppState.init: Found \(best.name) via \(best.transportType.displayName) (AudioDeviceID: \(audioDeviceID), PID: 0x\(String(identifier.productID, radix: 16)))")
@@ -3138,7 +3439,6 @@ final class AppState: @unchecked Sendable {
                 self.isHardwareInitialized = true
                 self.activeAudioDeviceID = audioDeviceID
                 print("[Maestro] AppState.init: Connected to hardware via XPC proxy (USB)")
-                Task { await self.refreshUSBRestoreHold(xpcDevice) }
 
                 // Mixer restoration follows identity resolution.
             }
@@ -3202,6 +3502,7 @@ final class AppState: @unchecked Sendable {
 
     @MainActor
     func readCardTypes() async {
+        guard !isControlOnlyUnit else { return }
         guard hardwareSleepState != .sleeping else { cardDiscoverySkippedDuringSleep = true; return }
         let generation = unitAGeneration
         let connection = device as AnyObject?
@@ -3507,13 +3808,16 @@ final class AppState: @unchecked Sendable {
     /// (`usbPointRoutesAwayFromMixers`) has already written the direct routes.
     @MainActor
     @discardableResult
-    func syncUSBOutputRouting(_ device: any DeviceConnection, mixerFedOnly: Bool = false) async -> Bool {
+    func syncUSBOutputRouting(_ device: any DeviceConnection, mixerFedOnly: Bool = false,
+                              recordingTo recorder: XPCDeviceConnection? = nil) async -> Bool {
         let id = device.identifier
         let cache = peripheralRoutingCache(direction: "output")
         let routes = cache.loadMulti() ?? [:]
         guard !routes.isEmpty else {
-            print("[Maestro] syncOutputRouting: no saved routes, the direct default stands")
-            syncUSBHelperSoftwareReturn()
+            if recorder == nil {
+                print("[Maestro] syncOutputRouting: no saved routes, the direct default stands")
+                syncUSBHelperSoftwareReturn()
+            }
             return true
         }
         let board1 = self.primaryBoardType
@@ -3541,7 +3845,7 @@ final class AppState: @unchecked Sendable {
                     // (`restoreUSBUnit`); `writeOutputRoute` disables the
                     // destination until then and reports it deferred.
                     if try await writeOutputRoutePair(destLeft: destByte, srcLeft: srcLeft, device: device,
-                                                      restoring: true) == .deferred {
+                                                      restoring: true, recordingTo: recorder) == .deferred {
                         withheld += 1
                     } else {
                         written += 1
@@ -3552,10 +3856,12 @@ final class AppState: @unchecked Sendable {
                 }
             }
         }
-        print("[Maestro] syncOutputRouting: wrote \(written) saved routes to hardware"
-            + (failed == 0 ? "" : ", \(failed) failed")
-            + (withheld == 0 ? "" : ", \(withheld) mixer route(s) owed and their outputs disabled: that mixer's strips are not on the unit yet"))
-        syncUSBHelperSoftwareReturn()
+        if recorder == nil {
+            print("[Maestro] syncOutputRouting: wrote \(written) saved routes to hardware"
+                + (failed == 0 ? "" : ", \(failed) failed")
+                + (withheld == 0 ? "" : ", \(withheld) mixer route(s) owed and their outputs disabled: that mixer's strips are not on the unit yet"))
+            syncUSBHelperSoftwareReturn()
+        }
         return failed == 0 && withheld == 0
     }
 
@@ -3687,7 +3993,7 @@ final class AppState: @unchecked Sendable {
     /// slots were read on this connection, one of them seen empty
     /// (`frontPanelResetCardRefusal`): the reset was applied on that reading.
     @MainActor
-    private func syncUSBInputRoutingToHardware() async {
+    func syncUSBInputRoutingToHardware(recordingTo recorder: XPCDeviceConnection? = nil) async {
         guard let usb = device as? XPCDeviceConnection, connectedUnit == nil else { return }
         let resetPending = RoutingMixerReset.isPending(.usbInputRouting)
         if let reason = RoutingResetGuard.refusalReason(board1: primaryBoardReading, board2: secondaryBoardReading),
@@ -3711,9 +4017,9 @@ final class AppState: @unchecked Sendable {
         var written = 0
         for write in writes {
             guard self.device === usb, !hardwareWritesSuspended else { return }
-            if written > 0 { try? await Task.sleep(for: .milliseconds(25)) }
+            if recorder == nil, written > 0 { try? await Task.sleep(for: .milliseconds(25)) }
             do {
-                try await usb.setProperty(
+                try await (recorder ?? usb).setProperty(
                     PropertyAddress(selector: .routing, scope: .input, element: UInt32(write.destination)),
                     value: .uint32(UInt32(write.source)))
                 written += 1
@@ -3722,7 +4028,7 @@ final class AppState: @unchecked Sendable {
             }
         }
         print("[Maestro] syncInputRouting: \(written) of \(writes.count) input routes on the unit over USB (sent or already there)\(resetPending ? " (default table, then saved)" : " (saved)")")
-        if resetPending, written == writes.count { RoutingMixerReset.clearPending(.usbInputRouting) }
+        if recorder == nil, resetPending, written == writes.count { RoutingMixerReset.clearPending(.usbInputRouting) }
     }
 
     /// Write one mono output route to whichever routing stage the transport
@@ -3738,7 +4044,7 @@ final class AppState: @unchecked Sendable {
     @MainActor
     @discardableResult
     func writeOutputRoute(destination: UInt8, source: UInt8, device: any DeviceConnection,
-                          restoring: Bool = false) async throws -> CardWriteResult {
+                          restoring: Bool = false, recordingTo recorder: XPCDeviceConnection? = nil) async throws -> CardWriteResult {
         if !restoring { outputRouteEdits &+= 1 }
         if let thunderbolt = device as? ThunderboltDeviceConnection {
             // Converters route through `applyConverterRouting` (their own
@@ -3765,19 +4071,19 @@ final class AppState: @unchecked Sendable {
             }
             return result
         }
-        return try await writeUSBRoute(destination: destination, source: source, device: device, restoring: restoring)
+        return try await writeUSBRoute(destination: destination, source: source, device: device, restoring: restoring, recordingTo: recorder)
     }
 
     /// Write a stereo output route (left + right channel) — see ``writeOutputRoute``.
     @MainActor
     @discardableResult
     func writeOutputRoutePair(destLeft: UInt8, srcLeft: UInt8, device: any DeviceConnection,
-                              restoring: Bool = false) async throws -> CardWriteResult {
+                              restoring: Bool = false, recordingTo recorder: XPCDeviceConnection? = nil) async throws -> CardWriteResult {
         let left = try await writeOutputRoute(destination: destLeft, source: srcLeft, device: device,
-                                              restoring: restoring)
+                                              restoring: restoring, recordingTo: recorder)
         let right = try await writeOutputRoute(destination: destLeft &+ 1,
                                                source: SymphonyIORoutingAddress.rightChannelSource(of: srcLeft),
-                                               device: device, restoring: restoring)
+                                               device: device, restoring: restoring, recordingTo: recorder)
         return left == .deferred || right == .deferred ? .deferred : .written
     }
 
@@ -3897,8 +4203,10 @@ final class AppState: @unchecked Sendable {
     /// stored, so a unit nobody has configured here is left alone.
     @MainActor
     @discardableResult
-    func syncDeviceSettingsToHardware(deferLineSpeakerMode: Bool = false) async -> Bool {
+    func syncDeviceSettingsToHardware(deferLineSpeakerMode: Bool = false,
+                                      recordingTo recorder: XPCDeviceConnection? = nil) async -> Bool {
         guard !hardwareWritesSuspended else { return false }
+        if isControlOnlyUnit { return false }
         // Over USB the monitor mode goes first and always, also for a unit
         // whose identity could not be read: the saved mode, or Stereo when
         // none is saved, as the original
@@ -3908,11 +4216,12 @@ final class AppState: @unchecked Sendable {
         // reads the unit's mode at start and writes it back, so nothing is
         // added there.
         if let xpc = device as? XPCDeviceConnection, connectionMode == .hardware, connectedUnit == nil,
-           let mode = await xpc.applySpeakerOutputMode() {
+           let mode = await (recorder ?? xpc).applySpeakerOutputMode() {
             guard self.device === xpc else { return false }
-            speakerOutputMode = mode
-        }
+            if recorder == nil { speakerOutputMode = mode }
+        } else if recorder != nil { return false }
         guard unitAIdentity != nil else { return false }
+        if recorder != nil, usesTwoUnitReplay || connectedUnit != nil || !(device is XPCDeviceConnection) { return false }
         if usesTwoUnitReplay {
             // A4: unit A's levels at connect also with two units (the step
             // reads the unit's own speaker mode). Unit B keeps its own.
@@ -3969,7 +4278,7 @@ final class AppState: @unchecked Sendable {
             }
         } else if let xpc = device as? XPCDeviceConnection {
             // The monitor mode was applied above (`applySpeakerOutputMode`).
-            replay = await xpc.reapplyStoredSettings()
+            replay = await (recorder ?? xpc).reapplyStoredSettings()
         } else {
             return false
         }
@@ -3983,10 +4292,11 @@ final class AppState: @unchecked Sendable {
                 inputs: inputStates,
                 outputs: outputStates,
                 layout: cardLayout,
-                device: device,
+                device: recorder ?? device,
                 identity: unitAIdentity,
-                spacing: device is XPCDeviceConnection ? .milliseconds(25) : nil)
+                spacing: recorder == nil && device is XPCDeviceConnection ? .milliseconds(25) : nil)
         }
+        if recorder != nil { return replay.failed.isEmpty && channelReplay.failed == 0 }
         if channelReplay.applied > 0 || channelReplay.failed > 0 {
             print("[Maestro] syncDeviceSettings: " + String(channelReplay.applied)
                 + " analog channel setting(s) on the unit (sent or already there)"
@@ -4030,6 +4340,10 @@ final class AppState: @unchecked Sendable {
     func initializeHardwareIfNeeded() async {
         guard !hardwareWritesSuspended else { return }
         guard connectionMode == .hardware else { return }
+        if isControlOnlyUnit {
+            isHardwareInitialized = true
+            return
+        }
         if transportType == .thunderbolt {
             statusMessage = "Connected via \(connectionShortName)"
         } else {
@@ -4115,6 +4429,10 @@ final class AppState: @unchecked Sendable {
     /// (`handleHardwareDeviceListChanged`); nil for any other reason.
     @MainActor
     func reconnectHardware(appeared: Set<AudioObjectID>? = nil) async {
+        if controlOnlySimulation != nil {
+            if let unit = controlOnly, !controlOnlyBusy { await refreshControlOnlySettings(unit) }
+            return
+        }
         if hardwareSleepState == .validating, connectionMode == .disconnected {
             endWakeValidationForReconnect()
         }
@@ -4214,15 +4532,19 @@ final class AppState: @unchecked Sendable {
         for attempt in 1...5 {
             guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
             // Off the main thread (0.9.8): a slow Core Audio must not freeze the window.
-            let discovered = await Task.detached(priority: .userInitiated) {
-                CoreAudioDeviceConnection.discoverAllSymphonyIO()
-            }.value
+            let discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]
+            if let launchDiscoveryOperation { discovered = await launchDiscoveryOperation() }
+            else {
+                discovered = await Task.detached(priority: .userInitiated) {
+                    CoreAudioDeviceConnection.discoverAllSymphonyIO()
+                }.value
+            }
             guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
             let preferred = await Task.detached(priority: .utility) { Self.preferredDevice(in: discovered) }.value
             guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
             if let pref = preferred {
                 lastReconnectDiscoveredIDs = Set(discovered.map(\.audioDeviceID))
-        let best = pref.device
+                let best = pref.device
                 let audioDeviceID = best.audioDeviceID
                 let identifier = best.identifier
                 print("[Maestro] reconnect: Found \(best.name) via \(best.transportType.displayName)")
@@ -4285,7 +4607,7 @@ final class AppState: @unchecked Sendable {
                     // Nothing is sent to a unit that is still starting up.
                     await waitForUSBUnitToSettle()
                     guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
-                    let xpcDevice = XPCDeviceConnection(identifier: identifier,
+                    let xpcDevice = reconnectUSBConnection?(identifier) ?? XPCDeviceConnection(identifier: identifier,
                         settingsStore: DeviceSettingsStore())
                     self.device = xpcDevice
                     self.connectionMode = .hardware
@@ -4296,7 +4618,7 @@ final class AppState: @unchecked Sendable {
                     self.activeAudioDeviceID = audioDeviceID
                     self.applyPendingAutoSwitch()
                     self.startThunderboltWatchWhileOnUSB(discovered)
-                    Task { await self.refreshUSBRestoreHold(xpcDevice) }
+                    await self.refreshUSBRestoreHold(xpcDevice)
 
                     // Mixer restoration follows identity resolution.
                 }
@@ -4341,6 +4663,12 @@ final class AppState: @unchecked Sendable {
                 return
             }
 
+            if discovered.isEmpty, await connectControlOnlyIfPresent() {
+                guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
+                viewReloadToken = UUID()
+                return
+            }
+
             if attempt < 5 {
                 statusMessage = "Scanning for hardware (attempt \(attempt)/5)..."
                 try? await Task.sleep(for: .seconds(2))
@@ -4382,6 +4710,7 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func startMeterPolling() {
         guard !hardwareWritesSuspended else { return }
+        guard !isControlOnlyUnit else { return }
         meterPollingTask?.cancel()
         syncPort2ConverterMeterLevels()
         startUSBHealthTick()
@@ -5452,7 +5781,7 @@ final class AppState: @unchecked Sendable {
             var observationEpoch: (wake: Int, recall: Int)?
             while !Task.isCancelled {
                 guard let self else { return }
-                guard !self.hardwareWritesSuspended, self.setupRecallDepth == 0,
+                guard !self.hardwareWritesSuspended, !self.isControlOnlyUnit, self.setupRecallDepth == 0,
                       self.connectionMode == .hardware, self.isHardwareInitialized,
                       let device = self.device else {
                     sync.reset(); syncB.reset()
@@ -5752,7 +6081,7 @@ final class AppState: @unchecked Sendable {
     /// given Maestro's level rather than the other way round.
     func startASPVolumeSync(adoptMacLevel: Bool = true) {
         // Tests never listen to or set a real device's volume.
-        guard !TestEnvironment.isRunningTests else { return }
+        guard !TestEnvironment.isRunningTests, !isControlOnlyUnit else { return }
         if transportType == .thunderbolt {
             // Thunderbolt: aspDeviceID was set to the ThunderBridge device in init().
             // Media keys change this device's volume directly — listen to VolumeDecibels.
@@ -6050,9 +6379,9 @@ final class AppState: @unchecked Sendable {
                     else { return }
                     switch after.output {
                     case .headphone1 where self.hp1Muted == after.muted:
-                        xpc.recordSavedMonitorMute(.headphone1, muted: after.muted)
+                        self.saveUSBMonitorMute(xpc, .headphone1, muted: after.muted)
                     case .headphone2 where self.hp2Muted == after.muted:
-                        xpc.recordSavedMonitorMute(.headphone2, muted: after.muted)
+                        self.saveUSBMonitorMute(xpc, .headphone2, muted: after.muted)
                     default: break
                     }
                 }
@@ -6091,6 +6420,7 @@ final class AppState: @unchecked Sendable {
     /// Volume Keys › Audio Output is shown on the Mac's control (a helper
     /// before version 3 always moves the speakers).
     func writeASPVolume(_ dB: Double, output: KeyboardVolumeOutput = .speakers) {
+        guard !isControlOnlyUnit else { return }
         if transportType == .thunderbolt {
             // ThunderboltDeviceConnection.setProperty already wrote VolumeDecibels
             // to this same device. Remember the value for its HAL notification.
@@ -6132,6 +6462,7 @@ final class AppState: @unchecked Sendable {
     /// Write mute state to the synced audio device.
     /// For Thunderbolt: no-op (same reason as writeASPVolume).
     func writeASPMute(_ muted: Bool, output: KeyboardVolumeOutput = .speakers) {
+        guard !isControlOnlyUnit else { return }
         if transportType == .thunderbolt {
             guard monitorDevice == .a, monitorSelectionTask == nil else { return }
             if ObservedMonitorLevel.source(for: keyboardVolumeOutput(for: .a)) == ObservedMonitorLevel.source(for: output) {
@@ -6201,7 +6532,7 @@ final class AppState: @unchecked Sendable {
         switch device {
         case let tb as ThunderboltDeviceConnection: tb.recordSavedMonitorMute(output, muted: muted)
         case let xpc as XPCDeviceConnection:
-            if output != .speakers { xpc.recordSavedMonitorMute(output, muted: muted) }
+            if output != .speakers { saveUSBMonitorMute(xpc, output, muted: muted) }
         default: break
         }
     }
@@ -6373,8 +6704,8 @@ final class AppState: @unchecked Sendable {
     ///
     /// Evidence: `SymphonyIO.cpp` line 7010 — `SetBoardMeterData(true, rawTDMMeterData+16*nBrdIdx, 16)`
     /// Evidence: `SymphonyIOBoard_AnalogOptical.cpp` — 8 analog + 8 optical streams per board
-    private func tdmMeterReadings(from data: Data, count: Int, isInput: Bool) -> [MeterReading] {
-        let layout = cardLayout
+    func tdmMeterReadings(from data: Data, count: Int, isInput: Bool, layout supplied: CardLayout? = nil) -> [MeterReading] {
+        let layout = supplied ?? cardLayout
         if layout.isKnown {
             let words = layout.slots.enumerated().flatMap { board, card in
                 let channels = isInput ? card.analogInputChannels : card.analogOutputChannels
@@ -6761,6 +7092,7 @@ final class AppState: @unchecked Sendable {
     ///           kmAEstroPropertyStorePreferenceFile = 'AESP' (mAEstro.h:1197)
     @MainActor
     func savePresetBundle(to url: URL, associateWithDocument: Bool = true) async throws {
+        guard !isControlOnlyUnit else { throw DeviceConnectionError.notConnected }
         let editRevision = setupEditRevision
         // Core Audio can keep the ThunderBridge device around while the Symphony is off.
         let captureDevice = connectionMode == .disconnected ? nil : device
@@ -6835,6 +7167,7 @@ final class AppState: @unchecked Sendable {
     @discardableResult
     func loadPresetBundle(from url: URL, associateWithDocument: Bool = true,
                           recallsMonitorLevels: Bool = true) async throws -> String? {
+        guard !isControlOnlyUnit else { throw DeviceConnectionError.notConnected }
         guard !hardwareWritesSuspended else { throw DeviceConnectionError.notConnected }
         // A setup file from Apogee's Maestro 2 holds nothing this app can
         // apply, on any connection: say so instead of failing oddly or silently.
@@ -6889,6 +7222,7 @@ final class AppState: @unchecked Sendable {
                 print("[Maestro] loadPresetBundle: no device plist found in bundle — app-only recall")
             }
 
+            if device == nil { usbSavedPlanChanged() }
             // Read app-level metadata (channel names)
             let metaURL = url.appendingPathComponent("MaestroApp.plist")
             var namesRestored = false
@@ -6959,6 +7293,7 @@ final class AppState: @unchecked Sendable {
     /// Evidence: `og_source/maestro2/App/Views/APMaestroFullViewWindow.m` lines 497-650
     @MainActor
     func applyPreset(_ preset: MaestroPreset) async {
+        usbSavedPlanChanged()
         // Update AppState immediately so volume key + menu bar extra reflect new state
         speakerLevel = preset.outputLevel
         speakerMuted = preset.outputMuted

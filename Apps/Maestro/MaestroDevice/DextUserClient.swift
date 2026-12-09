@@ -395,22 +395,33 @@ public final class DextUserClient: @unchecked Sendable {
     /// transaction. `nil` when the driver has no such selector, which is every
     /// released driver: that is the normal case, so it is not logged.
     public func readPort2State() -> SecondPortState? {
+        _ = readDriverBuild()
         lock.lock()
+        defer { lock.unlock() }
+        let build = cachedDriverBuild ?? 0
         let conn = connection
-        lock.unlock()
         guard conn != IO_OBJECT_NULL else { return nil }
-        // SymphonyPort2StateOutput is exactly 16 words (64 bytes); the driver
-        // rejects any other output size.
-        var out = [UInt32](repeating: 0, count: SecondPortState.wordCount)
-        var outSize = out.count * MemoryLayout<UInt32>.size
-        let kr = out.withUnsafeMutableBytes { p in
-            IOConnectCallStructMethod(conn, Self.selectorReadPort2State, nil, 0,
-                                      p.baseAddress, &outSize)
+        return Self.readPort2State(build: build) { words, size in
+            words.withUnsafeMutableBytes { p in
+                IOConnectCallStructMethod(conn, Self.selectorReadPort2State, nil, 0,
+                                          p.baseAddress, &size)
+            }
         }
-        guard kr == KERN_SUCCESS, outSize == SecondPortState.wordCount * MemoryLayout<UInt32>.size else {
-            return nil
+    }
+
+    static func readPort2State(build: UInt32, call: (inout [UInt32], inout Int) -> kern_return_t) -> SecondPortState? {
+        func read(_ count: Int) -> (kern_return_t, SecondPortState?) {
+            var words = [UInt32](repeating: 0, count: count)
+            let bytes = count * MemoryLayout<UInt32>.size
+            var size = bytes
+            let result = call(&words, &size)
+            return (result, result == KERN_SUCCESS && size == bytes ? SecondPortState.decode(words) : nil)
         }
-        return SecondPortState.decode(out)
+        if build >= SecondPortState.searchDriverBuild {
+            let (result, state) = read(SecondPortState.searchWordCount)
+            if result != kIOReturnBadArgument && result != kIOReturnNoSpace { return state }
+        }
+        return read(SecondPortState.wordCount).1
     }
 
     private static let selectorReadConverters: UInt32 = 9
@@ -768,10 +779,14 @@ public protocol ThunderboltDriverClient: VendorTransport {
     /// The port selector (32 or 64 channels) when it does not come from Core
     /// Audio: nil from the real driver client.
     var portSelectionOverride: UInt32? { get }
+    func writePortSelection(_ selection: PortSelection, deviceID: AudioDeviceID) throws
 }
 
 extension ThunderboltDriverClient {
     public var portSelectionOverride: UInt32? { nil }
+    public func writePortSelection(_ selection: PortSelection, deviceID: AudioDeviceID) throws {
+        try PortSelectionProperty.write(deviceID: deviceID, selection: selection)
+    }
 
     public func sendVendorCommand(command: UInt8, value: UInt32, payload: Data) throws {
         try sendVendorCommand(command: command, value: value, payload: payload, port: 0)

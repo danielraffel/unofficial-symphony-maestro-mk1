@@ -169,8 +169,14 @@ extension AppState {
         } else if let xpc = connection as? XPCDeviceConnection {
             // Same app-side store as 0.9.35. Only front-panel observations
             // and connect seeds are sent to the helper.
-            xpc.recordSavedMonitorMute(output, muted: muted)
+            saveUSBMonitorMute(xpc, output, muted: muted)
         }
+    }
+
+    func saveUSBMonitorMute(_ xpc: XPCDeviceConnection, _ output: MonitorMutesAtConnect.Output, muted: Bool) {
+        let eligibilityChanges = output != .speakers && (xpc.savedMonitorMute(output) == true) != muted
+        if eligibilityChanges { usbSavedPlanChanged() }
+        xpc.recordSavedMonitorMute(output, muted: muted)
     }
 
     /// Send each mute immediately. A level gesture keeps only its latest
@@ -186,7 +192,7 @@ extension AppState {
               (usbHelperVersion ?? 0) >= XPCDeviceConnection.headphoneStateHelperVersion,
               transportType == .usb, connectionMode == .hardware, isHardwareInitialized,
               !hardwareWritesSuspended, connectedUnit == nil, converterSystem == nil else { return }
-        if let muted { xpc.recordSavedMonitorMute(output, muted: muted) }
+        if let muted { saveUSBMonitorMute(xpc, output, muted: muted) }
         let index: UInt64 = output == .headphone1 ? 0 : 1
         let task = Task { @MainActor [weak self] in
             if attenuation != nil {
@@ -338,7 +344,7 @@ extension AppState {
             }
             guard let muted = mutes[output] else { continue }
             if adopt || muted || xpc.savedMonitorMute(output) != nil {
-                xpc.recordSavedMonitorMute(output, muted: muted)
+                saveUSBMonitorMute(xpc, output, muted: muted)
             }
             if index == 0 { hp1Muted = muted } else { hp2Muted = muted }
         }
@@ -384,7 +390,7 @@ extension AppState {
                 let raw = await xpc.restoreReadBelievedByte(PropertyAddress(selector: selector))
                 guard device === xpc else { return false }
                 muted = raw.flatMap(SymphonyIOPropertyMapper.headphoneUserMute)
-                if let muted { xpc.recordSavedMonitorMute(output, muted: muted) } else {
+                if let muted { saveUSBMonitorMute(xpc, output, muted: muted) } else {
                     owed = true
                     monitorMutesSettled?.outputs.remove(output)
                 }

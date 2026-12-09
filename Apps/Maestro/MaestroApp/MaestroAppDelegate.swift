@@ -1,5 +1,6 @@
 import AppKit
 import CoreServices
+import MaestroDevice
 
 @MainActor
 final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
@@ -122,5 +123,15 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         appState?.identifyA.reset()
         appState?.identifyB.reset()
+        // The delegate can receive Quit before the window has supplied appState.
+        guard !ControlOnlySimulation.isRequested, appState?.connectionMode != .simulated else { return }
+        let deadline = DispatchTime.now() + .milliseconds(500)
+        let peer = (appState?.device as? XPCDeviceConnection) ?? appState?.lastUSBPlanConnection
+        let replies = DispatchGroup()
+        // The deadline includes reading defaults, opening XPC and sending every request.
+        DispatchQueue.global().async(group: replies) {
+            USBPlanRow.retryDiscards(on: peer, replies: replies)
+        }
+        _ = replies.wait(timeout: deadline)
     }
 }

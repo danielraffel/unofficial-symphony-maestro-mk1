@@ -39,9 +39,38 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     /// Nil means the helper answered its version question but predates the
     /// front-panel-follow field.
     public let followFrontPanel: Bool?
-    public init(version: UInt64, followFrontPanel: Bool?) {
+    public let controlOnlyProductID: UInt16?
+    public let controlOnlyMode: USBMode?
+    public let controlOnlyMonitor: Bool
+    public let controlOnlyMeters: Bool
+    public let controlOnlyMainOutputClears: Bool
+    public let controlOnlyMainOutputFormat: Bool
+    public let controlOnlyHeadphonesAndInserts: Bool
+    public let controlOnlyIdentity: UInt64?
+    public let token: UInt64
+    public let firmware: String?
+    public let refusals: [String: UInt64]
+    public let controlOnlyRefusedRequests: UInt64
+    public init(version: UInt64, followFrontPanel: Bool?, controlOnlyProductID: UInt16? = nil,
+                controlOnlyMode: USBMode? = nil, controlOnlyIdentity: UInt64? = nil,
+                controlOnlyHeadphonesAndInserts: Bool = false, controlOnlyMainOutputFormat: Bool = false,
+                controlOnlyMainOutputClears: Bool = false, controlOnlyMonitor: Bool = false,
+                controlOnlyMeters: Bool = false, controlOnlyRefusedRequests: UInt64 = 0, token: UInt64 = 0,
+                firmware: String? = nil, refusals: [String: UInt64] = [:]) {
         self.version = version
         self.followFrontPanel = followFrontPanel
+        self.token = token
+        self.firmware = firmware
+        self.refusals = refusals
+        self.controlOnlyProductID = controlOnlyProductID
+        self.controlOnlyMonitor = controlOnlyMonitor
+        self.controlOnlyMeters = controlOnlyMeters
+        self.controlOnlyMainOutputClears = controlOnlyMainOutputClears
+        self.controlOnlyMainOutputFormat = controlOnlyMainOutputFormat
+        self.controlOnlyHeadphonesAndInserts = controlOnlyHeadphonesAndInserts
+        self.controlOnlyMode = controlOnlyMode
+        self.controlOnlyIdentity = controlOnlyIdentity
+        self.controlOnlyRefusedRequests = controlOnlyRefusedRequests
     }
 }
 
@@ -61,9 +90,14 @@ public protocol XPCTransport: Sendable {
     /// Send a setProperty message and await the proxy's reply. Throws if the XPC
     /// round-trip fails or the proxy reports a non-zero (USB write) status (S5).
     func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws
 
     /// Send a getProperty message and wait for a reply.
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply
+    func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply
+
+    /// One HD assignment GET immediately before the user's three writes.
+    func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply
 
     /// Query software return meter peaks from proxy render callback.
     /// Returns (peakL, peakR) in linear 0..1, or nil if not available.
@@ -85,6 +119,7 @@ public protocol XPCTransport: Sendable {
     /// usbCmd: 0xB0=fader, 0xB1=pan, 0xB2=solo, 0xB3=mute.
     /// nValue = (mixer << 16) | channel, data = 1 byte value.
     func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8)
+    func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8, completed: @escaping @Sendable (Bool) -> Void)
 
     /// Set the proxy's software SW Return gain in dB (both sides). Maestro keeps
     /// this at 0 dB: the unit's own mixer (strip 32) owns the Software Return
@@ -115,6 +150,11 @@ public protocol XPCTransport: Sendable {
     func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool
     func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
                            intersect: Bool) async -> Bool
+
+    func publishPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                      intersect: Bool, plan: USBRecordedRestorePlan?, baseRevision: UInt64?, unitHoldsPlan: Bool) async -> USBPlanPublishResult
+    @discardableResult func discardPlan(identity: UInt64, card0: UInt8, card1: UInt8) -> Task<Bool, Never>
+    func reportRestoreSkipped(digest: Data, configure: UInt64)
 
     /// One compatibility reply containing both the helper epoch's version and
     /// the confirmed front-panel-follow value.
@@ -190,6 +230,13 @@ public enum USBHeadphoneMuteAtConnectResult: Int64, Sendable {
     case failed = -1
 }
 
+public enum USBPlanPublishResult: Int64, Sendable {
+    case accepted = 0
+    case storageFailed = -1
+    case planRefused = -3
+    case staleRevision = -4
+}
+
 /// What the unit holds, as far as the helper knows: every route and digital
 /// format setting (0x34 optical format, 0x35/0x36 S/PDIF coax, per board) it
 /// has written to the unit it has open and the unit took, configure's direct
@@ -204,6 +251,14 @@ public enum USBHeadphoneMuteAtConnectResult: Int64, Sendable {
 public struct USBWriteShadow: Sendable, Equatable {
     /// Output and headphone pairs silenced by this configure (zero before helper 7).
     public var silencedPairs: UInt32 = 0
+    public var supportsUnitHoldsPlan = false
+    public var planRevision: UInt64?
+    public var replayState: String?
+    public var replayReason: String?
+    public var replayRemainingMs: UInt64 = 0
+    public var appliedPlanDigest: Data?
+    public var appliedPlanConfigure: UInt64?
+    public var appliedPlanCards: [UInt8]?
     /// Destination to source.
     public var routes: [UInt8: UInt8]
     /// `(request << 8) | board` to value.
@@ -276,6 +331,21 @@ public struct USBWriteShadow: Sendable, Equatable {
 }
 
 public extension XPCTransport {
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        throw DeviceConnectionError.notConnected
+    }
+    func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        throw DeviceConnectionError.notConnected
+    }
+    func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply {
+        try await sendControlOnlyGetProperty(bRequest: SymphonyIOCommand.headphoneAssignments.rawValue,
+                                             wValue: 0, wIndex: 0, dataLength: 1)
+    }
+    func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8, completed: @escaping @Sendable (Bool) -> Void) {
+        sendMixerParam(usbCmd: usbCmd, mixer: mixer, channel: channel, value: value)
+        completed(false) // This transport supplies no acknowledgement.
+    }
+
     /// Transports that predate per-channel software peaks report nothing; the
     /// app then keeps its SW Return L/R path and shows no software output meters.
     func getSoftwareOutputPeaks() async -> [Float]? { nil }
@@ -286,6 +356,14 @@ public extension XPCTransport {
                            intersect: Bool) async -> Bool {
         await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask)
     }
+    func publishPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                      intersect: Bool, plan: USBRecordedRestorePlan?, baseRevision: UInt64?, unitHoldsPlan: Bool) async -> USBPlanPublishResult {
+        guard plan == nil else { return .storageFailed }
+        return await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask,
+                                       intersect: intersect) ? .accepted : .storageFailed
+    }
+    func discardPlan(identity: UInt64, card0: UInt8, card1: UInt8) -> Task<Bool, Never> { Task { false } }
+    func reportRestoreSkipped(digest: Data, configure: UInt64) {}
     func helperVersion() async -> UInt64? { XPCDeviceConnection.audioOutputHelperVersion }
     func helperVersionInfo() async -> XPCHelperVersionReply? {
         guard let version = await helperVersion() else { return nil }
@@ -333,16 +411,23 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     private let connection: xpc_connection_t
     private let queue: DispatchQueue
     public let hardwareWriteGate: HardwareWriteGate
+    private var boundControlToken: UInt64 = 0
     private var _connected = true
     private let lock = NSLock()
 
-    public init(serviceName: String = "com.danielraffel.Maestro.volumeproxy",
-                hardwareWriteGate: HardwareWriteGate = HardwareWriteGate()) {
-        self.hardwareWriteGate = hardwareWriteGate
-        self.queue = DispatchQueue(label: "com.danielraffel.Maestro.xpc-transport")
+    public convenience init(serviceName: String = "com.danielraffel.Maestro.volumeproxy",
+                            hardwareWriteGate: HardwareWriteGate = HardwareWriteGate()) {
+        let queue = DispatchQueue(label: "com.danielraffel.Maestro.xpc-transport")
         // Tests never reach the real USB helper (and through it the unit).
-        self.connection = xpc_connection_create_mach_service(
+        let connection = xpc_connection_create_mach_service(
             TestEnvironment.isRunningTests ? serviceName + ".unavailable-in-tests" : serviceName, queue, 0)
+        self.init(connection: connection, queue: queue, hardwareWriteGate: hardwareWriteGate)
+    }
+
+    init(connection: xpc_connection_t, queue: DispatchQueue, hardwareWriteGate: HardwareWriteGate = HardwareWriteGate()) {
+        self.connection = connection
+        self.queue = queue
+        self.hardwareWriteGate = hardwareWriteGate
 
         xpc_connection_set_event_handler(connection) { [weak self] event in
             guard xpc_get_type(event) == XPC_TYPE_ERROR else { return }
@@ -386,13 +471,18 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         return _connected
     }
 
-    public func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+    private func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data,
+                                 controlOnly: Bool) async throws {
         try hardwareWriteGate.check()
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "setProperty")
         xpc_dictionary_set_uint64(msg, "bRequest", UInt64(bRequest))
         xpc_dictionary_set_uint64(msg, "wValue", UInt64(wValue))
         xpc_dictionary_set_uint64(msg, "wIndex", UInt64(wIndex))
+        if controlOnly {
+            xpc_dictionary_set_bool(msg, "controlOnly", true)
+            xpc_dictionary_set_uint64(msg, "controlOnlyToken", lock.withLock { boundControlToken })
+        }
         data.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 xpc_dictionary_set_data(msg, "data", base, ptr.count)
@@ -412,7 +502,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 }
                 // A successful reply proves the connection is alive again.
                 self?.setConnected(true)
-                let status = xpc_dictionary_get_int64(reply, "status")
+                let status = controlOnly ? xpc_dictionary_get_int64(reply, "status") : Self.status(reply)
                 if status != 0 {
                     continuation.resume(throwing: DeviceConnectionError.transportError("USB write failed: status \(status)"))
                     return
@@ -422,13 +512,27 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         }
     }
 
-    public func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+    public func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        try await sendSetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, data: data, controlOnly: false)
+    }
+
+    public func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        try await sendSetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, data: data, controlOnly: true)
+    }
+
+    private func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16,
+                                 controlOnly: Bool, headphoneEdit: Bool = false) async throws -> XPCPropertyReply {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "getProperty")
         xpc_dictionary_set_uint64(msg, "bRequest", UInt64(bRequest))
         xpc_dictionary_set_uint64(msg, "wValue", UInt64(wValue))
         xpc_dictionary_set_uint64(msg, "wIndex", UInt64(wIndex))
         xpc_dictionary_set_uint64(msg, "dataLength", UInt64(dataLength))
+        if headphoneEdit { xpc_dictionary_set_bool(msg, "headphoneEdit", true) }
+        if controlOnly {
+            xpc_dictionary_set_bool(msg, "controlOnly", true)
+            xpc_dictionary_set_uint64(msg, "controlOnlyToken", lock.withLock { boundControlToken })
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
             xpc_connection_send_message_with_reply(connection, msg, queue) { [weak self] reply in
@@ -455,6 +559,19 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                     status: status, data: responseData))
             }
         }
+    }
+
+    public func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        try await sendGetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, dataLength: dataLength, controlOnly: false)
+    }
+
+    public func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        try await sendGetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, dataLength: dataLength, controlOnly: true)
+    }
+
+    public func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply {
+        try await sendGetProperty(bRequest: SymphonyIOCommand.headphoneAssignments.rawValue, wValue: 0, wIndex: 0,
+                                  dataLength: 1, controlOnly: true, headphoneEdit: true)
     }
 
     public func getSoftwareOutputPeaks() async -> [Float]? {
@@ -492,17 +609,9 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     /// An older helper has no "helperVersion" command and sends no reply; the
     /// question is given two seconds.
     public func helperVersion() async -> UInt64? {
-        let msg = xpc_dictionary_create(nil, nil, 0)
-        xpc_dictionary_set_string(msg, "command", "helperVersion")
-        let once = ResumeOnce<UInt64?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else { once.resume(nil); return }
-                let version = xpc_dictionary_get_uint64(reply, "helperVersion")
-                once.resume(version == 0 ? nil : version)
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        await readHelperField("helperVersion") { reply in
+            let version = xpc_dictionary_get_uint64(reply, "helperVersion")
+            return version == 0 ? nil : version
         }
     }
 
@@ -519,27 +628,45 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                     once.resume(nil); return
                 }
                 let followValue = xpc_dictionary_get_value(reply, "followFrontPanel")
+                let productValue = xpc_dictionary_get_value(reply, "controlOnlyProductID")
+                let productID = productValue.flatMap { UInt16(exactly: xpc_uint64_get_value($0)) }
+                let mode: USBMode? = xpc_dictionary_get_string(reply, "controlOnlyMode").flatMap {
+                    String(cString: $0) == "proToolsHD" ? .proToolsHD :
+                    String(cString: $0) == "standalone" ? .standalone : nil
+                }
+                let identityValue = xpc_dictionary_get_value(reply, "controlOnlyIdentity")
+                let token = xpc_dictionary_get_uint64(reply, "controlOnlyToken")
+                self.lock.withLock {
+                    if self.boundControlToken == 0 { self.boundControlToken = token }
+                }
+                var refusals = [String: UInt64]()
+                if let counts = xpc_dictionary_get_dictionary(reply, "controlOnlyRefusals") {
+                    xpc_dictionary_apply(counts) { key, value in
+                        refusals[String(cString: key)] = xpc_uint64_get_value(value)
+                        return true
+                    }
+                }
                 once.resume(XPCHelperVersionReply(version: version,
-                                                  followFrontPanel: followValue.map { xpc_bool_get_value($0) }))
+                                                  followFrontPanel: followValue.map { xpc_bool_get_value($0) },
+                                                  controlOnlyProductID: productID,
+                                                  controlOnlyMode: mode,
+                                                  controlOnlyIdentity: identityValue.map { xpc_uint64_get_value($0) },
+                                                  controlOnlyHeadphonesAndInserts: xpc_dictionary_get_bool(reply, "controlOnlyHeadphonesAndInserts"),
+                                                  controlOnlyMainOutputFormat: xpc_dictionary_get_bool(reply, "controlOnlyMainOutputFormat"),
+                                                  controlOnlyMainOutputClears: xpc_dictionary_get_bool(reply, "controlOnlyMainOutputClears"),
+                                                  controlOnlyMonitor: xpc_dictionary_get_bool(reply, "controlOnlyMonitor"),
+                                                  controlOnlyMeters: xpc_dictionary_get_bool(reply, "controlOnlyMeters"),
+                                                  controlOnlyRefusedRequests: xpc_dictionary_get_uint64(reply, "controlOnlyRefusedRequests"),
+                                                  token: token, firmware: xpc_dictionary_get_string(reply, "controlOnlyFirmware").map(String.init(cString:)),
+                                                  refusals: refusals))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }
     }
 
     public func followFrontPanelEnabled() async -> Bool? {
-        let msg = xpc_dictionary_create(nil, nil, 0)
-        xpc_dictionary_set_string(msg, "command", "helperVersion")
-        let once = ResumeOnce<Bool?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      xpc_dictionary_get_value(reply, "followFrontPanel") != nil else {
-                    once.resume(nil); return
-                }
-                once.resume(xpc_dictionary_get_bool(reply, "followFrontPanel"))
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        await readHelperField("helperVersion") { reply in
+            xpc_dictionary_get_value(reply, "followFrontPanel").map { xpc_bool_get_value($0) }
         }
     }
 
@@ -550,23 +677,12 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "setFollowFrontPanel")
         xpc_dictionary_set_bool(msg, "enabled", enabled)
-        let once = ResumeOnce<XPCFollowFrontPanelReply>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      xpc_dictionary_get_value(reply, "status") != nil,
-                      xpc_dictionary_get_value(reply, "enabled") != nil else {
-                    once.resume(XPCFollowFrontPanelReply(succeeded: false, enabled: false)); return
-                }
-                once.resume(XPCFollowFrontPanelReply(
-                    succeeded: xpc_dictionary_get_int64(reply, "status") == 0,
-                    enabled: xpc_dictionary_get_bool(reply, "enabled")))
-            }
-            queue.asyncAfter(deadline: .now() + 20) {
-                once.resume(XPCFollowFrontPanelReply(succeeded: false, enabled: false))
-            }
-        }
+        let failed = XPCFollowFrontPanelReply(succeeded: false, enabled: false)
+        return await requestReply(msg, timeout: 20, fallback: failed) { reply in
+            guard let value = xpc_dictionary_get_value(reply, "enabled"),
+                  xpc_dictionary_get_value(reply, "status") != nil else { return failed }
+            return XPCFollowFrontPanelReply(succeeded: Self.status(reply) == 0, enabled: xpc_bool_get_value(value))
+        }.value
     }
 
     public func muteHeadphoneAtConnectOutcome(configuration: USBHeadphoneConfiguration, index: UInt64) async -> USBHeadphoneMuteAtConnectResult {
@@ -579,7 +695,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     }
 
     public func writeShadow() async -> USBWriteShadow? {
-        await requestWriteShadow { reply in
+        await readHelperField("getWriteShadow", timeout: 0.5) { reply in
             guard xpc_dictionary_get_int64(reply, "status") == 0 else { return nil }
             func bytes(_ key: String, _ count: Int) -> [UInt8]? {
                 var length = 0
@@ -591,6 +707,13 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 return nil
             }
             var shadow = USBWriteShadow()
+            shadow.supportsUnitHoldsPlan = xpc_dictionary_get_bool(reply, "supportsUnitHoldsPlan")
+            shadow.replayState = xpc_dictionary_get_string(reply,"replayState").map { String(cString: $0) }
+            shadow.replayReason = xpc_dictionary_get_string(reply, "replayReason").map { String(cString: $0) }
+            shadow.replayRemainingMs = xpc_dictionary_get_uint64(reply,"replayRemainingMs")
+            if let revision = xpc_dictionary_get_value(reply, "planRevision"), xpc_get_type(revision) == XPC_TYPE_UINT64 {
+                shadow.planRevision = xpc_uint64_get_value(revision)
+            }
             shadow.silencedPairs = UInt32(exactly: xpc_dictionary_get_uint64(reply, "silencedPairs")) ?? 0
             for destination in 0..<256 where routesKnown[destination] != 0 {
                 shadow.routes[UInt8(destination)] = routes[destination]
@@ -600,6 +723,14 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
             }
             if xpc_dictionary_get_value(reply, "configures") != nil {
                 shadow.configures = xpc_dictionary_get_uint64(reply, "configures")
+            }
+            if let digest = bytes("appliedPlanDigest", 32), let cards = bytes("appliedPlanCards", 2),
+               let count = xpc_dictionary_get_value(reply, "appliedPlanConfigure"), xpc_get_type(count) == XPC_TYPE_UINT64,
+               let mask = xpc_dictionary_get_value(reply, "silencedPairs"), xpc_get_type(mask) == XPC_TYPE_UINT64,
+               xpc_uint64_get_value(mask) == 0 {
+                shadow.appliedPlanDigest = Data(digest)
+                shadow.appliedPlanConfigure = xpc_uint64_get_value(count)
+                shadow.appliedPlanCards = cards
             }
             func verification(_ key: String) -> [Bool] {
                 guard let values = bytes(key, 2), values.allSatisfy({ $0 <= 1 }) else { return [] }
@@ -618,7 +749,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
 
     public func unlockOwed() async -> Bool? {
         // The obligation can outlive the open handle and its routing shadow.
-        await requestWriteShadow { Self.unlockOwed(in: $0) }
+        await readHelperField("getWriteShadow", timeout: 0.5) { Self.unlockOwed(in: $0) }
     }
 
     private static func unlockOwed(in reply: xpc_object_t) -> Bool? {
@@ -627,33 +758,34 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         return xpc_bool_get_value(value)
     }
 
-    private func requestWriteShadow<Result: Sendable>(
+    private func readHelperField<Result: Sendable>(_ command: String, timeout: Double = 2,
         _ decode: @escaping @Sendable (xpc_object_t) -> Result?
     ) async -> Result? {
         let msg = xpc_dictionary_create(nil, nil, 0)
-        xpc_dictionary_set_string(msg, "command", "getWriteShadow")
-        let once = ResumeOnce<Result?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                once.resume(xpc_get_type(reply) == XPC_TYPE_DICTIONARY ? decode(reply) : nil)
-            }
-            queue.asyncAfter(deadline: .now() + 0.5) { once.resume(nil) }
+        xpc_dictionary_set_string(msg, "command", command)
+        return await requestReply(msg, timeout: timeout, fallback: nil, decode: decode).value
+    }
+
+    // Submit before returning so an offline edit just before quit is delivered.
+    private func requestReply<R: Sendable>(_ msg: xpc_object_t, timeout: Double = 2, fallback: R,
+                                           decode: @escaping @Sendable (xpc_object_t) -> R) -> Task<R, Never> {
+        let (stream, reply) = AsyncStream<R>.makeStream()
+        xpc_connection_send_message_with_reply(connection,msg,queue) { response in
+            reply.yield(xpc_get_type(response) == XPC_TYPE_DICTIONARY ? decode(response) : fallback)
+            reply.finish()
+        }
+        queue.asyncAfter(deadline: .now() + timeout) { reply.finish() }
+        return Task { [self] in
+            defer { withExtendedLifetime(self) {} }
+            for await value in stream { return value }
+            return fallback
         }
     }
 
     public func helperMonitorOutput() async -> UInt64? {
-        let msg = xpc_dictionary_create(nil, nil, 0)
-        xpc_dictionary_set_string(msg, "command", "helperVersion")
-        let once = ResumeOnce<UInt64?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else { once.resume(nil); return }
-                let output = xpc_dictionary_get_uint64(reply, "monitorOutput")
-                once.resume(output == 0 ? nil : output)
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        await readHelperField("helperVersion") { reply in
+            let output = xpc_dictionary_get_uint64(reply, "monitorOutput")
+            return output == 0 ? nil : output
         }
     }
 
@@ -666,16 +798,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(msg, "output", output)
         xpc_dictionary_set_uint64(msg, "attenuation", attenuation)
         xpc_dictionary_set_bool(msg, "muted", muted)
-        let once = ResumeOnce<Bool>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      xpc_dictionary_get_value(reply, "status") != nil else { once.resume(false); return }
-                once.resume(xpc_dictionary_get_int64(reply, "status") == 0)
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(false) }
-        }
+        return await sendStatusCommand(msg) == 0
     }
 
     public func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?,
@@ -718,18 +841,13 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(message, "configures", configuration.configures)
     }
 
+    private static func status(_ reply: xpc_object_t) -> Int64 {
+        guard let value = xpc_dictionary_get_value(reply,"status"), xpc_get_type(value) == XPC_TYPE_INT64 else { return -1 }
+        return xpc_int64_get_value(value)
+    }
+
     private func sendStatusCommand(_ msg: xpc_object_t) async -> Int64 {
-        let once = ResumeOnce<Int64>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      let status = xpc_dictionary_get_value(reply, "status"),
-                      xpc_get_type(status) == XPC_TYPE_INT64 else { once.resume(-1); return }
-                once.resume(xpc_int64_get_value(status))
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(-1) }
-        }
+        await requestReply(msg, fallback: -1, decode: Self.status).value
     }
 
     public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool {
@@ -738,14 +856,43 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
 
     public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
                                   intersect: Bool = false) async -> Bool {
+        await publishPairs(identity: identity, card0: card0, card1: card1, mask: mask, intersect: intersect, plan: nil, baseRevision: nil, unitHoldsPlan: false) == .accepted
+    }
+
+    @discardableResult
+    public func discardPlan(identity: UInt64, card0: UInt8, card1: UInt8) -> Task<Bool, Never> {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "discardPlan")
+        xpc_dictionary_set_uint64(msg, "identity", identity)
+        xpc_dictionary_set_uint64(msg, "card0", UInt64(card0))
+        xpc_dictionary_set_uint64(msg, "card1", UInt64(card1))
+        return requestReply(msg, fallback: false) { Self.status($0) == 0 }
+    }
+
+    public func reportRestoreSkipped(digest: Data, configure: UInt64) {
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "restoreSkipped")
+        xpc_dictionary_set_uint64(msg, "configures", configure)
+        digest.withUnsafeBytes { xpc_dictionary_set_data(msg, "digest", $0.baseAddress, $0.count) }
+        xpc_connection_send_message_with_reply(connection, msg, queue) { _ in }
+    }
+
+    public func publishPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                      intersect: Bool, plan: USBRecordedRestorePlan?, baseRevision: UInt64?, unitHoldsPlan: Bool) async -> USBPlanPublishResult {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "setProtectedPairs")
         xpc_dictionary_set_uint64(msg, "identity", identity)
         xpc_dictionary_set_uint64(msg, "card0", UInt64(card0))
         xpc_dictionary_set_uint64(msg, "card1", UInt64(card1))
         xpc_dictionary_set_uint64(msg, "mask", UInt64(mask))
-        if intersect { xpc_dictionary_set_bool(msg, "intersect", true) }
-        return await sendStatusCommand(msg) == 0
+        if let baseRevision { xpc_dictionary_set_uint64(msg, "baseRevision", baseRevision) }
+        if let plan {
+            if unitHoldsPlan { xpc_dictionary_set_bool(msg, "unitHoldsPlan", true) }
+            plan.bytes.withUnsafeBytes { xpc_dictionary_set_data(msg, "restorePlan", $0.baseAddress, $0.count) }
+            plan.digest.withUnsafeBytes { xpc_dictionary_set_data(msg, "restoreDigest", $0.baseAddress, $0.count) }
+        }
+        xpc_dictionary_set_bool(msg, "intersect", intersect)
+        return USBPlanPublishResult(rawValue: await sendStatusCommand(msg)) ?? .storageFailed
     }
 
     public func holdUnlockForRestore(_ enabled: Bool) async -> Bool {
@@ -758,16 +905,9 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     public func releaseUnlockAfterRestore() async -> Bool? {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "releaseUnlockAfterRestore")
-        let once = ResumeOnce<Bool?>()
-        return await withCheckedContinuation { continuation in
-            once.set(continuation)
-            xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-                guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
-                      xpc_dictionary_get_int64(reply, "status") == 0 else { once.resume(nil); return }
-                once.resume(Self.unlockOwed(in: reply))
-            }
-            queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
-        }
+        return await requestReply(msg, fallback: nil) { reply in
+            Self.status(reply) == 0 ? Self.unlockOwed(in: reply) : nil
+        }.value
     }
 
     public func getSoftwareMeterLevels() async -> (Float, Float)? {
@@ -806,7 +946,10 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     }
 
     public func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) {
-        guard hardwareWriteGate.allowsWrites else { return }
+        sendMixerParam(usbCmd: usbCmd, mixer: mixer, channel: channel, value: value, completed: { _ in })
+    }
+    public func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8, completed: @escaping @Sendable (Bool) -> Void) {
+        guard hardwareWriteGate.allowsWrites else { completed(false); return }
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "setMixerParam")
         xpc_dictionary_set_uint64(msg, "usbCmd", UInt64(usbCmd))
@@ -815,13 +958,8 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(msg, "value", UInt64(value))
         // Use reply-based send — fire-and-forget messages from user processes
         // to LaunchDaemons are silently dropped on macOS 26.
-        xpc_connection_send_message_with_reply(connection, msg, queue) { reply in
-            if xpc_get_type(reply) == XPC_TYPE_ERROR {
-                print("[Maestro] sendMixerParam XPC ERROR: \(reply)")
-            } else {
-                print("[Maestro] sendMixerParam reply OK")
-            }
-        }
+        let reply = requestReply(msg, fallback: false) { Self.status($0) == 0 }
+        Task { completed(await reply.value) }
     }
 
     public func setSwReturnLevel(_ dB: Double) {
@@ -980,11 +1118,18 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     public static let restoreUnlockHoldHelperVersion: UInt64 = 6
     public static let protectedPairsHelperVersion: UInt64 = 7
 
-    public func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
-                                  intersect: Bool = false) async -> Bool {
-        await transport.setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask,
-                                          intersect: intersect)
+    public func publishPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32,
+                      intersect: Bool, plan: USBRecordedRestorePlan?, baseRevision: UInt64?, unitHoldsPlan: Bool) async -> USBPlanPublishResult {
+        await transport.publishPairs(identity: identity, card0: card0, card1: card1, mask: mask,
+                                     intersect: intersect, plan: plan, baseRevision: baseRevision, unitHoldsPlan: unitHoldsPlan)
     }
+
+    @discardableResult
+    public func discardPlan(identity: UInt64, card0: UInt8, card1: UInt8) -> Task<Bool, Never> {
+        transport.discardPlan(identity: identity, card0: card0, card1: card1)
+    }
+
+    public func helperPlanStatus() async -> USBWriteShadow? { await transport.writeShadow() }
 
     @MainActor
     @discardableResult
@@ -999,7 +1144,23 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                 let supported = version >= Self.restoreUnlockHoldHelperVersion
                 lock.withLock { restoreUnlockSupport = (epoch, supported) }
                 guard supported else { return false }
-                guard await transport.holdUnlockForRestore(true), helperEpoch == epoch else { return nil }
+                if version >= Self.restorePlanHelperVersion, let first = await transport.writeShadow() {
+                    // One fixed deadline; the remaining-work estimate never extends it.
+                    let deadline = ContinuousClock.now + .milliseconds(min(first.replayRemainingMs, 18_000) + 2_000)
+                    var report: USBWriteShadow? = first
+                    while report == nil || report?.replayState == "pending" || report?.replayState == "running" {
+                        // The bounded status request itself can take 500 ms.
+                        let left = ContinuousClock.now.duration(to: deadline)
+                        if left <= .milliseconds(600) {
+                            try? await Task.sleep(for: max(.zero,left))
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(100))
+                        guard !Task.isCancelled, helperEpoch == epoch else { return nil }
+                        report = await transport.writeShadow()
+                    }
+                }
+                guard !Task.isCancelled, helperEpoch == epoch, await transport.holdUnlockForRestore(true), helperEpoch == epoch else { return nil }
                 print("[Maestro] USB restore: helper enrolled to hold the configure unlock (epoch \(epoch))")
                 return true
             }
@@ -1209,6 +1370,28 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     public func cachedMeterHoldModes() -> (peak: UInt32, over: UInt32) {
         lock.lock(); defer { lock.unlock() }
         return (cachedPeakHoldMode, cachedOversHoldMode)
+    }
+
+    /// A normal settings restore updates the display caches on this connection.
+    /// Replay ran those writes on the recording connection instead.
+    public func seedDisplaySettings(after plan: USBRecordedRestorePlan) {
+        lock.withLock { for write in plan.writes { confirmedPlanValues.note(write) } }
+        for write in plan.writes {
+            let selector: AudioPropertySelector
+            switch SymphonyIOCommand(rawValue: write.request) {
+            case .peakHold: selector = .peakHoldMode
+            case .overHold: selector = .oversHoldMode
+            default: continue
+            }
+            if let byte = write.data.first {
+                updateCacheForWriteOnly(PropertyAddress(selector: selector), value: .uint32(UInt32(byte)))
+            }
+        }
+        // The prefix is local. It has no wire record in either restore.
+        let prefix = PropertyAddress(selector: .prefix)
+        if Self.replaysOnConnect, let value = settingsStore.value(for: prefix) {
+            updateCacheForWriteOnly(prefix, value: value)
+        }
     }
 
     /// Return cached value for a write-only property.
@@ -1454,6 +1637,10 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                                     readGap: Duration = .zero) async -> Bool {
         let shadow = await transport.writeShadow()
         lock.withLock {
+            if elisionConfigures != shadow?.configures || restoreHelperInstance != shadow?.helperInstance {
+                confirmedPlanValues = USBPlanValues()
+            }
+            restoreHelperInstance = shadow?.helperInstance
             elisionShadow = shadow
             restoreActive = true
             restoreCounts = RestoreCounts()
@@ -1495,6 +1682,73 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     public var restoreReadComparedSkips: Int { lock.withLock { readComparedCount } }
     /// The helper's configure count when the last restore began.
     public var restoreSilencedPairs: UInt32 { lock.withLock { elisionShadow?.silencedPairs ?? 0 } }
+    public static let restorePlanHelperVersion: UInt64 = 12
+
+    public func reportRestoreSkipped(_ digest: Data, configure: UInt64) {
+        transport.reportRestoreSkipped(digest: digest, configure: configure)
+    }
+
+    private var confirmedPlanValues = USBPlanValues()
+    private var restoreHelperInstance: UInt64?
+    private var pendingPlanWrites = 0
+    private var planWriteSequence: UInt64 = 0
+    private var lastFailedPlanWrite: UInt64 = 0
+    private var planWriteFailed = false
+
+    private func beginPlanWrite() {
+        lock.withLock { pendingPlanWrites += 1; planWriteSequence &+= 1 }
+    }
+
+    private func finishPlanWrite(success: Bool) {
+        lock.withLock {
+            pendingPlanWrites -= 1
+            planWriteSequence &+= 1
+            if !success {
+                planWriteFailed = true
+                lastFailedPlanWrite = planWriteSequence
+            }
+        }
+    }
+
+    public var planFailureSequence: UInt64 { lock.withLock { lastFailedPlanWrite } }
+
+    public func completedFullPlanRestore(startingAt failure: UInt64) {
+        lock.withLock {
+            if lastFailedPlanWrite == failure { planWriteFailed = false }
+        }
+    }
+
+    public var settledPlanWriteSequence: UInt64? {
+        lock.withLock { !planWriteFailed && pendingPlanWrites == 0 ? planWriteSequence : nil }
+    }
+
+    public func confirmsPlan(_ plan: USBRecordedRestorePlan, recordedAt sequence: UInt64,
+                             status: USBWriteShadow) -> Bool {
+        lock.withLock {
+            !planWriteFailed && pendingPlanWrites == 0 && planWriteSequence == sequence &&
+                status.helperInstance != nil && status.helperInstance == restoreHelperInstance &&
+                status.configures != nil && status.configures == elisionConfigures && confirmedPlanValues.holds(plan)
+        }
+    }
+
+    @TaskLocal public static var performingRestore = false
+    @MainActor public var planWriteCompleted: (() -> Void)?
+    @MainActor public var savedSettingDidChange: (() -> Void)?
+
+    /// Require the same affirmative report before and after compiling the saved image.
+    public func appliedRestoreDigest(identity: UInt64, cards: [UInt8], refresh: Bool) async -> Data? {
+        let start = lock.withLock { elisionShadow }
+        guard let start, let instance = start.helperInstance, instance != 0,
+              let count = start.configures, count != 0 else { return nil }
+        let report = refresh ? await transport.writeShadow() : start
+        guard let report, report.helperInstance == instance, report.configures == count,
+              report.appliedPlanConfigure == count, report.appliedPlanCards == cards,
+              report.headphoneUnitIdentity == identity, report.silencedPairs == 0,
+              let digest = report.appliedPlanDigest, digest.count == 32,
+              digest == start.appliedPlanDigest else { return nil }
+        return digest
+    }
+
     public var restoreHelperConfigures: UInt64? { lock.withLock { elisionConfigures } }
     /// Whether the restore since `beginRestoreElision` reached the unit: a
     /// read answered with status 0 or a write landed.
@@ -1969,6 +2223,21 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         await answeredResetRequest() == SymphonyIOResetRequest.none.rawValue
     }
 
+    @MainActor private func writeUSB(_ command: UInt8, _ value: UInt16, _ index: UInt16, _ data: Data) async throws {
+        let covered = !(0x23...0x24).contains(command) && !(0x26...0x27).contains(command) && command != 0xdd
+        var success = false
+        if covered { beginPlanWrite() }
+        defer {
+            if covered {
+                finishPlanWrite(success: success)
+                planWriteCompleted?()
+            }
+        }
+        try writeGate.check()
+        try await transport.sendSetProperty(bRequest: command, wValue: value, wIndex: index, data: data)
+        success = true
+    }
+
     /// Acknowledge a front-panel reset once the settings are on the unit:
     /// write None, as the original's clearResetRequest did
     /// (og_source/eecontrol/generic/Products/SymphonyIO/SymphonyIOControl.cpp:1167-1180,
@@ -1985,8 +2254,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             await sequenceOwner.acquire()
             var sent = true
             do {
-                try await transport.sendSetProperty(bRequest: SymphonyIOResetRequest.command, wValue: 0, wIndex: 0,
-                                                    data: Data([SymphonyIOResetRequest.none.rawValue]))
+                try await writeUSB(SymphonyIOResetRequest.command, 0, 0, Data([SymphonyIOResetRequest.none.rawValue]))
             } catch {
                 sent = false
             }
@@ -2121,9 +2389,17 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
 
     private func setProperty(_ address: PropertyAddress, value: PropertyValue,
                              helperMuted: Bool?) async throws {
+        // Include edits queued behind another property and the settings-store
+        // update after its reply. Monitor level and mute are outside the plan.
+        let covered = ![.outputLevel, .outputMute, .headphone1Level, .headphone2Level,
+                        .headphone1Mute, .headphone2Mute].contains(address.selector)
+        var success = false
+        if covered { beginPlanWrite() }
+        defer { if covered { finishPlanWrite(success: success) } }
         await sequenceOwner.acquire()
         do {
             try await setOwnedProperty(address, value: value)
+            success = true
             if let helperMuted { transport.setSwReturnMute(helperMuted) }
             await sequenceOwner.release()
         } catch {
@@ -2158,17 +2434,14 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                    await !helperHoldsDigitalFormat(usbRequest) {
                     await paceRestoreTransfer()
                     do {
-                        try await transport.sendSetProperty(
-                            bRequest: usbRequest.request,
-                            wValue: usbRequest.value,
-                            wIndex: usbRequest.index,
-                            data: usbRequest.data)
+                        try await writeUSB(usbRequest.request, usbRequest.value, usbRequest.index, usbRequest.data)
                         noteSent(usbRequest, ok: true)
                     } catch {
                         noteSent(usbRequest, ok: false)
                         throw error
                     }
                 }
+                lock.withLock { confirmedPlanValues.note(usbRequest) }
             } catch DeviceConnectionError.cacheOnly {
                 // No hardware opcode (or an unsafe one) — cache only, never send.
                 //
@@ -2187,6 +2460,9 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             // Reached only when the send did not throw.
             if Self.storedSelectors.contains(address.selector) {
                 settingsStore.record(value, for: address)
+                if !Self.performingRestore, DeviceSettingsStore.ownedSettings.contains(address.selector), address.selector != .prefix {
+                    await MainActor.run { savedSettingDidChange?() }
+                }
             }
         }
 
@@ -2390,14 +2666,14 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
                 if await !unitHolds(request, address: address) {
                     await paceRestoreTransfer()
                     do {
-                        try await transport.sendSetProperty(bRequest: request.request, wValue: request.value,
-                                                            wIndex: request.index, data: request.data)
+                        try await writeUSB(request.request, request.value, request.index, request.data)
                         noteSent(request, ok: true)
                     } catch {
                         noteSent(request, ok: false)
                         throw error
                     }
                 }
+                lock.withLock { confirmedPlanValues.note(request) }
                 await sequenceOwner.release()
             } catch {
                 await sequenceOwner.release()
@@ -2518,7 +2794,6 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
     /// Send a mixer parameter directly via dedicated XPC command.
     /// Bypasses the generic setProperty path which has delivery issues.
     public func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) {
-        guard writeGate.allowsWrites else { return }
         // Never put the CoreAudio-level IDs (1000/2000, stereo sides) on the USB
         // wire: the unit numbers Software Return 32 and Master 33.
         var channel = channel
@@ -2531,7 +2806,15 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             // Neither strip has a pan.
             if usbCmd == SymphonyIOCommand.mixerInputPan.rawValue { return }
         }
-        transport.sendMixerParam(usbCmd: usbCmd, mixer: mixer, channel: channel, value: value)
+        beginPlanWrite()
+        guard writeGate.allowsWrites else { finishPlanWrite(success: false); return }
+        let request = USBControlRequest(direction: .write, request: usbCmd, value: mixer, index: channel, data: Data([value]))
+        transport.sendMixerParam(usbCmd: usbCmd, mixer: mixer, channel: channel, value: value) { [weak self] ok in
+            guard let self else { return }
+            if ok { lock.withLock { confirmedPlanValues.note(request) } }
+            finishPlanWrite(success: ok)
+            Task { @MainActor in self.planWriteCompleted?() }
+        }
     }
 
     /// Set SW Return fader level in dB (software gain in proxy render callback).

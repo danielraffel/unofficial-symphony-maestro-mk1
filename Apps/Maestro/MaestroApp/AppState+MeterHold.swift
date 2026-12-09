@@ -12,7 +12,10 @@ extension AppState {
     private func meterDisplaySettings(for device: (any DeviceConnection)?) -> MeterDisplaySettings {
         let peak: UInt32
         let over: UInt32
-        if let connection = device as? XPCDeviceConnection {
+        if device is ControlOnlyConnection {
+            peak = UInt32(controlOnlyRows.first { $0.key == .peakHold }?.value ?? 0)
+            over = UInt32(controlOnlyRows.first { $0.key == .overHold }?.value ?? 0)
+        } else if let connection = device as? XPCDeviceConnection {
             (peak, over) = connection.cachedMeterHoldModes()
         } else {
             let store = (device as? ThunderboltDeviceConnection)?.settingsStore

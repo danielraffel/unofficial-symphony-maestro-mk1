@@ -233,6 +233,9 @@ kern_return_t SymphonyUserClient::ExternalMethod(
          arguments->structureOutputMaximumSize == kSymphonyMixerInstanceWords * sizeof(uint32_t) ||
          arguments->structureOutputMaximumSize == kSymphonyMicPreEditWords * sizeof(uint32_t)))
         method.checkStructureOutputSize = static_cast<uint32_t>(arguments->structureOutputMaximumSize);
+    if (selector == kSelectorReadPort2State && arguments &&
+        arguments->structureOutputMaximumSize == sizeof(SymphonyPort2SearchOutput))
+        method.checkStructureOutputSize = sizeof(SymphonyPort2SearchOutput);
     kern_return_t ret = super::ExternalMethod(selector, arguments,
                                                &method, this, nullptr);
     if (ret != kIOReturnSuccess && ret != kIOReturnNoCompletion) {
@@ -381,10 +384,12 @@ kern_return_t SymphonyUserClient::ExternalMethod(
             UCLOG("ExternalMethod: no driver (port 2 state)");
             return kIOReturnNotReady;
         }
-        SymphonyPort2StateOutput output = {};
-        kern_return_t r = ivars->driver->ReadPort2State(reinterpret_cast<uint32_t *>(&output));
-        output.status = (r == kIOReturnSuccess) ? 0 : (uint32_t)r;
-        auto outputData = OSData::withBytes(&output, sizeof(output));
+        uint32_t output[sizeof(SymphonyPort2SearchOutput) / sizeof(uint32_t)] = {};
+        kern_return_t r = ivars->driver->ReadPort2State(output);
+        if (r == kIOReturnSuccess && method.checkStructureOutputSize == sizeof(SymphonyPort2SearchOutput))
+            r = ivars->driver->ReadPort2Search(output + 16);
+        output[0] = (r == kIOReturnSuccess) ? 0 : (uint32_t)r;
+        auto outputData = OSData::withBytes(output, method.checkStructureOutputSize);
         if (outputData) arguments->structureOutput = outputData;
         return kIOReturnSuccess;
     }

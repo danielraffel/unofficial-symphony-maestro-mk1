@@ -147,7 +147,7 @@ extension AppState {
                           isSimulatingCards: cardSimulation != nil || simulatedUnitB != nil, unit: .b,
                           identity: unitBIdentity,
                           awaitingIdentity: connectionMode == .hardware && unitBIdentityState == .pending && unitBDevice != nil,
-                          allowLegacyMigration: allowsLegacyUnitState(unit: .b))
+                          allowLegacyMigration: allowsLegacyUnitState(unit: .b), willSave: externalChannelSave)
     }
     var unitPeripheralPrefix: String {
         get { activeUnit == .b ? unitBPeripheralPrefix : peripheralPrefix }
@@ -250,6 +250,7 @@ extension AppState {
     func saveDigitalSetting(_ selector: AudioPropertySelector, slot: Int, value: UInt32,
                             for target: UnitWriteTarget) {
         guard let key = target.digitalSettingsKey else { return }
+        if !(target.device is XPCDeviceConnection) { usbSavedPlanChanged(identity: target.channelStore.identity ?? 0) }
         SlotDigitalSettings.remember(selector, slot: slot, value: value, key: key)
     }
 
@@ -826,6 +827,13 @@ extension AppState {
     /// og_source/maestrolink/Software/SymphonyController.cpp:316-331.
     @MainActor
     func clearMeters() {
+        if let unit = controlOnly {
+            guard canClearControlOnlyMeters else { return }
+            let wake = wakeValidationGeneration
+            clearDisplayedMeterHolds()
+            Task { await clearControlOnlyMeters(unit, wake: wake) }
+            return
+        }
         clearDisplayedMeterHolds()
         let devices = [device, unitBDevice].compactMap { $0 }
         Task {

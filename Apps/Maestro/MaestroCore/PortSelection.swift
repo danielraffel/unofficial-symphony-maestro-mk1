@@ -101,8 +101,9 @@ public enum PortSelection: UInt32, CaseIterable, Sendable, Identifiable {
                 + "or the macOS Sound menu. **\(PortSelection.port1.name)** is the usual 32 channels. "
                 + "With a Symphony I/O on port 1, the unit on port 2 is channels 33–64. With converters on port 1, "
                 + "channels are counted unit by unit and Device Settings › Info lists them. \(apogeeNamesSentence)",
-            "If no second unit is found on port 2, the driver refuses 64 channels and stays at 32; "
-                + "Device Settings › Connection says why.",
+            "If the unit on port 2 hasn’t answered, audio stays at 32 channels. "
+                + "With a driver that reports the search, Device Settings shows 64 channels while the driver looks for up to 10 minutes and 30 seconds. "
+                + "If the search ends, the choice returns to 32 and a message tells you what to check. Choose 64 again to retry.",
         ]
     }
 
@@ -145,16 +146,16 @@ public struct PortSelectionModel: Sendable, Equatable {
     /// any change in the driver's answer, clears it.
     private var inheritedProblemAudio: UInt32?
     private var hasReport = false
+    public private(set) var supportsSearch = false
+    public private(set) var driverSearching = false
 
     public init() {}
 
-    /// What the picker shows as selected: always the device's current value,
-    /// never the pending request (that is only the "Switching to 64 channels…"
-    /// line). After a refusal or fallback this is 32.
-    public var displayedSelection: PortSelection? { selection }
+    /// Build 160 keeps the requested choice visible while its search is pending.
+    public var displayedSelection: PortSelection? { supportsSearch && pending == .ports1And2 ? pending : selection }
 
-    /// The picker is disabled while a switch is waiting for the device.
-    public var canChoose: Bool { selection != nil && pending == nil }
+    /// A pending driver search can be cancelled by choosing 32.
+    public var canChoose: Bool { selection != nil && (pending == nil || (driverSearching && pending == .ports1And2)) }
 
     /// The device did not confirm the request in time: stop waiting.
     public mutating func requestExpired() {
@@ -168,7 +169,7 @@ public struct PortSelectionModel: Sendable, Equatable {
     /// to the device, or nil when there is nothing to write (no selector, or
     /// the entry is the one already selected).
     public mutating func userChose(_ choice: PortSelection) -> UInt32? {
-        guard let selection, pending == nil, selection != choice else { return nil }
+        guard canChoose, displayedSelection != choice else { return nil }
         pending = choice
         inheritedProblemAudio = nil   // whatever comes back now answers this request
         return choice.rawValue
@@ -183,7 +184,11 @@ public struct PortSelectionModel: Sendable, Equatable {
     /// callback, or at connect) and the driver's port-2 state. Either can be
     /// nil: no selector, or a driver that does not report the state.
     public mutating func deviceReported(dataSourceID: UInt32?, state: SecondPortState?,
-                                        card: String = PortStatusMessage.defaultCard) {
+                                        card: String = PortStatusMessage.defaultCard,
+                                        supportsSearch: Bool = false) {
+        let wasSearching = driverSearching
+        self.supportsSearch = supportsSearch && state?.search != nil && dataSourceID != nil
+        driverSearching = self.supportsSearch && state?.search == .pending
         selection = PortSelection(dataSourceID: dataSourceID)
         guard let selection else {
             // No selector: back to a model that has seen nothing.
@@ -193,7 +198,24 @@ public struct PortSelectionModel: Sendable, Equatable {
             hasReport = false
             return
         }
-        if pending == selection { pending = nil }
+        if driverSearching {
+            // HAL can echo the request before it publishes the new streams.
+            self.selection = .port1
+            pending = .ports1And2
+            notice = nil
+            inheritedProblemAudio = nil
+            hasReport = true
+            return
+        }
+        if self.supportsSearch, state?.search == .expired {
+            if wasSearching || pending == .ports1And2 { notice = state?.lastMiss?.message }
+            else if notice != state?.lastMiss?.message { notice = nil }
+            self.selection = .port1
+            pending = nil
+            hasReport = true
+            return
+        }
+        if pending == selection || wasSearching { pending = nil }
         let firstReport = !hasReport
         hasReport = true
         // The driver's explanation is only worth showing while 32 is what runs,
@@ -231,10 +253,8 @@ public struct PortsPresentation: Sendable, Equatable {
 
     public static let switchingText = "Looking for a unit on port 2…"
 
-    /// What the Ports menu's label shows: what actually runs. While 64 is
-    /// being tried it stays at 32 (with a spinner and `switchingText`), so the
-    /// label changes once, to 64 when port 2 answers, and never flicks to 64
-    /// and back when nothing is there.
+    /// Build 160 shows the 64-channel request while it searches. With an
+    /// older driver the menu shows 32 until port 2 starts carrying audio.
     public var shownSelection: PortSelection
     /// True while a switch to 64 is being tried: the menu is disabled and a
     /// spinner shows next to it.
@@ -255,7 +275,7 @@ public struct PortsPresentation: Sendable, Equatable {
             || (selection == .ports1And2 && model.pending == nil && !state.audioActive)
         let running = selection == .ports1And2 && model.pending == nil && state.audioActive
         isChecking = switching
-        shownSelection = running ? .ports1And2 : (switching ? .port1 : (selection ?? .port1))
+        shownSelection = switching ? (model.supportsSearch ? .ports1And2 : .port1) : (selection ?? .port1)
         if switching {
             statusLine = Self.switchingText
             statusIsRefusal = false

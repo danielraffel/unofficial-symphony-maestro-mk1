@@ -81,6 +81,8 @@ static_assert(sizeof(SymphonyConverterStateOutput) == 112 && sizeof(SymphonyConv
 HostBackend *gHostBackend = nullptr;
 int gHostTerminateCalls = 0;
 int gHostLocksHeld = 0;
+uint64_t gHostPortSearchNs = 0;
+bool gHostTimedSearch = false;
 uint64_t gHostMicPreClockOffsetNs = 0;
 uint64_t gHostStartupOutputHoldNs = 0;
 HostAudioRegistry gHostAudio;
@@ -96,8 +98,22 @@ void HostBufferBorn(IOBufferMemoryDescriptor *b) { gLiveBuffers.insert(b); }
 void HostBufferDied(IOBufferMemoryDescriptor *b) { gLiveBuffers.erase(b); }
 static bool HostBufferAlive(const void *b) { return gLiveBuffers.count(b) != 0; }
 
+// Capture selected diagnostics independently of the register recorder.
+static std::vector<std::string> *enumerationLog = nullptr;
 void HostLog(const char *fmt, ...)
 {
+    if (enumerationLog && (strstr(fmt, "probe address") || strstr(fmt, "qualified recovery") ||
+                           strstr(fmt, "stopped looking"))) {
+        std::string format(fmt);
+        for (size_t pos; (pos = format.find("%{public}")) != std::string::npos;)
+            format.replace(pos, 9, "%");
+        char line[512];
+        va_list args;
+        va_start(args, fmt);
+        vsnprintf(line, sizeof(line), format.c_str(), args);
+        va_end(args);
+        enumerationLog->emplace_back(line);
+    }
     if (!gVerbose) return;
     va_list ap;
     va_start(ap, fmt);
@@ -161,6 +177,7 @@ struct Unit {
     uint8_t phase = 0x20;             // reply to XLINK_CMD_WCLK_PHASE (0x09)
     bool    answersPhase = true;
     bool    answersXtd = true;
+    bool    answersType = false;
     uint32_t unmutes = 0;             // UNMUTE (0x0A, data 0x80) commands addressed to it
     uint8_t  authOut[16] = {};        // AUTH_WRITE bytes since AUTH_START
     uint32_t authIdx = 0;
@@ -194,6 +211,22 @@ struct Port {
     uint8_t  symphonyXtd = 0;
     uint8_t  symAddr = 0;
     bool     symPassing = false;
+    bool clockAbsent = false;
+    bool dataDown = false;
+    bool clockSeen = false;
+    bool qualified = false;
+    bool staleDownstream = false;
+    bool dropTypeReply = false;
+    bool badClockOnce = false, badDataOnce = false;
+    unsigned missedRestoreRounds = 0;
+    enum RestoreFault { None, Identity, Address, Authentication, Pass, Restore } restoreFault = None;
+    bool restoreFaultHit = false;
+    bool silentOnQualifiedReset = false;
+    bool silent = false;
+    bool resetLatchesDown = false;
+    unsigned busyPollsAfterRecoveryAuth = 0;
+    uint8_t dropNextReplyCmd = 0;
+    unsigned resets = 0;
     bool     unitsHoldAddress = false;// converters: keep address and pass-through over a bus reset (hypothetical)
     bool     dropNextDownstreamInquire = false; // converter: first broadcast probe after PASS_COMMANDS is unanswered
     bool     symHoldsAddress = false; // keeps address and pass-through over a bus reset (the field behaviour)
@@ -252,7 +285,9 @@ struct Port {
     uint32_t status() {
         uint32_t slip = 0;
         if (slipReads) { slipReads--; slip = kXLinkDataSlipSticky; }
-        return sticky | slip | (present() ? 0u : kXLinkDataDownCurrent);
+        qualified = clockSeen && present() && !dataDown;
+        if (badDataOnce) { badDataOnce = false; return kXLinkDataDownCurrent | 0x10; }
+        return sticky | slip | (present() && !dataDown ? 0u : kXLinkDataDownCurrent);
     }
 
     // ThunderBridge (2200): a read shows whether a word is waiting, a write
@@ -282,6 +317,10 @@ struct Port {
     }
 
     void reply(uint8_t addr, uint8_t cmd, uint8_t data) {
+        if (dropNextReplyCmd && cmd == dropNextReplyCmd) {
+            dropNextReplyCmd = 0;
+            return;
+        }
         rx.push_back((9u << 24) | ((uint32_t)addr << 17) | ((uint32_t)cmd << 9) | ((uint32_t)data << 1));
     }
 
@@ -388,7 +427,15 @@ struct Port {
     void writeTX(uint32_t val) {
         commandsSeen++;
         if (val == kXLinkResetCmd) {
-            if (!unitsHoldAddress) for (auto &u : units) { u.addr = 0; u.passing = false; }
+            ++resets;
+            if (resetLatchesDown) sticky |= kXLinkRX18DownSticky | 0x10;
+            if (qualified && silentOnQualifiedReset) silent = true;
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (unitsHoldAddress || (i && staleDownstream && !qualified)) continue;
+                units[i].addr = 0;
+                units[i].passing = false;
+            }
+            qualified = clockSeen = false;
             frame.clear();
             dupArmed = false;
             symphonyProbeAnswered = false;
@@ -418,7 +465,7 @@ struct Port {
             case 0x02: if (addr && addr == symAddr) symPassing = (data != 0); break;
             case 0x05: if (hears) reply(addr, cmd, symphonyInquire); break;
             case 0x0B: if (hears) reply(addr, cmd, symphonyXtd); break;
-            case 0x0C: if (hears) { reply(addr, cmd, symphonyType); if (addr) symTypeQueries++; } break;
+            case 0x0C: if (hears && !dropTypeReply) { reply(addr, cmd, symphonyType); if (addr) symTypeQueries++; } break;
             case 0x09: if (addr && addr == symAddr) reply(addr, cmd, 0x20); break;
 #ifdef TRACE_HAVE_CONVERTER_PARITY
             case 0x06: if (addr && addr == symAddr) symAuthIdx = 0; break;
@@ -437,6 +484,10 @@ struct Port {
             return;
         }
         switch (cmd) {
+        case 0x0C:
+            if (Unit *u = addr ? reachable(addr) : firstNotPassing())
+                if (u->answersType) reply(addr, cmd, 1);
+            break;
         case 0x03:
             if (!ignoreRate) rateCode = data;
             break;
@@ -460,7 +511,15 @@ struct Port {
                 dropNextDownstreamInquire = false;
                 break;
             }
-            if (u && (cmd == 0x05 || u->answersXtd))
+            if (silent && missedRestoreRounds && !addr && cmd == 0x0b) {
+                if (--missedRestoreRounds == 0) silent = false;
+                break;
+            }
+            if (resets == 2 && !silent && u && !addr && cmd == 0x0b && restoreFault == Address) {
+                busyPolls = 100;
+                restoreFaultHit = true;
+            }
+            if (!silent && u && (cmd == 0x05 || u->answersXtd))
                 reply(addr, cmd, cmd == 0x05 ? u->inquire : u->xtd);
             break;
         }
@@ -480,6 +539,12 @@ struct Port {
                 static const uint8_t own[8] = { 0x5A, 0x13, 0xC4, 0x7E, 0x21, 0x99, 0x0F, 0xB2 };
                 uint8_t in[16];
                 ConverterAuthExpectedAnswer(u->authOut, ConverterAuthDeviceInfo(ConverterRouting(u->inquire, u->xtd), u->inquire), own, in);
+                if (resets == 2 && restoreFault == Authentication) { in[0] ^= 1; restoreFaultHit = true; }
+                if (busyPollsAfterRecoveryAuth && resets == 2 && data == 15) {
+                    busyPolls = busyPollsAfterRecoveryAuth;
+                    busyPollsAfterRecoveryAuth = 0;
+                }
+                if (resets == 2 && restoreFault == Pass && data == 15) { busyPolls = 100; restoreFaultHit = true; }
                 if (!u->authGenuine) in[0] ^= 0x01;
                 if (data < 16) reply(addr, cmd, in[data]);
             }
@@ -557,14 +622,17 @@ struct FakeCard : HostBackend {
 
     uint32_t clocking() {
         uint32_t v = reg[kRegXLinkClocking] & (kXLinkClockEnable1 | kXLinkClockEnable2);
-        if (port[0].present()) v |= kXLinkRX1ClockDetect | port[0].detectBit();
+        if (port[0].present() && !port[0].clockAbsent) v |= kXLinkRX1ClockDetect | port[0].detectBit();
         bool port2Clock = port[1].present();
         if (gatePort2) {
             if (!port2Enabled()) port2ClockReads = 0;
             else port2ClockReads++;
             port2Clock = port2Clock && port2ClockReads > 3;
         }
-        if (port2Clock) v |= kXLinkRX2ClockDetect | (port[1].detectBit() << 16);
+        if (port2Clock && !port[1].clockAbsent) v |= kXLinkRX2ClockDetect | (port[1].detectBit() << 16);
+        port[0].clockSeen = (v & kXLinkRX1ClockDetect) != 0;
+        port[1].clockSeen = (v & kXLinkRX2ClockDetect) != 0;
+        if (port[0].badClockOnce) { v &= ~kXLinkRX1ClockDetect; port[0].badClockOnce = false; }
         return v;
     }
 
@@ -619,7 +687,10 @@ struct FakeCard : HostBackend {
     // power-down arriving in the middle of a wait). Called after the sleep is
     // recorded; cleared by the callee when it has fired.
     std::function<void()> onSleep;
+    uint64_t elapsedMs = 0;
     void Sleep(uint64_t ms) override {
+        elapsedMs += ms;
+        if (gHostTimedSearch) gHostPortSearchNs += ms * 1000000ull;
         line("S %llu", (unsigned long long)ms);
         if (onSleep) { auto f = onSleep; f(); }
     }
@@ -746,6 +817,7 @@ struct Options {
     bool        port1ConvertersHoldAddresses = false;
     bool        port2ConvertersHoldAddresses = false;
     int         slotType[2] = { -1, -1 }; // port 1 Symphony: 0xA1 answers (-1: the fake's default)
+    std::function<void(FakeCard &)> beforeStart;
     std::deque<int> boardTypeScript;      // port 1 Symphony: Port::boardTypeScript from Start
 };
 
@@ -844,6 +916,7 @@ static void RunScenario(const Options &o, Run &r)
         card.port[1].sticky = 0x00000231;
     }
 
+    if (o.beforeStart) o.beforeStart(card);
     card.line("== %s", o.name);
     r.pci = new IOPCIDevice;
     r.drv = new SymphonyThunderbridge;
@@ -3797,6 +3870,7 @@ static void RunAudioPort2Vanishes(const Options &o, Run &r)
     c.phase("port 2 chain switched on again");
     c.port[1] = saved;
     for (auto &u : c.port[1].units) { u.addr = 0; u.passing = false; }
+    gHostPortSearchNs += 2000000000ull;
     const uint32_t requestsBeforeReturn = gHostAudio.configChangeRequests;
     drv->LinkWatchTimerOccurred(nullptr, 0);
     HostPump();
@@ -3967,6 +4041,903 @@ static size_t AfterIdentification(const FakeCard &c)
     }
     return c.lines.size();
 }
+
+// Compare the complete programmed register map and the published channel names
+// with the same one-unit fixture linked against the reference driver.
+static void AppendOneConverterState(const Run &r, std::vector<std::string> &state, unsigned port = 0)
+{
+    for (auto [reg, value] : r.card.reg)
+        state.push_back(std::to_string(reg) + " " + std::to_string(value));
+    for (unsigned n = 1; n <= (port ? 64u : 32u); ++n)
+        for (const char *dir : {"in", "out"}) state.push_back(LastElementName(r.card, 0, dir, n));
+    const auto &u = r.card.port[port].units.front();
+    state.push_back(std::to_string(u.addr) + " " + std::to_string(u.passing) + " " +
+                    std::to_string(r.card.port[port].rateCode) + " " + std::to_string(u.unmutes > 0));
+}
+
+static void RecordOneConverterState(const std::string &outDir)
+{
+    Options o; o.name = "one converter final state"; o.port1 = Port::Converters;
+    o.port1Units = { U(0x30, 0x00) };
+    std::vector<std::string> state;
+    for (bool startupOnly : {true, false}) {
+        o.shortFlow = o.noIoStart = startupOnly;
+        Run r;
+        RunScenario(o, r);
+        state.push_back(startupOnly ? "after startup" : "after full lifecycle");
+        AppendOneConverterState(r, state);
+        Finish(o, r);
+    }
+    CHECK(WriteFile(outDir, "one-converter-final", state), "one-converter state snapshot");
+}
+
+static void RecordBlipReference(const std::string &outDir)
+{
+    Options o; o.name = "single Advanced converter"; o.portCountProperty = 2;
+    o.port1 = Port::Converters; o.port1Units = {U(0xf7, 2)};
+    o.port1Units[0].answersType = true;
+    o.shortFlow = o.noIoStart = true;
+    Run r;
+    RunScenario(o, r);
+    std::vector<std::string> state;
+    AppendOneConverterState(r, state);
+    CHECK(WriteFile(outDir, "single-advanced", state), "F4 parent state");
+    Finish(o, r);
+}
+
+static void TestOneCardIdentity(const std::string &outDir)
+{
+    for (bool silent : {false, true}) {
+        Options o; o.name = "F1 ambiguous Symphony"; o.port1 = Port::Symphony;
+        o.shortFlow = o.noIoStart = true;
+        o.beforeStart = [silent](FakeCard &c) {
+            auto &p = c.port[0];
+            p.symphonyInquire = 0xf8; p.symphonyXtd = 2; p.symphonyType = 0x20;
+            p.dropVendorReads = 8; p.dropTypeReply = silent;
+        };
+        Run r;
+        RunScenario(o, r);
+        CHECK(r.card.port[0].resets == 1, "F1 port 1 type silent=%d: %u resets", silent, r.card.port[0].resets);
+        Finish(o, r);
+        CHECK(WriteFile(outDir, silent ? "one-card-silent" : "one-card-type", r.card.lines), "F1 trace");
+    }
+}
+
+// Run the same single-converter setups against the parent: its single reset
+// never triggers a recovery fault. Compare the settled state in run-tests.sh.
+static void TestRecoveryTransient(const std::string &outDir)
+{
+    enum Fault { ClockAndData, DataOnly, AfterAddress, AfterAuth, AfterPass, NoXtd };
+    for (unsigned port : {0u, 1u}) {
+        for (auto fault : {ClockAndData, DataOnly, AfterAddress, AfterAuth, AfterPass, NoXtd}) {
+            for (uint8_t inquiry : {0x37, 0xc7, 0x57}) {
+                if (fault != NoXtd && inquiry != 0x57) continue;
+                Options o;
+                std::string name = "G1-port" + std::to_string(port + 1) + "-" +
+                    (fault == ClockAndData ? "reset-blip" : fault == DataOnly ? "data-blip" :
+                     fault == AfterAddress ? "after-address" : fault == AfterAuth ? "after-auth" : fault == AfterPass ? "after-pass" :
+                     "no-xtd-" + std::to_string(inquiry >> 4));
+                o.name = name.c_str();
+                o.portCountProperty = 2;
+                o.shortFlow = o.noIoStart = true;
+                auto unit = U(inquiry, 2);
+                unit.answersXtd = fault != NoXtd;
+                if (port) {
+                    o.port2 = Port::Converters;
+                    o.port2Units = {unit};
+                } else {
+                    o.port1 = Port::Converters;
+                    o.port1Units = {unit};
+                }
+                bool injected = false;
+                uint64_t blipEnd = 0;
+                o.beforeStart = [&](FakeCard &c) {
+                    c.port[port].busyPollsAfterRecoveryAuth = fault == AfterAuth ? 10 : 0;
+                    c.onSleep = [&] {
+                        auto &bus = c.port[port];
+                        if (bus.resets != 2) return;
+                        if (fault == NoXtd) {
+                            // Suppress the whole second walk, then allow the restore.
+                            bus.silent = true;
+                            bus.missedRestoreRounds = 5;
+                            injected = true;
+                            c.onSleep = nullptr;
+                            return;
+                        }
+                        if (!injected) {
+                            if (fault == AfterAddress && bus.units.front().addr != 1) return;
+                            if (fault == AfterAuth && bus.units.front().authStarts != 2) return;
+                            if (fault == AfterPass && !bus.units.front().passing) return;
+                            // First sleep after reset ends at 200 ms. Clock and data
+                            // return at 550 ms after reset, or 350 ms after PASS.
+                            blipEnd = c.elapsedMs + 350;
+                            injected = true;
+                        }
+                        bus.dataDown = c.elapsedMs < blipEnd;
+                        bus.clockAbsent = bus.dataDown && fault != DataOnly;
+                        bus.silent = bus.dataDown; // no identification replies during the outage
+                        if (!bus.dataDown) c.onSleep = nullptr;
+                    };
+                };
+                Run r;
+                RunScenario(o, r);
+                if (port) Select(r, 1, o.name);
+                HostPump();
+                const auto &u = r.card.port[port].units.front();
+                const auto st = ConvState(r);
+                CHECK(r.startResult == kIOReturnSuccess && st.unitCount[port] == 1 &&
+                      (st.unit[port][0] & kSymphonyConvUnitAuthOK) && u.addr == 1 && u.passing &&
+                      u.unmutes && StreamChannels(true) == (port ? 64u : 32u) &&
+                      StreamChannels(false) == StreamChannels(true), "%s: single-converter final state", o.name);
+#ifdef kSymphonyPort2SearchPending
+                CHECK(injected, "%s: recovery fault was never reached", o.name);
+                const auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+                const auto reset = FindWrite(r.card, FindWrite(r.card, 0, tx, kXLinkResetCmd) + 1, tx, kXLinkResetCmd);
+                if (fault == ClockAndData || fault == DataOnly) {
+                    const auto rate = FindWrite(r.card, reset + 1, tx, 0x608); // broadcast 44.1 kHz
+                    CHECK(reset < rate && rate < r.card.lines.size() &&
+                          std::count(r.card.lines.begin() + reset + 1, r.card.lines.begin() + rate, "S 50") ==
+                              (fault == ClockAndData ? 7 : 0),
+                          "%s: clock settle before SET_SAMPLE_RATE", o.name);
+                }
+                if (fault == AfterAddress || fault == AfterAuth || fault == AfterPass) {
+                    for (unsigned cmd : {0x01, 0x06, 0x02})
+                        CHECK(Commands(r.card, reset + 1, tx, cmd).size() == 1,
+                              "%s: repeated address/authentication/pass command %u", o.name, cmd);
+                }
+#endif
+                std::vector<std::string> state;
+                AppendOneConverterState(r, state, port);
+                state.push_back(std::to_string(st.unitCount[port]) + " " + std::to_string(st.unit[port][0]));
+                CHECK(WriteFile(outDir, o.name, state), "%s: write final state", o.name);
+                Finish(o, r);
+            }
+        }
+    }
+}
+
+// Compare each fault with the same fixture running origin/dev, which has
+// already finished enumerating before the fault on the second reset.
+static void TestPartialSecondWalk(const std::string &outDir)
+{
+    enum Fault { PassTimeout, LostXtd, LostAuth };
+    for (unsigned port : {0u, 1u}) {
+        for (Fault fault : {PassTimeout, LostXtd, LostAuth}) {
+            if (port && fault == LostXtd) continue; // Advanced routing on port 1
+            const std::string name = "V1-port" + std::to_string(port + 1) +
+                (fault == PassTimeout ? "-pass-timeout" : fault == LostXtd ? "-lost-xtd" : "-lost-auth");
+            Options o;
+            o.name = name.c_str();
+            o.shortFlow = o.noIoStart = true;
+            o.portCountProperty = 2;
+            (port ? o.port2 : o.port1) = Port::Converters;
+            Unit unit = U(fault == LostXtd ? 0xf7 : 0x57, 2);
+            unit.answersType = fault == LostXtd;
+            (port ? o.port2Units : o.port1Units) = {unit};
+            o.beforeStart = [&](FakeCard &c) {
+                c.onSleep = [&] {
+                    auto &p = c.port[port];
+                    if (p.resets != 2) return;
+                    if (fault == PassTimeout) p.busyPollsAfterRecoveryAuth = 100;
+                    else p.dropNextReplyCmd = fault == LostXtd ? 0x0b : 0x08;
+                    c.onSleep = nullptr;
+                };
+            };
+            Run r;
+            RunScenario(o, r);
+            if (port) Select(r, 1, o.name);
+            auto &p = r.card.port[port];
+#ifdef kSymphonyPort2SearchPending
+            CHECK(p.resets == 2 && !r.card.onSleep && !p.busyPollsAfterRecoveryAuth &&
+                  !p.busyPolls && !p.dropNextReplyCmd, "%s: fault reached and cleared", o.name);
+            const auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+            const auto reset = FindWrite(r.card, FindWrite(r.card, 0, tx, kXLinkResetCmd) + 1, tx, kXLinkResetCmd);
+            const auto inquiries = Commands(r.card, reset + 1, tx, 0x05);
+            CHECK(std::find(inquiries.begin(), inquiries.end(), 0x100u) != inquiries.end(),
+                  "%s: restore must identify the converter at address 1", o.name);
+            CHECK(p.units[0].authStarts == (fault == LostAuth ? 3u : 2u) &&
+                  Commands(r.card, reset + 1, tx, 0x02).size() == 1,
+                  "%s: retry the missing step and preserve completed authentication and pass-through", o.name);
+#endif
+            const auto st = ConvState(r);
+            const auto required = kSymphonyConvUnitAddressed | kSymphonyConvUnitAuthOK | kSymphonyConvUnitXtdOK;
+            CHECK(st.unitCount[port] == 1 && (st.unit[port][0] & required) == required &&
+                  p.units[0].addr == 1 && p.units[0].passing && p.units[0].unmutes,
+                  "%s: converter incomplete (count %u, unit 0x%08x)", o.name, st.unitCount[port], st.unit[port][0]);
+            CheckPublished(o.name, port ? 64 : 32);
+            std::vector<std::string> state;
+            AppendOneConverterState(r, state, port);
+            state.push_back(std::to_string(st.unitCount[port]) + " " + std::to_string(st.unit[port][0]));
+            CHECK(WriteFile(outDir, o.name, state), "%s: final state", o.name);
+            Finish(o, r);
+        }
+    }
+}
+
+static void TestStreamingRetainedTypeMiss(const std::string &outDir)
+{
+    Options o;
+    o.name = "one-card-streaming-type-miss";
+    o.shortFlow = o.noIoStart = true;
+    o.portCountProperty = 2;
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, "request 64 with port 2 empty");
+    CHECK(r.drv->StartDevice(1, IOUserAudioStartStopFlags::None) == kIOReturnSuccess,
+          "%s: start port 1 IO", o.name);
+    auto &p = r.card.port[1];
+    Attach(p, Port::Symphony);
+    p.symphonyInquire = 0xf8; p.symphonyXtd = 0x02; p.symphonyType = 0x20;
+    p.symAddr = 1; p.symHoldsAddress = p.symPassing = true;
+    p.dropNextReplyCmd = 0x0c;
+    r.card.gatePort2 = false;
+    gHostPortSearchNs += 2000000000ull;
+    const auto mark = r.card.lines.size();
+    r.drv->LinkWatchTimerOccurred(nullptr, 0);
+    HostPump();
+    CHECK(!p.dropNextReplyCmd && Commands(r.card, mark, kRegXLink2TX, 0x0c) == std::vector<uint32_t>{0x100},
+          "%s: expected one DEVICE_TYPE inquiry to address 1", o.name);
+    CHECK(WriteFile(outDir, o.name, {r.card.lines.begin() + mark, r.card.lines.end()}), "%s: watcher trace", o.name);
+    Finish(o, r);
+}
+
+// The active schedules differ. From the late visible clock through the HAL
+// callback the parent and current driver must do the same hardware work.
+static void TestPassiveLatePort2(const std::string &outDir)
+{
+    Options o;
+    o.name = "G4-passive-late-Symphony";
+    o.portCountProperty = 2;
+    o.shortFlow = o.noIoStart = true;
+    gHostTimedSearch = true;
+    Run r;
+    RunScenario(o, r);
+    auto &c = r.card;
+    c.gatePort2 = false; // this card exposes RX2 even with port 2 disabled
+    const uint64_t second = 1000000000ull;
+    const auto start = gHostPortSearchNs;
+    Select(r, 1, o.name);
+    const auto requests = gHostAudio.configChangeRequests;
+    auto tick = [&] { r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump(); };
+    auto &wakes = c.wakeDeadlines;
+    unsigned attempts = 0;
+    for (unsigned n = 0; n < 1000 && !wakes.empty() && wakes.back() < start + 900 * second; ++n) {
+        gHostPortSearchNs = std::max(wakes.back(), gHostPortSearchNs);
+        wakes.clear();
+        const auto at = gHostPortSearchNs;
+        const auto mark = c.lines.size();
+        tick();
+        if (CountAccess(c, mark, 'W', kRegXLinkClocking)) {
+            ++attempts;
+#ifdef kSymphonyPort2SearchPending
+            CHECK(at < start + 630 * second, "%s: active probe after expiry", o.name);
+#endif
+        }
+    }
+    CHECK(!wakes.empty() && wakes.back() >= start + 900 * second &&
+          StreamChannels(true) == 32 && !c.port2Enabled(), "%s: passive watch did not reach 15 minutes", o.name);
+#ifdef kSymphonyPort2SearchPending
+    uint32_t search[2] = {};
+    r.drv->ReadPort2Search(search);
+    CHECK(attempts == 23 && search[0] == kSymphonyPort2SearchExpired && search[1] == kSymphonyPort2MissNoClock,
+          "%s: expected expiry with no clock after 23 active probes", o.name);
+    const auto beforeCallback = c.lines.size();
+    HostPerformConfigChange(r, false);
+    CHECK(!CountAccess(c, beforeCallback, 'W', kRegXLinkClocking), "%s: unrelated HAL callback probed again", o.name);
+#else
+    CHECK(attempts == 20, "%s: parent made %u active probes", o.name, attempts);
+#endif
+    // Power on at 15 minutes and deliver the next real timer deadline.
+    Attach(c.port[1], Port::Symphony);
+    c.port[1].symphonyType = 0x20;
+    c.port[1].symphonyInquire = 0xf8;
+    c.port[1].symphonyXtd = 0x02;
+    const auto mark = c.lines.size();
+    if (!wakes.empty()) { gHostPortSearchNs = wakes.back(); wakes.clear(); }
+    tick();
+    CHECK(gHostAudio.configChangeRequests == requests + 1 && !c.port2Enabled(),
+          "%s: visible clock did not request 64", o.name);
+    if (!wakes.empty()) { gHostPortSearchNs = wakes.back(); wakes.clear(); }
+    tick();  // HAL has not performed the request yet
+    CHECK(gHostAudio.configChangeRequests == requests + 1, "%s: duplicate HAL request", o.name);
+    if (gHostAudio.configChangeRequests > requests) HostPerformConfigChange(r, false);
+    HostPump();
+    CheckPublished(o.name, 64);
+#ifdef kSymphonyPort2SearchPending
+    r.drv->ReadPort2Search(search);
+    CHECK(search[0] == kSymphonyPort2SearchIdle && search[1] == 0,
+          "%s: the app still sees the expired search after HAL published 64", o.name);
+#endif
+    CHECK(WriteFile(outDir, o.name, {c.lines.begin() + mark, c.lines.end()}), "%s: passive trace", o.name);
+    gHostTimedSearch = false;
+    Finish(o, r);
+}
+
+#ifdef kSymphonyPort2SearchPending
+static Options RecoveryOptions(const char *name)
+{
+    Options o;
+    o.name = name;
+    o.portCountProperty = 2;
+    o.port1 = Port::Converters;
+    o.port1Units = {U(0xf7, 0x02)};
+    o.port1Units[0].answersType = true;
+    o.shortFlow = o.noIoStart = true;
+    return o;
+}
+
+static void TestWarmRecabledAdvancedChain(bool pcie, bool slip = false)
+{
+    auto o = RecoveryOptions("T1 warm recabled Advanced chain");
+    o.legacy2100 = pcie;
+    o.port1Units.push_back(U(0xf7, 0x02));
+    Run normal;
+    RunScenario(o, normal);
+    const auto expected = ConvState(normal);
+    const auto registers = normal.card.reg;
+    CHECK(normal.card.port[0].resets == 1 && expected.unitCount[0] == 2, "%s: good chain baseline", o.name);
+    Finish(o, normal);
+    o.beforeStart = [slip](FakeCard &card) {
+        if (slip) card.onSleep = [&card] {
+            if (card.port[0].resets != 2) return;
+            card.port[0].slipReads = 48;
+            card.onSleep = nullptr;
+        };
+        auto &p = card.port[0];
+        p.staleDownstream = true;
+        p.units[1].addr = 1;
+        p.units[1].passing = true;
+    };
+    Run r;
+    std::vector<std::string> log;
+    enumerationLog = &log;
+    RunScenario(o, r);
+    enumerationLog = nullptr;
+    for (const char *expectedLine : {"broadcast probe address 0 for position 2: invalid",
+                                     "addressed probe address 2: invalid, unknown",
+                                     "broadcast probe address 0: valid, converter routing",
+                                     "qualified recovery found 2 unit(s), first pass found 1"})
+        CHECK(std::any_of(log.begin(), log.end(), [&](const auto &line) {
+            return line.find(expectedLine) != std::string::npos;
+        }), "%s: missing diagnostic %s", o.name, expectedLine);
+    if (slip) {
+        CHECK(std::any_of(log.begin(), log.end(), [](const auto &line) {
+            return line.find("qualified recovery waits: lock=timeout") != std::string::npos;
+        }) && ConvState(r).unitCount[0] == 2, "G3 card %04x: two units despite lock timeout", pcie ? 0x2100 : 0x2200);
+    }
+    const auto st = ConvState(r);
+    CHECK(r.card.port[0].resets == 2 && st.unitCount[0] == 2, "%s PCIe=%d: %u resets, %u units",
+          o.name, pcie, r.card.port[0].resets, st.unitCount[0]);
+    CHECK(st.unit[0][0] == expected.unit[0][0] && st.unit[0][1] == expected.unit[0][1] &&
+          st.hostInputs == 32 && st.hostOutputs == 32 && r.card.reg == registers,
+          "%s: final unit identity, authentication, channels and registers", o.name);
+    for (unsigned n = 1; n <= 32; ++n)
+        for (const char *dir : {"in", "out"})
+            CHECK(LastElementName(normal.card, 0, dir, n) == LastElementName(r.card, 0, dir, n),
+                  "%s: %s channel %u", o.name, dir, n);
+    auto &c = r.card;
+    const size_t reset = FindWrite(c, FindWrite(c, 0, kRegXLink1TX, kXLinkResetCmd) + 1,
+                                   kRegXLink1TX, kXLinkResetCmd);
+    if (reset != SIZE_MAX) {
+        const auto firstProbe = FindWrite(c, 0, kRegXLink1TX, (2u << 17) | (0x05 << 9));
+        CHECK(firstProbe < reset && c.port[0].units[1].authStarts == 1, "%s: address 2 missed before reset", o.name);
+        size_t pos = reset;
+        auto expect = [&](unsigned addr, unsigned cmd, unsigned data) {
+            pos = FindWrite(c, pos + 1, kRegXLink1TX, (addr << 17) | (cmd << 9) | (data << 1));
+            CHECK(pos != SIZE_MAX, "%s: missing ordered command addr=%u cmd=%u", o.name, addr, cmd);
+        };
+        expect(0, 0x03, 0x04);
+        for (unsigned addr : {1u, 2u}) {
+            expect(0, 0x05, 0); expect(0, 0x0b, 0);
+            expect(0, 0x01, addr); expect(addr, kXLinkCmdAuthStart, 0);
+            expect(addr, kXLinkCmdAuthRead, 15); expect(addr, 0x02, 1);
+        }
+    }
+    Finish(o, r);
+}
+
+static void TestOneRecoveryPerLink()
+{
+    auto o = RecoveryOptions("T2 one recovery per link");
+    o.port2 = Port::Symphony;
+    Run r;
+    RunScenario(o, r);
+    auto &p = r.card.port[0];
+    CHECK(p.resets == 2 && ConvState(r).unitCount[0] == 1, "%s: single unit after extra reset", o.name);
+    gHostAudio.device->SetSampleRate(48000.0);
+    r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+    r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+    CHECK(p.resets == 2, "%s: rate switch added a reset", o.name);
+    r.drv->SetConverterConfig(kSymphonyConvConfigClockExternal);
+    HostPump();
+    CHECK(p.resets == 3, "%s: word clock should add only the normal init reset, got %u", o.name, p.resets);
+    r.drv->SetConverterConfig(kSymphonyConvConfigClockExternal | (1u << kSymphonyConvConfigDDAsDAShift));
+    HostPump();
+    Select(r, 1, "T2 select 64"); Select(r, 0, "T2 select 32");
+    CHECK(p.resets == 3, "%s: Device Type or port selection added a reset", o.name);
+    uint8_t edited[] = {0, 3, 1};
+    CHECK(r.drv->SendVendorCommand(0xb6, 0, edited, 3) == kIOReturnSuccess, "%s: saved input route", o.name);
+    p.clockAbsent = true;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    p.clockAbsent = false;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    CHECK(p.resets == 5 && ConvState(r).unitCount[0] == 1, "%s: returned clock, resets=%u", o.name, p.resets);
+    CHECK(r.card.reg[kRegInputRouting] == (3 | kRoutingEnable), "%s: custom route lost on same chain", o.name);
+    ResetCardAndRecover(r);
+    CHECK(p.resets == 7, "%s: wake did not rearm exactly once (%u)", o.name, p.resets);
+    Finish(o, r);
+}
+
+static void TestRecoveryQualification()
+{
+    for (bool noClock : {false, true}) {
+        auto o = RecoveryOptions("T3 missing clock or data");
+        // Drop the clock or data only once the first converter authenticates.
+        o.beforeStart = [noClock](FakeCard &c) {
+            c.onSleep = [&c, noClock] {
+                auto &p = c.port[0];
+                if (!p.units[0].passing) return;
+                p.clockAbsent = noClock; p.dataDown = !noClock;
+                c.onSleep = nullptr;
+            };
+        };
+        Run r;
+        RunScenario(o, r);
+        CHECK(r.card.port[0].resets == 1 && ConvState(r).unitCount[0] == 1, "%s", o.name);
+        Finish(o, r);
+    }
+    {
+        auto o = RecoveryOptions("T3 unplug during the recovery lock wait");
+        size_t lost = SIZE_MAX;
+        o.beforeStart = [&](FakeCard &c) {
+            c.onSleep = [&] {
+                if (c.port[0].resets != 2) return;
+                c.port[0].clockAbsent = true;
+                lost = c.lines.size();
+                c.onSleep = nullptr;
+            };
+        };
+        Run r;
+        RunScenario(o, r);
+        CHECK(lost != SIZE_MAX && Commands(r.card, lost, kRegXLink1TX, 0x01).empty() &&
+              Commands(r.card, lost, kRegXLink1TX, kXLinkCmdAuthStart).empty(),
+              "%s: enumeration continued on the unplugged port", o.name);
+        Finish(o, r);
+    }
+    auto o = RecoveryOptions("T3 streaming converter");
+    // The full chain needs no startup recovery. Remove its tail during IO:
+    // the shipping health path re-enumerates, but may not issue the extra reset.
+    o.port1Units.push_back(U(0xf7, 2));
+    Run r;
+    RunScenario(o, r);
+    r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+    r.card.port[0].units.pop_back();
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    CHECK(ConvState(r).unitCount[0] == 1 && r.card.port[0].resets == 2, "%s: %u resets", o.name, r.card.port[0].resets);
+    Finish(o, r);
+}
+
+static void TestShorterSecondPass()
+{
+    auto o = RecoveryOptions("T4 shorter second pass");
+    o.beforeStart = [](FakeCard &c) { c.port[0].silentOnQualifiedReset = true; c.port[0].missedRestoreRounds = 5; };
+    Run r;
+    RunScenario(o, r);
+    const auto st = ConvState(r);
+    const auto &p = r.card.port[0];
+    CHECK(p.resets == 2 && !p.silent && p.units[0].addr == 1 && p.units[0].passing &&
+          p.units[0].authStarts == 2 && st.unitCount[0] == 1 &&
+          (st.unit[0][0] & kSymphonyConvUnitAuthOK) && (st.unit[0][0] & 0xffff) == 0x02f7 &&
+          st.hostInputs == 16 && st.hostOutputs == 16, "%s: first pass identity and address", o.name);
+    Finish(o, r);
+}
+
+static void TestSymphonyResets()
+{
+    auto o = RecoveryOptions("T5 Symphony resets");
+    o.port1 = o.port2 = Port::Symphony;
+    o.port2OneCard = true; // 0x0f routing, positive Symphony type
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, "T5 select two Symphonys");
+    CHECK(r.card.port[0].resets == 1 && r.card.port[1].resets == 1, "%s: extra reset", o.name);
+    Finish(o, r);
+}
+
+static std::vector<uint32_t> ReadSearchABI(Run &r, unsigned words)
+{
+    auto *client = new SymphonyUserClient;
+    client->init(); client->SetDriver(r.drv);
+    IOUserClientMethodArguments args{};
+    args.structureOutputMaximumSize = words * sizeof(uint32_t);
+    auto rc = client->ExternalMethod(kSelectorReadPort2State, &args, nullptr, nullptr, nullptr);
+    std::vector<uint32_t> result(words);
+    CHECK(rc == kIOReturnSuccess && args.structureOutput &&
+          args.structureOutput->getLength() == words * sizeof(uint32_t), "T7 selector 8: %u words", words);
+    if (args.structureOutput) {
+        if (args.structureOutput->getLength() == words * sizeof(uint32_t))
+            memcpy(result.data(), args.structureOutput->getBytesNoCopy(), args.structureOutput->getLength());
+        args.structureOutput->release();
+    }
+    client->release();
+    return result;
+}
+
+static void TestRetainedConverterHandoff()
+{
+    auto o = RecoveryOptions("T6 watcher handoff");
+    o.legacy2100 = true; // the tester's Symphony 64 PCIe card
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, "T6 request with port 2 empty");
+    auto &p = r.card.port[1];
+    Attach(p, Port::Converters);
+    p.units = {U(0x57, 2)};
+    // Passive watcher sees clock; probe 6 authenticates and disables the port.
+    r.card.gatePort2 = false;
+    gHostPortSearchNs += 2000000000ull;
+    auto requests = gHostAudio.configChangeRequests;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    CHECK(ReadPort2(r).w[7] & kSymphonyConvUnitAuthOK, "%s: watcher did not authenticate", o.name);
+    CHECK(!r.card.port2Enabled() && gHostAudio.configChangeRequests == requests + 1, "%s: watcher handoff", o.name);
+    p.unitsHoldAddress = true;
+    p.units[0].answersType = true;
+    p.units[0].inquire = 0xf7; // Reported Advanced identity must come from the fresh addressed read.
+    const auto resets = p.resets;
+    HostPerformConfigChange(r, false); HostPump();
+    auto st = ReadPort2(r);
+    CHECK(p.resets == resets + 1 && (st.w[7] & 0xffff) == 0x02f7 && (st.w[7] & kSymphonyPort2UnitKeptAddress) &&
+          (st.w[7] & kSymphonyConvUnitAuthOK) && StreamChannels(true) == 64 && StreamChannels(false) == 64 &&
+          (r.card.reg[kRegGCSR2] & kGCSR2_DMAEnableMask), "%s: addressed recheck failed", o.name);
+    Finish(o, r);
+}
+
+static void TestPort2ResetSticky()
+{
+    auto o = RecoveryOptions("G2 reset latches a port-2 down event");
+    o.port2 = Port::Converters;
+    o.port2Units = {U(0x57, 2)};
+    o.beforeStart = [](FakeCard &c) { c.port[1].resetLatchesDown = true; };
+    Run r;
+    RunScenario(o, r);
+    auto &p = r.card.port[1];
+    auto watch = [&] { r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump(); };
+    for (unsigned resets : {2u, 3u, 4u}) {
+        Select(r, 1, o.name);
+        watch();
+        CHECK(p.resets == resets && StreamChannels(true) == 64,
+              "G2 expected %u resets on the same link, got %u", resets, p.resets);
+        if (resets != 4) Select(r, 0, o.name);
+    }
+    p.clockAbsent = true;
+    watch();
+    HostPerformConfigChange(r, false);
+    CHECK(StreamChannels(true) == 32, "G2 clock loss did not fall back");
+    p.clockAbsent = false;
+    Select(r, 1, o.name);
+    watch();
+    CHECK(p.resets == 6 && StreamChannels(true) == 64, "G2 real clock loss did not rearm once (%u)", p.resets);
+    Select(r, 0, o.name);
+    Select(r, 1, o.name);
+    watch();
+    CHECK(p.resets == 7, "G2 repeated recovery after reconnect (%u)", p.resets);
+    Finish(o, r);
+}
+
+static void TestPort2SingleConverterAndPartialReply()
+{
+    auto o = RecoveryOptions("T2 port 2 single converter");
+    o.port2 = Port::Converters; o.port2Units = {U(0x57, 2)};
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, "T2 enable port 2");
+    CHECK(r.card.port[1].resets == 2 && ReadPort2(r).w[6] == 1, "%s: first link-up", o.name);
+    Select(r, 0, "T2 disable port 2");
+    Select(r, 1, "T2 re-enable port 2");
+    CHECK(r.card.port[1].resets == 3 && ReadPort2(r).w[6] == 1, "%s: unchanged link-up", o.name);
+    r.card.port[1].sticky = 0x10;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    Select(r, 0, "F4 disable after latched port-2 loss");
+    Select(r, 1, "F4 re-enable after latched port-2 loss");
+    CHECK(r.card.port[1].resets == 5, "F4 latched port-2 loss did not rearm exactly once");
+    Select(r, 0, "T6 disable port 2");
+    auto &p = r.card.port[1];
+    p.unitsHoldAddress = true; p.units[0].answersXtd = false;
+    Select(r, 1, "T6 retained address without XTD");
+    CHECK(ReadPort2(r).w[6] == 0 && StreamChannels(true) == 32, "T6 accepted a partial addressed reply");
+    Finish(o, r);
+}
+
+static void TestAmbiguousRetainedSymphony()
+{
+    auto o = RecoveryOptions("F1 port 2 ambiguous retained unit");
+    o.port2 = Port::Symphony; o.port2HoldsAddress = o.port2OneCard = true;
+    o.beforeStart = [](FakeCard &c) {
+        auto &p = c.port[1]; p.symAddr = 1; p.symPassing = p.dropTypeReply = true;
+    };
+    Run r;
+    RunScenario(o, r);
+    auto mark = Select(r, 1, o.name);
+    CHECK(ReadPort2(r).w[6] == 0 && StreamChannels(true) == 32 &&
+          !(ConvState(r).flags & kSymphonyConvPort2Converters) &&
+          Commands(r.card, mark, kRegXLink2TX, 0x0a).empty(), "%s: unknown unit admitted", o.name);
+    Finish(o, r);
+}
+
+static void TestStreamingPortSearch()
+{
+    auto o = RecoveryOptions("F2 streaming search");
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, o.name);
+    r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+    auto &p = r.card.port[1];
+    Attach(p, Port::Converters); p.units = {U(0x57, 2)};
+    r.card.gatePort2 = false;
+    gHostPortSearchNs += 2000000000ull;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    CHECK(p.resets == 1 && ReadPort2(r).w[6] == 1, "%s: recovery ran during port 1 IO", o.name);
+    const auto before = p.resets;
+    HostPerformConfigChange(r, true);
+    CHECK(p.resets == before + 2 && StreamChannels(true) == 64, "%s: stopped callback lost its recovery", o.name);
+    Finish(o, r);
+}
+
+static void TestSlippingRecovery()
+{
+    for (unsigned port : {0u, 1u}) {
+        auto o = RecoveryOptions("F3 recovery slips");
+        o.port2 = Port::Converters; o.port2Units = {U(0x57, 2)};
+        o.beforeStart = [port](FakeCard &c) {
+            c.onSleep = [&, port] {
+                if (c.port[port].resets != 2) return;
+                c.port[port].slipReads = 48;
+                c.onSleep = nullptr;
+            };
+        };
+        Run r;
+        std::vector<std::string> log;
+        enumerationLog = &log;
+        RunScenario(o, r);
+        if (port) Select(r, 1, o.name);
+        enumerationLog = nullptr;
+        const auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+        const auto reset = FindWrite(r.card, FindWrite(r.card, 0, tx, kXLinkResetCmd) + 1, tx, kXLinkResetCmd);
+        CHECK(reset != SIZE_MAX && r.card.lines[reset + 1] == "S 200" &&
+              !Commands(r.card, reset + 1, tx, 0x05).empty(), "F3 port %u: settle then enumerate despite timeout", port + 1);
+        CHECK(std::any_of(log.begin(), log.end(), [port](const auto &line) {
+            return line.find("Port " + std::to_string(port + 1) + " qualified recovery waits: lock=timeout") != std::string::npos;
+        }), "F3 port %u: separate timeout diagnostic", port + 1);
+        CHECK(!port || (FindWrite(r.card, reset + 1, tx, 0x802) != SIZE_MAX && StreamChannels(true) == 64),
+              "F3 port 2: first request lost external lock or admission");
+        Finish(o, r);
+    }
+    for (unsigned port : {0u, 1u}) {
+        auto o = RecoveryOptions("F3 delayed measured rate");
+        o.port2 = Port::Converters; o.port2Units = {U(0x57, 2)};
+        unsigned polls = 0;
+        o.beforeStart = [&, port](FakeCard &c) {
+            c.onSleep = [&, port] {
+                auto &p = c.port[port];
+                if (p.resets != 2) return;
+                p.rateCode = 0; // 48 kHz while the requested 44.1 kHz settles
+                p.ignoreRate = true;
+                if (c.lines.back() == "S 10" && ++polls == 4) {
+                    p.rateCode = 4;
+                    p.ignoreRate = false;
+                    c.onSleep = nullptr;
+                }
+            };
+        };
+        Run r;
+        RunScenario(o, r);
+        if (port) Select(r, 1, o.name);
+        auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+        const auto reset = FindWrite(r.card, FindWrite(r.card, 0, tx, kXLinkResetCmd) + 1, tx, kXLinkResetCmd);
+        const auto first = FindWrite(r.card, reset + 1, tx, 0x0a00);
+        CHECK(first != SIZE_MAX && polls == 4 &&
+              std::count(r.card.lines.begin() + reset + 1, r.card.lines.begin() + first, "S 10") >= 4,
+              "F3 port %u: enumeration preceded the measured rate match", port + 1);
+        Finish(o, r);
+    }
+}
+
+static void TestRecoveryLinkBlip(const std::string &outDir)
+{
+    for (bool clock : {false, true}) {
+        auto o = RecoveryOptions("F4 recovery blip");
+        o.beforeStart = [clock](FakeCard &c) {
+            c.onSleep = [&, clock] {
+                if (c.port[0].resets != 2) return;
+                c.port[0].badClockOnce = clock;
+                c.port[0].badDataOnce = !clock;
+                c.port[0].sticky = 0x10;
+                c.onSleep = nullptr;
+            };
+        };
+        Run r;
+        RunScenario(o, r);
+        auto &p = r.card.port[0];
+        std::vector<std::string> state;
+        AppendOneConverterState(r, state);
+        CHECK(WriteFile(outDir, clock ? "blip-clock" : "blip-data", state), "F4 blip state");
+        CHECK(r.startResult == kIOReturnSuccess && p.resets == 2 && p.units[0].passing &&
+              (ConvState(r).unit[0][0] & kSymphonyConvUnitAuthOK), "F4 clock=%d: restored single converter", clock);
+        r.drv->SetConverterConfig(kSymphonyConvConfigClockExternal); HostPump();
+        CHECK(p.resets == 3, "F4 clock=%d: reinit repeated recovery (%u)", clock, p.resets);
+        p.sticky = 0x10;
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        CHECK(p.resets == 5, "F4 sticky loss did not rearm exactly once (%u)", p.resets);
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        CHECK(p.resets == 5, "F4 sticky loss repeated (%u)", p.resets);
+        Finish(o, r);
+    }
+}
+
+static void TestPort2Restoration()
+{
+    for (auto fault : {Port::Identity, Port::Address, Port::Authentication, Port::Pass, Port::None, Port::Restore}) {
+        auto o = RecoveryOptions("F5 restoration");
+        o.port2 = Port::Converters; o.port2Units = {U(0x57, 2)};
+        Run r;
+        RunScenario(o, r);
+        auto &p = r.card.port[1];
+        p.restoreFault = fault;
+        r.card.onSleep = [&] {
+            if (p.resets != 2) return;
+            if (fault == Port::None) {
+                p.kind = Port::Symphony; p.symphonyType = 0x20;
+                p.symphonyInquire = 0xf8; p.symphonyXtd = 0x02;
+            } else {
+                p.silent = true;
+                p.missedRestoreRounds = fault == Port::Identity ? 0 : 5;
+            }
+            r.card.onSleep = nullptr;
+        };
+        Select(r, 1, o.name);
+        const auto st = ReadPort2(r);
+        if (fault == Port::None)
+            CHECK(st.w[6] == 1 && (st.w[7] >> 24) == 0x20 && !(ConvState(r).flags & kSymphonyConvPort2Converters),
+                  "F5 second pass replacement Symphony was discarded");
+        else if (fault == Port::Restore) {
+            auto reset = FindWrite(r.card, FindWrite(r.card, 0, kRegXLink2TX, kXLinkResetCmd) + 1,
+                                   kRegXLink2TX, kXLinkResetCmd);
+            CHECK(st.w[6] == 1 && (st.w[7] & kSymphonyConvUnitAuthOK) && StreamChannels(true) == 64 &&
+                  Commands(r.card, reset + 1, kRegXLink2TX, 0x04).size() == 2,
+                  "F3/F5: restored unit did not receive external clock again");
+        } else
+            CHECK((fault == Port::Identity || p.restoreFaultHit) && StreamChannels(true) == 32 &&
+                  !(st.w[7] & (kSymphonyPort2UnitAddressed | kSymphonyConvUnitAuthOK)),
+                  "F5 fault %u: invalid restoration published, word=%08x", fault, st.w[7]);
+        Finish(o, r);
+    }
+}
+
+static void TestInterruptedWatcher(bool cancel)
+{
+    auto o = RecoveryOptions(cancel ? "F7 cancel active probe" : "F6 endpoint vanished");
+    Run r;
+    RunScenario(o, r);
+    Select(r, 1, o.name);
+    auto &c = r.card;
+    Attach(c.port[1], Port::Converters); c.port[1].units = {U(0x57, 2)};
+    size_t removal = SIZE_MAX;
+    if (!cancel) c.onSleep = [&] {
+        if (c.port[1].resets != 2 || c.lines.back() != "S 50") return;
+        c.endpointPresent = false; removal = c.lines.size(); c.onSleep = nullptr;
+    };
+    gHostPortSearchNs += 2000000000ull;
+    r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+    if (cancel) {
+        CHECK(c.port2Enabled(), "%s: active probe did not leave port enabled for HAL", o.name);
+        Select(r, 0, o.name);
+        CHECK(ReadSearchABI(r, 18)[16] == kSymphonyPort2SearchIdle && !c.port2Enabled() &&
+              StreamChannels(true) == 32, "%s: cancellation left port enabled", o.name);
+    } else {
+        CHECK(removal != SIZE_MAX && std::none_of(c.lines.begin() + std::min(removal, c.lines.size()), c.lines.end(),
+              [](const auto &line) { return line.rfind("R ", 0) == 0 || line.rfind("W ", 0) == 0; }),
+              "%s: BAR access after removal", o.name);
+    }
+    Finish(o, r);
+}
+
+static void TestPortSearchSchedule()
+{
+    {
+        auto o = RecoveryOptions("T7 cable lost during qualified port-2 recovery");
+        o.port2 = Port::Converters; o.port2Units = {U(0x57, 2)};
+        Run r;
+        RunScenario(o, r);
+        r.card.onSleep = [&] {
+            if (r.card.port[1].resets != 2) return;
+            r.card.port[1].clockAbsent = true;
+            r.card.onSleep = nullptr;
+        };
+        Select(r, 1, o.name);
+        const auto pending = ReadSearchABI(r, 18);
+        CHECK(pending[6] == 0 && pending[16] == kSymphonyPort2SearchPending &&
+              pending[17] == kSymphonyPort2MissNoClock && StreamChannels(true) == 32 &&
+              !r.card.port2Enabled(), "%s: cable loss closed the search or left port 2 enabled", o.name);
+        Finish(o, r);
+    }
+    for (unsigned reason = 1; reason <= 3; ++reason) {
+        gHostTimedSearch = true;
+        auto o = RecoveryOptions("T7 bounded port search");
+        if (reason != 1) o.port2 = Port::Converters;
+        o.beforeStart = [reason](FakeCard &c) {
+            c.port[1].dataDown = reason == 2;
+            c.port[1].silent = reason == 3;
+        };
+        Run r;
+        RunScenario(o, r);
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump(); // ordinary idle wake is five seconds away
+        const auto start = gHostPortSearchNs;
+        std::vector<std::string> log;
+        enumerationLog = &log;
+        Select(r, 1, "T7 initial request");
+        auto check = [&](unsigned state) {
+            auto extended = ReadSearchABI(r, 18), legacy = ReadSearchABI(r, 16);
+            CHECK(std::equal(legacy.begin(), legacy.end(), extended.begin()) &&
+                  extended[16] == state && extended[17] == reason && StreamChannels(true) == 32,
+                  "T7 state=%u reason=%u got %u/%u", state, reason, extended[16], extended[17]);
+        };
+        check(kSymphonyPort2SearchPending);
+        // A disabled port may hide the clock. Count actual port enables, including the
+        // clock-only attempts that correctly send no XLink commands.
+        const uint64_t second = 1000000000ull;
+        const auto expires = start + 630 * second;
+        uint64_t due = std::max<uint64_t>(start + 2 * second, gHostPortSearchNs + 1);
+        unsigned delay = 4, probes = 0;
+        auto &wakes = r.card.wakeDeadlines;
+        auto tick = [&] {
+            if (wakes.empty()) return false;
+            gHostPortSearchNs = std::max(gHostPortSearchNs, wakes.back());
+            wakes.clear();  // one-shot: another tick requires a fresh arm
+            r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+            return true;
+        };
+        uint64_t lastWake = 0;
+        for (unsigned n = 0; n < 800 && gHostPortSearchNs < expires; ++n) {
+            const auto at = wakes.empty() ? 0 : std::max(gHostPortSearchNs, wakes.back());
+            lastWake = at;
+            const auto mark = r.card.lines.size();
+            if (!tick()) { CHECK(false, "T7 reason %u: missing timer arm", reason); break; }
+            const bool probed = CountAccess(r.card, mark, 'W', kRegXLinkClocking) != 0;
+            CHECK(at <= std::min(due, expires) && probed == (at == due && at < expires),
+                  "T7 reason %u: timer missed retry/deadline at +%.3f s", reason, double(at - start) / second);
+            if (probed) {
+                ++probes;
+                due = at + delay * second;
+                delay = std::min(30u, delay * 2);
+            }
+            check(gHostPortSearchNs < expires ? kSymphonyPort2SearchPending : kSymphonyPort2SearchExpired);
+        }
+        CHECK(probes == 23 && lastWake == expires, "T7 reason %u: %u retries before expiry", reason, probes);
+        const char *terminal = reason == 1 ? "no clock" : reason == 2 ? "data link down" : "unit did not answer";
+        CHECK(std::count_if(log.begin(), log.end(), [&](const auto &line) {
+            return line.find("stopped looking after 630 seconds: " + std::string(terminal)) != std::string::npos;
+        }) == 1, "T7 reason %u must be logged once", reason);
+        enumerationLog = nullptr;
+        Select(r, 1, "T7 explicit retry");
+        check(kSymphonyPort2SearchPending);
+        auto mark = r.card.lines.size();
+        for (unsigned n = 0; n < 4 && !CountAccess(r.card, mark, 'W', kRegXLinkClocking); ++n)
+            if (!tick()) break;
+        CHECK(CountAccess(r.card, mark, 'W', kRegXLinkClocking), "T7 new request did not restart backoff");
+        if (reason == kSymphonyPort2MissNoReply && !wakes.empty()) {
+            r.card.onSleep = [&] {
+                gHostPortSearchNs += 630 * second;
+                r.card.onSleep = nullptr;
+            };
+            for (int i = 0; i < 5 && r.card.onSleep; ++i) if (!tick()) break;
+            check(kSymphonyPort2SearchExpired);
+            CHECK(!r.card.port2Enabled(), "T7 expiry inside the watcher left port 2 enabled");
+        }
+        gHostTimedSearch = false;
+        Finish(o, r);
+    }
+}
+#endif
 
 static void RunConverterParityChecks()
 {
@@ -4481,7 +5452,7 @@ static void RunConverterParityChecks()
         Select(r, 0, "kept converters: back to 32");
         Select(r, 1, "kept converters: select 64 again");
         s = ReadPort2(r);
-        CHECK((s.w[14] & kSymphonyPort2AudioActive) == 0 && s.w[6] == 0, "%s: second select: audio 0x%x units %u (want refused, none)",
+        CHECK((s.w[14] & kSymphonyPort2AudioActive) && s.w[6] == 2 && (s.w[7] & kSymphonyPort2UnitKeptAddress), "%s: second select: audio 0x%x units %u (want 64 and both retained converters)",
               o.name, s.w[14], s.w[6]);
         Finish(o, r);
     }
@@ -6868,6 +7839,34 @@ int main(int argc, char **argv)
     RunAppMonitorWriteRecoveryChecks();
 #endif
 #ifdef TRACE_HAVE_CONVERTER_PARITY
+    RecordOneConverterState(outDir);
+    TestOneCardIdentity(outDir);
+    RecordBlipReference(outDir);
+    TestRecoveryTransient(outDir);
+    TestPartialSecondWalk(outDir);
+    TestStreamingRetainedTypeMiss(outDir);
+    TestPassiveLatePort2(outDir);
+#ifdef kSymphonyPort2SearchPending
+    TestWarmRecabledAdvancedChain(false);
+    TestWarmRecabledAdvancedChain(true);
+    TestWarmRecabledAdvancedChain(false, true);
+    TestWarmRecabledAdvancedChain(true, true);
+    TestPort2ResetSticky();
+    TestOneRecoveryPerLink();
+    TestRecoveryQualification();
+    TestShorterSecondPass();
+    TestSymphonyResets();
+    TestRetainedConverterHandoff();
+    TestPort2SingleConverterAndPartialReply();
+    TestAmbiguousRetainedSymphony();
+    TestStreamingPortSearch();
+    TestSlippingRecovery();
+    TestRecoveryLinkBlip(outDir);
+    TestPort2Restoration();
+    TestInterruptedWatcher(false);
+    TestInterruptedWatcher(true);
+    TestPortSearchSchedule();
+#endif
     RunConverterParityChecks();
 #endif
 #if defined(kSelectorVBus) && defined(TRACE_HAVE_USERCLIENT) && defined(TRACE_HAVE_PORT2_AUDIO)

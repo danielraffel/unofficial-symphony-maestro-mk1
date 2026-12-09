@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import MaestroApp
 import MaestroCore
@@ -37,6 +37,7 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     var version: UInt64? = XPCDeviceConnection.requiredHelperVersion
     func helperVersion() async -> UInt64? { version }
     /// What the helper says the unit holds; nil: an older helper, nothing said.
+    var reportReturningUnit = false
     var refusesProtection = false
     var pauseProtection: (@Sendable () async -> Void)?
     struct Publication: Equatable {
@@ -67,8 +68,65 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
         if !refusesProtection { lock.withLock { storedProtectionMask = effective } }
         return !refusesProtection
     }
+    private(set) var discards: [UInt64] = []
+    var discardReplyDelay: Duration = .zero
+    var refuseOnceAsStale = false, refuseRecording = false, loseDiscardReply = false
+    func discardPlan(identity: UInt64, card0: UInt8, card1: UInt8) -> Task<Bool, Never> {
+        let accepted = lock.withLock {
+            discards.append(identity)
+            if !loseDiscardReply, shadow?.supportsUnitHoldsPlan == true {
+                shadow?.appliedPlanDigest = nil
+                rowRevision += 1
+            }
+            return !loseDiscardReply
+        }
+        let delay = discardReplyDelay
+        return Task { try? await Task.sleep(for: delay); return accepted }
+    }
+    private(set) var skipped: (Data, UInt64)?
+    func reportRestoreSkipped(digest: Data, configure: UInt64) { skipped = (digest, configure) }
+    private var publishedPlanDigests: [Data] = []
+    var planDigests: [Data] { lock.withLock { publishedPlanDigests } }
+    private(set) var heldReports: [Bool] = []
+    private var rowRevision: UInt64 = 37
+    private(set) var bases: [UInt64?] = []
+    func publishPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32, intersect: Bool,
+                      plan: USBRecordedRestorePlan?, baseRevision: UInt64?, unitHoldsPlan: Bool) async -> USBPlanPublishResult {
+        if (version ?? 0) >= 11 {
+            let status = lock.withLock { () -> USBPlanPublishResult in
+                bases.append(baseRevision)
+                heldReports.append(unitHoldsPlan)
+                if let plan { publishedPlanDigests.append(plan.digest) }
+                if refuseOnceAsStale { rowRevision += 1; refuseOnceAsStale = false }
+                if baseRevision != rowRevision { return .staleRevision }
+                if plan != nil && refuseRecording { return .planRefused }
+                return .accepted
+            }
+            if status == .planRefused {
+                _ = await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask)
+            }
+            if status != .accepted { return status }
+        }
+        guard await setProtectedPairs(identity: identity, card0: card0, card1: card1, mask: mask,
+                                      intersect: intersect) else { return .storageFailed }
+        if let plan, unitHoldsPlan {
+            lock.withLock {
+                shadow?.appliedPlanDigest = plan.digest
+                shadow?.appliedPlanCards = [card0, card1]
+                let configure = shadow?.configures
+                shadow?.appliedPlanConfigure = configure
+            }
+        }
+        return .accepted
+    }
     var shadow: USBWriteShadow?
-    func writeShadow() async -> USBWriteShadow? { lock.withLock { shadow } }
+    func writeShadow() async -> USBWriteShadow? {
+        lock.withLock {
+            var report = shadow
+            if (version ?? 0) >= 11 { report?.planRevision = rowRevision }
+            return report
+        }
+    }
     private var omitOwedReply = false
     func setOwed(_ owed: Bool?) { lock.withLock { shadow?.unlockOwed = owed } }
     func omitUnlockOwedReply() { lock.withLock { omitOwedReply = true } }
@@ -87,7 +145,7 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
         return USBWriteShadow(routes: routes, digital: [0x3400: 0, 0x3401: 0])
     }
     var shouldFail: (@Sendable (Write) -> Bool)?
-    var onWrite: (@Sendable (Write) async -> Void)?
+    var onWrite: (@Sendable (Write) async throws -> Void)?
 
     private var epoch: UInt64 = 0
     private var epochObserver: (@Sendable () -> Void)?
@@ -130,6 +188,9 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
 
     func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         let write = Write(request: bRequest, value: wValue, index: wIndex, data: Array(data))
+        if shadow?.supportsUnitHoldsPlan == true && ![0x23,0x24,0x26,0x27,0xdd].contains(bRequest) {
+            lock.withLock { rowRevision += 1; shadow?.appliedPlanDigest = nil }
+        }
         if shouldFail?(write) == true { throw DeviceConnectionError.transportError("unit refused") }
         lock.withLock {
             recorded.append(write)
@@ -139,9 +200,13 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
                 shadow?.silencedPairs &= ~(1 << (16 + (write.data[0] - 224) / 2))
             }
         }
-        await onWrite?(write)
+        try await onWrite?(write)
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        if reportReturningUnit {
+            if bRequest == 0xa1 { return XPCPropertyReply(status: 0, data: Data([wIndex == 0 ? 3 : 0])) }
+            if bRequest == 0xc0 { return XPCPropertyReply(status: 0, data: Data([0,0,0,0,0xf2,0xa0,0,0x55])) }
+        }
         // The fixture represents a unit with both headphones unmuted.
         // Answer the reset request as a distinct decoy for those reads.
         if bRequest == 0x24, dataLength == 1 {
@@ -159,12 +224,27 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
         }
         throw DeviceConnectionError.transportError("no reads")
     }
+    func noteHeadphoneState(configuration: USBHeadphoneConfiguration, index: UInt64, attenuation: UInt64?,
+                            muted: Bool?, connectSeed: Bool) async -> USBHeadphoneNoteResult {
+        shadow?.headphoneUnitIdentity == configuration.unitIdentity && shadow?.configures == configuration.configures
+            ? .accepted : .failed
+    }
     func getSoftwareMeterLevels() async -> (Float, Float)? { (0, 0) }
     func setSwReturnMute(_ muted: Bool) { lock.withLock { helper.append("mute \(muted)") } }
     func setSwReturnLevel(_ dB: Double) {}
     func setSwReturnProcessing(_ enabled: Bool) { lock.withLock { helper.append("processing \(enabled)") } }
     func resetAudioOutput() {}
     func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) {}
+
+    var mixerReply: (@Sendable (Bool) -> Void)?
+    func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8,
+                        completed: @escaping @Sendable (Bool) -> Void) {
+        lock.withLock {
+            rowRevision += 1
+            shadow?.appliedPlanDigest = nil
+            mixerReply = completed
+        }
+    }
 
     /// What the unit holds for one mixer command at one strip: the last write.
     func last(_ request: UInt8, mixer: UInt16, strip: UInt16) -> [UInt8]? {
@@ -237,6 +317,7 @@ struct USBRestoreOrderTests {
     private func restoringDefaults() -> () -> Void {
         let defaults = UserDefaults.standard
         let before = defaults.dictionaryRepresentation()
+        for key in before.keys where key.hasPrefix("usbRestorePlan") { defaults.removeObject(forKey: key) }
         return {
             for key in defaults.dictionaryRepresentation().keys where before[key] == nil { defaults.removeObject(forKey: key) }
             for (key, value) in before { defaults.set(value, forKey: key) }
@@ -245,7 +326,7 @@ struct USBRestoreOrderTests {
 
     /// A 16-channel USB unit (8 software pairs: row 8 is Mixer 1) with an
     /// Optical card, identity known, and Mixer 1 saved onto Line 1/2.
-    private func makeState(uid: String, identity: UInt64, routeMixer1ToLine12: Bool = true)
+    private func makeState(uid: String, identity: UInt64, routeMixer1ToLine12: Bool = true, unit: RecordingUnit = RecordingUnit())
         throws -> (AppState, XPCDeviceConnection, RecordingUnit) {
         UserDefaults.standard.removeObject(forKey: "mixerWideState.migratedTo")
         let state = AppState()
@@ -253,7 +334,6 @@ struct USBRestoreOrderTests {
         state.connectionMode = .hardware
         state.transportType = .usb
         state.isHardwareInitialized = true
-        let unit = RecordingUnit()
         let id = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
             productID: ApogeeUSB.SymphonyIO.pid16ch, deviceUID: uid))
         let usb = XPCDeviceConnection(identifier: id, transport: unit)
@@ -287,8 +367,700 @@ struct USBRestoreOrderTests {
         unit.setOwed(true)
     }
 
-    @Test("USB restores and routing edits match the 0.9.43 recordings")
-    func shippingUSBRouteScenarios() async throws {
+    @Test("The recorded restore builds the same complete cold-unit image as Maestro",
+          arguments: ["line-and-hp", "both-mixers", "speaker-sets", "direct"])
+    func recordedRestoreMatchesUnit(scenario: String) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "record-" + scenario, identity: 0xF2A0_0069,
+                                               routeMixer1ToLine12: false)
+        if scenario == "both-mixers" { state.secondaryBoardType = .analogAD16 }
+        let cache = state.peripheralRoutingCache(direction: "output")
+        switch scenario {
+        case "both-mixers":
+            cache.save([8: Set([0]), 9: Set([1]), 2: Set([2])])
+            state.mixerPreferences.set(3, forKey: "mixerSoftwareReturnSource_1")
+            state.mixerPreferences.set(-20.0, forKey: "mixerSWReturnLeftLevel_0")
+        case "speaker-sets":
+            cache.save([8: Set([0, 1])])
+            usb.settingsStore.record(.uint32(SpeakerOutputLogic.twoSpeakerSets),
+                                     for: PropertyAddress(selector: .speakerOutputMode))
+        case "direct": cache.save([3: Set([0])])
+        default: cache.save([8: Set([0])])
+        }
+        var input = InputChannelState()
+        input.trim = -1
+        input.softLimit = 1
+        state.channelStateStore.save(Array(repeating: input, count: 3), for: ChannelStateStore.inputKey)
+        state.channelStateStore.save(Array(repeating: OutputChannelState(trim: -1), count: 4),
+                                    for: ChannelStateStore.outputKey)
+        usb.settingsStore.record(.uint32(1), for: PropertyAddress(selector: .activeSpeakerSet))
+        usb.settingsStore.record(.bool(true), for: PropertyAddress(selector: .outputDim))
+        usb.settingsStore.record(.bool(true), for: PropertyAddress(selector: .outputSumToMono))
+        saveHeadphone1Source(0, usb)
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        _ = register.request(settingHP1: 0, settingHP2: 0)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        let protected = state.usbProtectedPairMask()
+        var boot = RecordingUnit.helperDirectTable
+        for dest in boot.routes.keys {
+            let pair = dest >= 224 ? 16 + (dest - 224) / 2 : (dest - 32) / 2
+            if protected & (1 << pair) != 0 { boot.routes[dest] = SymphonyIORoutingAddress.none }
+        }
+        if scenario == "direct" {
+            unit.version = 12
+            armHold(unit)
+            await state.restoreUSBUnit(usb, helperMixer: 0)
+            await state.usbPairPublication?.value
+            #expect(unit.publications.last?.mask == protected)
+            #expect(unit.planDigests.isEmpty)
+            let recording = await state.recordedUSBRestorePlan(on: usb)
+            #expect(recording == nil)
+            return
+        }
+        boot.silencedPairs = protected
+        unit.shadow = boot
+        let plan = try #require(await state.recordedUSBRestorePlan(on: usb))
+        #expect(unit.writes.isEmpty)
+        #expect(plan.digest.count == 32)
+        // C drives these exact recordings through the signed handler and production configure.
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let fixture = try String(contentsOf: repo.appendingPathComponent("Drivers/VolumeProxy/USBReplayPlans.fixture"),
+                                 encoding: .utf8)
+        let fields = try #require(fixture.split(separator: "\n").map { $0.split(separator: " ") }
+            .first { $0.first == Substring(scenario) })
+        #expect(UInt8(fields[1]) == state.primaryBoardType.rawValue)
+        #expect(UInt8(fields[2]) == state.secondaryBoardType.rawValue)
+        #expect(UInt32(fields[3], radix: 16) == protected)
+        #expect(String(fields[4]) == plan.bytes.map { String(format: "%02x", $0) }.joined())
+        let required: Set<UInt8> = [0x20,0x21,0x22,0x25,0xe7,0xe8,0xe9]
+        #expect(required.isSubset(of: Set(plan.writes.map(\.request))))
+        let replay = RecordingUnit()
+        for w in plan.writes {
+            try await replay.sendSetProperty(bRequest: w.request, wValue: w.value, wIndex: w.index, data: w.data)
+        }
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(!state.usbRestoreOwed)
+
+        struct Image: Equatable {
+            var routes: [UInt8: UInt8]
+            var registers: [[UInt16]: [UInt8]] = [:]
+            mutating func apply(_ writes: [RecordingUnit.Write]) {
+                for w in writes {
+                    if w.request == SymphonyIOCommand.audioRouting.rawValue {
+                        for i in stride(from: 0, to: w.data.count, by: 2) { routes[w.data[i]] = w.data[i + 1] }
+                    } else {
+                        registers[[UInt16(w.request), w.value, w.index]] = w.data
+                    }
+                }
+            }
+        }
+        var restored = Image(routes: boot.routes), replayed = restored
+        restored.apply(unit.writes)
+        replayed.apply(replay.writes)
+        #expect(replayed == restored)
+        #expect(USBWriteLogChecker.violations(replay.writes, onUnit: boot.routes, strips: strips(state)).isEmpty)
+    }
+
+    @Test("A restore that needs the live unit or the software mute keeps its pair protection",
+          arguments: ["mic-pre", "software-mute", "headphone-mute", "unknown-return", "input-reset", "output-reset", "panel-reset"])
+    func planLeavesDependentPairsProtected(scenario: String) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "record-ineligible", identity: 0xF2A0_0072)
+        saveHeadphone1Source(0, usb)
+        switch scenario {
+        case "mic-pre": state.secondaryBoardType = .micPre8
+        case "software-mute":
+            var strip = USBMixerRestorePlan.defaultStrip
+            strip.isMuted = true
+            MixerStateSnapshot.saveSoftwareReturn(strip, mixer: 0, preferences: state.mixerPreferences)
+        case "headphone-mute": usb.recordSavedMonitorMute(.headphone1, muted: true)
+        case "input-reset": RoutingMixerReset.setPending(.usbInputRouting)
+        case "output-reset": RoutingMixerReset.setPending(.usbOutputRouting)
+        case "panel-reset": FrontPanelResetMarker.set(.savedStateReset, for: 0xF2A0_0072)
+        default: state.mixerPreferences.set(12, forKey: "mixerSoftwareReturnSource_0")
+        }
+        state.peripheralRoutingCache(direction: "output").save([8: Set([0])])
+        #expect(await state.recordedUSBRestorePlan(on: usb) == nil)
+        #expect(state.usbProtectedPairMask() == 0x10001)
+        #expect(unit.writes.isEmpty)
+    }
+
+    @Test("Opening a second Maestro on the running unit leaves its audio routes alone")
+    func reopensAfterAppRestore() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0086
+        let (first, usb, unit) = try makeState(uid: "app-held", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        await first.restoreUSBUnit(usb, helperMixer: 0)
+        await first.usbPairPublication?.value
+        #expect(unit.writes.contains { $0.isMixerFedRoute })
+        let before = unit.writes.count
+        let (second, reopened, _) = try makeState(uid: "app-held", identity: identity, unit: unit)
+        await second.restoreUSBUnit(reopened, helperMixer: 0)
+        await second.usbPairPublication?.value
+        #expect(unit.writes.count == before)
+        #expect(unit.skipped?.1 == 7)
+        #expect(second.usbMixerIsWritten(0) && second.usbMixerIsWritten(1))
+        #expect(second.usbRestoredGeneration == second.unitAGeneration && !second.usbRestoreOwed)
+    }
+
+    @Test("Only acknowledged edits on the restored configure may attest to the saved plan",
+          arguments: ["fader", "route", "failed", "timeout", "pending", "failed-fader", "suspended", "owed", "older", "reconfigured", "saved-only"])
+    func publishAfterAppEdit(scenario: String) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0087
+        let (state, usb, unit) = try makeState(uid: "app-edit", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = scenario != "older"
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == (scenario != "older"))
+        let route = PropertyAddress(selector: .routing, scope: .output, element: 32)
+        if scenario == "failed" {
+            unit.shouldFail = { $0.isOutputRoute }
+            await #expect(throws: DeviceConnectionError.self) { try await usb.setProperty(route, value: .uint32(64)) }
+            unit.shouldFail = nil
+        }
+        if scenario == "timeout" {
+            unit.onWrite = { _ in throw USBTransportError.timeout }
+            await #expect(throws: USBTransportError.timeout) { try await usb.setProperty(route, value: .uint32(64)) }
+            unit.onWrite = nil
+        }
+        if ["pending", "failed-fader", "fader"].contains(scenario) {
+            let edited = scenario == "fader"
+            usb.sendMixerParam(usbCmd: 0xb0, mixer: 1, channel: 33, value: edited ? 24 : 48)
+            if edited { state.mixerPreferences.set(-24, forKey: "mixerMasterLevel_0") }
+            if scenario != "pending" { unit.mixerReply?(scenario == "fader") }
+        } else if scenario == "route" {
+            state.peripheralRoutingCache(direction: "output").save([9: Set([0])])
+            _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 96, device: usb)
+        } else if scenario == "suspended" {
+            usb.hardwareWriteGate?.holdForValidation()
+            usb.sendMixerParam(usbCmd: 0xb0, mixer: 1, channel: 33, value: 48)
+            usb.hardwareWriteGate?.openAfterValidation()
+        } else if scenario == "saved-only" {
+            state.mixerPreferences.set(-24, forKey: "mixerMasterLevel_0")
+        } else if scenario != "owed" {
+            try await usb.setProperty(route, value: .uint32(64))
+        }
+        if scenario == "owed" { state.usbRestoreOwed = true }
+        if scenario == "reconfigured" { unit.shadow?.configures = 8 }
+        // A fresh app opening before the next publication has no applied digest.
+        if ["route", "fader"].contains(scenario) {
+            let (early, peer, endpoint) = try makeState(uid: "app-edit", identity: identity, routeMixer1ToLine12: false)
+            endpoint.version = 13
+            endpoint.shadow = await unit.writeShadow()
+            await early.restoreUSBUnit(peer, helperMixer: 0)
+            await early.usbPairPublication?.value
+            #expect(endpoint.skipped == nil && endpoint.writes.contains { $0.isMixerFedRoute })
+        }
+        let prior = unit.heldReports.count
+        state.publishUSBProtectedPairs(on: usb)
+        await state.usbPairPublication?.value
+        let held = scenario == "route" || scenario == "fader"
+        if scenario == "owed" { #expect(!unit.heldReports.dropFirst(prior).contains(true)) }
+        else { #expect(unit.heldReports.dropFirst(prior).last == held) }
+        let count = unit.writes.count
+        let (next, reopened, _) = try makeState(uid: "app-edit", identity: identity, routeMixer1ToLine12: false, unit: unit)
+        await next.restoreUSBUnit(reopened, helperMixer: 0)
+        await next.usbPairPublication?.value
+        #expect((unit.writes.count == count) == held)
+        #expect((unit.skipped != nil) == held)
+        if scenario == "pending" { unit.mixerReply?(true) }
+    }
+
+    @Test("A property awaiting its reply cannot attest until the reply arrives")
+    func publishDuringPropertyWrite() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0089
+        let (state, usb, unit) = try makeState(uid: "pending-route", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 2, headphoneUnitIdentity: identity, helperInstance: 4)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == true)
+        unit.onWrite = { @MainActor _ in
+            let before = unit.heldReports.count
+            state.publishUSBProtectedPairs(on: usb)
+            await state.usbPairPublication?.value
+            #expect(unit.heldReports.dropFirst(before).last == false)
+        }
+        try await usb.setProperty(PropertyAddress(selector: .routing, scope: .output, element: 32), value: .uint32(64))
+        unit.onWrite = nil
+        state.publishUSBProtectedPairs(on: usb)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == true)
+    }
+
+    @Test("A failed settings write remains unconfirmed until a later full restore")
+    func failedSettingRequiresFullRestore() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0088
+        let (state, usb, unit) = try makeState(uid: "failed-setting", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 3, headphoneUnitIdentity: identity, helperInstance: 1)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        unit.shouldFail = { $0.isSpeakerMode }
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == false)
+        unit.shouldFail = nil
+        await state.restoreUSBUnit(usb, helperMixer: 0, owedOnly: true)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == false)
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == true)
+    }
+
+    @Test("Only an exact plan applied in this configure skips the hardware restore",
+          arguments: ["equal", "changed", "prior-configure", "restart", "older", "absent", "interrupted-mixer", "interrupted-routes"])
+    func opensAfterRecordedRestore(scenario: String) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0070
+        let (state, usb, unit) = try makeState(uid: "recorded-open", identity: identity)
+        saveHeadphone1Source(0, usb)
+        unit.version = scenario == "older" ? 11 : 12
+        let plan = try #require(await state.recordedUSBRestorePlan(on: usb))
+        var shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        shadow.appliedPlanDigest = scenario == "absent" ? nil : plan.digest
+        shadow.appliedPlanConfigure = scenario == "prior-configure" ? 6 : 7
+        shadow.appliedPlanCards = [state.primaryBoardType.rawValue, state.secondaryBoardType.rawValue]
+        if scenario.hasPrefix("interrupted") {
+            shadow.appliedPlanConfigure = nil
+            shadow.appliedPlanDigest = nil
+            shadow.silencedPairs = state.usbProtectedPairMask()
+            shadow.routes = RecordingUnit.helperDirectTable.routes
+            for destination: UInt8 in [32, 33, 224, 225] { shadow.routes[destination] = 0xec }
+            if scenario == "interrupted-routes" {
+                shadow.routes[32] = 64
+                shadow.routes[33] = 65
+                shadow.routes[224] = nil // failed OUT, actual register unknown
+            }
+        }
+        unit.shadow = shadow
+        if scenario == "changed" { state.mixerPreferences.set(-24, forKey: "mixerMasterLevel_0") }
+        if scenario == "restart" { state.usbRestoredHelperEpoch = usb.helperEpoch &+ 1 }
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(!state.usbRestoreOwed)
+        #expect(state.usbMixerIsWritten(0) && state.usbMixerIsWritten(1))
+        #expect(state.usbRestoredGeneration == state.unitAGeneration)
+        #expect(state.usbRestoredHelperConfigures == 7)
+        if scenario == "equal" {
+            #expect(unit.skipped?.0 == plan.digest && unit.skipped?.1 == 7)
+            #expect(unit.writes.isEmpty)
+        } else {
+            #expect(unit.writes.contains { $0.isMixerFedHeadphone })
+            #expect(unit.writes.contains { $0.request == 0xb0 && $0.index == 32 })
+            let trace = unit.writes
+            let (control, originalUSB, original) = try makeState(uid: "recorded-open", identity: identity)
+            saveHeadphone1Source(0, originalUSB)
+            original.version = 8
+            original.shadow = shadow
+            await control.restoreUSBUnit(originalUSB, helperMixer: 0)
+            #expect(trace == original.writes)
+            if scenario.hasPrefix("interrupted") {
+                #expect(USBWriteLogChecker.violations(trace, onUnit: shadow.routes, strips: strips(state)).isEmpty)
+                #expect(unit.skipped == nil)
+            }
+        }
+    }
+
+    @Test("Opening during deferred replay waits before enrolling or sending writes", arguments: ["pending","running","edit"])
+    func waitsBeforeEnrolling(stateName: String) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00085
+        let (state, usb, unit) = try makeState(uid: "waiting", identity: identity)
+        unit.version = 12
+        let plan = try #require(await state.recordedUSBRestorePlan(on: usb))
+        var report = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        report.replayState = stateName == "edit" ? "running" : stateName
+        report.replayRemainingMs = 300
+        unit.shadow = report
+        let opening = Task { await state.restoreUSBUnit(usb, helperMixer: 0) }
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(!unit.helperEvents.contains("hold true") && unit.writes.isEmpty)
+        if stateName == "edit" {
+            var editor = MixerEditorState(appState: state, selectedMixer: 0)
+            editor.masterLevel = -45
+            editor.save(appState: state, selectedMixer: 0)
+            #expect(unit.discards.last == identity)
+            report.replayState = "stopped"
+            unit.shadow = report
+            await opening.value
+            #expect(unit.skipped == nil && unit.writes.contains { $0.request == 0xb0 && $0.index == 32 })
+            return
+        }
+        report.replayState = "applied"
+        report.appliedPlanDigest = plan.digest
+        report.appliedPlanCards = [3,0]
+        report.appliedPlanConfigure = 7
+        unit.shadow = report
+        await opening.value
+        #expect(unit.skipped?.0 == plan.digest && unit.writes.isEmpty)
+    }
+
+    @Test("A completed final Software Return write schedules another publication", arguments: [false, true])
+    func publishesAfterFinalReturnWrite(fails: Bool) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "final-return", identity: 0xf2a00086)
+        armHold(unit)
+        unit.version = 12
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        if fails {
+            let count = unit.planDigests.count
+            unit.shouldFail = { $0.request == 0xb0 && $0.index == 32 }
+            let address = PropertyAddress(selector: .mixerChannelLevel, element: (1 << 16) | UInt32(USBMixerStrip.softwareReturn))
+            await #expect(throws: DeviceConnectionError.self) { try await usb.setProperty(address, value: .float64(-19)) }
+            try await Task.sleep(for: .milliseconds(2250))
+            await state.usbPairPublication?.value
+            #expect(unit.planDigests.count == count + 1)
+            return
+        }
+        let gate = AsyncStream<Void>.makeStream()
+        let entered = AsyncStream<Void>.makeStream()
+        unit.onWrite = { _ in
+            entered.continuation.finish()
+            for await _ in gate.stream {}
+        }
+        let address = PropertyAddress(selector: .mixerChannelLevel, element: (1 << 16) | UInt32(USBMixerStrip.softwareReturn))
+        let final = Task { try await usb.setProperty(address, value: .float64(-19)) }
+        for await _ in entered.stream {}
+        state.publishUSBProtectedPairs(on: usb)
+        await state.usbPairPublication?.value
+        let prior = unit.planDigests.count
+        gate.continuation.finish()
+        try await final.value
+        #expect(unit.writes.last?.request == 0xb0 && unit.writes.last?.index == 32)
+        try await Task.sleep(for: .milliseconds(2250))
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == prior+1)
+    }
+
+    @Test("Mixer edits on ThunderBridge and offline invalidate the preference owner's plan", arguments: [true,false])
+    func invalidatesPreferenceOwner(onCard: Bool) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let a: UInt64 = 0xf2a00087, b: UInt64 = 0xf2a00088
+        let (state, usb, unit) = try makeState(uid: "last-device", identity: b)
+        armHold(unit)
+        unit.version = 12
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        state.device = nil
+        if onCard {
+            state.device = ThunderboltDeviceConnection(identifier: usb.identifier, audioDeviceID: 0, driver: FakeThunderboltDriver())
+            state.transportType = .thunderbolt
+            state.unitAIdentity = a
+            state.unitAIdentityState = .known(a)
+            var input = InputChannelState()
+            input.inputType = AnalogInputLevel.mic.rawValue
+            state.channelStateStore.save([input], for: ChannelStateStore.inputKey)
+            let before = unit.discards.count
+            await state.applyFrontPanelChange(.micPreGain(channel: 0, 34, settled: true), isUserChange: false)
+            let saved: [InputChannelState]? = state.channelStateStore.load(ChannelStateStore.inputKey)
+            #expect(saved?.first?.gain == 34)
+            #expect(unit.discards.count > before && unit.discards.last == a)
+
+        } else {
+            state.connectionMode = .disconnected
+            let base = ChannelStateStore.mixerKey(0)
+            let layoutKey = state.channelStateStore.key(base)
+            UserDefaults.standard.set("unit:v3:f2a00087:3-0", forKey: layoutKey + ".migratedTo")
+            UserDefaults.standard.set("unit:v3:f2a00087:3-0", forKey: "mixerWideState.migratedTo")
+        }
+        var editor = MixerEditorState(appState: state, selectedMixer: 0)
+        editor.masterLevel = -35
+        editor.save(appState: state, selectedMixer: 0)
+        #expect(unit.discards.last == a)
+        #expect(USBPlanRow(identity: a, card0: 3, card1: 4).isDirty)
+    }
+
+    @Test("The first routing and selector edits after a cold skip preserve headphone follow and its sibling")
+    func firstEditAfterSkip() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00077
+        let (state, usb, unit) = try makeState(uid: "cold-skip", identity: identity)
+        unit.version = 12
+        // Identity-scoped settings can arrive after the connection's initializer.
+        usb.settingsStore.record(.uint32(2), for: PropertyAddress(selector: .peakHoldMode))
+        usb.settingsStore.record(.uint32(3), for: PropertyAddress(selector: .oversHoldMode))
+        usb.settingsStore.record(.string("Studio"), for: PropertyAddress(selector: .prefix))
+        saveHeadphone1Source(0, usb)
+        state.peripheralRoutingCache(direction: "output").save([8: Set([0,3])])
+        usb.settingsStore.record(.uint32(3), for: PropertyAddress(selector: .headphone2RoutingID))
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        _ = register.request(settingHP1: 0, settingHP2: 0)
+        let plan = try #require(await state.recordedUSBRestorePlan(on: usb))
+        var shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        shadow.appliedPlanDigest = plan.digest
+        shadow.appliedPlanConfigure = 7
+        shadow.appliedPlanCards = [3, 0]
+        unit.shadow = shadow
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(unit.skipped?.0 == plan.digest && unit.writes.isEmpty)
+        #expect(usb.cachedMeterHoldModes() == (2, 3))
+        let prefix = try await usb.getProperty(PropertyAddress(selector: .prefix))
+        #expect(prefix.asString == "Studio")
+        state.peripheralRoutingCache(direction: "output").save([3: Set([0])])
+        _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 198, device: usb)
+        await HeadphoneCrosspoint.reapplyAll(device: usb, cachedRoutes: state.cachedOutputRouteMap(), state: state)
+        #expect(unit.writes.contains { $0.isHeadphoneRoute && $0.data == [224,198] })
+        #expect(unit.writes.contains { $0.isHeadphoneRoute && $0.data == [225,199] })
+        try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(2))
+        #expect(unit.writes.last { $0.request == 0x54 }?.data == [0x32])
+    }
+
+    @Test("Skipping a recording without a selector write preserves the live selector cache")
+    func skipWithoutHeadphoneAssignments() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00083
+        let (state, usb, unit) = try makeState(uid: "skip-no-selector", identity: identity)
+        unit.version = 12
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        _ = register.request(settingHP1: 0, settingHP2: 7)
+        let plan = try #require(await state.recordedUSBRestorePlan(on: usb))
+        #expect(!plan.writes.contains { $0.request == 0x54 })
+        var shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        shadow.appliedPlanDigest = plan.digest
+        shadow.appliedPlanConfigure = 7
+        shadow.appliedPlanCards = [3, 0]
+        unit.shadow = shadow
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(unit.skipped?.0 == plan.digest && unit.writes.isEmpty)
+        try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(2))
+        #expect(unit.writes.last { $0.request == 0x54 }?.data == [0x72])
+    }
+
+    @Test("A stale base is recorded again and structural refusal falls back to mask only",
+          arguments: [true, false])
+    func handlesPublicationReply(stale: Bool) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "plan-reply", identity: 0xf2a00080)
+        armHold(unit)
+        unit.version = 12
+        unit.refuseOnceAsStale = stale
+        unit.refuseRecording = !stale
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == (stale ? 2 : 1))
+        #expect(unit.bases == (stale ? [37,38] : [37]))
+        #expect(unit.publications.last?.mask == state.usbProtectedPairMask())
+        #expect(state.usbPairLastFailure == nil && state.usbPlanRetryAfter == nil)
+        if !stale {
+            state.publishUSBProtectedPairs(on: usb)
+            await state.usbPairPublication?.value
+            #expect(unit.planDigests.count == 1)
+        }
+    }
+
+    @Test("Launch retries an offline dirty unit before discovering hardware")
+    func launchRetriesDirtyPlan() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00092
+        let (_, peer, helper) = try makeState(uid: "launch-dirty", identity: identity)
+        let row = USBPlanRow(identity: identity, card0: 3, card1: 0)
+        _ = row.markDirty()
+        for _ in 0..<2 {
+            let fresh = AppState()
+            fresh.lastUSBPlanConnection = peer
+            fresh.launchDiscoveryPending = true
+            let before = helper.discards.count
+            fresh.launchDiscoveryOperation = {
+                #expect(Array(helper.discards.dropFirst(before)) == [identity])
+                return []
+            }
+            await fresh.completeLaunchDiscovery()
+            #expect(row.isDirty)
+        }
+
+        let fresh = AppState()
+        let beforeConnect = helper.discards.count
+        fresh.device = peer
+        #expect(Array(helper.discards.dropFirst(beforeConnect)) == [identity])
+
+        let delegate = MaestroAppDelegate()
+        delegate.appState = fresh
+        helper.discardReplyDelay = .seconds(2)
+        let beforeQuit = helper.discards.count
+        let start = ContinuousClock.now
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(start.duration(to: .now) < .milliseconds(600))
+        #expect(Array(helper.discards.dropFirst(beforeQuit)) == [identity])
+        row.clearDirty(ifMatching: row.dirtyStamp)
+        delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        #expect(helper.discards.count == beforeQuit + 1)
+    }
+
+    @Test("An offline save discards its own row and prevents a fresh app from skipping")
+    func offlineEditPreventsSkip() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00081
+        let (state, usb, unit) = try makeState(uid: "offline-edit", identity: identity)
+        armHold(unit)
+        unit.version = 12
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        state.device = nil
+        state.connectionMode = .disconnected
+        state.transportType = nil
+        unit.loseDiscardReply = true
+        UserDefaults.standard.removeObject(forKey: "mixerWideState.migratedTo")
+        state.markSetupEdited(.mixer)
+        #expect(unit.discards.last == 0)
+        let firstAttempt = unit.discards.count
+        unit.loseDiscardReply = false
+        let deadline = ContinuousClock.now + .seconds(4)
+        while unit.discards.count == firstAttempt && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(unit.discards.count > firstAttempt)
+        let (fresh, next, helper) = try makeState(uid: "offline-edit", identity: identity)
+        helper.version = 12
+        let plan = try #require(await fresh.recordedUSBRestorePlan(on: next))
+        var report = USBWriteShadow(configures: 2, headphoneUnitIdentity: identity, helperInstance: 9)
+        report.appliedPlanCards = [3,0]
+        report.appliedPlanConfigure = 2
+        report.appliedPlanDigest = plan.digest // lost offline discard
+        helper.shadow = report
+        await fresh.restoreUSBUnit(next, helperMixer: 0)
+        await fresh.usbPairPublication?.value
+        #expect(fresh.currentUSBPlanRow?.isDirty == false)
+        #expect(helper.discards.first == identity || helper.discards.first == 0)
+        #expect(helper.skipped == nil && helper.writes.contains { $0.request == 0xb0 })
+    }
+
+    @Test("An edit to a previously enrolled unit survives an unanswered helper version probe")
+    func editWhileHelperVersionUnknown() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xf2a00082
+        let (state, usb, unit) = try makeState(uid: "version-lost", identity: identity)
+        unit.version = 12
+        armHold(unit)
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == 1)
+
+        let (fresh, _, nextUnit) = try makeState(uid: "version-lost", identity: identity)
+        fresh.usbHelperVersion = 0
+        fresh.usbHelperVersionKnown = false
+        var editor = MixerEditorState(appState: fresh, selectedMixer: 0)
+        editor.masterLevel = -35
+        editor.save(appState: fresh, selectedMixer: 0)
+        #expect(nextUnit.writes.isEmpty)
+        #expect(nextUnit.discards.last == identity)
+        #expect(fresh.currentUSBPlanRow?.isDirty == true)
+    }
+
+    @Test("A successful restore and saved edits publish the new plan independently of hardware writes")
+    func publishesRecordedEdits() async throws {
+        var control: [RecordingUnit.Write]?
+        for version in [8, 12] {
+            for refuses in [false, true] {
+                let reset = restoringDefaults()
+                defer { reset() }
+                let (state, usb, unit) = try makeState(uid: "plan-edit", identity: 0xF2A0_0071)
+                unit.version = UInt64(version)
+                unit.refusesProtection = refuses
+                armHold(unit)
+                await state.restoreUSBUnit(usb, helperMixer: 0)
+                await state.usbPairPublication?.value
+                #expect(!state.usbRestoreOwed)
+                let start = unit.writes.count
+                var editor = MixerEditorState(appState: state, selectedMixer: 0)
+                editor.masterLevel = -24
+                editor.save(appState: state, selectedMixer: 0)
+                await Task.yield()
+                await state.usbPlanDebounce?.value
+                await state.usbPairPublication?.value
+                let edit = state.usbPairEditCompletion()
+                state.peripheralRoutingCache(direction: "output").save([9: Set([0])])
+                _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 96, device: usb)
+                edit?()
+                await Task.yield()
+                await state.usbPlanDebounce?.value
+                await state.usbPairPublication?.value
+                #expect(unit.writes.count == start + 2)
+                #expect(unit.planDigests.count == (version == 8 ? 0 : 3))
+                #expect(Set(unit.planDigests).count == unit.planDigests.count)
+                if let control { #expect(control == unit.writes) } else { control = unit.writes }
+            }
+        }
+    }
+
+    @Test("A monitor mute invalidates the plan before saving and publishes mask-only")
+    func headphoneMuteEditsPlan() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "plan-mute-edit", identity: 0xF2A0_0076)
+        unit.version = 12
+        armHold(unit)
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        let before = unit.discards.count
+        state.recordMonitorMuteWritten(.headphone1, muted: true)
+        #expect(unit.discards.count > before && usb.savedMonitorMute(.headphone1) == true)
+        await Task.yield()
+        await state.usbPlanDebounce?.value
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == 1)
+        #expect(unit.publications.count == 2 && unit.publications.last?.mask == state.usbProtectedPairMask())
+    }
+
+    @Test("A failed plan save retries on the restore backoff without touching the unit")
+    func retriesPlanPublication() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "plan-retry", identity: 0xF2A00075)
+        unit.version = 12
+        armHold(unit)
+        unit.refusesProtection = true
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        let writes = unit.writes
+        #expect(state.usbPlanRetryAfter.map { $0 > Date() } == true)
+        state.serviceUSBRestore(usb)
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == 1)
+        state.usbPlanRetryAfter = .distantPast
+        state.serviceUSBRestore(usb)
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == 2 && unit.writes == writes)
+        unit.refusesProtection = false
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.planDigests.count == 3 && Set(unit.planDigests).count == 1)
+        #expect(state.usbPlanRetryAfter == nil && state.usbPairLastFailure == nil)
+    }
+
+    @Test("USB restores and routing edits match the 0.9.43 recordings", arguments: [UInt64(6), 8, 10, 11, 12])
+    func shippingUSBRouteScenarios(version: UInt64) async throws {
         // 0x54 packs both headphone selectors. Scope the recording to a
         // fresh register image, and put the previous test's nibbles back.
         let register = SymphonyIOPropertyMapper.headphoneRegister
@@ -309,7 +1081,7 @@ struct USBRestoreOrderTests {
             let (state, usb, unit) = try makeState(uid: "oracle-" + scenario, identity: 0xF2A0_0059,
                                                    routeMixer1ToLine12: false)
             armHold(unit)
-            unit.version = 6
+            unit.version = version
             if scenario == "slot2-mix2" { state.secondaryBoardType = .analogADDA16 }
             let cache = state.peripheralRoutingCache(direction: "output")
             switch scenario {
@@ -607,7 +1379,7 @@ struct USBRestoreOrderTests {
     func shippingUSBRestoreTrace() async throws {
         let oracle = try String(contentsOf: #require(Bundle.module.url(forResource: "USBRestore-v6",
                                                                        withExtension: "trace")), encoding: .utf8)
-        for (version, refuses) in [(6, false), (7, false), (7, true)] {
+        for (version, refuses) in [(6, false), (7, false), (7, true), (8, false), (8, true), (10, false), (10, true)] {
             let reset = restoringDefaults()
             defer { reset() }
             let (state, usb, unit) = try makeState(uid: "usb7-oracle", identity: 0xF2A0_0055)
@@ -627,6 +1399,48 @@ struct USBRestoreOrderTests {
             #expect(unit.releasedAtWriteCounts == [unit.writes.count])
             #expect(unit.releaseCountsWhenSent == (version == 6 ? [] : [1]))
         }
+    }
+
+    @Test func controlOnlyRoundTripRestoresShippingTrace() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, audio) = try makeState(uid: "usb7-oracle", identity: 0xF2A0_0055)
+        _ = await usb.settingsStore.resolveIdentity(productID: 16, unit: .a, identity: 0xF2A0_0055, allowLegacyMigration: false)
+        saveHeadphone1Source(0, usb)
+        audio.version = 8
+        armHold(audio)
+        await state.syncSavedStateToHardware()
+        await state.usbPairPublication?.value
+        #expect(state.usbRestoreHoldPeer === usb)
+        let control = ControlFixture()
+        state.launchDiscoveryOperation = { [] }
+        state.controlOnlyDiscovery = { true }
+        state.controlOnlyTransport = { control }
+        await state.reconnectHardware()
+        #expect(state.isControlOnlyUnit && control.reads > 0)
+        #expect(state.usbRestoreHoldPeer === usb)
+        await state.syncSavedStateToHardware()
+        #expect(control.writes == [Transfer(0x31, [224, 6]), Transfer(0x31, [225, 7]),
+                                   Transfer(0x31, [226, 4]), Transfer(0x31, [227, 5])] && control.legacy.isEmpty)
+        let returning = RecordingUnit()
+        returning.version = 8
+        returning.reportReturningUnit = true
+        armHold(returning)
+        state.reconnectUSBConnection = { XPCDeviceConnection(identifier: $0, transport: returning, settingsStore: usb.settingsStore) }
+        state.launchDiscoveryOperation = { [.init(audioDeviceID: 812, identifier: usb.identifier,
+                                                 transportType: .usb, name: "Symphony USB Audio")] }
+        await state.reconnectHardware()
+        state.stopMeterPolling()
+        await state.usbPairPublication?.value
+        #expect(!state.isControlOnlyUnit && state.device is XPCDeviceConnection)
+        let expected = try String(contentsOf: #require(Bundle.module.url(forResource: "USBRestore-v6",
+                                                                         withExtension: "trace")), encoding: .utf8)
+        let trace = returning.writes.map { w in
+            ([String(w.request), String(w.value), String(w.index)] + w.data.map(String.init)).joined(separator: " ")
+        }.joined(separator: "\n") + "\n"
+        #expect(trace == expected)
+        #expect(control.writes == [Transfer(0x31, [224, 6]), Transfer(0x31, [225, 7]),
+                                   Transfer(0x31, [226, 4]), Transfer(0x31, [227, 5])] && control.legacy.isEmpty)
     }
 
     @Test("Saved mixer destinations cover both cards and the headphones following them")
@@ -1280,7 +2094,9 @@ struct USBRestoreOrderTests {
         let line = try #require(text.split(separator: "\n").first { $0.hasPrefix("#define MAESTRO_HELPER_VERSION ") })
         let number = try #require(UInt64(line.split(separator: " ").last?.dropLast() ?? ""))
         // The helper this app ships has everything the app can ask for.
-        #expect(number == XPCDeviceConnection.protectedPairsHelperVersion)
+        #expect(number >= XPCDeviceConnection.restorePlanHelperVersion)
+        #expect(number >= ControlOnlyConnection.minimumHelperVersion)
+        #expect(number >= XPCDeviceConnection.protectedPairsHelperVersion)
         #expect(number >= XPCDeviceConnection.frontPanelFollowHelperVersion)
         #expect(number >= XPCDeviceConnection.headphoneStateHelperVersion)
         #expect(XPCDeviceConnection.requiredHelperVersion == 2)

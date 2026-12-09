@@ -97,6 +97,7 @@ public final class IOUSBHostTransport: USBTransport, @unchecked Sendable {
     /// WARNING: This claims the device and may disrupt audio streaming.
     /// Only call when audio interruption is acceptable.
     public func open() throws {
+        guard !deviceIdentifier.mode.isControlOnly else { throw USBTransportError.noDevice }
         let service = try findDevice()
         defer { IOObjectRelease(service) }
 
@@ -429,6 +430,32 @@ public final class IOUSBHostDiscovery: DeviceDiscovery, @unchecked Sendable {
         stopMonitoringSync()
     }
 
+    /// Looking up a registry service does not open or claim the unit.
+    public static func hasControlOnlyUnit() -> Bool {
+        hasControlOnlyUnit { matching in
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+            guard service != IO_OBJECT_NULL else { return false }
+            IOObjectRelease(service)
+            return true
+        }
+    }
+
+    static func hasControlOnlyUnit(matchingService: (NSMutableDictionary) -> Bool) -> Bool {
+        ApogeeUSB.SymphonyIO.controlOnlyProductIDs.contains { pid in
+            let matching = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary
+            matching["idVendor"] = Int(ApogeeUSB.vendorID)
+            matching["idProduct"] = Int(pid)
+            switch pid {
+            case ApogeeUSB.SymphonyIO.pidProToolsHDOld:
+                matching[kIOPropertyMatchKey] = ["USB Product Name": "Symphony I/O : Pro Tools HD"]
+            case ApogeeUSB.SymphonyIO.pidStandaloneOld:
+                matching[kIOPropertyMatchKey] = ["USB Product Name": "Symphony I/O : Standalone"]
+            default: break
+            }
+            return matchingService(matching)
+        }
+    }
+
     public func scan() async throws -> [DiscoveredDevice] {
         var devices: [DiscoveredDevice] = []
         for pid in ApogeeUSB.SymphonyIO.allProductIDs {
@@ -570,6 +597,8 @@ public final class IOUSBHostDiscovery: DeviceDiscovery, @unchecked Sendable {
 
         let name: String
         switch identifier.mode {
+        case .proToolsHD: name = "Symphony I/O (Pro Tools HD)"
+        case .standalone: name = "Symphony I/O (Standalone)"
         case .channels32: name = "Symphony I/O (32-Channel)"
         case .channels16: name = "Symphony I/O (16-Channel)"
         case .channels8:  name = "Symphony I/O (8-Channel)"

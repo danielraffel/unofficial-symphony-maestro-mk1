@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 import MaestroCore
-import MaestroDevice
+@testable import MaestroDevice
 @testable import MaestroApp
 
 /// Tester report 2026-11-22 (diagnostics 73D9A557): Converters only, port 1 =
@@ -64,6 +64,121 @@ struct ConverterTwoPortTests {
                                        state: driver.port2)
         s.converterSystem = system
         return (s, tb, driver, system)
+    }
+
+    @Test("Device Settings follows the serving driver through a 64-channel search", arguments: [159, 160])
+    func portSearchLifecycle(build: UInt32) throws {
+        for reason in [SecondPortState.Miss.noClock, .linkDown, .noReply] {
+            let (app, connection, driver, _) = try hardwareState(build: build)
+            driver.portSelectionOverride = PortSelection.port1.rawValue
+            driver.port2 = SecondPortState(portCount: 2, search: .idle)
+            app.applyPortSelection(id: connection.portSelectionID())
+            func presentation() throws -> PortsPresentation {
+                PortsPresentation(model: app.portSelection, state: try #require(app.secondPortState))
+            }
+            app.choosePortSelection(.ports1And2)
+            #expect(connection.portSelectionID() == PortSelection.ports1And2.rawValue)
+            #expect(try presentation().shownSelection == (build == 160 ? .ports1And2 : .port1))
+            // The actual streams and the HAL selector now both say 32. The
+            // legacy prefix still gives older clients their original refusal.
+            driver.portSelectionOverride = PortSelection.port1.rawValue
+            let refused = SecondPortState.audioRefusedFlag | (1 << 8)
+            var wire = [UInt32](repeating: 0, count: 18)
+            wire[1] = 2
+            wire[14] = refused
+            wire[16] = 1
+            wire[17] = reason.rawValue
+            driver.port2 = try #require(SecondPortState.decode(wire))
+            app.applyPortSelection(id: connection.portSelectionID())
+            let waiting = try presentation()
+            #expect(waiting.isChecking == (build == 160))
+            #expect(waiting.shownSelection == (build == 160 ? .ports1And2 : .port1))
+            #expect(app.thunderboltHardwareChannels == 32)
+            if build == 160 {
+                #expect(waiting.statusLine == "Looking for a unit on port 2…")
+                #expect(!waiting.statusIsRefusal && app.portSelection.canChoose)
+            } else {
+                #expect(waiting.statusIsRefusal && app.portSelection.canChoose)
+            }
+            wire[16] = 2
+            driver.port2 = try #require(SecondPortState.decode(wire))
+            app.applyPortSelection(id: connection.portSelectionID())
+            let expired = try presentation()
+            #expect(expired.shownSelection == .port1 && !expired.isChecking && app.portSelection.canChoose)
+            #expect(expired.statusLine == (build == 160 ? reason.message : waiting.statusLine))
+            #expect(expired.statusIsRefusal)
+            if build == 160 {
+                let message = try #require(expired.statusLine)
+                #expect(message.contains("PC-32 cable"))
+                switch reason {
+                case .noClock: #expect(message.contains("No clock") && message.contains("word clock"))
+                case .linkDown: #expect(message.contains("data link is down"))
+                case .noReply: #expect(message.contains("didn’t answer") && message.contains("power"))
+                }
+            }
+            app.choosePortSelection(.ports1And2)
+            #expect(connection.portSelectionID() == PortSelection.ports1And2.rawValue)
+        }
+    }
+
+    @Test("Choosing 32 cancels a pending search even when HAL already reports 32")
+    func portSearchCancel() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        driver.port2 = SecondPortState(portCount: 2, search: .pending)
+        app.applyPortSelection(id: PortSelection.port1.rawValue)
+        #expect(app.portSelection.canChoose)
+        app.choosePortSelection(.port1)
+        #expect(connection.portSelectionID() == PortSelection.port1.rawValue)
+    }
+
+    @Test("An expired search inherited at launch stays quiet on repeated reads")
+    func portSearchInheritedExpiry() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        app.stopPortSelectionObservation()
+        driver.port2 = SecondPortState(portCount: 2, search: .expired, lastMiss: .noReply)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        for _ in 0..<2 {
+            app.applyPortSelection(id: connection.portSelectionID())
+            #expect(app.portSelection.notice == nil)
+        }
+    }
+
+    @Test("High-numbered tester driver serves the 64-byte selector and legacy picker")
+    func portSearchLegacySize() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 9006)
+        var sizes: [Int] = []
+        driver.port2 = DextUserClient.readPort2State(build: 9006) { words, size in
+            sizes.append(size)
+            guard size == 64 else { return kIOReturnBadArgument }
+            words[1] = 2
+            return KERN_SUCCESS
+        }
+        #expect(sizes == [72, 64])
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        app.applyPortSelection(id: connection.portSelectionID())
+        #expect(app.secondPortState?.experimentOn == true && app.portSelection.canChoose)
+        app.choosePortSelection(.ports1And2)
+        #expect(connection.portSelectionID() == PortSelection.ports1And2.rawValue)
+        #expect(app.portSelection.displayedSelection == .port1)
+    }
+
+    @Test("A pending search expires in Device Settings without another HAL notification")
+    func portSearchExpiryWithoutNotification() async throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        driver.port2 = SecondPortState(portCount: 2, search: .pending, lastMiss: .noClock)
+        app.applyPortSelection(id: connection.portSelectionID())
+        #expect(app.portSelection.displayedSelection == .ports1And2)
+        driver.port2 = nil
+        try await Task.sleep(for: .milliseconds(2500))
+        #expect(app.portSelection.driverSearching && app.secondPortState?.search == .pending)
+        driver.port2 = SecondPortState(portCount: 2, search: .expired, lastMiss: .noReply)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while app.portSelection.driverSearching && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(app.portSelection.displayedSelection == .port1 && app.portSelection.canChoose)
+        #expect(app.portSelection.notice == SecondPortState.Miss.noReply.message)
     }
 
     private func mixedHardwareState(build: UInt32 = 158, driver: FakeThunderboltDriver = .init())

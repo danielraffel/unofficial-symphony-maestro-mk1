@@ -1,6 +1,7 @@
 /* Execute the real proxy render callback without starting its daemon or opening
    hardware. Synthetic shmem and output buffers cover both AudioUnit layouts. */
 #include <Block.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 #include <AudioToolbox/AudioToolbox.h>
@@ -14,6 +15,8 @@ static uint64_t scriptedRegistryID;
 static unsigned scriptedOpens, scriptedCloses, scriptedAudioStops, scriptedAudioStarts;
 static bool testingDeviceChange;
 static bool scriptedUSBEnvironment, scriptedUSBMissing;
+static bool scriptedJAM;
+static uint16_t scriptedProductID, scriptedSecondProductID;
 static uint64_t scriptedNowNs;
 static unsigned scriptedSleeps;
 static dispatch_source_t capturedUnlockTimer;
@@ -144,20 +147,37 @@ static OSStatus test_start_audio(AudioUnit unit)
 static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef match)
 {
     if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IOServiceGetMatchingService(port, match);
+    if (scriptedProductID) {
+        const void *value = CFDictionaryGetValue(match, CFSTR(kUSBProductID));
+        int product = 0;
+        if (!value || !CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &product) ||
+            ((uint16_t)product != scriptedProductID && (uint16_t)product != scriptedSecondProductID)) {
+            CFRelease(match);
+            return 0;
+        }
+        CFDictionaryRef properties = CFDictionaryGetValue(match, CFSTR(kIOPropertyMatchKey));
+        CFStringRef required = properties ? CFDictionaryGetValue(properties, CFSTR("USB Product Name")) : NULL;
+        CFStringRef actual = product == 9 ? (scriptedJAM ? CFSTR("JAM") : CFSTR("Symphony I/O : Pro Tools HD"))
+                                          : CFSTR("Symphony I/O : Standalone");
+        if (required && !CFEqual(required, actual)) {
+            CFRelease(match);
+            return 0;
+        }
+    }
     CFRelease(match);
     return scriptedUSBMissing ? 0 : 1;
 }
 
 static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
 {
-    if (!scriptedAudioDevice) return IORegistryEntryGetRegistryEntryID(service, id);
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IORegistryEntryGetRegistryEntryID(service, id);
     *id = scriptedRegistryID;
     return kIOReturnSuccess;
 }
 
 static kern_return_t test_release_usb_service(io_object_t service)
 {
-    return scriptedAudioDevice ? kIOReturnSuccess : IOObjectRelease(service);
+    return (scriptedAudioDevice || scriptedUSBEnvironment) ? kIOReturnSuccess : IOObjectRelease(service);
 }
 
 static HRESULT test_query_usb_interface(void *self, REFIID iid, LPVOID *out)
@@ -173,14 +193,15 @@ static IOCFPlugInInterface *scriptedPluginHandle = &scriptedPlugin;
 static kern_return_t test_create_usb_plugin(io_service_t service, CFUUIDRef type, CFUUIDRef interface,
                                           IOCFPlugInInterface ***plugin, SInt32 *score)
 {
-    if (!scriptedAudioDevice) return IOCreatePlugInInterfaceForService(service, type, interface, plugin, score);
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment)
+        return IOCreatePlugInInterfaceForService(service, type, interface, plugin, score);
     *plugin = &scriptedPluginHandle;
     return kIOReturnSuccess;
 }
 
 static kern_return_t test_destroy_usb_plugin(IOCFPlugInInterface **plugin)
 {
-    return scriptedAudioDevice ? kIOReturnSuccess : IODestroyPlugInInterface(plugin);
+    return (scriptedAudioDevice || scriptedUSBEnvironment) ? kIOReturnSuccess : IODestroyPlugInInterface(plugin);
 }
 
 static xpc_connection_t testPeer;
@@ -262,6 +283,34 @@ static ssize_t pair_test_write(int fd, const void *data, size_t size)
     if (diskFull) { errno = ENOSPC; return -1; }
     return write(fd, data, size);
 }
+static unsigned planAttributeReads;
+static int failedPlanSlot = -1;
+static ssize_t plan_test_get(int fd, const char *name, void *data, size_t size,
+                             uint32_t position, int flags)
+{
+    ++planAttributeReads;
+    char failed[64];
+    snprintf(failed,sizeof failed,"com.danielraffel.maestro.restore.%d",failedPlanSlot);
+    if (!strcmp(name,failed)) { errno = EIO; return -1; }
+    return fgetxattr(fd,name,data,size,position,flags);
+}
+static bool failPlanSync, failPlanRemove, failPlanTruncate;
+static int plan_test_fsync(int fd)
+{
+    if (failPlanSync) { errno = ENOSPC; return -1; }
+    return fsync(fd);
+}
+static int plan_test_remove(int fd, const char *name, int flags)
+{
+    if (failPlanRemove) { errno = EIO; return -1; }
+    return fremovexattr(fd, name, flags);
+}
+static int plan_test_set(int fd, const char *name, const void *data, size_t size,
+                         uint32_t position, int flags)
+{
+    if (!size && failPlanTruncate) { errno = EIO; return -1; }
+    return fsetxattr(fd, name, data, size, position, flags);
+}
 static int pair_test_rename(int a, const char *from, int b, const char *to)
 {
     if (renameFails) { errno = EIO; return -1; }
@@ -273,15 +322,32 @@ static int pair_test_stat(int fd, struct stat *st)
     if (!result && wrongOwner && S_ISREG(st->st_mode)) ++st->st_uid;
     return result;
 }
+#define fsync plan_test_fsync
+#define fgetxattr plan_test_get
+#define fremovexattr plan_test_remove
+#define fsetxattr plan_test_set
 #define read pair_test_read
 #define write pair_test_write
 #define renameat pair_test_rename
 #define fstat pair_test_stat
 #define signed_maestro_message fixture_authority
 #define PROTECTED_UID geteuid()
+static dispatch_block_t nextReplay;
+static uint64_t replayDue;
+static void test_replay_after(uint64_t delay, dispatch_block_t block)
+{
+    if (nextReplay) Block_release(nextReplay);
+    nextReplay = Block_copy(block);
+    replayDue = scriptedNowNs + delay;
+}
+#define REPLAY_AFTER(delay, block) test_replay_after(delay,block)
 #define main maestro_proxy_daemon_main
 #include "MaestroVolumeProxy.c"
 #undef main
+#undef fsync
+#undef fgetxattr
+#undef fremovexattr
+#undef fsetxattr
 #undef read
 #undef write
 #undef renameat
@@ -873,7 +939,7 @@ typedef struct {
     uint8_t request;
     uint16_t index, length;
     IOReturn status;
-    uint8_t bytes[16];
+    uint8_t bytes[64];
 } RestoreTransfer;
 
 static const RestoreTransfer *restoreScript;
@@ -884,53 +950,70 @@ static unsigned startupZeroReads;
 /* Endpoint state belongs to an attachment. Tests may swap the endpoint at a
    transfer boundary, independently of the helper's route shadow. */
 typedef struct {
-    RestoreTransfer trace[160];
+    RestoreTransfer trace[680];
+    uint16_t values[680];
+    uint64_t submittedAt[680];
     uint64_t unit;
-    uint8_t cards[2], startup, routes[256], atUnlock[256], residue[8];
+    uint8_t cards[2], startup, routes[256], atUnlock[256], residue[64];
     uint8_t hpLevel[2], hpMute[2];
     unsigned hpLevelWrites, hpMuteWrites;
     bool locked;
     unsigned unlocks, transfers;
     bool selectedDirect[256];
 } RestoreEndpoint;
-typedef enum { EndNormal, EndTimeout, EndUnplug } EndpointResult;
+typedef enum { EndNormal, EndTimeout, EndUnplug, EndShort } EndpointResult;
 static RestoreEndpoint *endpoint;
+static bool echoControlStar;
+static uint8_t controlHeadphones, controlInsert[8], controlReturn[8];
+static bool controlFirmwareFixture, controlNeverAnswers, controlWedged, metadataOffline;
+static uint64_t controlBootEnd;
+static unsigned bootRequests;
+static uint32_t transferTimeout;
 static EndpointResult (^endpointFault)(IOUSBDevRequest *);
 static IOReturn endpoint_control(IOUSBDevRequest *r)
 {
     RestoreEndpoint *unit = endpoint;
-    assert(unit->transfers < 160);
+    assert(unit->transfers < sizeof unit->trace / sizeof *unit->trace);
+    unit->submittedAt[unit->transfers] = scriptedNowNs;
+    unit->values[unit->transfers] = r->wValue;
     RestoreTransfer *trace = &unit->trace[unit->transfers++];
     *trace = (RestoreTransfer){.read = r->bmRequestType == 0xc0, .request = r->bRequest,
                                .index = r->wIndex, .length = r->wLength};
-    CHECK(r->wValue == 0 && r->wLength <= sizeof trace->bytes, "configure request bounds");
+    CHECK((gControlDev || !r->wValue || (r->bRequest >= 0xb0 && r->bRequest <= 0xb3) || r->bRequest == 0x20 || r->bRequest == 0x21) && r->wLength <= sizeof trace->bytes, "configure request bounds");
     if (r->wLength > sizeof trace->bytes) return trace->status = kIOReturnError;
     if (!trace->read) memcpy(trace->bytes, r->pData, r->wLength);
     EndpointResult result = endpointFault ? endpointFault(r) : EndNormal;
     uint8_t *bytes = r->pData;
     bool read = r->bmRequestType == 0xc0;
     CHECK(read || r->bmRequestType == 0x40, "vendor device recipient");
+    if (result == EndShort) { r->wLenDone = 0; return kIOReturnSuccess; }
     if (result == EndUnplug) return trace->status = kIOReturnNoDevice;
     if (result == EndTimeout) return trace->status = kIOReturnTimeout;
     if (read) {
         if (r->wLength > sizeof unit->residue) return kIOReturnError;
-        memset(unit->residue, 0, sizeof unit->residue);
+        if (!echoControlStar || r->bRequest != 0x53) memset(unit->residue, 0, sizeof unit->residue);
         switch (r->bRequest) {
         case 0xc0:
             for (unsigned i = 0; i < 8; ++i)
                 unit->residue[7-i] = (uint8_t)(unit->unit >> (8*i));
             break;
-        case 0xa0: memcpy(unit->residue, (uint8_t[]){7,2,3}, 3); break;
+        case 0xa0: memcpy(unit->residue, controlFirmwareFixture ? (uint8_t[]){1,6,0x72} : (uint8_t[]){7,2,3}, 3); break;
         case 0xa1: if (r->wIndex < 2) unit->residue[0] = unit->cards[r->wIndex]; break;
         case 0xdb: unit->residue[0] = unit->startup; break;
         case 0x23: if (r->wIndex < 2) unit->residue[0]=unit->hpLevel[r->wIndex]; break;
         case 0x24: if (r->wIndex < 2) unit->residue[0]=unit->hpMute[r->wIndex]; break;
         case 0x26: unit->residue[0] = 20; break;
+        case 0xc8: if (r->wIndex < 8) unit->residue[0] = controlInsert[r->wIndex]; break;
+        case 0xc9: if (r->wIndex < 8) unit->residue[0] = controlReturn[r->wIndex]; break;
+        case 0x54: unit->residue[0] = controlHeadphones; break;
         case 0x31: if (r->wIndex < 256) unit->residue[0] = unit->routes[r->wIndex]; break;
         }
         memcpy(bytes, unit->residue, r->wLength);
         memcpy(trace->bytes, bytes, r->wLength);
     } else {
+        if (r->bRequest == 0xc8 && r->wIndex < 8) controlInsert[r->wIndex] = bytes[0];
+        if (r->bRequest == 0xc9 && r->wIndex < 8) controlReturn[r->wIndex] = bytes[0];
+        if (r->bRequest == 0x54) controlHeadphones = bytes[0];
         if (r->bRequest == 0x31) {
             for (unsigned i = 0; i+1 < r->wLength; i+=2) {
                 unit->routes[bytes[i]] = bytes[i+1];
@@ -955,6 +1038,20 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
+    if (controlBootEnd && (scriptedNowNs < controlBootEnd || controlNeverAnswers || controlWedged)) {
+        ++bootRequests;
+        CHECK(request->bmRequestType == 0xc0 && request->bRequest == 0xa1 && !request->wIndex &&
+              !request->wValue && request->wLength == 1 && !gControlToken,
+              "boot receives only a patient slot-zero GET before publication");
+        uint64_t deadline = scriptedNowNs + (uint64_t)transferTimeout * NSEC_PER_MSEC;
+        if (transferTimeout && deadline < controlBootEnd) controlWedged = true;
+        if (controlNeverAnswers || controlWedged) {
+            scriptedNowNs = deadline;
+            return kIOReturnTimeout;
+        }
+        scriptedNowNs = controlBootEnd;
+    }
+    if (metadataOffline && (request->bRequest == 0xc0 || request->bRequest == 0xa0)) return kIOReturnTimeout;
     if (endpoint) return endpoint_control(request);
     bool read = (request->bmRequestType & 0x80) != 0;
     if (testingDeviceChange && scriptedOpens == 1 && read && request->bRequest == VCMD_SPEAKER_VOL) {
@@ -993,21 +1090,29 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 
 static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
 {
-    CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
-          "headphone transfers use the 150 ms bound");
+    if (gControlDev && !gControlToken && request->bRequest == 0xa1) {
+        CHECK(request->noDataTimeout >= 10000 && request->completionTimeout >= 10000,
+              "both deadlines allow the unit to boot");
+    } else {
+        CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
+              "headphone and ready control-only transfers use the 150 ms bound");
+    }
     IOUSBDevRequest untimed = {
         .bmRequestType = request->bmRequestType, .bRequest = request->bRequest,
         .wValue = request->wValue, .wIndex = request->wIndex,
         .wLength = request->wLength, .pData = request->pData
     };
+    transferTimeout = request->completionTimeout;
     IOReturn result = scripted_control(self, &untimed);
+    transferTimeout = 0;
     request->wLenDone = untimed.wLenDone;
     return result;
 }
 
 static IOReturn scripted_open(void *self) { (void)self; ++scriptedOpens; return kIOReturnSuccess; }
 static IOReturn scripted_close(void *self) { (void)self; ++scriptedCloses; return kIOReturnSuccess; }
-static IOReturn scripted_reset(void *self) { (void)self; return kIOReturnError; }
+static IOReturn scriptedResetResult = kIOReturnError;
+static IOReturn scripted_reset(void *self) { (void)self; return scriptedResetResult; }
 static ULONG scripted_release(void *self) { (void)self; return 0; }
 static IOUSBDeviceInterface245 scriptedDevice = {
     .DeviceRequest = scripted_control, .DeviceRequestTO = scripted_control_timed,
@@ -1444,7 +1549,7 @@ static void test_configure_unlock_hold(void)
     scriptedRegistryID = 12;
 
     send_test_event(test_restore_command("helperVersion"));
-    CHECK(xpc_dictionary_get_uint64(testVolumeState, "helperVersion") == 7, "existing version reply advertises protected pairs");
+    CHECK(xpc_dictionary_get_uint64(testVolumeState, "helperVersion") >= 8, "version reply advertises control-only support");
 
     /* This is the full 0.9.39 sequence for an uninitialized, empty slot
        fixture with the follow option disabled. */
@@ -2212,12 +2317,635 @@ static void check_reset_output_once(void)
 
 #include "USBProtectedPairsTests.h"
 
+static int control_payload_fixture(uint8_t request, bool read, bool controlOnly, bool signedPeer,
+                                   uint64_t token, size_t length, uint16_t address, uint16_t index,
+                                   const uint8_t *value)
+{
+    xpc_object_t message = test_restore_command(read ? "getProperty" : "setProperty");
+    if (controlOnly) xpc_dictionary_set_bool(message, "controlOnly", true);
+    if (token) xpc_dictionary_set_uint64(message, "controlOnlyToken", token);
+    xpc_dictionary_set_uint64(message, "bRequest", request);
+    xpc_dictionary_set_uint64(message, "wValue", address);
+    xpc_dictionary_set_uint64(message, "wIndex", index);
+    if (read) {
+        xpc_dictionary_set_uint64(message, "dataLength", length);
+    } else {
+        xpc_dictionary_set_data(message, "data", value, length);
+    }
+    if (signedPeer) return send_pair_message(message);
+    send_test_event(message);
+    return (int)xpc_dictionary_get_int64(testVolumeState, "status");
+}
+
+static int control_address_fixture(uint8_t request, bool read, bool controlOnly, bool signedPeer,
+                                   uint64_t token, size_t length, uint16_t address, uint16_t index)
+{
+    const uint8_t value[] = {1, 127};
+    return control_payload_fixture(request, read, controlOnly, signedPeer, token, length, address, index, value);
+}
+
+static int control_property_fixture(uint8_t request, bool read, bool controlOnly, bool signedPeer, uint64_t token, size_t length)
+{
+    return control_address_fixture(request, read, controlOnly, signedPeer, token, length,
+                                   read && request == 0x20 ? 1 : 0, 0);
+}
+
+static void report_control_cards(void)
+{
+    for (unsigned slot = 0; slot < 2; ++slot)
+        CHECK(control_address_fixture(0xa1, true, true, true, gControlToken, 1, 0, slot) == 0,
+              "verified slot reads describe the installed preamp channels");
+}
+
+static int send_control_property(uint8_t request, bool read, bool controlOnly, bool signedPeer)
+{
+    size_t length = request == 0x20 ? 2 : request == 0xa0 ? 3 : 1;
+    return control_property_fixture(request, read, controlOnly, signedPeer, gControlToken, length);
+}
+
+static void test_control_only_boot_and_matching(void)
+{
+    scriptedUSBEnvironment = true;
+    scriptedRegistryID = 121;
+    scriptedProductID = 9;
+    scriptedJAM = true;
+    scriptedOpens = 0;
+    endpoint = &(RestoreEndpoint){.unit = 42};
+    CHECK(!reconcile_control_only_usb() && !scriptedOpens && !endpoint->transfers && !gControlToken,
+          "a JAM alone is never opened or addressed");
+    scriptedSecondProductID = 14;
+    reconcile_control_only_usb();
+    CHECK(gControlPID == 14 && gControlToken, "Standalone is selected alongside JAM");
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb();
+    scriptedSecondProductID = 0;
+    scriptedJAM = scriptedUSBMissing = false;
+    scriptedProductID = 15;
+    scriptedNowNs = 100 * NSEC_PER_SEC;
+    controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
+    metadataOffline = true;
+    reconcile_control_only_usb();
+    CHECK(bootRequests == 1 && !controlWedged && scriptedNowNs == controlBootEnd && gControlToken,
+          "publish only after waiting 3.4 seconds for the slot answer");
+    uint64_t token = gControlToken;
+    metadataOffline = false;
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_control_only_usb();
+    CHECK(gControlIdentity == 42 && gControlFirmware[0] && gControlToken == token,
+          "a later tick fills missing identity and firmware on the same attachment");
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb();
+    scriptedUSBMissing = false;
+    controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
+    controlNeverAnswers = true;
+    controlWedged = false;
+    bootRequests = 0;
+    reconcile_control_only_usb();
+    reconcile_control_only_usb();
+    CHECK(!gControlToken && !gControlDev && bootRequests == 1, "silent unit closes and backs off");
+    scriptedNowNs += 16 * NSEC_PER_SEC;
+    reconcile_control_only_usb();
+    CHECK(!gControlToken && !gControlDev && !controlWedged && bootRequests == 2,
+          "same enumeration retries patiently without app access");
+    controlNeverAnswers = controlWedged = false;
+    controlBootEnd = scriptedNowNs = 0;
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb();
+    scriptedUSBMissing = scriptedUSBEnvironment = false;
+    scriptedProductID = 0;
+    endpoint = NULL;
+}
+
+static void test_control_addresses(void)
+{
+    const struct { uint8_t op; int value, index; uint8_t byte; } invalid[] = {
+        {0x10,1,0,1},{0x10,0,2,1},{0x11,0,0,3},{0x12,0,0,4},
+        {0x20,0x8000,4,4},{0x20,0x8000,8,3},{0x20,0,0,3},
+        {0x21,0,32,1},{0x22,0,-1,1},{0x22,-1,0,1},{0x22,0,-2,1},
+        {0x34,0,2,1},{0x34,0,1,1},{0x35,0,1,1},{0x36,0,1,1},{0x35,0,0,9},{0x36,0,0,0},{0x53,1,0,1},
+        {0xc3,0,8,1},{0xc4,0,4,1},{0xc5,1,0,1},{0xc6,0,8,1},
+        {0xca,0,0,2},{0xc7,0,0,9}
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        xpc_object_t m = test_restore_command("setProperty");
+        xpc_dictionary_set_bool(m, "controlOnly", true);
+        xpc_dictionary_set_uint64(m, "controlOnlyToken", gControlToken);
+        xpc_dictionary_set_uint64(m, "bRequest", invalid[i].op);
+        if (invalid[i].value >= 0) xpc_dictionary_set_uint64(m, "wValue", invalid[i].value);
+        if (invalid[i].index >= 0) xpc_dictionary_set_uint64(m, "wIndex", invalid[i].index);
+        if (invalid[i].index == -2) xpc_dictionary_set_string(m, "wIndex", "0");
+        uint8_t data[] = {invalid[i].byte,127};
+        xpc_dictionary_set_data(m, "data", data, invalid[i].op == 0x20 ? 2 : 1);
+        unsigned before = endpoint->transfers;
+        CHECK(send_pair_message(m) != 0 && endpoint->transfers == before, "invalid address or payload never transfers");
+    }
+    const struct { uint8_t op, length; uint16_t value, index; } invalidReads[] = {
+        {0xa1, 1, 0, 2}, {0x60, 1, 0x8000, 8}, {0x20, 2, 0x8004, 4},
+        {0x51, 5, 0, 1}, {0x54, 1, 1, 0}, {0xa0, 3, 0, 1},
+        {0xc0, 8, 1, 0}, {0xde, 4, 0, 1}
+    };
+    for (size_t i = 0; i < sizeof invalidReads / sizeof *invalidReads; ++i) {
+        unsigned before = endpoint->transfers;
+        CHECK(control_address_fixture(invalidReads[i].op, true, true, true, gControlToken,
+                                      invalidReads[i].length, invalidReads[i].value, invalidReads[i].index) != 0 &&
+              endpoint->transfers == before, "invalid read address never transfers");
+    }
+    // Exercise the entire byte-sized read command space through the signed handler.
+    const uint8_t lengths[256] = {
+        [0x23]=1,[0x24]=1,[0x30]=64,[0xe7]=1,[0xe8]=1,[0xe9]=1,
+        [0x20]=2,[0x21]=1,[0x22]=1,[0x25]=1,[0x26]=1,[0x27]=1,[0x34]=1,[0x35]=1,[0x36]=1,[0x51]=5,[0x53]=1,
+        [0x54]=1,[0x60]=1,[0xa0]=3,[0xa1]=1,[0xc0]=8,[0xc3]=1,[0xc4]=1,
+        [0xc5]=1,[0xc6]=1,[0xc7]=1,[0xc8]=1,[0xc9]=1,[0xca]=1,[0xde]=4
+    };
+    for (unsigned op = 0; op < 256; ++op) {
+        endpoint->transfers = 0;
+        int status = control_property_fixture(op, true, true, true, gControlToken, lengths[op] ? lengths[op] : 1);
+        CHECK(lengths[op] ? (status == 0 && (op == 0x30 ? endpoint->transfers == 1 : endpoint->transfers >= 3)) : (status != 0 && !endpoint->transfers),
+              "only enumerated reads reach the endpoint");
+    }
+}
+
+static void check_control_transfer(uint8_t op, bool read, uint16_t value, uint16_t index,
+                                   const uint8_t *data, size_t size, bool allowed)
+{
+    unsigned before = endpoint->transfers;
+    int status = control_payload_fixture(op, read, true, true, gControlToken, size, value, index, data);
+    CHECK(allowed ? status == 0 && endpoint->transfers > before : status != 0 && endpoint->transfers == before,
+          "control-only handler enforces headphone and insert bounds before USB");
+}
+
+static int headphone_edit_get(void)
+{
+    xpc_object_t m = test_restore_command("getProperty");
+    xpc_dictionary_set_bool(m, "controlOnly", true);
+    xpc_dictionary_set_bool(m, "headphoneEdit", true);
+    xpc_dictionary_set_uint64(m, "controlOnlyToken", gControlToken);
+    xpc_dictionary_set_uint64(m, "bRequest", 0x54);
+    xpc_dictionary_set_uint64(m, "wValue", 0);
+    xpc_dictionary_set_uint64(m, "wIndex", 0);
+    xpc_dictionary_set_uint64(m, "dataLength", 1);
+    return send_pair_message(m);
+}
+
+static void test_hd_headphone_edit_transfers(void)
+{
+    controlHeadphones = 0x36;
+    for (unsigned hp = 0; hp < 2; ++hp) {
+        check_control_transfer(0x54, true, 0, 0, NULL, 1, true);
+        endpoint->transfers = 0;
+        CHECK(headphone_edit_get() == 0, "one assignment GET for an edit after verified recall");
+        uint8_t packed = hp ? 0x77 : 0x37;
+        uint8_t dest = 224 + hp * 2;
+        check_control_transfer(0x54, false, 0, 0, &packed, 1, true);
+        check_control_transfer(0x31, false, 0, 0, (uint8_t[]){dest, 14}, 2, true);
+        check_control_transfer(0x31, false, 0, 0, (uint8_t[]){dest + 1, 15}, 2, true);
+        CHECK(endpoint->transfers == 4 && endpoint->trace[0].read && endpoint->trace[0].request == 0x54 &&
+              !endpoint->trace[1].read && endpoint->trace[1].request == 0x54 && controlHeadphones == packed &&
+              endpoint->trace[2].request == 0x31 && endpoint->trace[3].request == 0x31 &&
+              endpoint->routes[dest] == 14 && endpoint->routes[dest + 1] == 15,
+              "exactly GET, packed SET, left route, right route on EP0");
+    }
+    check_control_transfer(0x53, true, 0, 0, NULL, 1, true); // different register, byte zero
+    controlHeadphones = 0;
+    unsigned before = endpoint->transfers;
+    CHECK(headphone_edit_get() != 0 && endpoint->transfers == before + 1,
+          "ambiguous single read refuses the edit until a verified refresh");
+}
+
+static void test_control_headphones_and_inserts(bool hd)
+{
+    for (uint8_t dest = 224; dest <= 227; ++dest) {
+        uint8_t route[] = {dest, 14 + (dest & 1)};
+        check_control_transfer(0x31, false, 0, 0, route, 2, hd);
+        if (hd) {
+            CHECK(endpoint->routes[dest] == route[1], "headphone crosspoint receives exact pair");
+            unsigned before = endpoint->transfers;
+            CHECK(control_payload_fixture(0x31, false, false, true, gControlToken, 2, 0, 0, route) != 0 &&
+                  control_payload_fixture(0x31, false, true, true, gControlToken ^ 1, 2, 0, 0, route) != 0 &&
+                  control_payload_fixture(0x31, false, true, false, gControlToken, 2, 0, 0, route) != 0 &&
+                  endpoint->transfers == before, "flag, live token and signed sender required");
+        }
+    }
+    uint8_t route[] = {224, 0};
+    check_control_transfer(0x31, false, 1, 0, route, 2, false);
+    check_control_transfer(0x31, false, 0, 1, route, 2, false);
+    check_control_transfer(0x31, false, 0, 0, route, 1, false);
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){32, 0}, 2, false);
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){224, 32}, 2, false);
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){224, 1}, 2, false);
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){225, 0}, 2, false);
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){227, 31}, 2, false); // slot 2 is Mic Pre
+    check_control_transfer(0x54, false, 0, 0, (uint8_t[]){0x71}, 1, hd);
+    for (uint8_t op = 0xc8; op <= 0xc9; ++op) {
+        uint8_t data = op == 0xc8 ? 128 : 1;
+        check_control_transfer(op, true, 0, 7, NULL, 1, true);
+        check_control_transfer(op, false, 0, 7, &data, 1, true);
+        check_control_transfer(op, true, 0, 7, NULL, 1, true);
+        size_t length = 0;
+        const uint8_t *reply = xpc_dictionary_get_data(testVolumeState, "data", &length);
+        CHECK(reply && length == 1 && reply[0] == data, "read back the stored insert mask or return");
+        uint8_t *reg = op == 0xc8 ? controlInsert : controlReturn;
+        reg[7] = 3;
+        CHECK(control_address_fixture(op, true, true, true, gControlToken, 1, 0, 7) != 0,
+              "malformed insert replies are not published");
+        reg[7] = data;
+        check_control_transfer(op, false, 0, 8, &data, 1, false);
+        check_control_transfer(op, true, 0, 8, NULL, 1, false);
+        check_control_transfer(op, false, 1, 0, &data, 1, false);
+        check_control_transfer(op, false, 0, 0, (uint8_t[]){3}, 1, false);
+    }
+    endpoint->cards[1] = 3;
+    report_control_cards();
+    check_control_transfer(0x31, false, 0, 0, (uint8_t[]){227, 31}, 2, hd);
+    for (uint8_t op = 0xc8; op <= 0xc9; ++op) {
+        check_control_transfer(op, true, 0, 0, NULL, 1, false);
+        check_control_transfer(op, false, 0, 0, route, 1, false);
+    }
+    endpoint->cards[1] = 1;
+    report_control_cards();
+}
+
+static void test_control_format(void)
+{
+    uint8_t valid[] = {0, 2, 6, 8, 9, 10};
+    const bool known = gSpeakerModeKnown, line = gSpeakerLineMode;
+    const uint32_t monitor = gMonitorOutput;
+    for (unsigned i = 0; i < sizeof valid; ++i) {
+        // A USB Audio mode update would set known and change this opposite state.
+        gSpeakerModeKnown = false;
+        gSpeakerLineMode = valid[i] != 0;
+        unsigned before = endpoint->transfers;
+        check_control_transfer(0x25, false, 0, 0, &valid[i], 1, true);
+        CHECK(endpoint->transfers == before + 1 && endpoint->trace[before].request == 0x25 &&
+              endpoint->trace[before].bytes[0] == valid[i] && !endpoint->trace[before].read,
+              "speaker mode forwards exactly the chosen byte");
+        CHECK(!gSpeakerModeKnown && gSpeakerLineMode == (valid[i] != 0) && gMonitorOutput == monitor,
+              "control-only writes do not update USB Audio speaker mode or volume-key target");
+    }
+    gSpeakerModeKnown = known;
+    gSpeakerLineMode = line;
+    check_control_transfer(0x25, true, 0, 0, NULL, 1, true);
+    const uint8_t invalid[] = {1, 3, 4, 5, 7, 11, 255};
+    for (unsigned i = 0; i < sizeof invalid; ++i)
+        check_control_transfer(0x25, false, 0, 0, &invalid[i], 1, false);
+    check_control_transfer(0x25, false, 0, 1, valid, 1, false);
+    check_control_transfer(0x25, false, 1, 0, valid, 1, false);
+    check_control_transfer(0x25, false, 0, 0, valid, 2, false);
+}
+
+static void test_control_speaker_clears(void)
+{
+    const uint8_t off[] = {0, 0};
+    const uint8_t ops[] = {0xe8, 0xe7, 0x27};
+    bool savedMute = gSpeakerMuted, savedCachedMute = gCachedMuted;
+    gSpeakerMuted = gCachedMuted = true;
+    for (size_t i = 0; i < sizeof ops; ++i) {
+        uint8_t op = ops[i];
+        uint16_t index = op == 0x27 ? 0 : 2;
+        check_control_transfer(op, true, 0, index, NULL, 1, true);
+        unsigned before = endpoint->transfers;
+        check_control_transfer(op, false, 0, index, off, 1, true);
+        RestoreTransfer t = endpoint->trace[before];
+        CHECK(endpoint->transfers == before + 1 && !t.read && t.request == op && t.index == index &&
+              endpoint->values[before] == 0 && t.length == 1 && t.bytes[0] == 0,
+              "each clear reaches the speaker register exactly once with byte 00");
+        CHECK(gSpeakerMuted && gCachedMuted, "control-only clear preserves USB Audio mute bookkeeping");
+        check_control_transfer(op, false, 0, index, (uint8_t[]){1}, 1, true);
+        check_control_transfer(op, false, 0, index, (uint8_t[]){255}, 1, false);
+        check_control_transfer(op, false, 0, index, off, 2, false);
+        check_control_transfer(op, false, 1, index, off, 1, false);
+        for (uint16_t wrong = 0; wrong <= 3; ++wrong) {
+            if (wrong == index || (op != 0x27 && wrong < 3)) continue;
+            check_control_transfer(op, false, 0, wrong, off, 1, false);
+            check_control_transfer(op, true, 0, wrong, NULL, 1, false);
+        }
+        before = endpoint->transfers;
+        CHECK(control_payload_fixture(op, false, false, true, gControlToken, 1, 0, index, off) != 0 &&
+              control_payload_fixture(op, false, true, true, 0, 1, 0, index, off) != 0 &&
+              control_payload_fixture(op, false, true, true, gControlToken ^ 1, 1, 0, index, off) != 0 &&
+              control_payload_fixture(op, false, true, false, gControlToken, 1, 0, index, off) != 0 &&
+              endpoint->transfers == before, "each clear requires the flag, current token and signed sender");
+    }
+    gSpeakerMuted = savedMute;
+    gCachedMuted = savedCachedMute;
+    check_control_transfer(0x26, true, 0, 0, NULL, 1, true);
+    check_control_transfer(0x26, true, 0, 1, NULL, 1, false);
+    check_control_transfer(0x26, false, 0, 0, off, 1, true);
+}
+
+static void test_control_monitor_and_meters(void)
+{
+    uint8_t bytes[65] = {1};
+    const struct { uint8_t op, lastIndex, max, length; bool readOnly, writeOnly; } rules[] = {
+        {0x23, 1, 64, 1, false, false}, {0x24, 1, 1, 1, false, false},
+        {0x26, 0, 64, 1, false, false}, {0x27, 0, 1, 1, false, false},
+        {0xe7, 2, 1, 1, false, false}, {0xe8, 2, 1, 1, false, false},
+        {0xe9, 0, 7, 1, false, false}, {0x30, 1, 0, 64, true, false},
+        {0x13, 0, 1, 1, false, true}
+    };
+    for (size_t r = 0; r < sizeof rules / sizeof *rules; ++r) {
+        uint8_t op = rules[r].op, max = rules[r].max, len = rules[r].length;
+        for (int read = 0; read <= 1; ++read) {
+            bool allowed = read ? !rules[r].writeOnly : !rules[r].readOnly;
+            for (int index = 0; index <= rules[r].lastIndex; ++index) {
+                endpoint->transfers = 0;
+                bytes[0] = max;
+                check_control_transfer(op, read, 0, index, bytes, len, allowed);
+                if (!allowed) continue;
+                check_control_transfer(op, read, 1, index, bytes, len, false);
+                check_control_transfer(op, read, 0, index, bytes, len + 1, false);
+                check_control_transfer(op, read, 0, rules[r].lastIndex + 1, bytes, len, false);
+                unsigned before = endpoint->transfers;
+                CHECK(control_payload_fixture(op, read, false, true, gControlToken, len, 0, index, bytes) != 0 &&
+                      control_payload_fixture(op, read, true, true, 0, len, 0, index, bytes) != 0 &&
+                      control_payload_fixture(op, read, true, false, gControlToken, len, 0, index, bytes) != 0 &&
+                      endpoint->transfers == before, "monitor and meter requests require flag, token and signature");
+                uint16_t savedPID = gControlPID;
+                gControlPID = 0x10;
+                check_control_transfer(op, read, 0, index, bytes, len, false);
+                gControlPID = savedPID;
+                if (!read) {
+                    endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return EndShort; };
+                    CHECK(control_payload_fixture(op, false, true, true, gControlToken, len, 0, index, bytes) != 0,
+                          "a short monitor write is reported as failed");
+                    endpointFault = NULL;
+                    bytes[0] = max + 1;
+                    check_control_transfer(op, false, 0, index, bytes, len, false);
+                    bytes[0] = 0;
+                    check_control_transfer(op, false, 0, index, bytes, len, op != 0xe9 && op != 0x13);
+                }
+            }
+        }
+    }
+}
+
+static void test_control_logs(void)
+{
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    assert(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb();
+    scriptedUSBMissing = false;
+    uint64_t previousTime = scriptedNowNs;
+    scriptedNowNs = 100 * NSEC_PER_SEC;
+    controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
+    reconcile_control_only_usb();
+    controlBootEnd = 0;
+    report_control_cards();
+    long before = ftell(log);
+    report_control_cards();
+    CHECK(before == ftell(log), "routine card refreshes stay quiet");
+    check_control_transfer(0x20, false, 0x8000, 2, (uint8_t[]){1, 127}, 2, true);
+    endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return r->bRequest == 0x25 ? EndTimeout : EndNormal; };
+    CHECK(control_payload_fixture(0x25, false, true, true, gControlToken, 1, 0, 0, (uint8_t[]){2}) != 0,
+          "failed forwarded write returns failure");
+    endpointFault = NULL;
+    check_control_transfer(0xe8, false, 0, 2, (uint8_t[]){0}, 1, true);
+    check_control_transfer(0xe7, false, 0, 2, (uint8_t[]){0}, 1, true);
+    check_control_transfer(0x27, false, 0, 0, (uint8_t[]){0}, 1, true);
+    check_control_transfer(0x27, false, 0, 0, (uint8_t[]){2}, 1, false);
+    assert(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    scriptedNowNs = previousTime;
+    rewind(log);
+    char buf[8192] = {0};
+    size_t count = fread(buf, 1, sizeof(buf)-1, log);
+    CHECK(count < sizeof(buf)-1 && strstr(buf, "Control-only unit: Pro Tools HD, PID 0x0F: first read answered after 3400 ms") &&
+          strstr(buf, "identity 0x000000000000002A, firmware 1.6.72") &&
+          strstr(buf, "card in slot 1 = 3") && strstr(buf, "card in slot 2 = 1") &&
+          strstr(buf, "Control-only unit: detached PID 0x0F"), "attachment, cards and detach logged");
+    CHECK(strstr(buf, "WRITE 0x20 index 2 wValue 0x8000 bytes [01 7F] OK") &&
+          strstr(buf, "WRITE 0x25 index 0 wValue 0x0000 bytes [02] FAILED") &&
+          strstr(buf, "WRITE 0xE8 index 2 wValue 0x0000 bytes [00] OK") &&
+          strstr(buf, "WRITE 0xE7 index 2 wValue 0x0000 bytes [00] OK") &&
+          strstr(buf, "WRITE 0x27 index 0 wValue 0x0000 bytes [00] OK") &&
+          strstr(buf, "refused setProperty 0x27: command, address or payload outside allowlist"),
+          "write log carries bytes and result and refusal log gives the reason");
+    fclose(log);
+}
+
+static void test_control_only_lifecycle_and_handlers(void)
+{
+    const uint16_t pids[] = {0x0F, 0x09, 0x0E, 0x08};
+    const char *modes[] = {"proToolsHD", "proToolsHD", "standalone", "standalone"};
+    scriptedUSBEnvironment = true;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedUSBMissing = false;
+    scriptedProductID = 0;
+    RestoreEndpoint lifecycleEndpoint = {.unit = 42};
+    scriptedRegistryID = 12345;
+    endpoint = &lifecycleEndpoint;
+    open_test_peer();
+    MaestroAudioShm *savedRing = gAudioRing;
+    gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+
+    useFixtureRequirement = true;
+    open_pair_client();
+    controlFirmwareFixture = true;
+    /* The real attach path opens each control-only PID and returns before any
+       configure, audio, clock, routing, or restore transfer. */
+    for (size_t i = 0; i < sizeof pids / sizeof pids[0]; ++i) {
+        close_usb_device();
+        scriptedProductID = pids[i];
+        scriptedOpens = scriptedCloses = 0;
+        init_usb_hardware();
+        CHECK(gControlDev && gControlPID == pids[i] && scriptedOpens == 1,
+              "control-only PID opens on the endpoint without entering audio setup");
+        CHECK(!gUSBDev, "audio handle remains closed");
+        CHECK(gRefusalCount == 0, "a fresh control-only attach has no refused requests");
+        xpc_object_t version = test_restore_command("helperVersion");
+        send_pair_message(version);
+        CHECK(xpc_dictionary_get_bool(testVolumeState, "controlOnly") &&
+              xpc_dictionary_get_bool(testVolumeState, "controlOnlyHeadphonesAndInserts") &&
+              xpc_dictionary_get_bool(testVolumeState, "controlOnlyMainOutputFormat") &&
+              xpc_dictionary_get_bool(testVolumeState, "controlOnlyMainOutputClears") &&
+              xpc_dictionary_get_bool(testVolumeState, "controlOnlyMonitor") &&
+              xpc_dictionary_get_bool(testVolumeState, "controlOnlyMeters") &&
+              xpc_dictionary_get_uint64(testVolumeState, "controlOnlyProductID") == pids[i] &&
+              strcmp(xpc_dictionary_get_string(testVolumeState, "controlOnlyMode"), modes[i]) == 0,
+              "helper reports the control-only mode and PID");
+        CHECK(xpc_dictionary_get_uint64(testVolumeState, "controlOnlyIdentity") == 42 &&
+              strcmp(xpc_dictionary_get_string(testVolumeState, "controlOnlyFirmware"), "1.6.72") == 0,
+              "helper reports identity and firmware from verified reads");
+        unsigned starts = scriptedAudioStarts;
+        scriptedAudioDevice = 254; // A stale HAL device must not make this AIM playable.
+        reconcile_audio_binding();
+        start_audio_output(gAudioRing);
+        CHECK(maestro_shm_device_absent(gAudioRing) && !gOutputUnit && scriptedAudioStarts == starts,
+              "plugin sees an absent audio device and no AudioUnit starts");
+        scriptedAudioDevice = kAudioObjectUnknown;
+        set_power_lock(true);
+        set_power_lock(false);
+        send_test_event(test_restore_command("getWriteShadow"));
+        CHECK(xpc_dictionary_get_int64(testVolumeState, "status") == HELPER_STATUS_UNIT_NOT_OPEN,
+              "older apps see no open audio unit");
+        reconcile_audio_binding();
+        scriptedUSBMissing = true;
+        reconcile_audio_binding();
+        CHECK(!gControlDev && !gUSBDev && !gOutputUnit, "unplug retires the non-audio handle");
+        for (unsigned t = 0; t < lifecycleEndpoint.transfers; ++t)
+            CHECK(lifecycleEndpoint.trace[t].read, "attach, wake, polling and unplug only read");
+        scriptedUSBMissing = false;
+    }
+    close_usb_device();
+    free(gAudioRing);
+    gAudioRing = savedRing;
+    scriptedProductID = 0x0f;
+    for (uint16_t other = 0x10; other <= 0x12; ++other) {
+        scriptedSecondProductID = other;
+        CHECK(!reconcile_control_only_usb() && !gControlDev && !gUSBDev,
+              "an enumerated audio PID wins without opening a control handle");
+    }
+    scriptedSecondProductID = 0;
+
+    /* Drive the real XPC handlers through a signed fixture endpoint. */
+    endpoint = &(RestoreEndpoint){.cards = {3,1}};
+    scriptedProductID = 0x0F;
+    init_usb_hardware();
+    endpoint->transfers = 0;
+    useFixtureRequirement = true;
+    report_control_cards();
+    endpoint->transfers = 0;
+    const uint8_t allowed[] = {0x10, 0x11, 0x12, 0x20, 0x21, 0x22,
+                               0x34, 0x35, 0x36, 0x53, 0x54, 0xC8, 0xC9, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xCA};
+    for (size_t i = 0; i < sizeof allowed; ++i) {
+        CHECK(send_control_property(allowed[i], false, true, true) == 0 &&
+              endpoint->transfers == i + 1,
+              "a signed allowlisted control-only write reaches the endpoint");
+    }
+    const uint8_t denied[] = {0x03, 0x04, 0x30, 0x31, 0x50, 0x51, 0x52, 0x81,
+                              0xb0, 0xb1, 0xb2, 0xb3, 0xc2, 0xdd};
+    for (size_t i = 0; i < sizeof denied; ++i)
+        CHECK(send_control_property(denied[i], false, true, true) == -1 && endpoint->transfers == sizeof allowed,
+              "forbidden command refused before transfer");
+    CHECK(send_control_property(0xDD, true, true, true) == -1 && endpoint->transfers == sizeof allowed,
+          "a preference-lock read is refused without a USB transfer");
+    CHECK(send_control_property(0x20, false, false, true) == -1 && endpoint->transfers == sizeof allowed,
+          "a request without the explicit control-only flag is refused");
+    CHECK(send_control_property(0xa0, true, false, true) != 0 && endpoint->transfers == sizeof allowed,
+          "unflagged reads do not reach the control-only endpoint");
+    CHECK(control_property_fixture(0x20, false, true, true, gControlToken, 1) == -1 &&
+          control_property_fixture(0x53, false, true, true, gControlToken ^ 1, 1) == -1 &&
+          endpoint->transfers == sizeof allowed, "malformed and stale edits never transfer");
+    useFixtureRequirement = false;
+    CHECK(send_control_property(0xa0, true, true, false) != 0 && endpoint->transfers == sizeof allowed,
+          "unsigned reads do not reach the control-only endpoint");
+    CHECK(send_control_property(0x20, false, true, false) == -1 && endpoint->transfers == sizeof allowed,
+          "an unsigned control-only request is refused without a USB transfer");
+    useFixtureRequirement = true;
+    CHECK(send_control_property(0xA0, true, true, true) == 0 && endpoint->transfers == sizeof allowed + 3,
+          "verified firmware read returns after a distinct intervening reply");
+    // Identity and firmware start with 01. Status starts with 00, so remove
+    // that decoy to require comparison beyond the common leading byte.
+    endpoint->unit = 0x0102030405060708ULL;
+    endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return r->bRequest == 0xde ? EndTimeout : EndNormal; };
+    CHECK(send_control_property(0xa0, true, true, true) == 0, "matching first decoy byte does not discard real firmware");
+    endpointFault = NULL;
+    echoControlStar = true;
+    CHECK(send_control_property(0x53, true, true, true) == -1,
+          "an unanswered register echo must not become a displayed setting");
+    echoControlStar = false;
+    scriptedProductID = 0x08;
+    reconcile_audio_binding();
+    report_control_cards();
+    test_control_format();
+    test_control_speaker_clears();
+    test_control_monitor_and_meters();
+    test_control_headphones_and_inserts(false);
+    unsigned before = endpoint->transfers;
+    CHECK(send_control_property(0x53, false, true, true) == -1 && endpoint->transfers == before,
+          "Standalone refuses the HD star-clock command");
+    useFixtureRequirement = false;
+    send_pair_message(test_restore_command("helperVersion"));
+    CHECK(xpc_dictionary_get_count(testVolumeState) == 3 &&
+          xpc_dictionary_get_value(testVolumeState, "helperVersion") &&
+          xpc_dictionary_get_value(testVolumeState, "followFrontPanel") &&
+          xpc_dictionary_get_value(testVolumeState, "monitorOutput"), "unsigned version reply has only legacy fields");
+    useFixtureRequirement = true;
+    send_pair_message(test_restore_command("helperVersion"));
+    xpc_object_t refused = xpc_dictionary_get_dictionary(testVolumeState, "controlOnlyRefusals");
+    CHECK(refused && xpc_dictionary_get_uint64(refused, "setProperty 0x53") == 2 &&
+          xpc_dictionary_get_uint64(refused, "getProperty 0xA0") == 2,
+          "refused commands survive attachment changes and appear in diagnostics");
+    scriptedProductID = 0x0f;
+    reconcile_audio_binding();
+
+    report_control_cards();
+    test_control_format();
+    test_control_speaker_clears();
+    test_control_monitor_and_meters();
+    endpoint->unit = 42;
+    test_control_logs();
+    test_hd_headphone_edit_transfers();
+    test_control_headphones_and_inserts(true);
+    test_control_addresses();
+    endpoint->cards[1] = 0;
+    report_control_cards();
+    unsigned noPreamp = endpoint->transfers;
+    CHECK(send_control_property(0xc3, false, true, true) != 0 && endpoint->transfers == noPreamp,
+          "a line input without the preamp module refuses mic commands");
+    controlFirmwareFixture = false;
+    xpc_connection_cancel(pairClient);
+    xpc_connection_cancel(pairListener);
+    xpc_release(pairClient);
+    xpc_release(pairListener);
+    endpoint = NULL;
+    scriptedProductID = SYMPH_IO_PID;
+    gHeadphones = (HeadphoneBlock){0};
+    gHasReceivedVolume = false;
+    gFollowFrontPanel = false;
+    restoreScript = legacy;
+    restoreLength = sizeof legacy / sizeof *legacy;
+    restorePosition = 0;
+    strictRestoreScript = true;
+    init_usb_hardware();
+    CHECK(!gControlDev && gUSBDev && restorePosition == restoreLength,
+          "HD to audio runs the unmodified full configure oracle");
+    strictRestoreScript = false;
+    endpoint = &lifecycleEndpoint;
+    lifecycleEndpoint.transfers = 0;
+    scriptedProductID = 0x0f;
+    gHeadphoneMuteRestorePending[0] = true;
+    gConfigurePairMask = 3;
+    enroll_restore_peer(true);
+    CHECK(app_requested_restore_hold(), "the outgoing audio app holds the unlock");
+    gUnlockOwed = true;
+    reconcile_audio_binding();
+    CHECK(!gUSBDev && gControlDev && !gHeadphoneMuteRestorePending[0] && !gConfigurePairMask &&
+          !gUnlockOwed && app_requested_restore_hold(), "HD clears only the departed unit obligation");
+    for (unsigned t = 0; t < lifecycleEndpoint.transfers; ++t)
+        CHECK(lifecycleEndpoint.trace[t].read, "audio to HD never writes");
+    endpoint = NULL;
+    restorePosition = 0;
+    restoreLength = sizeof legacy / sizeof *legacy - 1;
+    strictRestoreScript = true;
+    scriptedProductID = SYMPH_IO_PID;
+    init_usb_hardware();
+    CHECK(restorePosition == restoreLength && gUnlockOwed, "returning audio consumes the enrolled power-cycle trace");
+    strictRestoreScript = false;
+    clear_owed_unlock("test ended", false);
+    close_usb_device();
+    scriptedUSBMissing = true;
+    reconcile_audio_binding();
+    endpoint = NULL;
+    close_test_peer();
+    scriptedUSBMissing = false;
+    scriptedProductID = 0;
+    scriptedUSBEnvironment = false;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    useFixtureRequirement = false;
+}
+
 int main(void)
 {
     test_protected_pairs();
     check_write_shadow();
     check_digital_write_held();
     check_reset_output_once();
+    test_control_only_boot_and_matching();
+    test_control_only_lifecycle_and_handlers();
     test_latency_defaults_scale_with_rate();
     test_power_actions();
     test_startup_volume_window();

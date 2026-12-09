@@ -15,8 +15,25 @@
 /// answers with `portCount` 1. In both cases nothing is shown and the copied
 /// text is exactly what it was.
 public struct SecondPortState: Sendable, Equatable {
-    /// Words in `SymphonyPort2StateOutput`. The driver checks the size exactly.
+    /// Selector 8's original size and its build-160 extension, in 32-bit words.
     public static let wordCount = 16
+    public static let searchWordCount = 18
+    public static let searchDriverBuild: UInt32 = 160
+
+    public enum Search: UInt32, Sendable { case idle, pending, expired }
+    public enum Miss: UInt32, Sendable {
+        case noClock = 1, linkDown, noReply
+
+        public var message: String {
+            switch self {
+            case .noClock: "No clock on port 2. Check the unit’s power and PC-32 cable. For a second converter, check its word clock."
+            case .linkDown: "Port 2 has a clock, but its data link is down. Check the PC-32 cable at both ends."
+            case .noReply: "The link is up, but the unit on port 2 didn’t answer. Check its power and PC-32 cable. For a second converter, check its word clock."
+            }
+        }
+    }
+    public let search: Search?
+    public let lastMiss: Miss?
 
     // SymphonyPort2StateOutput.flags (kSymphonyPort2Flag*).
     public static let flagProbed: UInt32 = 0x01
@@ -80,7 +97,9 @@ public struct SecondPortState: Sendable, Equatable {
     public init(portCount: UInt32, flags: UInt32 = 0, xlink2Status: UInt32 = 0,
                 xlinkClocking: UInt32 = 0, gcsr2: UInt32 = 0, units: [UInt32] = [],
                 probeCount: UInt32 = 0, rateHz: UInt32 = 0, rateChanges: UInt32 = 0,
-                audio: UInt32 = 0, phase: UInt32 = 0) {
+                audio: UInt32 = 0, phase: UInt32 = 0, search: Search? = nil, lastMiss: Miss? = nil) {
+        self.search = search
+        self.lastMiss = lastMiss
         self.portCount = portCount
         self.flags = flags
         self.xlink2Status = xlink2Status
@@ -94,16 +113,18 @@ public struct SecondPortState: Sendable, Equatable {
         self.phase = phase
     }
 
-    /// Decode the driver's sixteen words. Nil when the size is wrong or the
+    /// Decode the driver's original or extended reply. Nil when the size is wrong or the
     /// status word is nonzero, both of which mean the selector did not answer.
     public static func decode(_ words: [UInt32]) -> SecondPortState? {
-        guard words.count == wordCount, words[0] == 0 else { return nil }
+        guard words.count == wordCount || words.count == searchWordCount, words[0] == 0 else { return nil }
         let count = Int(min(words[6], 4))
         return SecondPortState(portCount: words[1], flags: words[2], xlink2Status: words[3],
                                xlinkClocking: words[4], gcsr2: words[5],
                                units: Array(words[7..<(7 + count)]), probeCount: words[11],
                                rateHz: words[12], rateChanges: words[13],
-                               audio: words[14], phase: words[15])
+                               audio: words[14], phase: words[15],
+                               search: words.count == searchWordCount ? Search(rawValue: words[16]) : nil,
+                               lastMiss: words.count == searchWordCount ? Miss(rawValue: words[17]) : nil)
     }
 
     /// True only for a driver packaged with the two-port experiment switched on.
@@ -221,6 +242,8 @@ public struct SecondPortState: Sendable, Equatable {
     }
 
     public var audioText: String {
+        if search == .pending { return "32 channels. Looking for a unit on port 2…" }
+        if search == .expired, let lastMiss { return "32 channels. " + lastMiss.message }
         if audioActive {
             return "On: 64 channels, 33-64 are port 2"
                 + (audioPublished64 ? "" : " (Core Audio has not switched yet)")

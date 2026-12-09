@@ -51,6 +51,20 @@ private func rowCaption(_ text: String) -> some View {
 /// Evidence: `og_source/maestro2/App/Controllers/Input/APAnalogInputSidebarViewController.m`
 /// Evidence: `og_source/maestro2/App/Controllers/Input/APAnalogInputController.m`
 struct InputControlsView: View {
+    let appState: AppState
+
+    var body: some View {
+        if let page = ControlOnlyPage(appState) {
+            ControlOnlyRack(page: page, area: .input)
+                .id(page.unit.token)
+                .navigationTitle("Input")
+        } else {
+            AudioInputControlsView(appState: appState)
+        }
+    }
+}
+
+private struct AudioInputControlsView: View {
     private let appState: AppState
     @State private var loadedScope: PreferenceViewScope
     private var canEditPreferences: Bool {
@@ -318,18 +332,16 @@ struct InputControlsView: View {
                     if !captions.isEmpty {
                         Color.clear.frame(width: rowCaptionWidth, height: 0)
                     }
-                    ForEach(Array(0..<min(channels.count, analogInputStripCount)), id: \.self) { i in
+                    AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init)) { item in
+                        let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: true).first(where: { $0.first == i + 1 }) {
                             Divider().opacity(0.4)
                             ConverterUnitLabelColumn(range: range, input: true,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
-                        if i > 0 {
-                            Divider()
-                                .frame(height: nil)
-                                .opacity(0.4)
-                        }
+                    } strip: { item in
+                        let i = item.strip
                         InputChannelStripView(
                             channel: $channels[i],
                             label: i < inputChannelLabels.count ? inputChannelLabels[i] : "In \(i + 1)",
@@ -438,17 +450,7 @@ struct InputControlsView: View {
                             .opacity(0.4)
 
                         // SPDIF Coax + DIGITAL label column
-                        VStack(spacing: 8) {
-                            Text("DIGITAL")
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 2)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(Color.primary.opacity(0.08))
-                                )
+                        DigitalCoaxColumn(isInput: true) {
 
                             // One coax pair per module, and the command is
                             // per board (nValue = board index), so each popup
@@ -471,9 +473,6 @@ struct InputControlsView: View {
                                 )
                             }
                         }
-                        .frame(width: 96)
-                        .padding(.vertical, 4)
-                        .padding(.horizontal, 5)
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
 
                         Divider()
@@ -530,7 +529,7 @@ struct InputControlsView: View {
                 .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
                 // 34 = 16 pt of padding + room for an always-visible scroll bar
                 // (mouse users); filling the whole view hid the bar on this page.
-                .frame(minHeight: max(0, viewport.size.height - 34), alignment: .top)
+                .frame(minHeight: StripRackSizing.height(in: viewport.size.height), alignment: .top)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
                 .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
@@ -674,6 +673,7 @@ struct InputControlsView: View {
                 for i in channels.indices where channels[i].inputType == 0 {
                     channels[i].inputType = 1  // +4 dBu
                 }
+                if appState.unitDevice is XPCDeviceConnection { appState.usbSavedPlanChanged() }
                 appState.unitChannelStateStore.save(channels, for: ChannelStateStore.inputKey)
                 UserDefaults.standard.set(true, forKey: "inputTypeDefaultMigrated")
                 print("[Maestro] initializeChannels: migrated inputType defaults from Variable to +4 dBu")
@@ -1371,7 +1371,7 @@ struct ADATStereoPairView: View {
 /// TODO(controls): this duplicates `PillMenu`'s chrome because `PillMenu.options`
 /// is `[(String, () -> Void)]` with no enabled flag. Folding an `enabled` field
 /// into `PillMenu` would delete this type — `Controls.swift` is owned elsewhere.
-private struct DisablablePillMenu: View {
+struct DisablablePillMenu: View {
     let text: String
     var highlight: Bool = false
     var highlightColor: Color = .blue
@@ -1468,9 +1468,9 @@ struct InputChannelStripView: View {
     /// dext 153: a DAW switched this channel's 48V on (display only; see
     /// `PhantomDisplay`). The button shows ON when either side has it on.
     var phantomObserved = false
-    let onPhantomChange: (Bool) -> Void
-    let onPhaseChange: (Bool) -> Void
-    let onHPFChange: (Bool) -> Void
+    var onPhantomChange: ((Bool) -> Void)?
+    var onPhaseChange: ((Bool) -> Void)?
+    var onHPFChange: ((Bool) -> Void)?
     var onSoftLimitChange: ((UInt32) -> Void)?
     /// Mic/Instrument preamp gain in dB — written to 'AEmg' (0xC3).
     var onGainChange: ((Double) -> Void)?
@@ -1480,8 +1480,28 @@ struct InputChannelStripView: View {
     var onDigitalRefChange: ((UInt32) -> Void)?
     var onTrimChange: ((Double) -> Void)?
 
+    var controlStrip: ControlOnlyStrip? = nil
+    var rackHeight: CGFloat? = nil
+    var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
+    @State private var draftLevel: Double?
+
+    // A control-only drag previews locally and commits once at release. A
+    // refresh after every drag sample would drop the final user selection.
+    private func dragChanged(_ dragging: Bool, gain: Bool = false) {
+        guard let controlStrip else { return }
+        let confirmed = gain ? Double(controlStrip[.gain]?.value ?? 0) : controlStrip.trim
+        if dragging {
+            draftLevel = confirmed
+        } else if let value = draftLevel {
+            draftLevel = nil
+            guard value != confirmed else { return }
+            if gain { onGainChange?(value) } else { onTrimChange?(value) }
+        }
+    }
+
     private var trimBinding: Binding<Double> {
-        Binding(get: { channel.trim }, set: { trim in
+        Binding(get: { draftLevel ?? channel.trim }, set: { trim in
+            if draftLevel != nil { draftLevel = trim; return }
             guard channel.trim != trim else { return }
             channel.trim = trim
             onTrimChange?(trim)
@@ -1612,7 +1632,9 @@ struct InputChannelStripView: View {
             // Stacked dropdown labels — fixed-width pills, chevron on hover only
             VStack(spacing: 3) {
                 // Analog reference level
-                if let onInputTypeChange {
+                if let levelLabel = controlStrip?.fixedInputLevelLabel {
+                    Text(levelLabel).font(.caption).accessibilityLabel("Analog Level, \(levelLabel)")
+                } else if let onInputTypeChange {
                     PillMenu(
                         text: inputTypeName(channel.inputType),
                         toolTip: "Analog Level — Sets the analog reference level (+4 dBu for pro gear, -10 dBV for consumer)",
@@ -1629,7 +1651,7 @@ struct InputChannelStripView: View {
                 // levels reserve the lane so the rows stay aligned.
                 // Evidence: APAnalogInputController.m:349-354.
                 let digitalRefState = InputChannelLogic.digitalRefVisibility(for: level)
-                if digitalRefState != .hidden {
+                if digitalRefState != .hidden && (controlStrip == nil || onDigitalRefChange != nil) {
                     PillMenu(
                         text: digitalRefLabels.first(where: { $0.0 == channel.digitalRefLevel })?.1 ?? "-16 dBfs",
                         toolTip: digitalRefState == .disabled
@@ -1675,7 +1697,7 @@ struct InputChannelStripView: View {
             // Meter + optional trim fader area.
             // Default: just the meter + scale (left), centered. Show Trims: trim fader + meter filling width.
             HStack(alignment: .top, spacing: 1) {
-                if usesGainKnob {
+                if usesGainKnob && (controlStrip == nil || onGainChange != nil) {
                     // Mic / Instrument channels carry preamp GAIN (a separate
                     // property, 'AEmg'/0xC3), not calibration trim: integer dB,
                     // 0-85 for Mic and 0-65 for Instrument, 1 dB step.
@@ -1684,7 +1706,9 @@ struct InputChannelStripView: View {
                     let gainRange = InputChannelLogic.gainRange(for: level) ?? 0...85
                     VStack(spacing: 4) {
                         RotaryKnobView(
-                            value: $channel.gain,
+                            value: controlStrip == nil ? $channel.gain : Binding(
+                                get: { draftLevel ?? channel.gain },
+                                set: { if draftLevel != nil { draftLevel = $0 } else { onGainChange?($0) } }),
                             range: gainRange,
                             step: 1,
                             label: "Gain",
@@ -1692,8 +1716,8 @@ struct InputChannelStripView: View {
                             size: 40,
                             defaultValue: 0,
                             externalReadout: true,  // drawn just below, inside this column
-                            onUserChange: { onGainChange?($0) },
-                            onDragStateChange: { onGainDragChange?($0) }
+                            onUserChange: controlStrip == nil ? onGainChange : nil,
+                            onDragStateChange: { dragChanged($0, gain: true); onGainDragChange?($0) }
                         )
                         // The Level Trim value belongs to the knob, so it sits
                         // directly beneath it inside the knob's own column —
@@ -1703,7 +1727,7 @@ struct InputChannelStripView: View {
                         // would say which was which.
                         EditableLevelReadout(
                             value: Binding(
-                                get: { InputChannelLogic.clampGain(channel.gain, level: level) },
+                                get: { InputChannelLogic.clampGain(draftLevel ?? channel.gain, level: level) },
                                 set: { onGainChange?(InputChannelLogic.clampGain($0, level: level)) }),
                             range: InputChannelLogic.gainRange(for: level) ?? 0...85,
                             step: 1,
@@ -1725,6 +1749,7 @@ struct InputChannelStripView: View {
                         height: 200,
                         showScale: true,
                         externalReadout: true,
+                        onDragStateChange: { dragChanged($0) },
                         thumbHeight: 20,
                         thumbWidth: 18
                     )
@@ -1734,19 +1759,23 @@ struct InputChannelStripView: View {
                 }
 
                 // A/D converter meter: -48 to 0 dBFS — scale always on left
-                LEDMeterView(
-                    level: resolvedMeterLevel,
-                    peak: resolvedMeterPeakHold,
-                    label: "",
-                    height: 200,
-                    width: hasSideControl ? 10 : 14,
-                    showScale: true,
-                    scaleOnLeft: true,
-                    rangeDB: 48,
-                    showZoneColoring: showZoneColoring,
-                    isOver: appState?.inputMeterIsOver(meterIndex) == true,
-                    onClear: appState.map { state in { state.clearMeters() } }
-                )
+                if showsSignalMeter {
+                    LEDMeterView(
+                        level: resolvedMeterLevel,
+                        peak: resolvedMeterPeakHold,
+                        label: "",
+                        height: 200,
+                        width: hasSideControl ? 10 : 14,
+                        showScale: true,
+                        scaleOnLeft: true,
+                        rangeDB: 48,
+                        showZoneColoring: showZoneColoring,
+                        isOver: appState?.inputMeterIsOver(meterIndex) == true,
+                        onClear: appState.map { state in { state.clearMeters() } }
+                    )
+                } else {
+                    LEDMeterView.emptyScaledLane(height: 200, width: hasSideControl ? 10 : 14)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .offset(x: hasSideControl ? 0 : -8) // center the group visually within the strip
@@ -1774,14 +1803,16 @@ struct InputChannelStripView: View {
                     // while calibrating a trim against a tone (User's Guide
                     // p. 55 item 8). Both boxes share the row equally and the
                     // digits are monospaced, so the width never changes.
-                    Text(String(format: "%.1f", resolvedMeterLevel))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
-                        .maestroHelp("Meter Level: \(String(format: "%.1f", resolvedMeterLevel)) dBFS")
+                    if showsSignalMeter {
+                        Text(String(format: "%.1f", resolvedMeterLevel))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                            .maestroHelp("Meter Level: \(String(format: "%.1f", resolvedMeterLevel)) dBFS")
+                    }
                 }
                 .offset(x: 0)
                 .padding(.top, 4)
@@ -1814,6 +1845,7 @@ struct InputChannelStripView: View {
         .frame(width: 112)
         .padding(.vertical, 4)
         .padding(.horizontal, 5)
+        .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
@@ -1837,7 +1869,7 @@ struct InputChannelStripView: View {
     /// Evidence: SymphonyIOBoard_MicPre8ch.cpp:186-330, :513-526.
     @ViewBuilder
     private var groupRow: some View {
-        if hasGroupControl {
+        if hasGroupControl && (controlStrip == nil || onGroupChange != nil) {
             VStack(spacing: 2) {
                 HStack(spacing: 0) {
                     rowCaption("Group")
@@ -1867,15 +1899,16 @@ struct InputChannelStripView: View {
     /// Evidence: APAnalogInputController.m:244-248, :608-617 for the follow.
     @ViewBuilder
     private var insertRow: some View {
-        if hasInsertControls {
+        if hasInsertControls && (controlStrip == nil || onInsertChange != nil) {
             VStack(spacing: 2) {
                 HStack(spacing: 3) {
                     rowCaption("Insert")
                     Spacer(minLength: 0)
-                    if channel.insert != InputChannelLogic.insertNone {
+                    if channel.insert != InputChannelLogic.insertNone && (controlStrip == nil || onInsertReturnChange != nil) {
                         Button {
-                            channel.insertReturn.toggle()
-                            onInsertReturnChange?(channel.insertReturn)
+                            let next = !channel.insertReturn
+                            channel.insertReturn = next
+                            onInsertReturnChange?(next)
                         } label: {
                             Text("In")
                                 .font(.system(size: 7, weight: .bold))
@@ -1916,59 +1949,67 @@ struct InputChannelStripView: View {
     private var preampButtonRow: some View {
         if hasMicPreControls {
             HStack(spacing: 3) {
-                Button {
-                    channel.phase.toggle()
-                    onPhaseChange(channel.phase)
-                } label: {
-                    // The phase symbol, as on the original's button and in the
-                    // user guide's "Ø | 48 | high pass" row.
-                    Text("Ø")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(channel.phase ? .orange : .secondary)
-                        .frame(width: 18, height: Self.buttonRowHeight)
-                        .background(channel.phase ? Color.orange.opacity(0.2) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 2))
+                if onPhaseChange != nil {
+                    Button {
+                        let next = !channel.phase
+                        channel.phase = next
+                        onPhaseChange?(next)
+                    } label: {
+                        // The phase symbol, as on the original's button and in the
+                        // user guide's "Ø | 48 | high pass" row.
+                        Text("Ø")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(channel.phase ? .orange : .secondary)
+                            .frame(width: 18, height: Self.buttonRowHeight)
+                            .background(channel.phase ? Color.orange.opacity(0.2) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 2))
+                    }
+                    .buttonStyle(.plain)
+                    .maestroHelp("Polarity (Ø) — inverts the polarity of the input signal.")
+                    .accessibilityLabel("Polarity invert")
                 }
-                .buttonStyle(.plain)
-                .maestroHelp("Polarity (Ø) — inverts the polarity of the input signal.")
-                .accessibilityLabel("Polarity invert")
 
-                Button {
-                    guard phantomEnabled else { return }
-                    // From what the button shows: a click on a DAW-lit 48V turns it off.
-                    let next = !phantomShownOn
-                    channel.phantom = next
-                    onPhantomChange(next)
-                } label: {
-                    Text("48V")
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(phantomShownOn ? .yellow : .secondary)
-                        .frame(width: 24, height: Self.buttonRowHeight)
-                        .background(phantomShownOn ? Color.yellow.opacity(0.2) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 2))
+                if onPhantomChange != nil {
+                    Button {
+                        guard phantomEnabled else { return }
+                        // From what the button shows: a click on a DAW-lit 48V turns it off.
+                        let next = !phantomShownOn
+                        channel.phantom = next
+                        onPhantomChange?(next)
+                    } label: {
+                        Text("48V")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(phantomShownOn ? .yellow : .secondary)
+                            .frame(width: 24, height: Self.buttonRowHeight)
+                            .background(phantomShownOn ? Color.yellow.opacity(0.2) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 2))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!phantomEnabled)
+                    .opacity(phantomEnabled ? 1 : 0.4)
+                    .maestroHelp(phantomEnabled
+                          ? "48V — enables 48 volt phantom power on this Analog IN channel. Condenser mics require it."
+                          : "48V — Mic level only. The hardware refuses phantom power on a channel set to any other level, so this is unavailable until Analog Ref is Mic.")
                 }
-                .buttonStyle(.plain)
-                .disabled(!phantomEnabled)
-                .opacity(phantomEnabled ? 1 : 0.4)
-                .maestroHelp(phantomEnabled
-                      ? "48V — enables 48 volt phantom power on this Analog IN channel. Condenser mics require it."
-                      : "48V — Mic level only. The hardware refuses phantom power on a channel set to any other level, so this is unavailable until Analog Ref is Mic.")
 
-                Button {
-                    channel.hpf.toggle()
-                    onHPFChange(channel.hpf)
-                } label: {
-                    Text("80Hz")
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(channel.hpf ? .green : .secondary)
-                        .frame(width: 26, height: Self.buttonRowHeight)
-                        .background(channel.hpf ? Color.green.opacity(0.2) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 2))
+                if onHPFChange != nil {
+                    Button {
+                        let next = !channel.hpf
+                        channel.hpf = next
+                        onHPFChange?(next)
+                    } label: {
+                        Text("80Hz")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(channel.hpf ? .green : .secondary)
+                            .frame(width: 26, height: Self.buttonRowHeight)
+                            .background(channel.hpf ? Color.green.opacity(0.2) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 2))
+                    }
+                    .buttonStyle(.plain)
+                    // Fixed corner frequency — the firmware never exposes it; the
+                    // Symphony I/O user guide specifies 80 Hz.
+                    .maestroHelp("High Pass — engages a fixed \(InputChannelLogic.highPassFrequencyHz) Hz high-pass filter on the input.")
                 }
-                .buttonStyle(.plain)
-                // Fixed corner frequency — the firmware never exposes it; the
-                // Symphony I/O user guide specifies 80 Hz.
-                .maestroHelp("High Pass — engages a fixed \(InputChannelLogic.highPassFrequencyHz) Hz high-pass filter on the input.")
             }
             .frame(height: Self.buttonRowHeight)
         } else if rackHasMicPre {
@@ -1979,5 +2020,34 @@ struct InputChannelStripView: View {
     /// Display name for the wire-enum analog level.
     private func inputTypeName(_ type: UInt32) -> String {
         AnalogInputLevel(rawValue: type)?.displayName ?? "?"
+    }
+}
+
+extension InputChannelStripView {
+    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil) -> Self {
+        let layout = strip.page.layout
+        let preamp = layout?.slot2 == .micPre8 && strip.id < min(8, layout?.slot1.analogInputChannels ?? 0)
+        let options = strip[.insert].map { row in
+            row.choices.map { (UInt32($0.0), $0.1, !row.unavailable.contains($0.0)) }
+        } ?? []
+        let label = layout?.coaxNameForAnalogInputStrip(strip.id)
+            ?? InputChannelLogic.channelLabel(number: strip.id + 1, level: strip.level)
+        return Self(channel: .constant(strip.input), label: label,
+                    appState: strip.page.state, meterIndex: strip.id,
+                    showTrims: showTrims && strip[.trim] != nil,
+                    onPhantomChange: strip.action(.phantom, encode: { $0 ? 1 : 0 }),
+                    onPhaseChange: strip.action(.phase, encode: { $0 ? 1 : 0 }),
+                    onHPFChange: strip.action(.hpf, encode: { $0 ? 1 : 0 }),
+                    onSoftLimitChange: strip.action(.softLimit, encode: UInt8.init),
+                    onGainChange: strip.action(.gain, encode: { UInt8($0.rounded()) }),
+                    onInputTypeChange: strip.action(.level, encode: UInt8.init),
+                    onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
+                    onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,
+                    showZoneColoring: strip.page.state.showMeterZoneColoring, boardType: layout?.cardForAnalogInputStrip(strip.id) ?? .none,
+                    channelNumber: strip.id + 1, micPreBacked: preamp, rackHasMicPre: layout?.slot2 == .micPre8,
+                    insertOptions: options,
+                    onGroupChange: strip.action(.group, encode: UInt8.init),
+                    onInsertChange: strip.action(.insert, encode: UInt8.init),
+                    onInsertReturnChange: strip.action(.insertReturn, encode: { $0 ? 1 : 0 }))
     }
 }

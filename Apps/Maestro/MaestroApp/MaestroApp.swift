@@ -28,7 +28,7 @@ struct MaestroApp: App {
     /// The one-time routing and mixer reset (0.9.21, `RoutingMixerReset`) runs
     /// before `AppState` exists, so nothing has read the saved state it removes.
     private static func makeAppState() -> AppState {
-        if RoutingMixerReset.runIfNeeded(defaults: .standard) {
+        if !ControlOnlySimulation.isRequested, RoutingMixerReset.runIfNeeded(defaults: .standard) {
             print("[Maestro] Output Routing, Input Routing, converter routing and both mixers reset to defaults (one time, 0.9.21)")
         }
         return AppState()
@@ -55,6 +55,7 @@ struct MaestroApp: App {
         // have this card, so the driver stays dormant and they're never asked to approve a system
         // extension they don't need. First activation on a TB machine needs user approval in
         // System Settings > General > Login Items & Extensions > Driver Extensions.
+        guard !ControlOnlySimulation.isRequested else { return }
         SystemExtensionInstaller.shared.onStatusChange = { status in
             switch status {
             case .notBundled:          break
@@ -165,29 +166,32 @@ struct MaestroApp: App {
 
             // View menu — toggle monitor panel, trims, clear meters
             CommandGroup(after: .toolbar) {
-                Button({
-                    switch appState.selectedArea {
-                    case .output: return appState.showOutputTrims ? "Hide Trims" : "Show Trims"
-                    default:      return appState.showInputTrims  ? "Hide Trims" : "Show Trims"
+                if !appState.isControlOnlyUnit {
+                    Button({
+                        switch appState.selectedArea {
+                        case .output: return appState.showOutputTrims ? "Hide Trims" : "Show Trims"
+                        default:      return appState.showInputTrims  ? "Hide Trims" : "Show Trims"
+                        }
+                    }()) {
+                        switch appState.selectedArea {
+                        case .input:  appState.showInputTrims.toggle()
+                        case .output: appState.showOutputTrims.toggle()
+                        default: break
+                        }
                     }
-                }()) {
-                    switch appState.selectedArea {
-                    case .input:  appState.showInputTrims.toggle()
-                    case .output: appState.showOutputTrims.toggle()
-                    default: break
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .disabled(appState.selectedArea != .input && appState.selectedArea != .output)
+
+                    Divider()
+                }
+                if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true {
+                    Button("Clear Meters") {
+                        appState.clearMeters()
                     }
+                    .keyboardShortcut("k", modifiers: [.command])
+                    .disabled(appState.isControlOnlyUnit ? !appState.canClearControlOnlyMeters : appState.hardwareWritesSuspended)
+                    .maestroHelp("Clear all peak hold and over indicators (Cmd+K).")
                 }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(appState.selectedArea != .input && appState.selectedArea != .output)
-
-                Divider()
-
-                Button("Clear Meters") {
-                    appState.clearMeters()
-                }
-                .keyboardShortcut("k", modifiers: [.command])
-                .disabled(appState.hardwareWritesSuspended)
-                .maestroHelp("Clear all peak hold and over indicators (Cmd+K).")
             }
 
             // File menu — preset save / load (P3F-31, P3F-53)
@@ -204,31 +208,33 @@ struct MaestroApp: App {
 
                 Divider()
 
-                Button("Save") {
-                    Task { await appState.saveCurrentSetup() }
+                if !appState.isControlOnlyUnit {
+                    Button("Save") {
+                        Task { await appState.saveCurrentSetup() }
+                    }
+                    .keyboardShortcut("s")
+
+                    Button("Save As...") {
+                        Task { await appState.saveCurrentSetup(showPanel: true) }
+                    }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+
+                    Button("Open Preset...") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Open Maestro Preset"
+                        panel.allowedContentTypes = [.maestroSetup]
+                        panel.allowsMultipleSelection = false
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = true  // .mst2 bundles are directories
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
+                        Task { await appState.openSetupFromUser(url) }
+                    }
+                    .keyboardShortcut("o")
+                    .disabled(appState.hardwareWritesSuspended || appState.isControlOnlyUnit)
+
+                    Divider()
+
                 }
-                .keyboardShortcut("s")
-
-                Button("Save As...") {
-                    Task { await appState.saveCurrentSetup(showPanel: true) }
-                }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-
-                Button("Open Preset...") {
-                    let panel = NSOpenPanel()
-                    panel.title = "Open Maestro Preset"
-                    panel.allowedContentTypes = [.maestroSetup]
-                    panel.allowsMultipleSelection = false
-                    panel.canChooseFiles = true
-                    panel.canChooseDirectories = true  // .mst2 bundles are directories
-                    guard panel.runModal() == .OK, let url = panel.url else { return }
-                    Task { await appState.openSetupFromUser(url) }
-                }
-                .keyboardShortcut("o")
-                .disabled(appState.hardwareWritesSuspended)
-
-                Divider()
-
                 Button("Rescan") {
                     Task { await appState.reconnectHardware() }
                 }
@@ -252,65 +258,68 @@ struct MaestroApp: App {
 
             // Presets menu — named preset library (P3F-32)
             // Evidence: og_source/maestro2/App/APPresetManagerWindowController.m
-            CommandMenu("Presets") {
-                Button("Save as Preset...") {
-                    Task { @MainActor in
-                        let alert = NSAlert()
-                        alert.messageText = "Save Preset"
-                        alert.informativeText = "Enter a name for this preset:"
-                        alert.addButton(withTitle: "Save")
-                        alert.addButton(withTitle: "Cancel")
-                        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-                        tf.placeholderString = "My Preset"
-                        alert.accessoryView = tf
-                        alert.window.initialFirstResponder = tf
-                        guard alert.runModal() == .alertFirstButtonReturn else { return }
-                        let name = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !name.isEmpty else { return }
-                        do {
-                            // Save full hardware state via daemon bundle format (same as Save Preset...)
-                            try await appState.savePresetBundle(to: presetLibrary.url(for: name), associateWithDocument: false)
-                            presetLibrary.refresh()
-                        } catch {
-                            let err = NSAlert()
-                            err.messageText = "Could not save preset"
-                            err.informativeText = error.localizedDescription
-                            err.runModal()
-                        }
-                    }
-                }
-
-                Divider()
-
-                if presetLibrary.names.isEmpty {
-                    Button("No Saved Presets") {}.disabled(true)
-                } else {
-                    ForEach(presetLibrary.names, id: \.self) { name in
-                        Button(name) {
-                            Task { @MainActor in
-                                do {
-                                    // Supports both bundle format (daemon AERP) and legacy flat format
-                                    try await appState.loadPresetBundle(from: presetLibrary.url(for: name), associateWithDocument: false)
-                                } catch {
-                                    print("[Maestro] Load preset '\(name)' failed: \(error)")
-                                    NSAlert(error: error).runModal()
-                                }
+            if !appState.isControlOnlyUnit {
+                CommandMenu("Presets") {
+                    Button("Save as Preset...") {
+                        Task { @MainActor in
+                            let alert = NSAlert()
+                            alert.messageText = "Save Preset"
+                            alert.informativeText = "Enter a name for this preset:"
+                            alert.addButton(withTitle: "Save")
+                            alert.addButton(withTitle: "Cancel")
+                            let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+                            tf.placeholderString = "My Preset"
+                            alert.accessoryView = tf
+                            alert.window.initialFirstResponder = tf
+                            guard alert.runModal() == .alertFirstButtonReturn else { return }
+                            let name = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty else { return }
+                            do {
+                                // Save full hardware state via daemon bundle format (same as Save Preset...)
+                                try await appState.savePresetBundle(to: presetLibrary.url(for: name), associateWithDocument: false)
+                                presetLibrary.refresh()
+                            } catch {
+                                let err = NSAlert()
+                                err.messageText = "Could not save preset"
+                                err.informativeText = error.localizedDescription
+                                err.runModal()
                             }
                         }
-                        .disabled(appState.hardwareWritesSuspended)
                     }
-                }
+                    .disabled(appState.isControlOnlyUnit)
 
-                Divider()
+                    Divider()
 
-                Button("Manage Presets...") {
-                    presetLibrary.openInFinder()
+                    if presetLibrary.names.isEmpty {
+                        Button("No Saved Presets") {}.disabled(true)
+                    } else {
+                        ForEach(presetLibrary.names, id: \.self) { name in
+                            Button(name) {
+                                Task { @MainActor in
+                                    do {
+                                        // Supports both bundle format (daemon AERP) and legacy flat format
+                                        try await appState.loadPresetBundle(from: presetLibrary.url(for: name), associateWithDocument: false)
+                                    } catch {
+                                        print("[Maestro] Load preset '\(name)' failed: \(error)")
+                                        NSAlert(error: error).runModal()
+                                    }
+                                }
+                            }
+                            .disabled(appState.hardwareWritesSuspended || appState.isControlOnlyUnit)
+                        }
+                    }
+
+                    Divider()
+
+                    Button("Manage Presets...") {
+                        presetLibrary.openInFinder()
+                    }
                 }
             }
 
             // Navigate menu — Cmd+1..8 for sidebar tabs
             CommandMenu("Navigate") {
-                ForEach(Array(NavigationArea.allCases.enumerated()), id: \.element) { index, area in
+                ForEach(Array(NavigationArea.visible(forControlOnly: appState.isControlOnlyUnit).enumerated()), id: \.element) { index, area in
                     Button(area.rawValue) {
                         appState.selectedArea = area
                     }

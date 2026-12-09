@@ -224,7 +224,7 @@ compare_dir() {
         # this trace differs from a base driver older than 154 in its host
         # element-name events only (no register or XLink traffic; B12 asserts
         # the names and counts). The golden is compared exactly.
-        if [[ "$name" == "p1-symphony-micpre.trace" && "$what" == "driver source at "* ]]; then
+        if [[ "$name" == "p1-symphony-micpre.trace" && "$what" == "driver source at "* && "$BASE_REF" != origin/dev ]]; then
             if ! diff -u <(grep -v '^H element-name ' "$f") \
                     <(grep -v '^H element-name ' "$got/$name") > "$TMP/diff.txt"; then
                 echo "[trace] FAIL $name differs from $what:"
@@ -315,6 +315,32 @@ if $USE_REF; then
         git -C "$REPO_ROOT" archive "$BASE_REF" Drivers/Thunderbolt/Source | tar -x -C "$TMP/ref-src"
         build_and_run "$TMP/ref-src/Drivers/Thunderbolt/Source" "$TMP/ref" \
             "$BASE_REF @ $(git -C "$REPO_ROOT" rev-parse --short "$BASE_REF")"
+        if [[ -f "$TMP/ref/one-converter-final.trace" ]]; then
+            compare_dir 'G1-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+            compare_dir 'V1-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+            compare_dir 'G4-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+        fi
+        compare_dir 'one-card-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+        if [[ -f "$TMP/ref/single-advanced.trace" ]]; then
+            for fault in clock data; do
+                cmp "$TMP/ref/single-advanced.trace" "$TMP/work/blip-$fault.trace" || status=1
+            done
+        fi
+        # Build 160 adds one qualified reset and walk per link-up to the
+        # single-converter fixture. Its settled register values still have to
+        # match the reference driver, including whenever its trace differs.
+        if [[ -f "$TMP/ref/one-converter-final.trace" ]]; then
+            if cmp "$TMP/ref/one-converter-final.trace" "$TMP/work/one-converter-final.trace"; then
+                echo "[trace] ok   one-converter final registers, unit state and names == $BASE_REF"
+            else
+                status=1
+            fi
+            if ! grep -q 'kSymphonyPort2SearchPending' "$TMP/ref-src/Drivers/Thunderbolt/Source/SymphonyThunderbridgeShared.h"; then
+                python3 "$TEST_DIR/compare-recovery.py" "$TMP/ref/p1-converter-chain-ends.trace" \
+                    "$TMP/work/p1-converter-chain-ends.trace" || status=1
+                rm -f "$TMP/ref/p1-converter-chain-ends.trace"
+            fi
+        fi
         # p1-legacy-2100 is the one single-port trace that is meant to differ
         # from a base without the PCIe card's receive order: there the driver
         # reads that card the ThunderBridge way and never gets a vendor reply.

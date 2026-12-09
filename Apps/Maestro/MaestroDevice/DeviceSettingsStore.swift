@@ -138,6 +138,15 @@ public final class DeviceSettingsStore: @unchecked Sendable {
         return values[address]
     }
 
+    /// Another Maestro process can publish while this one is recording.
+    /// On a stale revision, read the persisted settings for the next pass.
+    public func refreshSavedValues() {
+        lock.withLock {
+            guard let defaults, let key else { return }
+            values = defaults.data(forKey: key).map(Self.decode) ?? [:]
+        }
+    }
+
     /// Record a value the write path has accepted. Values of a kind that cannot
     /// be saved (ranges, raw data) are ignored rather than stored half-way.
     ///

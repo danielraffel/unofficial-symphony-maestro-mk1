@@ -1,0 +1,1455 @@
+import Foundation
+import Testing
+import XPC
+import SwiftUI
+@testable import MaestroApp
+import MaestroCore
+@testable import MaestroDevice
+
+struct Transfer: Equatable {
+    let op: UInt8, value: UInt16, index: UInt16, bytes: [UInt8]
+    init(_ op: UInt8, _ bytes: [UInt8]) { self.init(op, 0, 0, bytes) }
+    init(_ op: UInt8, _ value: UInt16, _ index: UInt16, _ bytes: [UInt8]) {
+        self.op = op
+        self.value = value
+        self.index = index
+        self.bytes = bytes
+    }
+}
+
+enum ControlEvent: Equatable {
+    case get(Transfer)
+    case set(Transfer)
+}
+
+private let initialHeadphoneRoutes = [
+    Transfer(0x31, [224, 6]), Transfer(0x31, [225, 7]),
+    Transfer(0x31, [226, 4]), Transfer(0x31, [227, 5])
+]
+
+private func insertWrites(_ masks: [UInt8], channel: UInt16 = 0, enabled: UInt8) -> [Transfer] {
+    masks.enumerated().map { Transfer(0xc8, 0, UInt16($0.offset), [$0.element]) }
+        + [Transfer(0xc9, 0, channel, [enabled])]
+}
+
+/// Models the reported settings of an 8x8 optical module plus a Mic Pre.
+final class ControlFixture: XPCTransport, @unchecked Sendable {
+    var token: UInt64 = 123, version: UInt64 = 8
+    var pid: UInt16 = 15
+    var writes: [Transfer] = []
+    var events: [ControlEvent] = []
+    var failRead: UInt8?, failWrite: UInt8?, failRouteDestination: UInt8?
+    var cards: [UInt8] = [3, 1]
+    var masks: [UInt8] = [0, 1, 0, 0, 2, 0, 0, 128]
+    var returns: [UInt8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    var legacy: [String] = []
+    var reads = 0
+    var headphoneEditReads = 0
+    var star: UInt8 = 1, headphones: UInt8 = 0x23
+    var phase: UInt8 = 0, hpf: UInt8 = 0, outputLevel: UInt8 = 1
+    var format: UInt8 = 2
+    var sum: UInt8 = 0, dim: UInt8 = 0, mute: UInt8 = 0, attenuation: UInt8 = 20
+    var supportsMonitor = false, supportsMeters = false
+    var beforeMeterReply: (@Sendable () async -> Void)?
+    var meterBytes: Data = {
+        var bytes = Data()
+        for channel in 0..<32 {
+            bytes.append(UInt8(channel + 1))
+            bytes.append(channel == 0 ? 0x90 : 0x10)
+        }
+        return bytes
+    }()
+    var hpLevels: [UInt8] = [31, 38], hpMutes: [UInt8] = [0, 1]
+    var hpDims: [UInt8] = [1, 0], hpSums: [UInt8] = [0, 1]
+    var speakerSet: UInt8 = 3
+    var inputTrims: [UInt16: UInt8] = [:], outputTrims: [UInt16: UInt8] = [:]
+    var supportsClears = true
+    var supportsFormat = true
+    var supportsHeadphonesAndInserts = true
+    var refuse = false, failReads = false
+    var loseWriteReply = false, keepPhantomOn = false
+    var phantom: UInt8 = 0, inputType: UInt8 = 3, gain: UInt8 = 37
+    var clockBytes: [UInt8] = [1, 0, 1, 0x77, 0] // locked at 96 kHz
+    var clock: TimeInterval = 0
+    var probes = 0, slotFailures = 0
+    var readOps: [UInt8] = []
+    var omitGainOnce = false
+    var refusalCount: UInt64 = 0
+    var isConnected = true
+
+    func helperVersionInfo() async -> XPCHelperVersionReply? {
+        XPCHelperVersionReply(version: version, followFrontPanel: false,
+            controlOnlyProductID: pid, controlOnlyMode: USBMode(productID: pid),
+            controlOnlyIdentity: 0x1234, controlOnlyHeadphonesAndInserts: supportsHeadphonesAndInserts,
+            controlOnlyMainOutputFormat: supportsFormat, controlOnlyMainOutputClears: supportsClears,
+            controlOnlyMonitor: supportsMonitor, controlOnlyMeters: supportsMeters,
+            controlOnlyRefusedRequests: refusalCount, token: token, firmware: "4.5.6", refusals: refusalCount == 0 ? [:] : ["setProperty 0x53": refusalCount])
+    }
+
+    func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply {
+        headphoneEditReads += 1
+        return try await sendControlOnlyGetProperty(bRequest: 0x54, wValue: 0, wIndex: 0, dataLength: 1)
+    }
+
+    func sendControlOnlyGetProperty(bRequest op: UInt8, wValue value: UInt16, wIndex index: UInt16,
+                                    dataLength: UInt16) async throws -> XPCPropertyReply {
+        let reply = try read(op, value: value, index: index, length: dataLength)
+        if op == 0x30 { await beforeMeterReply?() }
+        return reply
+    }
+
+    func read(_ op: UInt8, value: UInt16, index: UInt16, length dataLength: UInt16) throws -> XPCPropertyReply {
+        events.append(.get(Transfer(op, value, index, [UInt8(dataLength)])))
+        if failRead == op { throw DeviceConnectionError.notConnected }
+        reads += 1
+        readOps.append(op)
+        if op == 0xa1 && index == 0 && slotFailures > 0 {
+            slotFailures -= 1
+            throw DeviceConnectionError.notConnected
+        }
+        if omitGainOnce && op == 0xc3 { omitGainOnce = false; throw DeviceConnectionError.notConnected }
+        let bytes: [UInt8]
+        switch (op, value, index) {
+        case (0xa1, 0, 0...1): bytes = [cards[Int(index)]]
+        case (0x51, 0, 0): bytes = clockBytes
+        case (0xde, 0, 0): bytes = [1, 2, 2, 1]
+        case (0x30, 0, 0...1): bytes = Array(meterBytes)
+        case (0x23, 0, 0...1): bytes = [hpLevels[Int(index)]]
+        case (0x24, 0, 0...1): bytes = [hpMutes[Int(index)]]
+        case (0xe7, 0, 0...1): bytes = [hpDims[Int(index)]]
+        case (0xe8, 0, 0...1): bytes = [hpSums[Int(index)]]
+        case (0xe9, 0, 0): bytes = [speakerSet]
+        case (0x25, 0, 0): bytes = [format]
+        case (0xe8, 0, 2): bytes = [sum]
+        case (0xe7, 0, 2): bytes = [dim]
+        case (0x27, 0, 0): bytes = [mute]
+        case (0x26, 0, 0): bytes = [attenuation]
+        case (0x53, 0, 0): bytes = [star]
+        case (0x54, 0, 0): bytes = [headphones]
+        case (0x60, 0x8000, 0): bytes = [inputType]
+        case (0x60, 0x8000, 1): bytes = [4]
+        case (0x60, 0x8000, 2..<8): bytes = [1]
+        case (0x60, 0, 0..<8): bytes = [outputLevel]
+        case (0x20, 0x8001, 2..<8): bytes = [1, inputTrims[index] ?? 0xf7]
+        case (0x20, 1...2, 0..<8): bytes = [1, outputTrims[index] ?? 0xf7]
+        case (0x21, 0x8000, 2..<8), (0x21, 0, 0..<8): bytes = [3]
+        case (0x22, 0, 0..<8): bytes = [2]
+        case (0x34, 0, 0): bytes = [1]
+        case (0x35, 0, 0), (0x36, 0, 0): bytes = [2]
+        case (0xc3, 0, 0), (0xc4, 0, 1): bytes = [gain]
+        case (0xc5, 0, 0...1): bytes = [phase]
+        case (0xca, 0, 0...1): bytes = [hpf]
+        case (0xc6, 0, 0): bytes = [phantom]
+        case (0xc7, 0, 0...1): bytes = [2]
+        case (0xc8, 0, 0..<8): bytes = [masks[Int(index)]]
+        case (0xc9, 0, 0..<8): bytes = [returns[Int(index)]]
+        default: bytes = []
+        }
+        return XPCPropertyReply(status: !failReads && bytes.count == dataLength ? 0 : -1, data: Data(bytes))
+    }
+
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) throws {
+        writes.append(Transfer(bRequest, wValue, wIndex, Array(data)))
+        events.append(.set(Transfer(bRequest, wValue, wIndex, Array(data))))
+        if refuse || failWrite == bRequest || (bRequest == 0x31 && failRouteDestination == data.first) {
+            refusalCount += 1
+            throw DeviceConnectionError.notConnected
+        }
+        if bRequest == 0x20, data.count == 2, data[1] != 127 {
+            if wValue == 0x8000 { inputTrims[wIndex] = data[1] }
+            else { outputTrims[wIndex] = data[1] }
+        }
+        if bRequest == 0x26 { attenuation = data[0] }
+        if bRequest == 0x23 { hpLevels[Int(wIndex)] = data[0] }
+        if bRequest == 0x24 { hpMutes[Int(wIndex)] = data[0] }
+        if bRequest == 0xe7 && wIndex < 2 { hpDims[Int(wIndex)] = data[0] }
+        if bRequest == 0xe8 && wIndex < 2 { hpSums[Int(wIndex)] = data[0] }
+        if bRequest == 0xe9 { speakerSet = data[0] }
+        if bRequest == 0x25 { format = data[0] }
+        if bRequest == 0xe8 && wIndex == 2 { sum = data[0] }
+        if bRequest == 0xe7 && wIndex == 2 { dim = data[0] }
+        if bRequest == 0x27 { mute = data[0] }
+        if bRequest == 0x54 { headphones = data[0] }
+        if bRequest == 0xc8 { masks[Int(wIndex)] = data[0] }
+        if bRequest == 0xc9 { returns[Int(wIndex)] = data[0] }
+        if bRequest == 0x53 { star = data[0] }
+        if bRequest == 0xc6 && !keepPhantomOn { phantom = data[0] }
+        if bRequest == 0x20 && wValue == 0x8000 && wIndex == 0 { inputType = data[0] }
+        if loseWriteReply { throw DeviceConnectionError.transportError("timeout") }
+    }
+
+    func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        legacy.append("set")
+    }
+    func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        legacy.append("get")
+        throw DeviceConnectionError.notConnected
+    }
+    func getSoftwareMeterLevels() async -> (Float, Float)? { nil }
+    func setSwReturnMute(_ muted: Bool) { legacy.append("mute") }
+    func setSwReturnLevel(_ dB: Double) { legacy.append("level") }
+    func setSwReturnProcessing(_ enabled: Bool) { legacy.append("processing") }
+    func setProtectedPairs(identity: UInt64, card0: UInt8, card1: UInt8, mask: UInt32) async -> Bool {
+        legacy.append("protected pairs")
+        return false
+    }
+    func holdUnlockForRestore(_ enabled: Bool) async -> Bool { legacy.append("hold"); return false }
+    func setMonitorOutput(_ output: UInt64, attenuation: UInt64, muted: Bool) async -> Bool {
+        legacy.append("volume keys")
+        return false
+    }
+    func resetAudioOutput() { legacy.append("reset") }
+    func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) { legacy.append("mixer") }
+}
+
+extension StandardDefaultsSuites {
+@MainActor
+@Suite("Control-only Symphony I/O", .serialized)
+struct ControlOnlyTests {
+    private func launch(_ fixture: ControlFixture, transport: (any XPCTransport)? = nil) async -> AppState {
+        let state = AppState()
+        state.launchDiscoveryOperation = { [] }
+        state.controlOnlyNow = { fixture.clock }
+        state.controlOnlyDiscovery = { true }
+        state.controlOnlyTransport = { fixture.probes += 1; return transport ?? fixture }
+        state.launchDiscoveryPending = true
+        await state.completeLaunchDiscovery()
+        await state.initializeHardwareIfNeeded()
+        await state.syncSavedStateToHardware()
+        return state
+    }
+
+    // An anonymous local peer exercises the shipping XPC encoder and token binding.
+    // Only requests that carry the negotiated attachment token reach the fixture.
+    private func monitorPeer(_ fixture: ControlFixture) -> (xpc_connection_t, MachXPCTransport) {
+        let queue = DispatchQueue(label: "MaestroTests.monitor-peer")
+        let listener = xpc_connection_create(nil, .main)
+        xpc_connection_set_event_handler(listener) { peer in
+            guard xpc_get_type(peer) == XPC_TYPE_CONNECTION else { return }
+            xpc_connection_set_target_queue(peer, .main)
+            xpc_connection_set_event_handler(peer) { message in
+                guard xpc_get_type(message) == XPC_TYPE_DICTIONARY,
+                      let sender = xpc_dictionary_get_remote_connection(message),
+                      let reply = xpc_dictionary_create_reply(message),
+                      let name = xpc_dictionary_get_string(message, "command") else { return }
+                defer { xpc_connection_send_message(sender, reply) }
+                let command = String(cString: name)
+                if command == "helperVersion" {
+                    xpc_dictionary_set_uint64(reply, "helperVersion", 13)
+                    xpc_dictionary_set_uint64(reply, "controlOnlyProductID", UInt64(fixture.pid))
+                    xpc_dictionary_set_string(reply, "controlOnlyMode", fixture.pid == 15 ? "proToolsHD" : "standalone")
+                    xpc_dictionary_set_uint64(reply, "controlOnlyToken", fixture.token)
+                    xpc_dictionary_set_bool(reply, "controlOnlyMonitor", true)
+                    xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true)
+                    return
+                }
+                guard xpc_dictionary_get_bool(message, "controlOnly"),
+                      xpc_dictionary_get_uint64(message, "controlOnlyToken") == fixture.token else {
+                    Issue.record("Missing control-only flag or wrong attachment token on \(command)")
+                    xpc_dictionary_set_int64(reply, "status", -1)
+                    return
+                }
+                let op = UInt8(xpc_dictionary_get_uint64(message, "bRequest"))
+                let value = UInt16(xpc_dictionary_get_uint64(message, "wValue"))
+                let index = UInt16(xpc_dictionary_get_uint64(message, "wIndex"))
+                do {
+                    if command == "getProperty" {
+                        let length = UInt16(xpc_dictionary_get_uint64(message, "dataLength"))
+                        let read = try fixture.read(op, value: value, index: index, length: length)
+                        xpc_dictionary_set_int64(reply, "status", read.status)
+                        read.data.withUnsafeBytes { xpc_dictionary_set_data(reply, "data", $0.baseAddress, $0.count) }
+                    } else {
+                        var count = 0
+                        guard command == "setProperty", let bytes = xpc_dictionary_get_data(message, "data", &count) else {
+                            Issue.record("Unexpected helper command \(command)")
+                            xpc_dictionary_set_int64(reply, "status", -1)
+                            return
+                        }
+                        try fixture.sendControlOnlySetProperty(bRequest: op, wValue: value, wIndex: index,
+                                                               data: Data(bytes: bytes, count: count))
+                    }
+                } catch { xpc_dictionary_set_int64(reply, "status", -1) }
+            }
+            xpc_connection_resume(peer)
+        }
+        xpc_connection_resume(listener)
+        let client = xpc_connection_create_from_endpoint(xpc_endpoint_create(listener))
+        return (listener, MachXPCTransport(connection: client, queue: queue))
+    }
+
+    @Test func toolbarAndOutputShareMonitorEditsOnTheWire() async throws {
+        for pid: UInt16 in [14, 15] {
+            let fixture = ControlFixture()
+            fixture.pid = pid
+            fixture.token = 0x1234_5678_0000 + UInt64(pid)
+            let (listener, transport) = monitorPeer(fixture)
+            defer { xpc_connection_cancel(listener) }
+            let state = await launch(fixture, transport: transport)
+            let toolbar = ControlOnlyKnobEdit()
+            let outputPage = ControlOnlyKnobEdit()
+            let cases: [(KeyboardVolumeOutput, UInt8, UInt8, UInt16)] = [
+                (.speakers, 0x26, 0x27, 0), (.headphone1, 0x23, 0x24, 0), (.headphone2, 0x23, 0x24, 1)
+            ]
+            for (output, levelOp, muteOp, index) in cases {
+                let page = try #require(ControlOnlyPage(state))
+                let level = try #require(output.levelSelector)
+                let mute = try #require(output.muteSelector)
+                #expect(page.toolbarOutputs.contains(output))
+                for (editor, other, attenuation) in [(toolbar, outputPage, UInt8(43)), (outputPage, toolbar, UInt8(64))] {
+                    fixture.events = []
+                    editor.begin(level, page: page)
+                    let knob = editor.binding(level, page: page)
+                    // The other surface may still hold the snapshot from before the last drag.
+                    let firstSample: UInt8 = editor === toolbar ? 30 : try #require(page.reading(level))
+                    knob.wrappedValue = -Double(firstSample)
+                    knob.wrappedValue = -Double(attenuation)
+                    knob.wrappedValue = -Double(attenuation)
+                    #expect(other.binding(level, page: page).wrappedValue == -Double(attenuation))
+                    #expect(!fixture.events.contains(.get(Transfer(levelOp, 0, index, [1]))))
+                    await editor.end()?.value
+                    #expect(fixture.events == [.set(Transfer(levelOp, 0, index, [firstSample])),
+                                               .set(Transfer(levelOp, 0, index, [attenuation])),
+                                               .get(Transfer(levelOp, 0, index, [1]))])
+                    #expect(ControlOnlyPage(state)?.reading(level) == attenuation)
+                }
+                let atFloor = try #require(ControlOnlyPage(state))
+                fixture.writes = []
+                #expect(atFloor.monitorMuted(mute, level: level))
+                await atFloor.toggleToolbarMute(output)?.value
+                #expect(fixture.writes.isEmpty)
+
+                let raised = try #require(ControlOnlyPage(state))
+                toolbar.begin(level, page: raised)
+                toolbar.binding(level, page: raised).wrappedValue = -37
+                await toolbar.end()?.value
+                let beforeMute = try #require(ControlOnlyPage(state))
+                let next: UInt8 = beforeMute.monitorMuted(mute, level: level) ? 0 : 1
+                fixture.writes = []
+                await beforeMute.toggleToolbarMute(output)?.value
+                #expect(fixture.writes == [Transfer(muteOp, 0, index, [next])])
+                #expect(ControlOnlyPage(state)?.reading(mute) == next)
+            }
+        }
+    }
+
+    @Test func statusAndToolbarUseOnlyExistingConnectionReads() async throws {
+        for pid: UInt16 in [14, 15] {
+            let fixture = ControlFixture()
+            fixture.pid = pid
+            fixture.supportsMonitor = true
+            let state = await launch(fixture)
+            let unit = try #require(state.controlOnly)
+            let connectTrace = fixture.events
+            func status() -> StatusBarClock {
+                StatusBarClock(state: state, observedRate: 44_100, observedSource: "Internal", observedLock: false)
+            }
+            #expect(status().locked == true && status().rateText == "96 kHz")
+            #expect(status().source == (pid == 15 ? "Pro Tools" : nil))
+            #expect(state.endpointStatusMessage == "Connected via USB")
+            let views = VStack { StatusBarView(); MonitorToolbarView() }.environment(state)
+            let (window, host) = offscreenWindow(views, width: 1000, height: 120)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            #expect(fixture.events == connectTrace)
+            #expect(fixture.readOps.filter { $0 == 0x51 }.count == 1 && !fixture.readOps.contains(0x50))
+            fixture.clockBytes = [0, 0, 0, 0xbb, 0x80]
+            await state.refreshControlOnlySettings(unit)
+            #expect(status().locked == false && status().rateText == "48 kHz")
+            fixture.failRead = 0x51
+            await state.refreshControlOnlySettings(unit)
+            #expect(status().locked == nil && status().rateText == "—")
+        }
+    }
+
+    @Test func monitorEditsUseReportedRegistersInBothModes() async throws {
+        for pid: UInt16 in [14, 15] {
+            let fixture = ControlFixture()
+            fixture.pid = pid
+            fixture.supportsMonitor = true
+            fixture.format = 10
+            let state = await launch(fixture)
+            let unit = try #require(state.controlOnly)
+            #expect(fixture.writes == (pid == 15 ? initialHeadphoneRoutes : []))
+            let cases: [(AudioPropertySelector, UInt8, UInt8, UInt16, UInt8)] = [
+                (.outputLevel, 20, 0x26, 0, 47), (.outputMute, 0, 0x27, 0, 1),
+                (.outputDim, 0, 0xe7, 2, 1), (.outputSumToMono, 0, 0xe8, 2, 1),
+                (.headphone1Level, 31, 0x23, 0, 29), (.headphone2Level, 38, 0x23, 1, 22),
+                (.headphone1Mute, 0, 0x24, 0, 1), (.headphone2Mute, 1, 0x24, 1, 0),
+                (.headphone1Dim, 1, 0xe7, 0, 0), (.headphone2Dim, 0, 0xe7, 1, 1),
+                (.headphone1SumToMono, 0, 0xe8, 0, 1), (.headphone2SumToMono, 1, 0xe8, 1, 0),
+                (.activeSpeakerSet, 3, 0xe9, 0, 4)
+            ]
+            for (selector, initial, op, index, new) in cases {
+                let page = try #require(ControlOnlyPage(state))
+                let row = try #require(page.settings[ControlOnlyMonitor.key(selector)])
+                #expect(row.value == initial && fixture.events.contains(.get(Transfer(op, 0, index, [1]))))
+                fixture.writes = []
+                await state.editControlOnly(row, to: new, on: unit)
+                #expect(fixture.writes == [Transfer(op, 0, index, [new])])
+                #expect(ControlOnlyPage(state)?.reading(selector) == new)
+            }
+            #expect(fixture.legacy.isEmpty)
+            fixture.hpLevels = [64, 64]
+            fixture.hpMutes = [0, 0]
+            await state.refreshControlOnlySettings(unit)
+            for (mute, level): (AudioPropertySelector, AudioPropertySelector) in
+                [(.headphone1Mute, .headphone1Level), (.headphone2Mute, .headphone2Level)] {
+                let page = try #require(ControlOnlyPage(state))
+                #expect(page.monitorMuted(mute, level: level))
+                let row = try #require(page.settings[.monitor(mute)])
+                fixture.writes = []
+                await state.editControlOnly(row, to: 1, on: unit)
+                #expect(fixture.writes.isEmpty)
+            }
+            fixture.failWrite = 0xe9
+            let selection = try #require(ControlOnlyPage(state)?.settings[.monitor(.activeSpeakerSet)])
+            await state.editControlOnly(selection, to: 1, on: unit)
+            #expect(ControlOnlyPage(state)?.reading(.activeSpeakerSet) == 4)
+        }
+    }
+
+    @Test func monitorFormatsGateSpeakerButKeepHeadphones() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        for format: UInt8 in [0, 2, 6, 8, 9, 10] {
+            fixture.format = format
+            await state.refreshControlOnlySettings(unit)
+            #expect(ControlOnlyPage(state)?.speakerControlsEnabled == (format != 0))
+            for (selector, value, allowed): (AudioPropertySelector, UInt8, Bool) in [
+                (.outputLevel, 30, format != 0), (.outputMute, 1, format != 0), (.outputDim, 1, format != 0),
+                (.outputSumToMono, 1, [2, 9, 10].contains(format)), (.activeSpeakerSet, 2, [9, 10].contains(format)),
+                (.activeSpeakerSet, 4, format == 10), (.headphone1Level, 23, true), (.headphone2Dim, 1, true)
+            ] {
+                let row = try #require(ControlOnlyPage(state)?.settings[ControlOnlyMonitor.key(selector)])
+                fixture.writes = []
+                await state.editControlOnly(row, to: value, on: unit)
+                #expect((fixture.writes.count == 1) == allowed)
+            }
+        }
+        fixture.cards = [4, 0] // 16 analog in, only digital out
+        await state.refreshControlOnlySettings(unit)
+        let page = try #require(ControlOnlyPage(state))
+        #expect(page.toolbarOutputs == [.headphone1, .headphone2])
+        #expect(page.layout?.analogOutputStripCount == 0 && page.reading(.outputLevel) == nil)
+        #expect(page.reading(.headphone1Level) != nil && page.reading(.headphone2Level) != nil)
+    }
+
+    @Test func levelDragWritesInOrderAndReadsOnceAtRelease() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let gesture = try #require(ControlOnlyLevelGesture(page: page, selector: .headphone2Level))
+        fixture.events = []
+        for sample: UInt8 in [31, 27, 27, 24] { gesture.send(sample) }
+        await gesture.finish()
+        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [31])), .set(Transfer(0x23, 0, 1, [27])),
+                                   .set(Transfer(0x23, 0, 1, [24])), .get(Transfer(0x23, 0, 1, [1]))])
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 24)
+        let updated = try #require(ControlOnlyPage(state))
+        let second = try #require(ControlOnlyLevelGesture(page: updated, selector: .headphone2Level))
+        fixture.failWrite = 0x23
+        fixture.events = []
+        second.send(13)
+        second.send(12)
+        await second.finish()
+        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [13])), .get(Transfer(0x23, 0, 1, [1]))])
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 24)
+        fixture.failWrite = nil
+        fixture.loseWriteReply = true
+        let lastPage = try #require(ControlOnlyPage(state))
+        let landed = try #require(ControlOnlyLevelGesture(page: lastPage, selector: .headphone2Level))
+        landed.send(35)
+        await landed.finish()
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 35)
+
+    }
+
+    @Test func slowPanelSlotRefreshesLevelsAndMutesOnVisibleIOPages() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        state.usbMeterWindowVisible = { true }
+        fixture.writes = []
+        for area in [NavigationArea.input, .output] {
+            state.selectedArea = area
+            fixture.attenuation += 1
+            fixture.hpMutes[1] ^= 1
+            fixture.clock += 10
+            await state.pollControlOnlyPresence()
+            let page = try #require(ControlOnlyPage(state))
+            #expect(page.reading(.outputLevel) == fixture.attenuation && page.reading(.headphone2Mute) == fixture.hpMutes[1])
+        }
+        fixture.events = []
+        state.selectedArea = .deviceSettings
+        fixture.clock += 12
+        await state.pollControlOnlyPresence()
+        state.selectedArea = .output
+        state.usbMeterWindowVisible = { false }
+        await state.pollControlOnlyPresence()
+        #expect(fixture.events.isEmpty && fixture.writes.isEmpty)
+    }
+
+    @Test func meterLifecycleMatchesUSBWordsAndRecoversAfterThreeFailures() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMeters = true
+        fixture.cards = [3, 4]
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        let poll = try #require(state.controlOnlyMeterPoll)
+        var visible = true
+        state.usbMeterWindowVisible = { visible }
+        state.selectedArea = .input
+        fixture.events = []
+        fixture.writes = []
+        fixture.clock = 2.99
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(fixture.events.isEmpty)
+        fixture.clock = 3
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(fixture.events == [.get(Transfer(0x30, 0, 0, [64]))] && state.inputMeterLevels.isEmpty)
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(fixture.events.count == 2 && state.inputMeterLevels.count == 24)
+        #expect(state.inputMeterLevels[8] == TDMMeterPayload.reading(fixture.meterBytes, word: 16).level)
+        #expect(state.digitalInputMeterLevels[0] == TDMMeterPayload.reading(fixture.meterBytes, word: 8).level)
+        #expect(state.inputMeterIsOver(0) && state.inputPeakHold[0] == state.inputMeterLevels[0])
+        state.selectedArea = .output
+        await poll.tick(state, unit: unit, area: .output)
+        #expect(fixture.events.last == .get(Transfer(0x30, 0, 1, [64])) && state.outputMeterLevels.isEmpty)
+        await poll.tick(state, unit: unit, area: .output)
+        #expect(state.outputMeterLevels.first == TDMMeterPayload.reading(fixture.meterBytes, word: 0).level)
+        #expect(state.outputMeterIsOver(0))
+        fixture.failRead = 0x30
+        for _ in 0..<3 { await poll.tick(state, unit: unit, area: .output) }
+        let stopped = fixture.events.count
+        #expect(stopped == 7 && state.outputMeterLevels.isEmpty && !state.outputMeterIsOver(0))
+        #expect(ControlOnlyPage(state)?.strips(for: .output).first?.showsSignalMeter == false)
+        fixture.clock = 12.99
+        await poll.tick(state, unit: unit, area: .output)
+        #expect(fixture.events.count == stopped)
+        fixture.clock = 13
+        fixture.failRead = nil
+        await poll.tick(state, unit: unit, area: .output)
+        #expect(fixture.events.count == stopped + 1 && state.outputMeterLevels.isEmpty)
+        await poll.tick(state, unit: unit, area: .output)
+        #expect(!state.outputMeterLevels.isEmpty && !state.controlOnlyMetersUnavailable)
+        fixture.events = []
+        visible = false
+        await poll.tick(state, unit: unit, area: .output)
+        visible = true
+        state.selectedArea = .deviceSettings
+        await poll.tick(state, unit: unit, area: .deviceSettings)
+        state.selectedArea = .input
+        state.hardwareSleepState = .sleeping
+        await poll.tick(state, unit: unit, area: .input)
+        state.hardwareSleepState = .awake
+        #expect(fixture.events.isEmpty && state.outputMeterLevels.isEmpty && fixture.writes.isEmpty)
+        state.clearMeters()
+        for _ in 0..<100 where fixture.writes.count < 2 { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(fixture.writes == [Transfer(0x13, [1]), Transfer(0x13, [1])])
+        fixture.events = []
+        fixture.isConnected = false
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(fixture.events.isEmpty)
+        state.device = nil
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(fixture.events.isEmpty)
+    }
+
+    @Test func meterPollSerializesAndDropsReplyForDepartedPage() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMeters = true
+        let state = await launch(fixture)
+        let poll = try #require(state.controlOnlyMeterPoll)
+        let unit = try #require(state.controlOnly)
+        state.usbMeterWindowVisible = { true }
+        state.selectedArea = .input
+        fixture.clock = 4
+        await poll.tick(state, unit: unit, area: .input)
+        fixture.events = []
+        let (entered, signalEntry) = AsyncStream<Void>.makeStream()
+        let (release, signalRelease) = AsyncStream<Void>.makeStream()
+        fixture.beforeMeterReply = {
+            signalEntry.yield()
+            for await _ in release { break }
+        }
+        let first = Task { await poll.tick(state, unit: unit, area: .input) }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(2))
+            signalEntry.finish()
+            signalRelease.finish()
+        }
+        defer { deadline.cancel(); signalRelease.finish() }
+        var entries = entered.makeAsyncIterator()
+        let firstEntered = await entries.next() != nil
+        try #require(firstEntered)
+        await poll.tick(state, unit: unit, area: .input)
+        state.selectedArea = .output
+        await poll.tick(state, unit: unit, area: .output)
+        signalRelease.yield()
+        await first.value
+        #expect(fixture.events == [.get(Transfer(0x30, 0, 0, [64]))] && state.inputMeterLevels.isEmpty)
+        fixture.token = 0
+        let absent = await launch(fixture)
+        #expect(absent.controlOnly == nil && absent.controlOnlyMeterPoll == nil)
+    }
+
+    @Test func singleInputLevelIsPresentedAsItsReadLabel() async throws {
+        let state = await launch(ControlFixture())
+        let key = ControlOnlyKey.channel(.input, 2, .level)
+        let index = try #require(state.controlOnlyRows.firstIndex { $0.key == key })
+        let initial = try #require(ControlOnlyPage(state)?.strips(for: .input).first { $0.id == 2 })
+        #expect(initial.fixedInputLevelLabel == nil)
+        let row = state.controlOnlyRows[index]
+        state.controlOnlyRows[index] = ControlOnlySetting(key: key, area: .input,
+            choices: [(row.value, row.displayed)], value: row.value, edit: row.edit)
+        let single = try #require(ControlOnlyPage(state)?.strips(for: .input).first { $0.id == 2 })
+        #expect(single.fixedInputLevelLabel == "+4 dBu")
+    }
+
+    @Test func resetTrimsChangesOnlyTheSelectedPage() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        fixture.writes = []
+        await state.resetControlOnlyTrims(.input, on: unit)
+        #expect(fixture.writes == (2..<8).map { Transfer(0x20, 0x8000, UInt16($0), [1, 0]) })
+        fixture.writes = []
+        #expect(ControlOnlyPage(state)?.settings[.channel(.input, 2, .trim)]?.value == 0)
+        #expect(ControlOnlyPage(state)?.settings[.channel(.output, 2, .trim)]?.value == 0xf7)
+        await state.resetControlOnlyTrims(.output, on: unit)
+        #expect(fixture.writes == (0..<8).map { Transfer(0x20, 0, UInt16($0), [1, 0]) })
+        #expect(fixture.legacy.isEmpty)
+    }
+
+    @Test func version13CapabilitiesAreIndependentAndSimulationMetersMove() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 13
+        let old = await launch(fixture)
+        #expect(old.controlOnlyMeterPoll == nil && ControlOnlyPage(old)?.reading(.headphone1Level) == nil)
+        #expect(!fixture.readOps.contains(0x23) && !fixture.readOps.contains(0x30))
+        for mode in ["hd", "standalone"] {
+            let state = AppState(arguments: ["--simulate-control-only", mode])
+            await state.completeLaunchDiscovery()
+            let unit = try #require(state.controlOnly)
+            let poll = try #require(state.controlOnlyMeterPoll)
+            state.usbMeterWindowVisible = { true }
+            state.selectedArea = .input
+            state.controlOnlyNow = { ProcessInfo.processInfo.systemUptime + 4 }
+            await poll.tick(state, unit: unit, area: .input)
+            await poll.tick(state, unit: unit, area: .input)
+            let initial = state.inputMeterLevels
+            await poll.tick(state, unit: unit, area: .input)
+            #expect(!initial.isEmpty && state.inputMeterLevels != initial)
+            let page = try #require(ControlOnlyPage(state))
+            let row = try #require(page.settings[.monitor(.headphone2Dim)])
+            await state.editControlOnly(row, to: 1, on: unit)
+            #expect(ControlOnlyPage(state)?.reading(.headphone2Dim) == 1)
+        }
+    }
+
+    @Test func simulationRequiresExplicitMode() throws {
+        for arguments in [[], ["--simulate-cards", "3,1"]] {
+            let state = AppState(arguments: arguments)
+            #expect(state.controlOnlySimulation == nil && !state.isControlOnlyUnit)
+            #expect(state.launchDiscoveryPending)
+        }
+        for arguments in [["--simulate-control-only"], ["--simulate-control-only", "usb"],
+                          ["--simulate-control-only", "hd", "--simulate-cards", "1,3"],
+                          ["--simulate-control-only", "hd", "--simulate-cards", "3,99"]] {
+            #expect(throws: (any Error).self) { try ControlOnlySimulation.request(in: arguments) }
+        }
+    }
+
+    @Test func simulatedRowsUseFlaggedWritesAndStayOffline() async throws {
+        for (mode, cards, inputs, outputs) in [("hd", "", 24, 8), ("hd", "3,1", 8, 8), ("standalone", "6,0", 16, 16)] {
+            let args = ["--simulate-control-only", mode] + (cards.isEmpty ? [] : ["--simulate-cards", cards])
+            let state = AppState(arguments: args)
+            state.launchDiscoveryOperation = { Issue.record("Reached Core Audio discovery"); return [] }
+            state.controlOnlyDiscovery = { Issue.record("Reached physical USB enumeration"); return false }
+            state.controlOnlyTransport = { Issue.record("Requested a real transport"); return ControlFixture() }
+
+            await state.completeLaunchDiscovery()
+            await state.reconnectHardware()
+            await state.pollControlOnlyPresence()
+            await state.initializeHardwareIfNeeded()
+            await state.syncSavedStateToHardware()
+
+            let page = try #require(ControlOnlyPage(state))
+            let fake = try #require(page.unit.transport as? SimulatedControlOnlyTransport)
+            #expect(state.channelStateStore.key(ChannelStateStore.inputKey).contains("sim:"))
+            #expect(state.connectionMode == .simulated && state.lastLaunchDiscovered == nil)
+            #expect(state.controlOnlyStatusLine == (mode == "hd" ? "Pro Tools HD mode" : "Standalone mode"))
+            #expect(state.controlOnlyMeasuredRate == 96_000)
+            #expect(page.strips(for: .input).count == inputs && page.strips(for: .output).count == outputs)
+            #expect((page.settings[.headphone(1)] != nil) == (mode == "hd"))
+            #expect((page.settings[.channel(.input, 0, .gain)] != nil) == (cards == "3,1"))
+            let routes: [UInt8: UInt8] = mode == "hd" ? [224: 0, 225: 1, 226: 0, 227: 1] : [:]
+            #expect(await fake.headphoneRoutes == routes)
+            #expect(page.settings[.peakHold]?.value == 1)
+            #expect(state.controlOnlyRetryDelay == 0)
+
+            let row = try #require(page.settings[.channel(.input, inputs - 1, .digital)])
+            await state.editControlOnly(row, to: 5, on: page.unit)
+            let write = try #require(await fake.lastWrite)
+            #expect(write.request == 0x21 && write.value == 0x8000 && write.index == UInt16(inputs - 1))
+            #expect(write.data == Data([5]))
+            #expect(ControlOnlyPage(state)?.settings[row.key]?.value == 5)
+
+            let updated = try #require(ControlOnlyPage(state))
+            let dim = try #require(updated.settings[.speakerSwitch(.dim)])
+            #expect(dim.value == 1 && dim.edit != nil)
+            let format = try #require(updated.settings[.mainFormat])
+            await state.editControlOnly(format, to: 0, on: page.unit)
+            #expect(ControlOnlyPage(state)?.settings[dim.key]?.value == 0)
+            #expect(ControlOnlyPage(state)?.settings[format.key]?.value == 0)
+
+            let relaunched = AppState(arguments: args)
+            await relaunched.completeLaunchDiscovery()
+            #expect(ControlOnlyPage(relaunched)?.settings[row.key]?.value == 2)
+        }
+    }
+
+    private func offscreenWindow<V: View>(_ view: V, width: CGFloat, height: CGFloat) -> (NSWindow, NSHostingView<V>) {
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: width, height: height),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        return (window, host)
+    }
+
+    private func overflowingRack(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, scroll.hasHorizontalScroller,
+           let document = scroll.documentView, document.bounds.width > scroll.contentSize.width + 1 {
+            return scroll
+        }
+        return view.subviews.lazy.compactMap { self.overflowingRack(in: $0) }.first
+    }
+
+    private func savePreview(_ view: NSView, to url: URL) throws {
+        view.layoutSubtreeIfNeeded()
+        let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.cacheDisplay(in: view.bounds, to: rep)
+        }
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        try png.write(to: url, options: .atomic)
+    }
+
+    @Test func simulatedPagesRenderOffscreen() async throws {
+        let destination = ProcessInfo.processInfo.environment["MAESTRO_CONTROL_ONLY_SNAPSHOTS"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        if let destination { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true) }
+        for (mode, cards) in [("hd", "3,4"), ("hd", "3,1"), ("standalone", "6,0")] {
+            let state = AppState(arguments: ["--simulate-control-only", mode, "--simulate-cards", cards])
+            await state.completeLaunchDiscovery()
+            state.usbMeterWindowVisible = { true }
+            state.controlOnlyNow = { ProcessInfo.processInfo.systemUptime + 4 }
+            let root = ContentView().environment(state)
+                .environmentObject(UpdateController(startsUpdater: false)).environment(DiagnosticsRecorder())
+            let (window, host) = offscreenWindow(root, width: 1440, height: 700)
+            defer { window.close() }
+            for area in [NavigationArea.input, .output, .deviceSettings] {
+                state.selectedArea = area
+                if area == .input || area == .output {
+                    let clock = ContinuousClock()
+                    let deadline = clock.now + .seconds(3)
+                    while (area == .input ? state.inputMeterLevels : state.outputMeterLevels).isEmpty,
+                          clock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+                    #expect((area == .input ? state.inputMeterLevels : state.outputMeterLevels).contains { $0 > -60 })
+                }
+                try await Task.sleep(for: .milliseconds(100))
+                host.layoutSubtreeIfNeeded()
+                #expect(window.title == area.rawValue)
+                let scroll = area == .deviceSettings ? nil : overflowingRack(in: host)
+                if (cards == "3,4" && area == .input) || (cards == "6,0" && area != .deviceSettings) {
+                    let rack = try #require(scroll)
+                    // A mouse user's non-overlay scrollbar must fit at the bottom of the page.
+                    rack.scrollerStyle = .legacy
+                    rack.tile()
+                    let bar = try #require(rack.horizontalScroller)
+                    let frame = host.convert(bar.bounds, from: bar)
+                    #expect(!bar.isHidden && frame.height > 0)
+                    #expect(abs(host.bounds.maxY - frame.maxY) <= 1)
+                }
+                if let destination {
+                    let page = area == .deviceSettings ? "settings" : area.rawValue.lowercased()
+                    let name = "\(mode)-\(cards.replacingOccurrences(of: ",", with: "-"))-\(page)"
+                    // The native toolbar is outside the SwiftUI content view.
+                    let frame = try #require(window.contentView?.superview)
+                    try savePreview(frame, to: destination.appendingPathComponent(name + ".png"))
+                    if let scroll, let document = scroll.documentView {
+                        let end = document.bounds.maxX - scroll.contentSize.width
+                        scroll.contentView.scroll(to: NSPoint(x: end, y: scroll.contentView.bounds.minY))
+                        scroll.reflectScrolledClipView(scroll.contentView)
+                        try savePreview(frame, to: destination.appendingPathComponent(name + "-right.png"))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func controlOnlyLifecycleReadsWithoutReplay() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        #expect(state.controlOnlyStatusLine == "Pro Tools HD mode")
+        let destinations: [NavigationArea: NavigationArea] = [
+            .input: .input, .output: .output, .deviceSettings: .deviceSettings,
+            .appSettings: .appSettings, .inputRouting: .deviceSettings,
+            .outputRouting: .deviceSettings, .mixer: .deviceSettings
+        ]
+        for area in NavigationArea.allCases {
+            #expect(DetailView.destination(for: area, state: state) == destinations[area])
+        }
+        #expect(NavigationArea.visible(forControlOnly: state.isControlOnlyUnit) == [.input, .output, .deviceSettings, .appSettings])
+        #expect(state.controlOnlyRows.first { $0.id == "Input 1 gain" }?.value == 37)
+        #expect(state.controlOnlyRows.first { $0.id == "Use Loop Sync" }?.displayed == "Off")
+        #expect(state.controlOnlyMeasuredRate == 96_000)
+        #expect(fixture.writes == initialHeadphoneRoutes)
+        fixture.star = 0
+        await state.reconnectHardware()
+        #expect(state.controlOnlyRows.first { $0.id == "Use Loop Sync" }?.displayed == "On")
+        fixture.star = 1
+        state.suspendTwoUnitReplay()
+        state.wakeTwoUnitReplay()
+        await state.wakeReconnectTask?.value
+        #expect(state.controlOnlyRows.first { $0.id == "Use Loop Sync" }?.displayed == "Off")
+        let old = try #require(state.controlOnly)
+        let oldRow = try #require(state.controlOnlyRows.first { $0.id == "Use Loop Sync" })
+        fixture.token += 1
+        fixture.pid = 8
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnly !== old)
+        #expect(state.controlOnlyStatusLine == "Standalone mode")
+        #expect(!state.controlOnlyRows.contains { $0.id == "Use Loop Sync" })
+        await state.editControlOnly(oldRow, to: 0, on: old)
+        let relaunched = await launch(fixture)
+        #expect(relaunched.controlOnly?.identifier.productID == 8)
+        #expect(relaunched.controlOnlyRows.first { $0.id == "Headphone 1 source" }?.value == nil)
+        fixture.token = 0
+        await state.pollControlOnlyPresence()
+        #expect(!state.isControlOnlyUnit && state.controlOnlyStatusLine == nil && state.controlOnlyRows.isEmpty)
+        #expect(fixture.writes == initialHeadphoneRoutes && fixture.legacy.isEmpty)
+    }
+
+    @Test func openingNormalPagesSetsWindowTitlesWithoutHardwareWrites() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        for area in [NavigationArea.input, .output, .deviceSettings] {
+            let (window, _) = offscreenWindow(DetailView(area: area).environment(state), width: 1000, height: 600)
+            await Task.yield()
+            #expect(window.title == area.rawValue)
+            window.close()
+        }
+        #expect(fixture.writes == initialHeadphoneRoutes && fixture.legacy.isEmpty)
+    }
+
+    @Test func normalChannelStripModelsFollowReads() async throws {
+        let fixture = ControlFixture()
+        fixture.phantom = 1
+        fixture.phase = 1
+        fixture.hpf = 1
+        fixture.outputLevel = 2
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let inputs = page.strips(for: .input), outputs = page.strips(for: .output)
+        #expect(inputs.map(\.id) == Array(0..<8) && outputs.map(\.id) == Array(0..<8))
+        // Inspect the actual channel strips used by the page, including their edit callbacks.
+        let entry = LevelReadoutEntry<Int>(id: 0, editing: .constant(nil),
+                                            focus: FocusState<Int?>().projectedValue, neighbour: { _, _ in nil })
+        let mic = InputChannelStripView.controlOnly(inputs[0], showTrims: true, entry: entry)
+        #expect(mic.channel.inputType == 3 && mic.channel.gain == 37 && mic.channel.phantom)
+        #expect(mic.channel.phase && mic.channel.hpf && !mic.showsSignalMeter)
+        #expect(mic.channel.group == 2 && mic.channel.insert == 2 && mic.channel.insertReturn)
+        #expect(mic.channel.softLimit == 2 && !mic.showTrims && mic.onDigitalRefChange == nil)
+        #expect(mic.onGainChange != nil && mic.onGroupChange != nil && mic.onInsertReturnChange != nil)
+        let line = InputChannelStripView.controlOnly(inputs[2], showTrims: true, entry: entry)
+        #expect(line.showTrims && line.channel.digitalRefLevel == 3 && line.channel.trim == -0.9)
+        #expect(line.onGainChange == nil && line.onInsertChange == nil)
+        let out = OutputChannelStripView.controlOnly(outputs[1], showTrims: true, entry: entry)
+        #expect(out.channel.analogRefLevel == 2 && out.channel.digitalRefLevel == 3 && out.channel.trim == -0.9)
+        #expect(!out.showsSignalMeter)
+        #expect(page.monitorRows.map(\.key) == [
+            .mainFormat, .speakerSwitch(.sum), .speakerSwitch(.dim), .speakerSwitch(.mute), .headphone(1), .headphone(2)
+        ])
+        let global: [ControlOnlyKey: UInt8] = [.bank(1): 1, .bank(2): 2, .peakHold: 1, .overHold: 2,
+                                               .optical(0): 1, .coax(.input, 0): 2, .coax(.output, 0): 2]
+        for (key, value) in global { #expect(page.settings[key]?.value == value) }
+        #expect(out.showTrims && out.onAnalogRefChange != nil && out.onDigitalRefChange != nil)
+        fixture.failRead = 0x21
+        await state.refreshControlOnlySettings(page.unit)
+        let partial = try #require(ControlOnlyPage(state)?.strips(for: .output).first)
+        let partialStrip = OutputChannelStripView.controlOnly(partial, showTrims: true, entry: entry)
+        #expect(partialStrip.onDigitalRefChange == nil && !partialStrip.showTrims && partialStrip.onTrimChange == nil)
+        #expect(fixture.writes == initialHeadphoneRoutes && fixture.legacy.isEmpty)
+    }
+
+    @Test func normalStripActionsUseFlaggedEdits() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let entry = LevelReadoutEntry<Int>(id: 0, editing: .constant(nil),
+                                            focus: FocusState<Int?>().projectedValue, neighbour: { _, _ in nil })
+        func input(_ channel: Int) throws -> InputChannelStripView {
+            let strip = try #require(ControlOnlyPage(state)?.strips(for: .input).first { $0.id == channel })
+            return InputChannelStripView.controlOnly(strip, showTrims: true, entry: entry)
+        }
+        func output() throws -> OutputChannelStripView {
+            let strip = try #require(ControlOnlyPage(state)?.strips(for: .output).first)
+            return OutputChannelStripView.controlOnly(strip, showTrims: true, entry: entry)
+        }
+        func check(_ expected: Transfer, _ action: () throws -> Void) async throws {
+            fixture.writes = []
+            try action()
+            let limit = ContinuousClock.now + .seconds(2)
+            while (fixture.writes.isEmpty || state.controlOnlyBusy) && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            #expect(fixture.writes == [expected] && fixture.legacy.isEmpty)
+        }
+        fixture.refuse = true
+        try await check(Transfer(0xc3, [48])) { try input(0).onGainChange?(48) }
+        try await check(Transfer(0xc4, 0, 1, [60])) { try input(1).onGainChange?(60) }
+        try await check(Transfer(0xc6, [1])) { try input(0).onPhantomChange?(true) }
+        try await check(Transfer(0xc5, [1])) { try input(0).onPhaseChange?(true) }
+        try await check(Transfer(0xca, [1])) { try input(0).onHPFChange?(true) }
+        try await check(Transfer(0xc7, [5])) { try input(0).onGroupChange?(5) }
+        try await check(Transfer(0xc8, [0])) { try input(0).onInsertChange?(4) }
+        try await check(Transfer(0xc9, [0])) { try input(0).onInsertReturnChange?(false) }
+        try await check(Transfer(0x20, 0x8000, 2, [2, 127])) { try input(2).onInputTypeChange?(2) }
+        try await check(Transfer(0x21, 0x8000, 2, [5])) { try input(2).onDigitalRefChange?(5) }
+        try await check(Transfer(0x22, 0, 2, [1])) { try input(2).onSoftLimitChange?(1) }
+        try await check(Transfer(0x20, 0x8000, 2, [1, 0xf9])) { try input(2).onTrimChange?(-0.7) }
+        try await check(Transfer(0x20, [2, 127])) { try output().onAnalogRefChange?(2) }
+        try await check(Transfer(0x21, [4])) { try output().onDigitalRefChange?(4) }
+        try await check(Transfer(0x20, [1, 9])) { try output().onTrimChange?(0.9) }
+    }
+
+    @Test func mainOutputReadsWritesAndRefusalsInBothModes() async throws {
+        for pid: UInt16 in [15, 14] {
+            let fixture = ControlFixture()
+            fixture.pid = pid
+            fixture.format = 9
+            let state = await launch(fixture)
+            let page = try #require(ControlOnlyPage(state))
+            let row = try #require(page.settings[.mainFormat])
+            #expect(row.value == 9 && row.choices.map(\.0) == [0, 2, 9, 10, 6, 8])
+            #expect(fixture.events.contains(.get(Transfer(0x25, [1]))))
+            #expect(fixture.writes == (pid == 15 ? initialHeadphoneRoutes : []))
+            let speakerRows: [ControlOnlyKey] = [.mainFormat, .speakerSwitch(.sum), .speakerSwitch(.dim), .speakerSwitch(.mute)]
+            #expect(page.monitorRows.map(\.key) == speakerRows + (pid == 15 ? [.headphone(1), .headphone(2)] : []))
+            fixture.events = []
+            fixture.writes = []
+            await state.editControlOnly(row, to: 0, on: page.unit)
+            #expect(fixture.writes == [Transfer(0x25, [0])])
+            #expect(Array(fixture.events.prefix(5)) == [
+                .get(Transfer(0x25, [1])), .get(Transfer(0xe8, 0, 2, [1])), .get(Transfer(0xe7, 0, 2, [1])),
+                .get(Transfer(0x27, [1])), .set(Transfer(0x25, [0]))
+            ])
+            #expect(fixture.events.dropFirst(5).contains(.get(Transfer(0x25, [1]))))
+            let line = try #require(ControlOnlyPage(state)?.settings[.mainFormat])
+            #expect(line.displayed == "Line")
+            fixture.refuse = true
+            fixture.format = 6 // the unit changed after the page was drawn
+            fixture.writes = []
+            await state.editControlOnly(line, to: 2, on: page.unit)
+            #expect(fixture.writes == [Transfer(0x25, [2])])
+            #expect(ControlOnlyPage(state)?.settings[.mainFormat]?.value == 6 && fixture.legacy.isEmpty)
+            fixture.cards = [7, 0] // the first slot's 2x6 excludes 7.1
+            await state.refreshControlOnlySettings(page.unit)
+            #expect(ControlOnlyPage(state)?.settings[.mainFormat]?.choices.map(\.0) == [0, 2, 9, 10, 6])
+            fixture.failRead = 0x25
+            fixture.writes = []
+            let beforeFailure = try #require(ControlOnlyPage(state)?.settings[.mainFormat])
+            await state.editControlOnly(beforeFailure, to: 2, on: page.unit)
+            #expect(fixture.writes.isEmpty)
+            #expect(ControlOnlyPage(state)?.settings[.mainFormat] == nil)
+        }
+        let older = ControlFixture()
+        older.supportsFormat = false
+        let state = await launch(older)
+        #expect(ControlOnlyPage(state)?.settings[.mainFormat] == nil && !older.readOps.contains(0x25))
+    }
+
+    enum SpeakerScenario: CaseIterable {
+        case allOn, onlyMute, sameFormat, muteUnreadable, dimUnreadable, muteAtMinimum
+        case attenuationUnreadable, dimWriteFails, formatReplyLost
+    }
+
+    @Test(arguments: [UInt16(15), UInt16(14)], SpeakerScenario.allCases)
+    func mainFormatUsesLiveSwitchesAndReadsBack(pid: UInt16, scenario: SpeakerScenario) async throws {
+        let fixture = ControlFixture()
+        fixture.pid = pid
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let row = try #require(page.settings[.mainFormat])
+        // Front-panel changes after the page was drawn must govern this edit.
+        fixture.sum = 1
+        fixture.dim = 1
+        fixture.mute = 1
+        let clearSum = Transfer(0xe8, 0, 2, [0]), clearDim = Transfer(0xe7, 0, 2, [0])
+        let unmute = Transfer(0x27, [0]), format = Transfer(0x25, [6])
+        let expected: [Transfer]
+        switch scenario {
+        case .allOn:
+            fixture.attenuation = 63
+            expected = [clearSum, clearDim, unmute, format]
+        case .onlyMute:
+            fixture.sum = 0
+            fixture.dim = 0
+            expected = [unmute, format]
+        case .sameFormat:
+            fixture.format = 6
+            expected = []
+        case .muteUnreadable:
+            fixture.failRead = 0x27
+            expected = [clearSum, clearDim, format]
+        case .dimUnreadable:
+            fixture.failRead = 0xe7
+            expected = [clearSum, unmute, format]
+        case .muteAtMinimum:
+            fixture.attenuation = 64
+            expected = [clearSum, clearDim, format]
+        case .attenuationUnreadable:
+            fixture.failRead = 0x26
+            expected = [clearSum, clearDim, format]
+        case .dimWriteFails:
+            fixture.failWrite = 0xe7
+            expected = [clearSum, clearDim]
+        case .formatReplyLost:
+            fixture.sum = 0
+            fixture.dim = 0
+            fixture.mute = 0
+            fixture.loseWriteReply = true
+            expected = [format]
+        }
+        fixture.writes = []
+        fixture.events = []
+        await state.editControlOnly(row, to: 6, on: page.unit)
+        #expect(fixture.writes == expected && fixture.legacy.isEmpty)
+        let lastWrite = fixture.events.lastIndex { if case .set = $0 { true } else { false } }
+        let readback = fixture.events.dropFirst(lastWrite.map { $0 + 1 } ?? 1)
+        for query in [Transfer(0x25, [1]), Transfer(0xe8, 0, 2, [1]), Transfer(0xe7, 0, 2, [1]), Transfer(0x27, [1])] {
+            #expect(readback.contains(.get(query)))
+        }
+        let actual = try #require(ControlOnlyPage(state))
+        #expect(actual.monitorRows.first { $0.key == .mainFormat }?.value == fixture.format)
+        for (control, value, op): (ControlOnlySpeakerSwitch, UInt8, UInt8) in
+            [(.sum, fixture.sum, 0xe8), (.dim, fixture.dim, 0xe7), (.mute, fixture.mute, 0x27)] {
+            let status = actual.monitorRows.first { $0.key == .speakerSwitch(control) }
+            let displayed = value == 1 ? "On" : "Off"
+            #expect(status?.displayed == (fixture.failRead == op ? nil : displayed))
+            #expect(status?.edit == nil)
+        }
+    }
+
+    @Test func formatOnlyHelperKeepsItsExistingEdit() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsClears = false
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let row = try #require(page.settings[.mainFormat])
+        fixture.writes = []
+        await state.editControlOnly(row, to: 0, on: page.unit)
+        #expect(fixture.writes == [Transfer(0x25, [0])])
+        #expect(!fixture.readOps.contains { [0xe8, 0xe7, 0x27, 0x26].contains($0) })
+        #expect(ControlOnlyPage(state)?.monitorRows.map(\.key) == [.mainFormat, .headphone(1), .headphone(2)])
+    }
+
+    @Test func olderHelperAndUnreadableSettings() async {
+        let fixture = ControlFixture()
+        fixture.version = 7
+        let state = await launch(fixture)
+        #expect(!state.isControlOnlyUnit && state.controlOnlyRows.isEmpty)
+        #expect(fixture.reads == 0 && fixture.writes.isEmpty && fixture.legacy.isEmpty)
+        for _ in 0..<5 { await state.pollControlOnlyPresence() }
+        #expect(fixture.probes == 1)
+        fixture.clock += 30
+        fixture.version = 8
+        fixture.failReads = true
+        await state.pollControlOnlyPresence()
+        #expect(state.isControlOnlyUnit && state.controlOnlyRows.isEmpty)
+        #expect(state.controlOnlyMeasuredRate == nil && fixture.writes.isEmpty)
+    }
+
+    @Test func bootTokenAndMissingReadsRecover() async {
+        let fixture = ControlFixture()
+        fixture.token = 0
+        let state = await launch(fixture)
+        #expect(fixture.reads == 0 && fixture.writes.isEmpty && state.controlOnly == nil)
+        fixture.token = 10
+        fixture.slotFailures = 4
+        await state.pollControlOnlyPresence()
+        for (delay, next) in [(2, false), (4, false), (8, false), (15, true)] {
+            #expect(!state.controlOnlyRows.contains { $0.id == "Input 1 gain" })
+            let before = fixture.reads
+            fixture.clock += Double(delay) - 0.1
+            await state.pollControlOnlyPresence()
+            #expect(fixture.reads == before)
+            fixture.clock += 0.1
+            await state.pollControlOnlyPresence()
+            #expect(fixture.reads > before)
+            #expect(state.controlOnlyRows.contains { $0.id == "Input 1 gain" } == next)
+        }
+        #expect(fixture.writes == initialHeadphoneRoutes)
+    }
+
+    @Test func frontPanelGainAndLostReply() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        state.usbMeterWindowVisible = { true }
+        state.selectedArea = .output
+        fixture.gain = 41
+        fixture.clock += 10
+        let count = fixture.reads
+        await state.pollControlOnlyPresence()
+        #expect(fixture.reads == count)
+        state.selectedArea = .input
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyRows.first { $0.id == "Input 1 gain" }?.value == 41)
+        #expect(Array(fixture.readOps.suffix(fixture.reads - count)) == [0xc3,0xc4])
+        #expect(fixture.writes == initialHeadphoneRoutes)
+        fixture.loseWriteReply = true
+        let row = try #require(state.controlOnlyRows.first { $0.id == "Use Loop Sync" })
+        await state.editControlOnly(row, to: 0, on: unit)
+        #expect(state.controlOnlyRows.first { $0.id == row.id }?.value == 0)
+    }
+
+    @Test func missingGainRetriesWithBothSlotsKnown() async {
+        let fixture = ControlFixture()
+        fixture.omitGainOnce = true
+        let state = await launch(fixture)
+        // An unrelated missing read does not keep the saved headphone source
+        // from being put back (the original had no such condition).
+        #expect(fixture.writes == initialHeadphoneRoutes)
+        #expect(!state.controlOnlyRows.isEmpty && !state.controlOnlyRows.contains { $0.id == "Input 1 gain" })
+        fixture.clock += 2
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyRows.first { $0.id == "Input 1 gain" }?.value == 37)
+        #expect(fixture.writes == initialHeadphoneRoutes)
+    }
+
+    @Test func micDepartureConfirmsPhantomOff() async throws {
+        for stuck in [true, false] {
+            let fixture = ControlFixture()
+            fixture.phantom = 1
+            fixture.keepPhantomOn = stuck
+            let state = await launch(fixture)
+            let unit = try #require(state.controlOnly)
+            let row = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+            fixture.events = []
+            fixture.writes = []
+            await state.editControlOnly(row, to: 1, on: unit)
+            let off = Transfer(0xc6, 0, 0, [0])
+            let cleanup = insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
+                + [Transfer(0x20, 0x8000, 0, [1,127])]
+            #expect(fixture.writes == (stuck ? [off] : [off] + cleanup))
+            #expect(Array(fixture.events.prefix(2)) == [.set(off), .get(Transfer(0xc6, [1]))])
+            let current = try #require(state.controlOnlyRows.first { $0.id == row.id })
+            #expect(current.value == (stuck ? 3 : 1))
+            if !stuck { await state.editControlOnly(current, to: 3, on: unit) }
+            #expect(state.controlOnlyRows.first { $0.id == "Input 1 phantom power" }?.value == (stuck ? 1 : 0))
+        }
+    }
+
+    @Test func preampTypeEditWithStaleLineReading() async throws {
+        let fixture = ControlFixture()
+        fixture.inputType = 1
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        let row = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+        fixture.writes = []
+        fixture.inputType = 3
+        fixture.phantom = 1
+        await state.editControlOnly(row, to: 2, on: unit)
+        #expect(fixture.writes == [Transfer(0xc6, [0])] + insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
+                + [Transfer(0x20, 0x8000, 0, [2,127])])
+        #expect(fixture.phantom == 0)
+    }
+
+    @Test func hdHeadphoneEditsReadBothNibblesAndRouteOnlyTheEditedPair() async throws {
+        let f = ControlFixture()
+        f.cards = [3, 7]
+        let state = await launch(f)
+        let unit = try #require(state.controlOnly)
+        for (number, saved, packed, dest) in [(1, UInt8(0xa2), UInt8(0xaf), UInt8(224)), (2, 0x17, 0xf7, 226)] {
+            let row = try #require(state.controlOnlyRows.first { $0.id == "Headphone \(number) source" })
+            #expect(row.area == .output && row.choices.map(\.0) == Array(0...15))
+            f.headphones = saved // sibling changed since the last refresh
+            f.events = []
+            await state.editControlOnly(row, to: 15, on: unit)
+            #expect(f.headphoneEditReads == number)
+            // A verified read, then the edit's own read, then the writes.
+            #expect(Array(f.events.prefix(5)) == [.get(Transfer(0x54, [1])), .get(Transfer(0x54, [1])),
+                .set(Transfer(0x54, [packed])),
+                .set(Transfer(0x31, [dest, 30])), .set(Transfer(0x31, [dest + 1, 31]))])
+            #expect(f.events.dropFirst(5).allSatisfy { if case .get = $0 { true } else { false } })
+            #expect(state.controlOnlyRows.first { $0.id == row.id }?.value == 15)
+        }
+    }
+
+    @Test func failedHeadphoneEditReadsBackTheStoredAssignment() async throws {
+        for op: UInt8 in [0x54, 0x31] {
+            let f = ControlFixture()
+            let state = await launch(f)
+            let row = try #require(state.controlOnlyRows.first { $0.id == "Headphone 1 source" })
+            f.headphones = 0x21
+            f.failWrite = op
+            f.events = []
+            await state.editControlOnly(row, to: 7, on: try #require(state.controlOnly))
+            #expect(f.events.filter { $0 == .get(Transfer(0x54, [1])) }.count == 3)
+            let actual = try #require(state.controlOnlyRows.first { $0.id == row.id })
+            #expect(actual.value == (op == 0x54 ? 1 : 7))
+            let retry = try #require(state.controlOnlyFailedEdits[actual.id])
+            f.failWrite = nil
+            f.writes = []
+            await state.editControlOnly(actual, to: retry, on: try #require(state.controlOnly))
+            #expect(f.writes == [Transfer(0x54, [0x27]), Transfer(0x31, [224, 14]), Transfer(0x31, [225, 15])])
+            #expect(state.controlOnlyFailedEdits[row.id] == nil)
+        }
+    }
+
+    @Test func hdConnectUsesOnlyFittedPairsAndRetriesAnUnreadAssignment() async throws {
+        let f = ControlFixture()
+        f.failRead = 0x54
+        let state = await launch(f)
+        #expect(f.writes.isEmpty)
+        f.failRead = nil
+        f.headphones = 0xf3 // slot two is a Mic Pre and has no output pair 15
+        f.clock += 2
+        await state.pollControlOnlyPresence()
+        #expect(f.writes == Array(initialHeadphoneRoutes.prefix(2)))
+        let row = try #require(state.controlOnlyRows.first { $0.id == "Headphone 1 source" })
+        #expect(row.choices.map(\.0) == Array(0...7))
+        f.token += 1
+        f.headphones = 0x23
+        state.wakeRetryInterval = .milliseconds(1)
+        state.wakeRetryLimit = 2
+        state.suspendTwoUnitReplay()
+        state.wakeTwoUnitReplay()
+        await state.wakeReconnectTask?.value
+        #expect(f.writes == Array(initialHeadphoneRoutes.prefix(2)) + initialHeadphoneRoutes)
+    }
+
+    @Test func insertsAreReadAndRebuiltOnBothModes() async throws {
+        for pid: UInt16 in [14, 15] {
+            let f = ControlFixture()
+            f.pid = pid
+            let state = await launch(f)
+            let unit = try #require(state.controlOnly)
+            func row(_ id: String) -> ControlOnlySetting? { state.controlOnlyRows.first { $0.id == id } }
+            let insert = try #require(row("Input 1 Insert"))
+            #expect(insert.value == 2 && row("Input 2 Insert")?.value == 5)
+            #expect(row("Input 3 Insert") == nil && row("Input 1 Insert return")?.value == 1)
+            #expect(f.events.filter { event in
+                if case .get(let r) = event { return r.op == 0xc8 }
+                return false
+            } == (0..<8).map { .get(Transfer(0xc8, 0, $0, [1])) })
+            f.writes = []
+            await state.editControlOnly(insert, to: 5, on: unit) // channel two owns this insert
+            #expect(f.writes.isEmpty)
+            await state.editControlOnly(insert, to: 7, on: unit)
+            #expect(f.writes == insertWrites([0, 0, 0, 0, 2, 0, 1, 128], enabled: 1))
+            #expect(row(insert.id)?.value == 7)
+            f.writes = []
+            await state.editControlOnly(try #require(row("Input 1 Insert return")), to: 0, on: unit)
+            #expect(f.writes == [Transfer(0xc9, [0])] && row("Input 1 Insert return")?.value == 0)
+            f.writes = []
+            await state.editControlOnly(try #require(row(insert.id)), to: 0, on: unit)
+            #expect(f.writes == insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0))
+            f.failWrite = 0xc8
+            f.masks[3] = 1
+            await state.editControlOnly(try #require(row(insert.id)), to: 1, on: unit)
+            #expect(row(insert.id)?.value == 4)
+            f.failWrite = 0xc9
+            await state.editControlOnly(try #require(row(insert.id)), to: 1, on: unit)
+            #expect(row(insert.id)?.value == 1 && row("Input 1 Insert return")?.value == 0)
+        }
+    }
+
+    @Test func partialHeadphoneRecallRetriesOnlyTheMissingSide() async throws {
+        let f = ControlFixture()
+        f.failRouteDestination = 225
+        let state = await launch(f)
+        #expect(f.writes == initialHeadphoneRoutes)
+        // An unrelated edit must not replay the routes or discard the owed right side.
+        f.failRouteDestination = nil
+        let row = try #require(state.controlOnlyRows.first { $0.id == "Use Loop Sync" })
+        await state.editControlOnly(row, to: 0, on: try #require(state.controlOnly))
+        #expect(f.writes == initialHeadphoneRoutes + [Transfer(0x53, [0])])
+        f.clock += 15
+        await state.pollControlOnlyPresence()
+        #expect(f.writes == initialHeadphoneRoutes + [Transfer(0x53, [0]), Transfer(0x31, [225, 7])])
+        await state.reconnectHardware()
+        #expect(f.writes.count == 6)
+    }
+
+    @Test func earlierVersionEightHelperKeepsItsOriginalControls() async throws {
+        let f = ControlFixture()
+        f.supportsHeadphonesAndInserts = false
+        let state = await launch(f)
+        #expect(!state.controlOnlyRows.contains { $0.id.contains("Insert") || $0.id.contains("Headphone") })
+        #expect(f.writes.isEmpty && !f.readOps.contains(0x54) && !f.readOps.contains(0xc8) && !f.readOps.contains(0xc9))
+        let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+        await state.editControlOnly(level, to: 1, on: try #require(state.controlOnly))
+        #expect(f.writes == [Transfer(0xc6, [0]), Transfer(0x20, 0x8000, 0, [1, 127])])
+    }
+
+    @Test func incompleteInsertTableCannotClearOtherChannels() async throws {
+        let f = ControlFixture()
+        f.pid = 14
+        f.failRead = 0xc8
+        let state = await launch(f)
+        #expect(!state.controlOnlyRows.contains { $0.id == "Input 1 Insert" })
+        let unit = try #require(state.controlOnly)
+        let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+        await state.editControlOnly(level, to: 1, on: unit)
+        #expect(f.writes == [Transfer(0xc6, [0])] && f.inputType == 3)
+        f.failRead = nil
+        f.cards = [1, 3] // wrong slot
+        f.token += 1
+        f.events = []
+        await state.pollControlOnlyPresence()
+        #expect(!state.controlOnlyRows.contains { $0.id.contains("Insert") })
+        #expect(!f.events.contains {
+            if case .get(let t) = $0 { return [0xc8, 0xc9].contains(t.op) }
+            return false
+        })
+    }
+
+    @Test func instrumentDepartureClearsOnlyItsInsertAndGroup() async throws {
+        let f = ControlFixture()
+        f.pid = 14
+        f.inputType = 4
+        let state = await launch(f)
+        let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+        await state.editControlOnly(level, to: 2, on: try #require(state.controlOnly))
+        #expect(f.writes == insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
+                + [Transfer(0x20, 0x8000, 0, [2,127])])
+    }
+
+    @Test func sameIDBridgeReturn() async throws {
+        let fixture = ControlFixture()
+        let state = AppState()
+        let id = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 16, deviceUID: "bridge-fixture"))
+        state.launchDiscoveryOperation = { [.init(audioDeviceID: 811, identifier: id, transportType: .thunderbolt, name: "Bridge")] }
+        state.launchDiscoveryPending = true
+        await state.completeLaunchDiscovery()
+        state.controlOnlyDiscovery = { true }
+        state.controlOnlyTransport = { fixture }
+        var switched = false
+        state.reconnectOperation = { switched = true }
+        state.bridgeWatchProbe = { $0 == 811 }
+        await state.pollControlOnlyPresence()
+        #expect(state.isControlOnlyUnit)
+        let watch = try #require(state.thunderboltWatchTask)
+        let deadline = Task { try await Task.sleep(for: .seconds(8)); watch.cancel() }
+        defer { deadline.cancel() }
+        await watch.value
+        for _ in 0..<20 where !switched { await Task.yield() }
+        #expect(switched)
+    }
+
+    @Test func registrySkipsJAM() async {
+        let fixture = ControlFixture()
+        let state = AppState()
+        var standalone = false
+        state.controlOnlyDiscovery = {
+            IOUSBHostDiscovery.hasControlOnlyUnit { match in
+                let pid = match["idProduct"] as? Int
+                if pid == 14, standalone { fixture.pid = 14; return true }
+                guard pid == 9 else { return false }
+                let properties = match["IOPropertyMatch"] as? [String: String]
+                fixture.pid = 9
+                return properties?["USB Product Name"].map { $0 == "JAM" } ?? true
+            }
+        }
+        state.controlOnlyTransport = { fixture.probes += 1; return fixture }
+        state.launchDiscoveryOperation = { [] }
+        state.launchDiscoveryPending = true
+        await state.completeLaunchDiscovery()
+        #expect(!state.isControlOnlyUnit && fixture.probes == 0 && fixture.reads == 0)
+        standalone = true
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnly?.identifier.productID == 14)
+        #expect(fixture.writes.isEmpty && fixture.legacy.isEmpty)
+    }
+
+    @Test func userEditsAndDiagnostics() async throws {
+        let fixture = ControlFixture()
+        // The same physical unit in USB Audio has different, saved meter settings.
+        let defaults = UserDefaults.standard
+        let key = DeviceSettingsStore.defaultsKey(productID: 0x10, unit: .a, identity: 0x1234)
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let audioStore = DeviceSettingsStore(defaults: defaults, productID: 0x10,
+                                             identity: 0x1234, allowLegacyMigration: false)
+        audioStore.record(.uint32(0), for: PropertyAddress(selector: .peakHoldMode))
+        let savedAudio = try #require(defaults.data(forKey: key))
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        #expect(state.controlOnlyRows.first { $0.id == "Peak hold" }?.value == 1)
+        // Expected bytes are independent of the property mapper and request builders.
+        let edits: [(String, UInt8, Transfer)] = [
+            ("Peak hold", 2, Transfer(0x11, 0, 0, [2])),
+            ("Over hold", 1, Transfer(0x12, 0, 0, [1])),
+            ("Meter bank 1", 3, Transfer(0x10, 0, 0, [3])),
+            ("Meter bank 2", 1, Transfer(0x10, 0, 1, [1])),
+            ("Module 1 optical format", 0, Transfer(0x34, 0, 0, [0])),
+            ("Module 1 coax replaces", 3, Transfer(0x35, 0, 0, [3])),
+            ("Module 1 coax mirrors", 3, Transfer(0x36, 0, 0, [3])),
+            ("Input 3 analog level", 2, Transfer(0x20, 0x8000, 2, [2, 127])),
+            ("Output 2 analog level", 2, Transfer(0x20, 0, 1, [2, 127])),
+            ("Input 3 trim", 0xf6, Transfer(0x20, 0x8000, 2, [1, 0xf6])),
+            ("Output 2 trim", 5, Transfer(0x20, 0, 1, [1, 5])),
+            ("Input 3 digital reference", 4, Transfer(0x21, 0x8000, 2, [4])),
+            ("Output 2 digital reference", 4, Transfer(0x21, 0, 1, [4])),
+            ("Input 3 soft limit", 1, Transfer(0x22, 0, 2, [1])),
+            ("Input 1 gain", 42, Transfer(0xc3, 0, 0, [42])),
+            ("Input 2 gain", 43, Transfer(0xc4, 0, 1, [43])),
+            ("Input 2 polarity invert", 1, Transfer(0xc5, 0, 1, [1])),
+            ("Input 1 phantom power", 1, Transfer(0xc6, 0, 0, [1])),
+            ("Input 1 high-pass filter", 1, Transfer(0xca, 0, 0, [1])),
+            ("Input 2 gain group", 3, Transfer(0xc7, 0, 1, [3])),
+            ("Use Loop Sync", 0, Transfer(0x53, 0, 0, [0]))
+        ]
+        fixture.refuse = true
+        for (name, value, expected) in edits {
+            let row = try #require(state.controlOnlyRows.first { $0.id == name })
+            let before = fixture.writes.count
+            fixture.events = []
+            await state.editControlOnly(row, to: value, on: unit)
+            let actual = try #require(ControlOnlyPage(state)?.settings[row.key])
+            #expect(Array(fixture.writes.dropFirst(before)) == [expected])
+            #expect(actual.value == row.value && actual.revision != row.revision)
+            #expect(fixture.events.contains(.set(expected)) && fixture.events.last != .set(expected))
+        }
+        fixture.refuse = false
+        fixture.refusalCount = 0
+        for (name, value, expected) in edits {
+            let row = try #require(state.controlOnlyRows.first { $0.id == name }, "\(name)")
+            let count = fixture.writes.count
+            await state.editControlOnly(row, to: value, on: unit)
+            #expect(Array(fixture.writes.dropFirst(count)) == [expected], "\(name)")
+        }
+        #expect(fixture.legacy.isEmpty)
+        #expect(defaults.data(forKey: key) == savedAudio)
+        fixture.refuse = true
+        let row = try #require(state.controlOnlyRows.first { $0.id == "Use Loop Sync" })
+        await state.editControlOnly(row, to: 1, on: unit)
+        #expect(fixture.writes.last == Transfer(0x53, 0, 0, [1]))
+        #expect(state.controlOnlyRows.first { $0.id == row.id }?.displayed == "On")
+        await state.pollControlOnlyPresence()
+        for field in ["Pro Tools HD", "0x0F", "4.5.6", "1234", "96000 Hz", "Input 1 gain: 37 dB",
+                      "setProperty 0x53: 1"] {
+            #expect(state.diagnosticsText.contains(field), "\(field)")
+        }
+    }
+}
+}

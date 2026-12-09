@@ -137,7 +137,7 @@ struct DeviceInfoReportTests {
 
     @Test func clipboardTextFullShape() {
         let report = DeviceInfoReport(
-            deviceName: "Symphony I/O (16-Channel (up to 96 kHz))",
+            deviceName: "Symphony I/O : USB Audio",
             connection: "USB Hardware",
             firmwareVersion: "1.6.72",
             fpgaVersion: "v73",
@@ -152,8 +152,9 @@ struct DeviceInfoReportTests {
             channelCount: 16
         )
         let expected = """
-        Device Name: Symphony I/O (16-Channel (up to 96 kHz))
+        Device Name: Symphony I/O : USB Audio
         Connection: USB Hardware
+        Mode: 16-Channel (up to 96 kHz)
         Hardware ID: ABC123
         Firmware: 1.6.72
         FPGA version: v73

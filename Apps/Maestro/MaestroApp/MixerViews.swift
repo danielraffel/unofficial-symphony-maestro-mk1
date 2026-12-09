@@ -423,10 +423,14 @@ struct MixerView: View {
                 // max-height frame here makes Divider stretch to the window
                 // bottom and leaves Master visually floating above the others.
                 .fixedSize(horizontal: false, vertical: true)
-                // Mixer has no vertical content padding, so reserve the full
-                // viewport height (Input achieves the same total height with
-                // an explicit -16 frame plus 8pt top/bottom padding).
-                .frame(minHeight: max(0, viewport.size.height), alignment: .top)
+                // Same sizing as the Input page, so the scroll bar sits flush
+                // with the bottom of the window as it does there: fill the
+                // page (the scroll view then spans the full height), with
+                // 18 pt left for an always-visible scroll bar (mouse users, or
+                // "Show scroll bars: Always"; issue 68). Mixer has no vertical
+                // content padding, so 18 here equals Input's 34 - 16.
+                .frame(maxHeight: .infinity, alignment: .top)
+                .frame(minHeight: max(0, viewport.size.height - 18), alignment: .top)
                 // A plain click on empty space clears the selection; it has to
                 // be inside the scroll view, which takes clicks first.
                 .background(Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -1339,6 +1343,7 @@ struct MixerView: View {
             guard editor.canEdit(appState) else { return }
             editor.softwareReturnSource = source
             // The user's choice is saved as chosen, 1-2 included.
+            appState.usbSavedPlanChanged(identity: ChannelStateStore.identity(in: appState.mixerPreferences.storageKey) ?? 0)
             appState.mixerPreferences.set(source, forKey: "mixerSoftwareReturnSource_\(selectedMixer)")
             Task { await writeSoftwareReturnSource(source); saveMixerState() }
         },

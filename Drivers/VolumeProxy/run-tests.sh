@@ -9,7 +9,7 @@ clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 \
     -framework Security -framework Foundation -framework CoreAudio -framework AudioToolbox -framework IOKit \
     -Wall -Wextra -O2 -o "$TMP/proxy-tests"
 codesign --force --sign - --identifier maestro.pairs.fixture "$TMP/proxy-tests"
-"$TMP/proxy-tests"
+MAESTRO_TEST_PLANS="$DIR/USBReplayPlans.fixture" "$TMP/proxy-tests"
 
 # The default fixture has the app identifier and an ad-hoc signature. A
 # signing host can also exercise the production team's positive case.

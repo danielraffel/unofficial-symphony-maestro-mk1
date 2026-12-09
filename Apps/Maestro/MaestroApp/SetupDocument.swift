@@ -328,6 +328,7 @@ extension AppState {
     }
 
     func openSetupFromUser(_ url: URL) async {
+        guard !isControlOnlyUnit else { return }
         recentSetupRecallHandled = true
         do {
             if let notice = try await loadPresetBundle(from: url) {
@@ -340,6 +341,7 @@ extension AppState {
     }
 
     func scheduleRecentSetupRecall() {
+        guard !isControlOnlyUnit else { return }
         guard !recentSetupRecallHandled, connectionMode == .hardware,
               isHardwareInitialized, let connection = device else { return }
         guard UserDefaults.standard.bool(forKey: "openMostRecentSetupAtLaunch"),

@@ -36,6 +36,7 @@ public struct ChannelStateStore {
         "converterMixerState.v1.port2.\(simulated ? "sim:" : "")\(signature).mixer\(mixer)"
     }
 
+    private let willSave: ((UInt64?) -> Void)?
     private let defaults: UserDefaults
     /// Scope suffix, or nil to use the legacy unscoped key.
     public let scope: String?
@@ -62,8 +63,10 @@ public struct ChannelStateStore {
         unit: DeviceUnit = .a,
         identity: UInt64? = nil,
         awaitingIdentity: Bool = false,
-        allowLegacyMigration: Bool = true
+        allowLegacyMigration: Bool = true,
+        willSave: ((UInt64?) -> Void)? = nil
     ) {
+        self.willSave = willSave
         self.defaults = defaults
         self.awaitingIdentity = awaitingIdentity
         self.allowLegacyMigration = allowLegacyMigration
@@ -125,6 +128,13 @@ public struct ChannelStateStore {
         }
         guard let scope else { return base }
         return "\(base).\(scope)"
+    }
+
+    /// Resolve the physical owner of the actual write key, including a migrated offline store.
+    public static func identity(in key: String?) -> UInt64? {
+        guard let key, let range = key.range(of: ".unit:v3:"),
+              let uid = key[range.upperBound...].split(separator: ":").first else { return nil }
+        return UInt64(uid, radix: 16)
     }
 
     /// Marker recording which scope inherited the legacy unscoped `base`.
@@ -196,7 +206,11 @@ public struct ChannelStateStore {
     /// Store `data` for `base` under this scope.
     public func saveData(_ data: Data, for base: String) {
         guard !awaitingIdentity else { return }
-        defaults.set(data, forKey: key(base))
+        let destination = key(base)
+        if let willSave, !isSimulating, defaults.data(forKey: destination) != data {
+            willSave(Self.identity(in: destination))
+        }
+        defaults.set(data, forKey: destination)
     }
 
     /// Compatibility query only; saving an array never establishes authority.

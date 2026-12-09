@@ -17,6 +17,7 @@ extension AppState {
     /// trusting a launch-time snapshot taken before an activation had finished.
     @MainActor
     func refreshInstalledDexts() {
+        guard controlOnlySimulation == nil else { return }
         installedDexts = SystemExtensionInstaller.shared.installedDexts()
         refreshServingDextBuild()
     }
@@ -88,10 +89,14 @@ extension AppState {
 
         let audioPath: String
         switch connectionMode {
+        case .hardware where isControlOnlyUnit:
+            audioPath = "USB control only"
         case .hardware:
             audioPath = transportType == .thunderbolt
                 ? "Thunderbolt (ThunderBridge driver extension)"
                 : "USB (audio plug-in and helper)"
+        case .simulated where controlOnlySimulation != nil:
+            audioPath = "Control-only simulation"
         case .simulated:
             audioPath = cardSimulation != nil ? "Card simulation — no hardware" : "Not connected"
         default:
@@ -118,8 +123,8 @@ extension AppState {
             dextEnabled: primary?.isEnabled ?? false,
             dextAwaitingApproval: primary?.isAwaitingUserApproval ?? false,
             dextAwaitingReboot: primary?.isAwaitingReboot ?? false,
-            thunderBridgePresent: SystemExtensionInstaller.shared.isThunderBridgePresent(),
-            pciDeviceIdentifier: SystemExtensionInstaller.shared.presentThunderBridgePCIIdentifier(),
+            thunderBridgePresent: controlOnlySimulation == nil && SystemExtensionInstaller.shared.isThunderBridgePresent(),
+            pciDeviceIdentifier: controlOnlySimulation == nil ? SystemExtensionInstaller.shared.presentThunderBridgePCIIdentifier() : nil,
             servingDextBuild: transportType == .thunderbolt ? servingDextBuild : nil,
             updateChannel: updateChannel
         )
@@ -201,14 +206,16 @@ extension AppState {
     /// app path), then whether Apogee's original Symphony I/O drivers are installed.
     var diagnosticsText: String {
         var blocks: [String] = []
-        if let hardware = deviceInfoReportForDiagnostics {
+        if let controlOnlyDiagnostics {
+            blocks.append(controlOnlyDiagnostics)
+        } else if let hardware = deviceInfoReportForDiagnostics {
             blocks.append(hardware.clipboardText)
         } else if connectionMode == .simulated, cardSimulation != nil {
             blocks.append("Device: card simulation — no hardware connected")
         } else {
             blocks.append("Device: not connected")
         }
-        if let phantom = micPrePhantomDiagnostics { blocks.append(phantom) }
+        if !isControlOnlyUnit, let phantom = micPrePhantomDiagnostics { blocks.append(phantom) }
         blocks.append(softwareInfoReport.clipboardText)
         // Not supported alongside Maestro (issue 31), so every report says
         // whether they are there. Omitted until the launch check has run.

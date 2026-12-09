@@ -117,7 +117,7 @@ public enum SymphonyIOPropertyMapper {
     /// must return cached values for those.
     ///
     /// - Throws: `DeviceConnectionError.unsupportedProperty` for unknown selectors.
-    public static func buildReadRequest(for address: PropertyAddress) throws -> USBControlRequest {
+    public static func buildReadRequest(for address: PropertyAddress, controlOnlyInserts: Bool = false) throws -> USBControlRequest {
         let selector = address.selector
         // Truncating: mixer selectors encode (mixerID << 16 | channel) which exceeds UInt16.
         // Mixer cases use splitMixerElement() instead of this variable.
@@ -150,16 +150,13 @@ public enum SymphonyIOPropertyMapper {
                 data: Data(count: 1)
             )
 
-        // Mic preamp — group / insert return. Both are channel-indexed on the
-        // wire, so the read mirrors the write exactly.
-        //
-        // `.insertID` (0xC8) has NO read case on purpose: the write is addressed
-        // by INSERT (see buildWriteRequest), while the daemon's unused
-        // `getMicPreInsert` (SymphonyIOControl.cpp:1840-1856) is addressed by
-        // channel. The two disagree and nothing in the daemon ever calls the
-        // getter, so there is no verified read encoding to pin. Insert state is
-        // restored from `ChannelStateStore`, like every other per-channel value
-        // (Symphony IO MKI vendor EP0 reads fail anyway — see CLAUDE.md).
+        // HD/Standalone recall indexes 0xC8 by INSERT; its byte is a channel
+        // mask (SymphonyIOBoard_MicPre8ch.cpp:2239-2251). Audio transports
+        // retain their saved-state path and do not request this table.
+        case .insertID where controlOnlyInserts:
+            guard address.element < 8 else { throw DeviceConnectionError.invalidElement(address.element) }
+            return USBControlRequest(direction: .read, request: SymphonyIOCommand.insert.rawValue,
+                                     index: channel, data: Data(count: 1))
         case .groupID:
             return SymphonyIORequestBuilder.getChannelGroup(channel: channel)
         case .insertReturnEnable:
@@ -385,13 +382,14 @@ public enum SymphonyIOPropertyMapper {
     /// constants, so "Line 1-2" is 0. The previous default of 1 pre-seeded the
     /// sibling nibble with "Line 3-4".
     static let headphoneRegister = HeadphoneAssignmentRegister()
+    @TaskLocal static var recordedHeadphones: HeadphoneAssignmentRegister?
 
     /// Build a headphone-assignments write that preserves the sibling nibble.
     private static func headphoneAssignmentsRequest(
         settingHP1 hp1: UInt8? = nil,
         settingHP2 hp2: UInt8? = nil
     ) -> USBControlRequest {
-        headphoneRegister.request(settingHP1: hp1, settingHP2: hp2)
+        (recordedHeadphones ?? headphoneRegister).request(settingHP1: hp1, settingHP2: hp2)
     }
 
     // MARK: - Write Request
@@ -954,7 +952,7 @@ public enum SymphonyIOPropertyMapper {
         // Single-byte UInt32 values
         case .micGain, .instrumentGain, .softLimit, .analogIOType, .digitalRefLevel,
              .opticalInFormat, .opticalOutFormat, .spdifReplaceID, .spdifMirrorID,
-             .deviceMode, .speakerOutputMode, .groupID,
+             .deviceMode, .speakerOutputMode, .groupID, .insertID,
              .primaryBoardType, .secondaryBoardType:
             guard let byte = data.first else {
                 throw DeviceConnectionError.transportError("Empty uint8 response")

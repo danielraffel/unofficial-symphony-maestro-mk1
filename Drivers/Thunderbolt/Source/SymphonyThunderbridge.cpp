@@ -710,13 +710,19 @@ struct SymphonyThunderbridge_IVars {
     // requestedPortMode: what the selector last asked for. All three atomic.
     uint32_t  portMode;
     uint32_t  ioChannels;
+    bool      converterRecoveryUsed[2]; // xlinkQueue; cleared on observed clock loss or wake
+    bool      converterRecoveryAborted;
+    unsigned  recoveringConverterPort; // 1 or 2 during the qualified walk, otherwise zero
     uint32_t  requestedPortMode;
     uint32_t  port2AudioFlags;       // atomic; outcome + reason bits of kSymphonyPort2Audio*
     uint32_t  port2ModeChanges;      // 32<->64 changes of the card since Start()
     bool      port2ClockingProblem;  // port-2 LED state, xlinkQueue only
     bool      port2ResumeUnitSeen;   // a returned unit has been observed for the saved 64 request
-    uint64_t  port2ResumeProbeNs;    // xlinkQueue; last time port 2 was switched on just to look
-    uint32_t  port2ResumeProbes;     // xlinkQueue; active looks since the 64 request (stop after 20)
+    uint32_t  port2Search;          // atomic snapshot: status in low byte, last miss in next
+    uint64_t  port2SearchDeadline;  // xlinkQueue owns the schedule
+    bool      port2SearchProbing;   // only the current port-2 probe checks this deadline
+    uint64_t  port2NextProbe;
+    unsigned  port2ProbeDelay;
     // EnablePort2Audio gave up because a stop or power-down began after it had
     // enabled port 2, and wrote nothing more. The next link-watch tick that
     // reaches the card at 32 channels disables port 2 again. xlinkQueue only.
@@ -852,6 +858,10 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars)
     return true;
 }
 
+#ifndef SYMPHONY_PORT_SEARCH_NOW_NS
+#define SYMPHONY_PORT_SEARCH_NOW_NS() clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+#endif
+
 // Admission check for every block on the serial xlinkQueue (and the rate
 // transaction) that touches the card. Replaces the former
 // txShutdown/stopping/pciDevice triple with the same checks plus reachability.
@@ -867,8 +877,38 @@ static bool XLinkTxAdmissible(SymphonyThunderbridge_IVars *ivars, bool probeEndp
     // cached hwSuspended/providerPowerOff flags that the health loop updates.
     // Avoid a second PCI config-space probe on every poll so the normal BAR
     // register sequence remains byte-for-byte unchanged.
-    if (!probeEndpoint) return true;
+    if (!probeEndpoint && ivars->port2SearchProbing &&
+        SYMPHONY_PORT_SEARCH_NOW_NS() >= ivars->port2SearchDeadline) return false;
+    if (!probeEndpoint) return !ivars->recoveringConverterPort ||
+        (!ivars->converterRecoveryAborted &&
+         !__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE));
     return HardwareReachable(ivars);
+}
+
+// pci2k5_sys.h: RX18 and data-link down events are write-one-to-clear.
+static constexpr uint32_t kDownStickyMask = kXLinkRX18DownSticky | 0x00000010u;
+
+// During the extra enumeration, check the PCI endpoint and the converter cable
+// after each sleep. Other transactions keep their established register sequence.
+static bool SleepDuringEnumeration(SymphonyThunderbridge_IVars *ivars, unsigned ms, bool checkCable = true)
+{
+    if (ms) IOSleep(ms);
+    if (!ivars || !ivars->recoveringConverterPort) return true;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    if (!XLinkTxAdmissible(ivars)) {
+        ivars->converterRecoveryAborted = true;
+        return false;
+    }
+    if (!checkCable) return true;
+    const bool second = ivars->recoveringConverterPort == 2;
+    uint32_t clk = 0, status = 0;
+    ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLinkClocking, &clk);
+    ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, second ? kRegXLink2Status : kRegXLink1Status, &status);
+    if (clk != UINT32_MAX && (clk & (second ? kXLinkRX2ClockDetect : kXLinkRX1ClockDetect)) &&
+        !(status & kXLinkDataDownCurrent)) return true;
+    ivars->converterRecoveryAborted = true;
+    return false;
 }
 
 // Stop()-time variant: 'stopping' is already set, so ask only whether the
@@ -1210,7 +1250,7 @@ static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRe
         dev->MemoryRead32(memIndex, txRegister, &txReg);
         if (!(txReg & kXLinkCmdBusyBit))
             goto send;
-        IOSleep(1);
+        if (!SleepDuringEnumeration(ivars, 1, i % 10 == 9)) return false;
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
     return false;  // Timeout
@@ -1410,7 +1450,7 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
     for (int ms = 0; ms < 20; ms++) {
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t word = 0;
-        while (ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word, ivars)) {
+        for (unsigned n = 0; n < 256 && ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word, ivars); ++n) {
             const uint8_t slot    = (uint8_t)((word & 0x0F000000u) >> 24);
             const uint8_t rxAddr  = (uint8_t)((word & 0x007E0000u) >> 17);
             const uint8_t rxCmd   = (uint8_t)((word & 0x0001FE00u) >> 9);
@@ -1419,7 +1459,7 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
             *outReply = (uint8_t)((word & 0x000001FEu) >> 1);
             return true;
         }
-        IOSleep(1);
+        if (!SleepDuringEnumeration(ivars, 1, ms % 10 == 9)) return false;
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
     return false;
@@ -1440,6 +1480,18 @@ static bool ProbeRepliesAreConverters(const XLinkUnitProbeReply &reply)
         || routing == kConverterRoutingDA || routing == kConverterRoutingDD;
 }
 
+static void LogEnumerationProbe(unsigned port, uint8_t address, const XLinkUnitProbeReply &reply,
+                                bool symphony = false)
+{
+    const bool converter = ProbeRepliesAreConverters(reply);
+    const bool valid = symphony || converter || (reply.inquireOK && reply.xtdOK &&
+        ConverterRouting(reply.inquire, reply.xtd) == kConverterRoutingSymphony);
+    STLOG("Port %u %{public}s probe address %u: %{public}s, %{public}s (INQUIRE %{public}s 0x%02x, XTD %{public}s 0x%02x)",
+          port, address ? "addressed" : "broadcast", address, valid ? "valid" : "invalid",
+          symphony || (valid && !converter) ? "Symphony I/O" : converter ? "converter routing" : "unknown",
+          reply.inquireOK ? "reply" : "miss", reply.inquire, reply.xtdOK ? "reply" : "miss", reply.xtd);
+}
+
 // Probe one already-addressed unit with the same routing validity test used by
 // the broadcast enumeration path. The two reads are individually bounded by
 // XLinkInquireOn's 20 ms receive window.
@@ -1458,6 +1510,7 @@ static bool ProbeXLinkUnitOn(IOPCIDevice *dev, uint8_t memIndex,
                                 addr, kXLinkCmdXtdInquire, &out->xtd,
                                 pcieOrder, ivars);
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    LogEnumerationProbe(txRegister == kRegXLink1TX ? 1 : 2, addr, *out);
     return ProbeRepliesAreConverters(*out);
 }
 
@@ -1772,7 +1825,7 @@ static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusReg
     for (int pass = 0; pass < maxPasses; pass++) {
         bool slipFree = true;
         for (int i = 0; i < 5; i++) {
-            IOSleep(50);
+            if (!SleepDuringEnumeration(ivars, 50)) return false;
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             uint32_t status = 0;
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
@@ -2437,13 +2490,15 @@ static void ConvSnapshot(const SymphonyThunderbridge_IVars *ivars, ConvSnapshotD
 // A query that carries a data byte (AUTH_READ takes the byte index), else like
 // XLinkInquireOn.
 static bool XLinkQueryOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister, uint64_t rxRegister,
-                         uint8_t addr, uint8_t cmd, uint8_t data, uint8_t *outReply, bool pcieOrder)
+                         uint8_t addr, uint8_t cmd, uint8_t data, uint8_t *outReply, bool pcieOrder,
+                         SymphonyThunderbridge_IVars *ivars = nullptr)
 {
-    if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, data))
+    if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, data, ivars))
         return false;
     for (int ms = 0; ms < 20; ms++) {
         uint32_t word = 0;
-        while (ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word)) {
+        if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+        for (unsigned n = 0; n < 256 && ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &word, ivars); ++n) {
             const uint8_t slot   = (uint8_t)((word & 0x0F000000u) >> 24);
             const uint8_t rxAddr = (uint8_t)((word & 0x007E0000u) >> 17);
             const uint8_t rxCmd  = (uint8_t)((word & 0x0001FE00u) >> 9);
@@ -2452,7 +2507,7 @@ static bool XLinkQueryOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister
             *outReply = (uint8_t)((word & 0x000001FEu) >> 1);
             return true;
         }
-        IOSleep(1);
+        if (!SleepDuringEnumeration(ivars, 1, ms % 10 == 9)) return false;
     }
     return false;
 }
@@ -2463,20 +2518,20 @@ static bool XLinkQueryOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister
 // reports the result (kSymphonyConvUnitAuthRan/AuthOK) but refuses nothing: the
 // check only protects the host, and a mistake here would lock out real units.
 static uint32_t AuthenticateConverter(SymphonyThunderbridge_IVars *ivars, uint64_t tx, uint64_t rx,
-                                      uint8_t addr, uint8_t routing, uint8_t inquire, int port)
+                                      uint8_t addr, uint8_t routing, uint8_t inquire, unsigned port)
 {
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
     if (ivars->convAuthState == 0) ivars->convAuthState = 0x2545F491u;
     uint8_t out[kConverterAuthBytes], in[kConverterAuthBytes] = {};
     ConverterAuthChallenge(ivars->convAuthState, out);
-    bool ok = SendXLinkCommandOn(dev, mi, tx, addr, kXLinkCmdAuthStart, 0);
+    bool ok = SendXLinkCommandOn(dev, mi, tx, addr, kXLinkCmdAuthStart, 0, ivars);
     for (uint32_t i = 0; ok && i < kConverterAuthBytes; i++)
-        ok = SendXLinkCommandOn(dev, mi, tx, addr, kXLinkCmdAuthWrite, out[i]);
+        ok = SendXLinkCommandOn(dev, mi, tx, addr, kXLinkCmdAuthWrite, out[i], ivars);
     for (uint32_t i = 0; ok && i < kConverterAuthBytes; i++)
-        ok = XLinkQueryOn(dev, mi, tx, rx, addr, kXLinkCmdAuthRead, (uint8_t)i, &in[i], ivars->isLegacyPCIe2100);
+        ok = XLinkQueryOn(dev, mi, tx, rx, addr, kXLinkCmdAuthRead, (uint8_t)i, &in[i], ivars->isLegacyPCIe2100, ivars);
     const bool verified = ok && ConverterAuthVerify(out, in, ConverterAuthDeviceInfo(routing, inquire));
-    STLOG("Converter: port %d unit %u authentication %{public}s", port, addr,
+    STLOG("Converter: port %u unit %u authentication %{public}s", port, addr,
           !ok ? "did not complete" : verified ? "verified" : "FAILED (reported, unit kept)");
     return kSymphonyConvUnitAuthRan | (verified ? kSymphonyConvUnitAuthOK : 0u);
 }
@@ -2691,6 +2746,11 @@ static void UnmuteConverterUnits(SymphonyThunderbridge_IVars *ivars, uint64_t tx
         if (!SendXLinkCommandOn(ivars->pciDevice, ivars->barMemoryIndex, tx, addr, kXLinkCmdUnmute, 0x80))
             STERR("Converter: UNMUTE to unit %u timed out", addr);
 }
+
+static bool Port2UnitIsConverter(uint32_t word);
+
+static bool RecoverConverterChain(SymphonyThunderbridge_IVars *ivars, unsigned port,
+                                  double rate, uint8_t rateCode, uint32_t *units, uint32_t &unitCount);
 
 static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rate,
                                   SymphonyLinkInitResult *out)
@@ -2978,6 +3038,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         // unanswered (a Symphony I/O that loses one read and answers INQUIRE
         // like a converter answers the later ones and stays a Symphony I/O).
         bool convCandidate = false;
+        bool downstreamMiss = false;
         bool knownChain = false;       // the same converters as before (re-initialisation)
         uint32_t convCandidateUnits[kXLinkMaxDevices] = {};
         uint32_t convCandidateCount = 0;
@@ -3027,6 +3088,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                              symphonyAddr, kXLinkCmdXtdInquire, &xtd,
         ivars->isLegacyPCIe2100))
                 probe |= kUnitProbeXtdOK | ((uint32_t)xtd << 8);
+            LogEnumerationProbe(1, 1, {bool(probe & kUnitProbeInquireOK), bool(probe & kUnitProbeXtdOK), inquire, xtd});
             STLOG("Unit probe: no Symphony I/O answer; INQUIRE %{public}s 0x%02x, XTD_INQUIRE %{public}s 0x%02x",
                   (probe & kUnitProbeInquireOK) ? "replied" : "no reply", inquire,
                   (probe & kUnitProbeXtdOK) ? "replied" : "no reply", xtd);
@@ -3069,6 +3131,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                                                     kXLinkCmdAddrAll, kXLinkCmdInquire, &next,
                                                     ivars->isLegacyPCIe2100, ivars) && (next >> 4) != 0;
                         if (!XLinkTxAdmissible(ivars, false)) return false;
+                        if (!nextAnswered)
+                            STLOG("Port 1 broadcast probe address 0 for position %u: invalid, no unit (INQUIRE 0x%02x)", addr, next);
                         if (nextAnswered) {
                             if (attempt) STLOG("Unit probe: downstream unit after address %u answered on retry %d",
                                                addr - 1, attempt);
@@ -3092,6 +3156,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                         }
                     }
                     if (!nextAnswered) {
+                        downstreamMiss = addr == 2 && priorConverter;
                         STLOG("Unit probe: no further unit after address %u", addr - 1);
                         break;
                     }
@@ -3108,6 +3173,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                                      kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
                         if (!XLinkTxAdmissible(ivars, false)) return false;
                     }
+                    if (!keptAddress)
+                        LogEnumerationProbe(1, 0, {nextAnswered, nextXtdOK, next, nextXtd});
                     if (!keptAddress && !SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
                                                            kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars)) {
                         STERR("Unit probe: could not address unit %u", addr);
@@ -3244,19 +3311,37 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
               "hp1Volume=%u hp1Mute=%u hp2Volume=%u hp2Mute=%u activeSet=0x%02x",
               startupMode, startupVolume, startupMute, startupHP1Volume,
               startupHP1Mute, startupHP2Volume, startupHP2Mute, startupActiveSet);
-        if (convCandidate && !vendorAnswered && !ivars->symphonyAnsweredSinceStart) {
-            uint32_t units[kXLinkMaxDevices];
-            for (uint32_t u = 0; u < kXLinkMaxDevices; u++) units[u] = convCandidateUnits[u];
-            const uint32_t unitCount = convCandidateCount;
-
-            {
-                uint8_t type1 = 0;   // BusInit asks every unit its DEVICE_TYPE at its address
-                XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, 1, kXLinkCmdDeviceType, &type1,
-                             ivars->isLegacyPCIe2100);
-            }
+        auto *units = convCandidateUnits;
+        auto &unitCount = convCandidateCount;
+        bool useConverters = convCandidate && !vendorAnswered && !ivars->symphonyAnsweredSinceStart;
+        if (useConverters) {
+            uint8_t type1 = 0;
+            const bool typeOK = XLinkInquire(ivars->pciDevice, ivars->barMemoryIndex, 1,
+                kXLinkCmdDeviceType, &type1, ivars->isLegacyPCIe2100);
             units[0] |= AuthenticateConverter(ivars, kRegXLink1TX, kRegXLink1RX, 1,
                                               ConverterUnitRouting(units[0]),
                                               (uint8_t)(units[0] & kSymphonyConvUnitInquireMask), 1);
+            // The parent asks once here. An ambiguous unit that stays silent
+            // keeps that exact sequence, including the original authentication.
+            if (downstreamMiss && (!typeOK || type1 != kSymphonyXLinkDeviceTypeSymphonyIO) &&
+                (ConverterUnitRouting(units[0]) != kConverterRoutingDD || typeOK)) {
+                if (typeOK) units[0] |= kSymphonyPort2UnitTypeOK | (uint32_t(type1) << kSymphonyPort2UnitTypeShift);
+                if (!RecoverConverterChain(ivars, 0, rate, rateCode, units, unitCount)) return false;
+                useConverters = unitCount && Port2UnitIsConverter(units[0]) && UnitsAreConverters(units, unitCount);
+                for (unsigned u = 0; u < unitCount; ++u)
+                    units[u] &= kSymphonyConvUnitAuthOK | kSymphonyConvUnitAuthRan | kSymphonyConvUnitAddressed |
+                                kSymphonyConvUnitXtdOK | kSymphonyConvUnitInquireOK | 0xffff;
+                uint32_t probe = kUnitProbeRan;
+                if (units[0] & kSymphonyConvUnitInquireOK) probe |= kUnitProbeInquireOK | (units[0] & 0xff);
+                if (units[0] & kSymphonyConvUnitXtdOK) probe |= kUnitProbeXtdOK | (units[0] & 0xff00);
+                for (uint32_t u = 1; u < unitCount; ++u)
+                    probe |= ((units[u] >> 4) & 15u) << (16 + 4 * (u - 1));
+                ivars->unitProbeWord = probe;
+            } else {
+                STLOG("Port 1 qualified recovery not needed, first pass found %u unit(s)", unitCount);
+            }
+        }
+        if (useConverters) {
             ConvSetPort(ivars, 0, true, unitCount, units);
             __atomic_or_fetch(&ivars->convFlags, kSymphonyConvPort1Converters, __ATOMIC_RELEASE);
             STLOG("Converter: port 1 carries %u converter unit(s); Symphony I/O set-up skipped", unitCount);
@@ -3312,7 +3397,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             // answers, never publish the converter word from the earlier
             // timeout/INQUIRE race (the app decodes this word independently
             // of the converter-state selector).
-            ivars->unitProbeWord = 0;
+            if (unitCount || vendorAnswered) ivars->unitProbeWord = 0;
             ConvSetPort(ivars, 0, false, 0, nullptr);
             __atomic_and_fetch(&ivars->convFlags, ~(kSymphonyConvPort1Converters | kSymphonyConvRoutingApplied), __ATOMIC_RELEASE);
         }
@@ -3323,6 +3408,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         out->hp1Mute = (startupHP1Mute != 0 || startupHP1Volume >= 64);
         out->hp2Attenuation = startupHP2Volume;
         out->hp2Mute = (startupHP2Mute != 0 || startupHP2Volume >= 64);
+        if (vendorAnswered) STLOG("Port 1 addressed probe address 1: valid Symphony I/O vendor reply, no qualified recovery");
         out->levelsRead = vendorAnswered;
         out->speakerLevelRead = speakerLevelRead;
         out->speakerMuteRaw = startupMute != 0;
@@ -3890,19 +3976,365 @@ static bool Port2UnitIsSymphony(uint32_t word)
            (word >> kSymphonyPort2UnitTypeShift) == kSymphonyXLinkDeviceTypeSymphonyIO;
 }
 
-static bool Port2UnitIsConverter(uint32_t word)
+static bool IdentifiesConverter(uint32_t word)
 {
     // A single-card Symphony I/O can report 0x0F. Require the type reply to
     // rule it out for that routing byte before changing the command sequence.
-    return (word & kSymphonyPort2UnitAddressed) && !Port2UnitIsSymphony(word) &&
+    return !Port2UnitIsSymphony(word) &&
            UnitsAreConverters(&word, 1) &&
            (ConverterUnitRouting(word) != kConverterRoutingDD || (word & kSymphonyPort2UnitTypeOK));
 }
 
-static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
+static bool Port2UnitIsConverter(uint32_t word)
+{
+    return (word & kSymphonyPort2UnitAddressed) && IdentifiesConverter(word);
+}
+
+// BusInit walks each bus in the same order. A retained address needs no SET_ADDR.
+static bool EnumerateXLinkUnits(SymphonyThunderbridge_IVars *ivars, unsigned port, uint32_t *units,
+                                uint32_t &unitCount, uint32_t &flags, bool &downstreamMiss,
+                                uint32_t *firstProgress = nullptr)
+{
+    auto *dev = ivars->pciDevice;
+    const uint8_t mi = ivars->barMemoryIndex;
+    const auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+    const auto rx = port ? kRegXLink2RX : kRegXLink1RX;
+    for (uint8_t addr = 1; addr <= kXLinkMaxDevices; addr++) {
+        uint8_t inquire = 0, xtd = 0;
+        uint32_t word = 0;
+        bool keptAddress = false;
+        // Position 1 is asked up to five times, 250 ms apart: a
+        // Symphony I/O that an earlier probe addressed did not answer
+        // the broadcast address for the rest of a session (field
+        // report 6F64285E, 2026-11-20: found once, then "no reply" on
+        // every later probe until its link restarted). Each round asks
+        // the broadcast address, as BusInit did, and then address 1,
+        // as the original's link check asked a unit it already knew
+        // (CheckLinkStatus, XLink.cpp:2025-2031).
+        // The waiting rounds only while no audio runs (a switch to 64);
+        // the link watch's look with port 1 streaming asks once, so this
+        // queue is held about 80 ms longer there, not over a second.
+        const bool priorConverter = addr > 1 && unitCount > 0 &&
+            (port == 0 ? UnitsAreConverters(&units[unitCount - 1], 1) : Port2UnitIsConverter(units[unitCount - 1]));
+        const int rounds = (addr == 1 && !__atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE))
+            ? 5 : (priorConverter ? kConverterDownstreamProbeRetries + 1 : 1);
+        for (int round = 0; round < rounds; round++) {
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            if (round) {
+                if (!SleepDuringEnumeration(ivars, priorConverter ? kConverterDownstreamProbeDelayMs : 250)) return false;
+                if (!XLinkTxAdmissible(ivars, false)) return false;
+            }
+            word = 0; inquire = 0; xtd = 0;
+            if (XLinkInquireOn(dev, mi, tx, rx,
+                               kXLinkCmdAddrAll, kXLinkCmdInquire, &inquire,
+                               ivars->isLegacyPCIe2100, ivars))
+                word |= kSymphonyPort2UnitInquireOK | inquire;
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            if (XLinkInquireOn(dev, mi, tx, rx,
+                               kXLinkCmdAddrAll, kXLinkCmdXtdInquire, &xtd,
+                               ivars->isLegacyPCIe2100, ivars))
+                word |= kSymphonyPort2UnitXtdOK | ((uint32_t)xtd << 8);
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            const bool channelsPresent = ((xtd & 0xF0) | ((inquire & 0xF0) >> 4)) != 0;
+            LogEnumerationProbe(port + 1, 0, {bool(word & kSymphonyPort2UnitInquireOK),
+                                               bool(word & kSymphonyPort2UnitXtdOK), inquire, xtd});
+            if (channelsPresent) {
+                if (round && priorConverter)
+                    STLOG("Port %u probe: downstream unit after address %u answered on retry %d",
+                          port + 1, addr - 1, round);
+                break;
+            }
+            if (addr > 1) {
+                if (round + 1 < rounds)
+                    STLOG("Port %u probe: downstream unit after address %u missed broadcast INQUIRE, retry %d/%d",
+                          port + 1, addr - 1, round + 1, kConverterDownstreamProbeRetries);
+                continue;   // only the downstream broadcast probe is retried
+            }
+            uint8_t i1 = 0, x1 = 0;
+            uint32_t w1 = 0;
+            if (XLinkInquireOn(dev, mi, tx, rx, 1, kXLinkCmdInquire, &i1,
+                               ivars->isLegacyPCIe2100, ivars))
+                w1 |= kSymphonyPort2UnitInquireOK | i1;
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            if (XLinkInquireOn(dev, mi, tx, rx, 1, kXLinkCmdXtdInquire, &x1,
+                               ivars->isLegacyPCIe2100, ivars))
+                w1 |= kSymphonyPort2UnitXtdOK | ((uint32_t)x1 << 8);
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            uint8_t t1 = 0;
+            // One type inquiry per identification round, as on the shipping
+            // streaming watch. A stopped probe may try the whole round again.
+            const bool typeOK = ((x1 & 0xf0) || (i1 >> 4)) &&
+                XLinkInquireOn(dev, mi, tx, rx, 1, kXLinkCmdDeviceType, &t1, ivars->isLegacyPCIe2100, ivars);
+            const bool symphony = typeOK && t1 == kSymphonyXLinkDeviceTypeSymphonyIO;
+            const XLinkUnitProbeReply earlier{bool(w1 & kSymphonyPort2UnitInquireOK),
+                                              bool(w1 & kSymphonyPort2UnitXtdOK), i1, x1};
+            LogEnumerationProbe(port + 1, 1, earlier, symphony);
+            if (symphony || (ProbeRepliesAreConverters(earlier) &&
+                             (ConverterRouting(i1, x1) != kConverterRoutingDD || typeOK))) {
+                inquire = i1; xtd = x1; word = w1 | kSymphonyPort2UnitKeptAddress;
+                if (typeOK) word |= kSymphonyPort2UnitTypeOK | (uint32_t(t1) << kSymphonyPort2UnitTypeShift);
+                keptAddress = true;
+                STLOG("Port %u probe: unit 1 answers at address 1, not the broadcast address — kept from an earlier probe", port + 1);
+                break;
+            }
+        }
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+        const uint8_t channelsAfterBroadcast = (uint8_t)((xtd & 0xF0) |
+                                                          ((inquire & 0xF0) >> 4));
+        if (addr > 1 && priorConverter && channelsAfterBroadcast == 0) {
+            XLinkUnitProbeReply earlier;
+            if (ProbeXLinkUnitOn(dev, mi, tx, rx,
+                                 addr, ivars->isLegacyPCIe2100, ivars, &earlier)) {
+                inquire = earlier.inquire;
+                xtd = earlier.xtd;
+                word = (earlier.inquireOK ? kSymphonyPort2UnitInquireOK | earlier.inquire : 0)
+                      | (earlier.xtdOK ? kSymphonyPort2UnitXtdOK | ((uint32_t)earlier.xtd << 8) : 0);
+                keptAddress = true;
+                STLOG("Port %u probe: unit %u answered at its earlier address", port + 1, addr);
+            }
+        }
+        // The original's test for "a unit is here": any channel-group bit
+        // in either reply (CONVERT_ROUTING_COMMANDS_TO_NEW_FORMAT,
+        // XLinkRegisters.h:444; the low nibbles are not channel bits).
+        const uint8_t channels = (uint8_t)((xtd & 0xF0) | ((inquire & 0xF0) >> 4));
+        if (channels == 0) {
+            downstreamMiss = addr == 2 && priorConverter;
+            STLOG("Port %u probe: no %{public}sunit at position %u (INQUIRE %{public}s 0x%02x, XTD_INQUIRE %{public}s 0x%02x)",
+                  port + 1, addr > 1 ? "further " : "", addr,
+                  (word & kSymphonyPort2UnitInquireOK) ? "replied" : "no reply", inquire,
+                  (word & kSymphonyPort2UnitXtdOK) ? "replied" : "no reply", xtd);
+            // Keep what the first position said even when it is not a
+            // unit we recognise: that reply is the evidence.
+            if (addr == 1 && word != 0 && !ivars->recoveringConverterPort) units[unitCount++] = word;
+            break;
+        }
+        // dext 139: every unit gets the rest of BusInit's sequence
+        // (XLink.cpp:603-654), as the original sent it to converters and
+        // Symphony I/Os alike: the firmware and DEVICE_TYPE queries,
+        // SET_ADDR, DEVICE_TYPE at its address (the answer that says
+        // whether it is a Symphony I/O) and the authentication before
+        // PASS_COMMANDS. A unit that kept its address is not asked at
+        // the broadcast address or addressed again.
+        uint8_t scratch = 0, type = 0;
+        if (!keptAddress) {
+            XLinkInquireOn(dev, mi, tx, rx, kXLinkCmdAddrAll,
+                           kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
+            XLinkInquireOn(dev, mi, tx, rx, kXLinkCmdAddrAll,
+                           kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
+            XLinkInquireOn(dev, mi, tx, rx, kXLinkCmdAddrAll,
+                           kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
+        }
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+        const bool addressed = keptAddress ||
+            SendXLinkCommandOn(dev, mi, tx, kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars);
+        bool typeOK = false;
+        if (addressed) {
+            // Asked up to three times: one lost answer would make a
+            // Symphony I/O a converter until the next probe. (The
+            // original asked again on every link check, XLink.cpp:2031.)
+            for (int attempt = 0; attempt < 3 && !typeOK; attempt++)
+                typeOK = XLinkInquireOn(dev, mi, tx, rx, addr,
+                                        kXLinkCmdDeviceType, &type, ivars->isLegacyPCIe2100, ivars);
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            if (typeOK) word = (word & 0x00ffffffu) | kSymphonyPort2UnitTypeOK |
+                               ((uint32_t)type << kSymphonyPort2UnitTypeShift);
+            word |= AuthenticateConverter(ivars, tx, rx, addr, channels, inquire, port + 1);
+            if (firstProgress && addr == 1) *firstProgress = word;
+        }
+        if (!addressed ||
+            !SendXLinkCommandOn(dev, mi, tx, addr, kXLinkCmdPassCommands, 1, ivars)) {
+            flags |= kSymphonyPort2FlagTxTimeout;
+            units[unitCount++] = ivars->recoveringConverterPort ? word & ~kSymphonyConvUnitAuthOK : word;
+            STERR("Port %u probe: could not address unit %u", port + 1, addr);
+            break;
+        }
+        // The recovery may need this receipt if the post-PASS settle is interrupted.
+        if (firstProgress && addr == 1) *firstProgress = word | kSymphonyPort2UnitAddressed;
+        if (!SleepDuringEnumeration(ivars, 5)) return false;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
+        units[unitCount++] = word | kSymphonyPort2UnitAddressed;
+        STLOG("Port %u probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x → channel groups 0x%02x, "
+              "DEVICE_TYPE %{public}s 0x%02x (%{public}s), addressed",
+              port + 1, addr, inquire, (word & kSymphonyPort2UnitXtdOK) ? "replied" : "no reply", xtd, channels,
+              typeOK ? "replied" : "no reply", type,
+              Port2UnitIsSymphony(word) ? "Symphony I/O" : "converter");
+    }
+    return true;
+}
+
+// The first walk ended at one known converter. A positively identified
+// replacement owns the port even if its setup was only partially successful.
+static bool RecoveryUnitNeedsRestore(uint32_t first, uint32_t second)
+{
+    if (Port2UnitIsSymphony(second)) return false;
+    if ((first & second & kSymphonyPort2UnitTypeOK) &&
+        (first >> kSymphonyPort2UnitTypeShift) != (second >> kSymphonyPort2UnitTypeShift)) return false;
+    if (!IdentifiesConverter(second)) return true;
+    if (ConverterUnitRouting(second) != ConverterUnitRouting(first)) return false;
+
+    // Addressed is the receipt for both SET_ADDR (or a retained address)
+    // and PASS_COMMANDS. KeptAddress only describes how the unit was found.
+    const uint32_t required = first & (kSymphonyPort2UnitAddressed | kSymphonyConvUnitAuthOK |
+                                       kSymphonyPort2UnitXtdOK | kSymphonyPort2UnitTypeOK);
+    return (second & required) != required;
+}
+
+static bool RecoverConverterChain(SymphonyThunderbridge_IVars *ivars, unsigned port,
+                                  double rate, uint8_t rateCode, uint32_t *units, uint32_t &unitCount)
+{
+    // A disabled second port can suppress clock detection. Only clock loss
+    // observed with that port enabled, or a real wake, rearms its recovery.
+    if (ivars->converterRecoveryUsed[port] ||
+        __atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE)) {
+        STLOG("Port %u qualified recovery skipped (already tried or streaming), keeping %u unit(s)", port + 1, unitCount);
+        return true;
+    }
+#ifdef SYMPHONY_TRACE_RECOVERY
+    SYMPHONY_TRACE_RECOVERY;
+#endif
+    if (!XLinkTxAdmissible(ivars)) return false;
+    auto *dev = ivars->pciDevice;
+    const auto mi = ivars->barMemoryIndex;
+    const auto statusReg = port ? kRegXLink2Status : kRegXLink1Status;
+    const auto tx = port ? kRegXLink2TX : kRegXLink1TX;
+    const auto rx = port ? kRegXLink2RX : kRegXLink1RX;
+    uint32_t clk = 0, status = 0;
+    ReadRegister(dev, mi, kRegXLinkClocking, &clk);
+    ReadRegister(dev, mi, statusReg, &status);
+    if (clk == UINT32_MAX || status == UINT32_MAX) return false;
+    if (!(clk & (port ? kXLinkRX2ClockDetect : kXLinkRX1ClockDetect)) ||
+        !(clk & (port ? kXLinkSR2Mask : kXLinkSR1Mask)) || (status & kXLinkDataDownCurrent)) {
+        STLOG("Port %u qualified recovery skipped (clock or data link absent), keeping %u unit(s)", port + 1, unitCount);
+        return true;
+    }
+    ivars->converterRecoveryUsed[port] = true;
+    ivars->converterRecoveryAborted = false;
+    ivars->recoveringConverterPort = port + 1;
+    struct EndRecovery {
+        unsigned &activePort;
+        ~EndRecovery() { activePort = 0; }
+    } end{ivars->recoveringConverterPort};
+    WriteRegister(dev, mi, statusReg, 0xffffffffu);
+    WriteRegister(dev, mi, tx, kXLinkResetCmd);
+    uint32_t found[kXLinkMaxDevices] = {}, count = 0, flags = 0, walkedFirst = 0;
+    bool miss = false;
+    const bool external = port || (ivars->convPort1 &&
+        (__atomic_load_n(&ivars->convConfig, __ATOMIC_ACQUIRE) & kSymphonyConvConfigClockExternal));
+    auto setClock = [&] {
+        return SendXLinkCommandOn(dev, mi, tx, external ? kXLinkCmdAddrAll : 1, kXLinkCmdSetExtLock, external, ivars);
+    };
+    // The first pass gives RX clock ten samples at 50 ms intervals. A
+    // data-down indication during that clock poll is not a clock timeout.
+    auto waitForClock = [&] {
+        for (unsigned poll = 0; poll < 10; ++poll) {
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            ReadRegister(dev, mi, kRegXLinkClocking, &clk);
+            if (clk == UINT32_MAX) return false;
+            if (clk & (port ? kXLinkRX2ClockDetect : kXLinkRX1ClockDetect)) return true;
+            if (!SleepDuringEnumeration(ivars, 50, false)) return false;
+        }
+        return false;
+    };
+    if (SleepDuringEnumeration(ivars, 200, false) && waitForClock() &&
+        SendXLinkCommandOn(dev, mi, tx, kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode, ivars) &&
+        (!port || SleepDuringEnumeration(ivars, 10, false)) && setClock()) {
+        const bool locked = WaitForLockOn(dev, mi, statusReg, kPort2LockRateChangeMs, ivars);
+        uint32_t measured = 0;
+        if (SleepDuringEnumeration(ivars, 250)) {
+            for (unsigned poll = 0; poll < 300; ++poll) {
+                measured = port ? GetActualClockRatePort2(dev, mi, ivars) : GetActualClockRate(dev, mi, ivars);
+                if (measured == (uint32_t)rate || !SleepDuringEnumeration(ivars, 10)) break;
+            }
+        }
+        const bool stable = measured == (uint32_t)rate && WaitForLockOn(dev, mi, statusReg, kPort2LockWordClockMs, ivars);
+        STLOG("Port %u qualified recovery waits: lock=%{public}s, measured=%u Hz (wanted %u), final lock=%{public}s",
+              port + 1, locked ? "locked" : "timeout", measured, (uint32_t)rate, stable ? "locked" : "unlocked");
+        if (XLinkTxAdmissible(ivars, false))
+            EnumerateXLinkUnits(ivars, port, found, count, flags, miss, &walkedFirst);
+    }
+    // An endpoint, power or Stop interruption ends all access. A converter
+    // cable transient invalidates this walk but need not invalidate the card.
+    if (!XLinkTxAdmissible(ivars)) return false;
+    if (ivars->converterRecoveryAborted) count = 0;
+    ivars->converterRecoveryAborted = false;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    STLOG("Port %u qualified recovery found %u unit(s), first pass found %u", port + 1, count, unitCount);
+
+    if (count == 0 || (count == 1 && RecoveryUnitNeedsRestore(units[0], found[0]))) {
+        // Recovery is entered only for a single-unit first pass. Identify the
+        // unit again after reset before restoring its address and pass-through.
+        const uint32_t first = units[0];
+        if (SleepDuringEnumeration(ivars, 0, false) && waitForClock() && (!port || setClock())) {
+            uint8_t inquire = 0, xtd = 0;
+            auto ask = [&](uint8_t addr, uint8_t cmd, uint8_t &reply) {
+                return XLinkInquireOn(dev, mi, tx, rx, addr, cmd, &reply, ivars->isLegacyPCIe2100, ivars);
+            };
+            // Clock can return before data. Retry only identification while the
+            // cable is transient; an unanswered healthy bus keeps its normal result.
+            bool keptAddress = false, identified = false;
+            for (unsigned poll = 0; poll < 10; ++poll) {
+                const bool broadcast = ask(0, kXLinkCmdInquire, inquire);
+                uint8_t addressedReply = 0;
+                keptAddress = ask(1, kXLinkCmdInquire, addressedReply);
+                if (keptAddress) inquire = addressedReply;
+                identified = keptAddress || broadcast;
+                if (identified || !ivars->converterRecoveryAborted) break;
+                ivars->converterRecoveryAborted = false;
+                if (!XLinkTxAdmissible(ivars) || !SleepDuringEnumeration(ivars, 50, false)) break;
+            }
+            bool matches = identified && inquire == uint8_t(first);
+            if (matches && (first & kSymphonyConvUnitXtdOK))
+                matches = ask(keptAddress ? 1 : 0, kXLinkCmdXtdInquire, xtd) && xtd == uint8_t(first >> 8);
+            if (matches && !keptAddress)
+                matches = SendXLinkCommandOn(dev, mi, tx, 0, kXLinkCmdSetAddr, 1, ivars);
+            if (matches && (ConverterUnitRouting(first) == kConverterRoutingDD || (first & kSymphonyPort2UnitTypeOK))) {
+                uint8_t type = 0;
+                bool answered = false;
+                for (int attempt = 0; attempt < 3 && !answered; ++attempt)
+                    answered = ask(1, kXLinkCmdDeviceType, type);
+                matches = answered && type != kSymphonyXLinkDeviceTypeSymphonyIO &&
+                    (!(first & kSymphonyPort2UnitTypeOK) || type == (first >> kSymphonyPort2UnitTypeShift));
+            }
+            if (matches) {
+                // Only reuse work completed on this walk, at the address that
+                // just answered. A broadcast unit still needs the whole sequence.
+                const uint32_t identity = kSymphonyConvUnitInquireOK | 0xffu |
+                    ((first & walkedFirst & kSymphonyConvUnitXtdOK) ? 0xff00u : 0u) |
+                    ((first & walkedFirst & kSymphonyPort2UnitTypeOK) ? 0xff000000u : 0u);
+                const uint32_t completed = keptAddress && ((walkedFirst ^ first) & identity) == 0 ? walkedFirst : 0;
+                const bool authenticated = (completed & kSymphonyConvUnitAuthOK) ||
+                    (AuthenticateConverter(ivars, tx, rx, 1, ConverterUnitRouting(first), inquire, port + 1) &
+                     kSymphonyConvUnitAuthOK);
+                if (authenticated && ((completed & kSymphonyPort2UnitAddressed) ||
+                    SendXLinkCommandOn(dev, mi, tx, 1, kXLinkCmdPassCommands, 1, ivars))) {
+                    found[0] = first | kSymphonyConvUnitAuthRan | kSymphonyConvUnitAuthOK;
+                    count = 1;
+                }
+            }
+        }
+    }
+    if (!XLinkTxAdmissible(ivars)) return false;
+    ivars->converterRecoveryAborted = false;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
+    // Loss latched during our own reset/settling is not a subsequent recable.
+    ReadRegister(dev, mi, statusReg, &status);
+    const uint32_t down = status & kDownStickyMask;
+    if (status == UINT32_MAX) return false;
+    if (down) WriteRegister(dev, mi, statusReg, down);
+    unitCount = count;
+    for (unsigned i = 0; i < kXLinkMaxDevices; ++i) units[i] = i < count ? found[i] : 0;
+    return true;
+}
+
+static bool ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
                             int clockPolls)
 {
-    if (!XLinkTxAdmissible(ivars, false)) return;
+    ivars->port2SearchProbing = (__atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) & 0xff) == kSymphonyPort2SearchPending;
+    struct EndProbe {
+        bool &probing;
+        ~EndProbe() { probing = false; }
+    } end{ivars->port2SearchProbing};
+    if (!XLinkTxAdmissible(ivars, false)) return false;
     IOPCIDevice *dev = ivars->pciDevice;
     const uint8_t mi = ivars->barMemoryIndex;
     uint32_t flags = kSymphonyPort2FlagProbed;
@@ -3913,22 +4345,22 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
     if (rateCode == 0xFF) rateCode = kXLinkSRate44100;
 
     uint32_t gcsr2 = 0, clk = 0, status = 0;
-    if (!XLinkTxAdmissible(ivars, false)) return;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
     ReadRegister(dev, mi, kRegGCSR2, &gcsr2);
     // Port 2's receive clock and a detected rate, with the patience the port-1
     // bring-up has (the original read it five times, XLink.cpp:2631-2690).
     bool clock = false;
     for (int poll = 0; poll < clockPolls; poll++) {
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
         ReadRegister(dev, mi, kRegXLinkClocking, &clk);
         clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
         if (clock) break;
         IOSleep(50);
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
     }
-    if (!XLinkTxAdmissible(ivars, false)) return;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
     ReadRegister(dev, mi, kRegXLink2Status, &status);
-    if (!XLinkTxAdmissible(ivars, false)) return;
+    if (!XLinkTxAdmissible(ivars, false)) return false;
     const bool dataUp = (status & kXLinkDataDownCurrent) == 0;
     STLOG("Port 2 probe (%{public}s): XLinkClocking=0x%08x RX2_clock=%u SR2_bits=0x%02x, "
           "XLink2Status=0x%08x data_link=%{public}s slip=%u slave_mode=%u, GCSR2=0x%08x port2_disabled=%u",
@@ -3948,16 +4380,16 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
     } else {
         // Clear the latched status and reset the bus (ResetBus, XLink.cpp:2089),
         // then the rate, as ResetBus did.
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
         WriteRegister(dev, mi, kRegXLink2Status, 0xFFFFFFFF);
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
         WriteRegister(dev, mi, kRegXLink2TX, kXLinkResetCmd);
         IOSleep(200);
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
         bool sent = SendXLinkCommandOn(dev, mi, kRegXLink2TX,
                                        kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode, ivars);
         IOSleep(10);
-        if (!XLinkTxAdmissible(ivars, false)) return;
+        if (!XLinkTxAdmissible(ivars, false)) return false;
         // Every bus after the first takes external word clock: SET_EXT_LOCK to
         // the broadcast address with data 1 (SetWCMaster(bus, TRUE) → SetExtLock).
         sent = sent && SendXLinkCommandOn(dev, mi, kRegXLink2TX,
@@ -3969,167 +4401,44 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
             // BusInit's initial data-link check is the short wait. Changing
             // the word-clock source is the original 5-second WC-change wait.
             const bool dataLocked = WaitForPort2Lock(dev, mi, kPort2LockShortMs, ivars);
-            if (!XLinkTxAdmissible(ivars, false)) return;
+            if (!XLinkTxAdmissible(ivars, false)) return false;
             const bool locked = dataLocked && WaitForPort2Lock(dev, mi, kPort2LockWordClockMs, ivars);
-            if (!XLinkTxAdmissible(ivars, false)) return;
+            if (!XLinkTxAdmissible(ivars, false)) return false;
+            if (ivars->converterRecoveryUsed[1]) {
+                // This first-pass reset can latch the same losses as the recovery reset.
+                uint32_t settled = 0;
+                ReadRegister(dev, mi, kRegXLink2Status, &settled);
+                if (settled == UINT32_MAX) return false;
+                if (settled & kDownStickyMask) WriteRegister(dev, mi, kRegXLink2Status, settled & kDownStickyMask);
+            }
             if (locked) flags |= kSymphonyPort2FlagLocked;
             STLOG("Port 2 probe: bus reset, rate %u Hz, external word clock; data link %{public}s",
                   (uint32_t)(rate + 0.5), locked ? "LOCKED" : "still slipping (continuing)");
 
-            for (uint8_t addr = 1; addr <= kXLinkMaxDevices; addr++) {
-                uint8_t inquire = 0, xtd = 0;
-                uint32_t word = 0;
-                bool keptAddress = false;
-                // Position 1 is asked up to five times, 250 ms apart: a
-                // Symphony I/O that an earlier probe addressed did not answer
-                // the broadcast address for the rest of a session (field
-                // report 6F64285E, 2026-11-20: found once, then "no reply" on
-                // every later probe until its link restarted). Each round asks
-                // the broadcast address, as BusInit did, and then address 1,
-                // as the original's link check asked a unit it already knew
-                // (CheckLinkStatus, XLink.cpp:2025-2031).
-                // The waiting rounds only while no audio runs (a switch to 64);
-                // the link watch's look with port 1 streaming asks once, so this
-                // queue is held about 80 ms longer there, not over a second.
-                const bool priorConverter = addr > 1 && unitCount > 0 && Port2UnitIsConverter(units[unitCount - 1]);
-                const int rounds = (addr == 1 && !__atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE))
-                    ? 5 : (priorConverter ? kConverterDownstreamProbeRetries + 1 : 1);
-                for (int round = 0; round < rounds; round++) {
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    if (round) {
-                        IOSleep(priorConverter ? kConverterDownstreamProbeDelayMs : 250);
-                        if (!XLinkTxAdmissible(ivars, false)) return;
+            bool downstreamMiss = false;
+            if (!EnumerateXLinkUnits(ivars, 1, units, unitCount, flags, downstreamMiss)) return false;
+            if (downstreamMiss) {
+                if (!RecoverConverterChain(ivars, 1, rate, rateCode, units, unitCount)) return false;
+                if (!unitCount) {
+                    ReadRegister(dev, mi, kRegXLinkClocking, &clk);
+                    ReadRegister(dev, mi, kRegXLink2Status, &status);
+                    if (clk == UINT32_MAX || status == UINT32_MAX) return false;
+                    flags &= ~(kSymphonyPort2FlagClockDetected | kSymphonyPort2FlagDataLinkUp);
+                    if ((clk & kXLinkRX2ClockDetect) && (clk & kXLinkSR2Mask)) {
+                        flags |= kSymphonyPort2FlagClockDetected;
+                        if (!(status & kXLinkDataDownCurrent)) flags |= kSymphonyPort2FlagDataLinkUp;
                     }
-                    word = 0; inquire = 0; xtd = 0;
-                    if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
-                                       kXLinkCmdAddrAll, kXLinkCmdInquire, &inquire,
-                                       ivars->isLegacyPCIe2100, ivars))
-                        word |= kSymphonyPort2UnitInquireOK | inquire;
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
-                                       kXLinkCmdAddrAll, kXLinkCmdXtdInquire, &xtd,
-                                       ivars->isLegacyPCIe2100, ivars))
-                        word |= kSymphonyPort2UnitXtdOK | ((uint32_t)xtd << 8);
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    const bool channelsPresent = ((xtd & 0xF0) | ((inquire & 0xF0) >> 4)) != 0;
-                    if (channelsPresent) {
-                        if (round && priorConverter)
-                            STLOG("Port 2 probe: downstream unit after address %u answered on retry %d",
-                                  addr - 1, round);
-                        break;
-                    }
-                    if (addr > 1) {
-                        if (round + 1 < rounds)
-                            STLOG("Port 2 probe: downstream unit after address %u missed broadcast INQUIRE, retry %d/%d",
-                                  addr - 1, round + 1, kConverterDownstreamProbeRetries);
-                        continue;   // only the downstream broadcast probe is retried
-                    }
-                    uint8_t i1 = 0, x1 = 0;
-                    uint32_t w1 = 0;
-                    if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdInquire, &i1,
-                                       ivars->isLegacyPCIe2100, ivars))
-                        w1 |= kSymphonyPort2UnitInquireOK | i1;
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    if (XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdXtdInquire, &x1,
-                                       ivars->isLegacyPCIe2100, ivars))
-                        w1 |= kSymphonyPort2UnitXtdOK | ((uint32_t)x1 << 8);
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    // Only a Symphony I/O is taken this way (the unit this was
-                    // seen on). A converter chain in that state would be found
-                    // one unit short, so it is left as "no unit", as before.
-                    uint8_t t1 = 0;
-                    if (((x1 & 0xF0) | ((i1 & 0xF0) >> 4)) != 0 &&
-                        XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1, kXLinkCmdDeviceType, &t1,
-                                       ivars->isLegacyPCIe2100, ivars) &&
-                        t1 == kSymphonyXLinkDeviceTypeSymphonyIO) {
-                        inquire = i1; xtd = x1; word = w1 | kSymphonyPort2UnitKeptAddress;
-                        keptAddress = true;
-                        STLOG("Port 2 probe: unit 1 answers at address 1, not the broadcast address — kept from an earlier probe");
-                        break;
-                    }
+                    if (!(flags & kSymphonyPort2FlagDataLinkUp)) flags &= ~kSymphonyPort2FlagLocked;
                 }
-                if (!XLinkTxAdmissible(ivars, false)) return;
-                const uint8_t channelsAfterBroadcast = (uint8_t)((xtd & 0xF0) |
-                                                                  ((inquire & 0xF0) >> 4));
-                if (addr > 1 && priorConverter && channelsAfterBroadcast == 0) {
-                    XLinkUnitProbeReply earlier;
-                    if (ProbeXLinkUnitOn(dev, mi, kRegXLink2TX, kRegXLink2RX,
-                                         addr, ivars->isLegacyPCIe2100, ivars, &earlier)) {
-                        inquire = earlier.inquire;
-                        xtd = earlier.xtd;
-                        word = (earlier.inquireOK ? kSymphonyPort2UnitInquireOK | earlier.inquire : 0)
-                              | (earlier.xtdOK ? kSymphonyPort2UnitXtdOK | ((uint32_t)earlier.xtd << 8) : 0);
-                        keptAddress = true;
-                        STLOG("Port 2 probe: unit %u answered at its earlier address", addr);
-                    }
-                }
-                // The original's test for "a unit is here": any channel-group bit
-                // in either reply (CONVERT_ROUTING_COMMANDS_TO_NEW_FORMAT,
-                // XLinkRegisters.h:444; the low nibbles are not channel bits).
-                const uint8_t channels = (uint8_t)((xtd & 0xF0) | ((inquire & 0xF0) >> 4));
-                if (channels == 0) {
-                    STLOG("Port 2 probe: no %{public}sunit at position %u (INQUIRE %{public}s 0x%02x, XTD_INQUIRE %{public}s 0x%02x)",
-                          addr > 1 ? "further " : "", addr,
-                          (word & kSymphonyPort2UnitInquireOK) ? "replied" : "no reply", inquire,
-                          (word & kSymphonyPort2UnitXtdOK) ? "replied" : "no reply", xtd);
-                    // Keep what the first position said even when it is not a
-                    // unit we recognise: that reply is the evidence.
-                    if (addr == 1 && word != 0) units[unitCount++] = word;
-                    break;
-                }
-                // dext 139: every unit gets the rest of BusInit's sequence
-                // (XLink.cpp:603-654), as the original sent it to converters and
-                // Symphony I/Os alike: the firmware and DEVICE_TYPE queries,
-                // SET_ADDR, DEVICE_TYPE at its address (the answer that says
-                // whether it is a Symphony I/O) and the authentication before
-                // PASS_COMMANDS. A unit that kept its address is not asked at
-                // the broadcast address or addressed again.
-                uint8_t scratch = 0, type = 0;
-                if (!keptAddress) {
-                    XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdXtdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
-                    XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdInquire, &scratch, ivars->isLegacyPCIe2100, ivars);
-                    XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, kXLinkCmdAddrAll,
-                                   kXLinkCmdDeviceType, &scratch, ivars->isLegacyPCIe2100, ivars);
-                }
-                if (!XLinkTxAdmissible(ivars, false)) return;
-                const bool addressed = keptAddress ||
-                    SendXLinkCommandOn(dev, mi, kRegXLink2TX, kXLinkCmdAddrAll, kXLinkCmdSetAddr, addr, ivars);
-                bool typeOK = false;
-                if (addressed) {
-                    // Asked up to three times: one lost answer would make a
-                    // Symphony I/O a converter until the next probe. (The
-                    // original asked again on every link check, XLink.cpp:2031.)
-                    for (int attempt = 0; attempt < 3 && !typeOK; attempt++)
-                        typeOK = XLinkInquireOn(dev, mi, kRegXLink2TX, kRegXLink2RX, addr,
-                                                kXLinkCmdDeviceType, &type, ivars->isLegacyPCIe2100, ivars);
-                    if (!XLinkTxAdmissible(ivars, false)) return;
-                    if (typeOK) word |= kSymphonyPort2UnitTypeOK | ((uint32_t)type << kSymphonyPort2UnitTypeShift);
-                    word |= AuthenticateConverter(ivars, kRegXLink2TX, kRegXLink2RX, addr, channels, inquire, 2);
-                }
-                if (!addressed ||
-                    !SendXLinkCommandOn(dev, mi, kRegXLink2TX, addr, kXLinkCmdPassCommands, 1, ivars)) {
-                    flags |= kSymphonyPort2FlagTxTimeout;
-                    units[unitCount++] = word;
-                    STERR("Port 2 probe: could not address unit %u", addr);
-                    break;
-                }
-                IOSleep(5);
-                if (!XLinkTxAdmissible(ivars, false)) return;
-                units[unitCount++] = word | kSymphonyPort2UnitAddressed;
-                STLOG("Port 2 probe: unit %u INQUIRE 0x%02x XTD_INQUIRE %{public}s 0x%02x → channel groups 0x%02x, "
-                      "DEVICE_TYPE %{public}s 0x%02x (%{public}s), addressed",
-                      addr, inquire, (word & kSymphonyPort2UnitXtdOK) ? "replied" : "no reply", xtd, channels,
-                      typeOK ? "replied" : "no reply", type,
-                      Port2UnitIsSymphony(word) ? "Symphony I/O" : "converter");
+            } else {
+                STLOG("Port 2 qualified recovery not needed, first pass found %u unit(s)", unitCount);
             }
             // The rate went out before these units had an address; send it again
             // so each has it (the original re-applied the rate after BusInit).
             // No UNMUTE: port 2 stays silent in stage 1.
             if (unitCount)
                 SendXLinkCommandOn(dev, mi, kRegXLink2TX,
-                                   kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode);
+                                   kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode, ivars);
         }
     }
 
@@ -4145,6 +4454,7 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
     STLOG("Port 2 probe: done — %u unit(s) answered, flags=0x%x (probe #%u). Port 2 carries audio "
           "only while \"" kSymphonyPortSourceName64 "\" is selected.",
           unitCount, flags, ivars->port2ProbeCount);
+    return true;
 }
 
 // Link-watch hook (two-port mode only): `clk` is the kRegXLinkClocking value the
@@ -4154,7 +4464,7 @@ static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, con
 // chain plugged into port 2 is found when 64 is selected, not before.
 static void Port2AudioFallBack(SymphonyThunderbridge_IVars *ivars, SymphonyThunderbridge *self,
                                uint32_t reason, bool touchHardware, bool rebuildMixers = true);
-static void ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
+static bool ProbeSecondPort(SymphonyThunderbridge_IVars *ivars, double rate, const char *why,
                             int clockPolls);
 static bool Port2FoundUnit(const SymphonyThunderbridge_IVars *ivars);
 static void RequestPortModeConfigChange(SymphonyThunderbridge_IVars *ivars,
@@ -4176,76 +4486,134 @@ static void ClearPort2Units(SymphonyThunderbridge_IVars *ivars, uint32_t clk)
     __atomic_store_n(&ivars->port2Flags, kSymphonyPort2FlagProbed, __ATOMIC_RELEASE);
 }
 
-static void WatchSecondPort(SymphonyThunderbridge_IVars *ivars, SymphonyThunderbridge *self,
+static void PublishPortSearch(SymphonyThunderbridge_IVars *ivars, uint32_t state, uint32_t miss = 0)
+{
+    __atomic_store_n(&ivars->port2Search, state | (miss << 8), __ATOMIC_RELEASE);
+}
+
+static uint32_t LastPort2Miss(const SymphonyThunderbridge_IVars *ivars)
+{
+    const auto flags = __atomic_load_n(&ivars->port2Flags, __ATOMIC_ACQUIRE);
+    if (!(flags & kSymphonyPort2FlagClockDetected)) return kSymphonyPort2MissNoClock;
+    if (!(flags & kSymphonyPort2FlagDataLinkUp)) return kSymphonyPort2MissLinkDown;
+    return kSymphonyPort2MissNoReply;
+}
+
+static void StartPortSearch(SymphonyThunderbridge_IVars *ivars)
+{
+    const uint64_t now = SYMPHONY_PORT_SEARCH_NOW_NS();
+    // The parent actively looked 20 times at 30-second intervals. Keep the
+    // early retries, probe through ten minutes, then allow the last interval.
+    ivars->port2SearchDeadline = now + 630000000000ull;
+    ivars->port2NextProbe = now + 2000000000ull;
+    ivars->port2ProbeDelay = 4;
+    ivars->port2ResumeUnitSeen = false;
+    PublishPortSearch(ivars, kSymphonyPort2SearchPending);
+}
+
+static bool ExpirePortSearch(SymphonyThunderbridge_IVars *ivars, uint64_t now)
+{
+    if (now < ivars->port2SearchDeadline ||
+        (__atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) & 0xff) != kSymphonyPort2SearchPending) return false;
+    if (ivars->port2On) ivars->port2DisablePending = true;
+    unsigned miss = __atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) >> 8;
+    if (!miss) miss = LastPort2Miss(ivars);
+    ivars->port2ResumeUnitSeen = false;
+    PublishPortSearch(ivars, kSymphonyPort2SearchExpired, miss);
+    STLOG("Port 2: stopped looking after 630 seconds: %{public}s",
+          miss == kSymphonyPort2MissNoClock ? "no clock" :
+          miss == kSymphonyPort2MissLinkDown ? "data link down" : "unit did not answer");
+    return true;
+}
+
+static bool WatchSecondPort(SymphonyThunderbridge_IVars *ivars, SymphonyThunderbridge *self,
                             uint32_t clk)
 {
+    // A reset may itself latch a down event. RecoverConverterChain drains it
+    // before returning. Only a subsequent watch on an enabled bus rearms it.
+    if (ivars->port2On && ivars->converterRecoveryUsed[1]) {
+        uint32_t status = 0;
+        ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink2Status, &status);
+        if (status == UINT32_MAX) return false;
+        if (status & (kDownStickyMask | kXLinkDataDownCurrent)) {
+            ivars->converterRecoveryUsed[1] = false;
+            if (status & kDownStickyMask)
+                WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink2Status, status & kDownStickyMask);
+        }
+    }
     if (__atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) != 64) {
         // A switch to 64 that was abandoned for a stop or power-down left
         // port 2 enabled and wrote nothing more. The card answers again (the
         // tick has just read it): disable port 2, as every other way back to
         // 32 does. The only register this tick writes at 32 channels.
-        const bool abandonedSwitch = ivars->port2DisablePending;
-        if (abandonedSwitch) {
-            STLOG("Port 2: still enabled after an abandoned switch to 64 — disabling it");
+        if (ivars->port2DisablePending) {
+            STLOG("Port 2: disabling after an interrupted probe");
             SetPort2Enabled(ivars, false);
-            __atomic_store_n(&ivars->requestedPortMode, 32u, __ATOMIC_RELEASE);
         }
-        // Keep a remembered 64-channel request alive. Once the link watch sees
-        // a returned unit, ask Core Audio for the same configuration change as
-        // RequestPortMode; the host then performs the actual 32 -> 64 switch.
-        bool clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
-        if (!abandonedSwitch && clock && __atomic_load_n(&ivars->requestedPortMode, __ATOMIC_ACQUIRE) == 64) {
-            SetPort2Enabled(ivars, true);
-            ProbeSecondPort(ivars, ivars->xlinkRate > 0.0 ? ivars->xlinkRate : 44100.0,
-                            "64-channel request resumed", kPort2ClockPollsOnSelect);
-            if (Port2FoundUnit(ivars)) {
-                if (!ivars->port2ResumeUnitSeen) {
-                    ivars->port2ResumeUnitSeen = true;
-                    RequestPortModeConfigChange(ivars, self, "port 2 unit returned");
-                }
-            } else {
-                ivars->port2ResumeUnitSeen = false;
-            }
-            // dext 131 review: never leave port 2 switched on at 32 channels;
-            // the switch to 64 (EnablePort2Audio) enables it again.
-            SetPort2Enabled(ivars, false);
-        } else if (!abandonedSwitch && !clock && __atomic_load_n(&ivars->requestedPortMode, __ATOMIC_ACQUIRE) == 64 &&
-                   !__atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE) &&
-                   ivars->port2ResumeProbes < 20 &&
-                   clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - ivars->port2ResumeProbeNs >= 30000000000ull) {
-            // The FPGA may suppress RX2 detection while DisablePort2 is set;
-            // briefly enable the bus so a late powered-on unit can be seen.
-            // Only while no audio runs on port 1, and at most every 30 s:
-            // enabling port 2 and polling for its clock (up to 2 s on this
-            // queue) must never disturb or hold up port 1 audio at 32 channels.
-            ivars->port2ResumeProbeNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-            // About ten minutes of looking (20 x 30 s), then only the passive
-            // check above; choosing 64 channels again starts over.
-            ivars->port2ResumeProbes++;
-            SetPort2Enabled(ivars, true);
-            for (int poll = 0; poll < kPort2ClockPollsOnSelect && !clock; poll++) {
-                ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLinkClocking, &clk);
-                clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
-                if (!clock) IOSleep(50);
-            }
-            if (clock) {
-                ProbeSecondPort(ivars, ivars->xlinkRate > 0.0 ? ivars->xlinkRate : 44100.0,
-                                "64-channel request resumed", kPort2ClockPollsOnSelect);
-                if (Port2FoundUnit(ivars)) {
-                    ivars->port2ResumeUnitSeen = true;
-                    RequestPortModeConfigChange(ivars, self, "port 2 unit returned");
-                } else {
-                    ivars->port2ResumeUnitSeen = false;
-                    SetPort2Enabled(ivars, false);
-                }
-            } else {
-                SetPort2Enabled(ivars, false);
-            }
+        if (__atomic_load_n(&ivars->requestedPortMode, __ATOMIC_ACQUIRE) != 64) return true;
+        const uint64_t now = SYMPHONY_PORT_SEARCH_NOW_NS();
+        if (ExpirePortSearch(ivars, now)) {
+            if (ivars->port2On) SetPort2Enabled(ivars, false);
+            return true;
         }
-        if (!clock) {
+        const bool passive = (__atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) & 0xff) == kSymphonyPort2SearchExpired;
+        if (!passive && now < ivars->port2NextProbe) return true;
+        const bool clock = (clk & kXLinkRX2ClockDetect) && (clk & kXLinkSR2Mask);
+        // A disabled bus can hide its receive clock. Only look actively for
+        // that clock while port 1 is idle. Never infer clock loss from a disabled bus.
+        if (!clock && passive) {
             ivars->port2ResumeUnitSeen = false;
+            return true;
         }
-        return;
+        if (!clock && __atomic_load_n(&ivars->ioRunning, __ATOMIC_ACQUIRE)) return true;
+        if (!passive) {
+            ivars->port2NextProbe = now + ivars->port2ProbeDelay * 1000000000ull;
+            ivars->port2ProbeDelay = ivars->port2ProbeDelay < 16 ? ivars->port2ProbeDelay * 2 : 30;
+        }
+        SetPort2Enabled(ivars, true);
+        bool ready = clock;
+        for (int poll = 0; !ready && poll < kPort2ClockPollsOnSelect; ++poll) {
+            if (ExpirePortSearch(ivars, SYMPHONY_PORT_SEARCH_NOW_NS())) {
+                if (XLinkTxAdmissible(ivars)) SetPort2Enabled(ivars, false);
+                return true;
+            }
+            if (!XLinkTxAdmissible(ivars, false) || __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE)) {
+                ivars->port2DisablePending = true;
+                return false;
+            }
+            ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLinkClocking, &clk);
+            if (clk == UINT32_MAX) {
+                ivars->port2DisablePending = true;
+                return false;
+            }
+            ready = (clk & kXLinkRX2ClockDetect) && (clk & kXLinkSR2Mask);
+            if (!ready) IOSleep(50);
+        }
+        bool found = false;
+        if (ready) {
+            if (!ProbeSecondPort(ivars, ivars->xlinkRate > 0.0 ? ivars->xlinkRate : 44100.0,
+                                 "64-channel request resumed", kPort2ClockPollsOnSelect)) {
+                if (ExpirePortSearch(ivars, SYMPHONY_PORT_SEARCH_NOW_NS()) && XLinkTxAdmissible(ivars))
+                    SetPort2Enabled(ivars, false);
+                else
+                    ivars->port2DisablePending = true;
+                return false;
+            }
+            found = Port2FoundUnit(ivars);
+        } else if (!(clk & kXLinkRX2ClockDetect)) {
+            ivars->converterRecoveryUsed[1] = false;
+        }
+        if (!passive && !found) PublishPortSearch(ivars, kSymphonyPort2SearchPending,
+                                      ready ? LastPort2Miss(ivars) : kSymphonyPort2MissNoClock);
+        if (clock || !found) SetPort2Enabled(ivars, false);
+        if (ExpirePortSearch(ivars, SYMPHONY_PORT_SEARCH_NOW_NS())) {
+            if (ivars->port2On) SetPort2Enabled(ivars, false);
+            return true;
+        }
+        if (found && (!passive || !ivars->port2ResumeUnitSeen))
+            RequestPortModeConfigChange(ivars, self, "port 2 unit returned");
+        ivars->port2ResumeUnitSeen = found;
+        return true;
     }
     if ((clk & kXLinkClockEnable2) == 0) {
         // The card's registers are gone, and its DMA with them (a D3 power
@@ -4256,7 +4624,7 @@ static void WatchSecondPort(SymphonyThunderbridge_IVars *ivars, SymphonyThunderb
         Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonCardReset, false);
         STLOG("Port 2: XLINK_CLOCKING_ENABLE_2 was clear (XLinkClocking=0x%08x) — card reset; back at 32", clk);
         ClearPort2Units(ivars, clk);
-        return;
+        return true;
     }
     const bool present = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
     if (present) {
@@ -4264,14 +4632,16 @@ static void WatchSecondPort(SymphonyThunderbridge_IVars *ivars, SymphonyThunderb
             ivars->port2ClockingProblem = false;
             UpdateStatusLEDs(ivars, true, false);
         }
-        return;
+        return true;
     }
+    if (!(clk & kXLinkRX2ClockDetect)) ivars->converterRecoveryUsed[1] = false;
     ivars->port2ClockingProblem = true;
     UpdateStatusLEDs(ivars, false, true);
     STLOG("Port 2: unit clock gone (XLinkClocking=0x%08x) — back to port 1 alone", clk);
     Port2AudioFallBack(ivars, self, kSymphonyPort2ReasonClockGone, true);
     UpdateStatusLEDs(ivars, false, true);
     ClearPort2Units(ivars, clk);
+    return true;
 }
 
 // Whether the last probe found a unit on port 2 with its data link up.
@@ -4280,7 +4650,8 @@ static bool Port2FoundUnit(const SymphonyThunderbridge_IVars *ivars)
 {
     if (ivars->portCount != 2) return false;
     const uint32_t flags = __atomic_load_n(&ivars->port2Flags, __ATOMIC_ACQUIRE);
-    return (flags & kSymphonyPort2FlagDataLinkUp) != 0 && ivars->port2UnitCount > 0;
+    return (flags & kSymphonyPort2FlagDataLinkUp) && ivars->port2UnitCount > 0 &&
+           (ivars->port2Unit[0] & kSymphonyPort2UnitAddressed);
 }
 
 // Whether a device rate change should go to port 2 too: 64 channels running
@@ -5205,25 +5576,33 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
     // The unit's clock needs a moment once the port is enabled, so the probe
     // waits up to 2 s for it (unverified on hardware).
     SetPort2Enabled(ivars, true);
-    ProbeSecondPort(ivars, rate, "\"" kSymphonyPortSourceName64 "\" selected", kPort2ClockPollsOnSelect);
+    const bool completed = ProbeSecondPort(ivars, rate, "\"" kSymphonyPortSourceName64 "\" selected", kPort2ClockPollsOnSelect);
     // The probe can take seconds. If a stop or power-down began meanwhile,
     // touch nothing more. Port 2 stays enabled until the next Start(), the
     // wake re-initialization of a reset card, or, when the card kept its
     // registers across the sleep, the first link-watch tick that reaches it
     // (port2DisablePending).
-    if (!XLinkTxAdmissible(ivars)) {
+    if (!completed && ExpirePortSearch(ivars, SYMPHONY_PORT_SEARCH_NOW_NS())) {
+        if (XLinkTxAdmissible(ivars)) SetPort2Enabled(ivars, false);
+        Port2AudioNote(ivars, kSymphonyPort2AudioRefused, kSymphonyPort2ReasonNoUnit);
+        return false;
+    }
+    if (!XLinkTxAdmissible(ivars) || !completed) {
         ivars->port2DisablePending = true;
         Port2AudioNote(ivars, kSymphonyPort2AudioRefused, kSymphonyPort2ReasonUnreachable);
         STERR("Port 2 audio: refused — stop or power-down began while port 2 was looked at");
         return false;
     }
     if (!Port2FoundUnit(ivars)) {
-        // Deliberate departure: the original kept reconfiguring, muted, while
-        // port 2 had no clock (XLink.cpp:300-304). This driver refuses and
-        // stays at 32 with port 2 disabled again.
+        // Older apps read this outcome from the fixed-size prefix. Build 160
+        // clients can also read the pending search and its last miss.
         SetPort2Enabled(ivars, false);
         Port2AudioNote(ivars, kSymphonyPort2AudioRefused, kSymphonyPort2ReasonNoUnit);
-        STLOG("Port 2 audio: refused — no unit with its data link up on port 2");
+        const uint64_t now = SYMPHONY_PORT_SEARCH_NOW_NS();
+        const uint64_t delay = ivars->port2NextProbe > now ? ivars->port2NextProbe - now : 1;
+        // Keep the normal one-second converter health cadence if it is sooner.
+        ArmLinkWatch(ivars, ivars->convPort1 && delay > 1000000000ull ? 1000000000ull : delay);
+        STLOG("Port 2 audio: staying at 32 channels while looking for the unit");
         return false;
     }
 
@@ -5419,7 +5798,8 @@ static void Port2AudioFallBack(SymphonyThunderbridge_IVars *ivars, SymphonyThund
     // Preserve a remembered 64-channel request. The next watch tick that sees
     // a returned port-2 unit asks Core Audio to retry the configuration change.
     __atomic_store_n(&ivars->requestedPortMode, 64u, __ATOMIC_RELEASE);
-    ivars->port2ResumeUnitSeen = false;
+    StartPortSearch(ivars);
+    ivars->port2NextProbe = SYMPHONY_PORT_SEARCH_NOW_NS();
     STERR("Port 2 audio: fell back to port 1 alone (reason %u)", reason);
     RequestPortModeConfigChange(ivars, self, "fell back to 32 channels");
 }
@@ -6442,7 +6822,7 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
             break;
         }
         ivars->lastWatchClockReg = clk;
-        if (ivars->portCount == 2) WatchSecondPort(ivars, this, clk);   // two-port experiment only
+        if (ivars->portCount == 2 && !WatchSecondPort(ivars, this, clk)) break;   // two-port experiment only
         bool present = (clk & kXLinkRX1ClockDetect) != 0;   // SR bits are advisory (settle ~700 ms after a rate change)
         if (present && !ivars->linkClockPresent) {
             // Debounce the up edge the way the recovery's own check does.
@@ -6455,6 +6835,7 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
         const bool was = ivars->linkClockPresent;
         ivars->linkClockPresent = present;
         if (!present) {
+            ivars->converterRecoveryUsed[0] = false;
             if (was || __atomic_load_n(&ivars->linkState, __ATOMIC_ACQUIRE) != kLinkStateDown)
                 STLOG("Link watch: no Symphony clock (XLinkClocking=0x%08x) — link down", clk);
             ivars->linkFaultSeen = true;   // the legacy NO_CLOCK edge: recovery runs when it returns
@@ -6483,8 +6864,6 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
         // slip bits set during ordinary rate changes and would cause spurious
         // re-locks. Cleared here so the trigger is edge-shaped.
         {
-            constexpr uint32_t kDataDownSticky = 0x00000010u;   // pci2k5_sys.h data-down sticky
-            constexpr uint32_t kDownStickyMask = kXLinkRX18DownSticky | kDataDownSticky;
             uint32_t xs = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1Status, &xs);
             ivars->lastWatchXlinkStatus = xs;
@@ -6493,6 +6872,7 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
                       "dropped between samples; re-locking", xs);
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1Status,
                               xs & kDownStickyMask);
+                ivars->converterRecoveryUsed[0] = false;
                 needRecovery = true;
             }
         }
@@ -6564,6 +6944,14 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
             __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == 64)
             next = kLinkWatchFastNs;
     } while (false);
+    if ((__atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) & 0xff) == kSymphonyPort2SearchPending) {
+        const uint64_t now = SYMPHONY_PORT_SEARCH_NOW_NS();
+        if (!ExpirePortSearch(ivars, now)) {
+            const auto due = ivars->port2NextProbe > now ? ivars->port2NextProbe : ivars->port2SearchDeadline;
+            if (next > due - now) next = due - now;
+            if (next > ivars->port2SearchDeadline - now) next = ivars->port2SearchDeadline - now;
+        }
+    }
     if (ivars->startupOutputMuteHeld) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         const uint64_t releaseAt = __atomic_load_n(&ivars->startupReleaseAtNs, __ATOMIC_ACQUIRE);
@@ -6706,6 +7094,15 @@ kern_return_t SymphonyThunderbridge::ReadPort2State(uint32_t *outWords)
         outWords[14] = audio;
         outWords[15] = ivars->port2PhaseWord;
     }
+    return kIOReturnSuccess;
+}
+
+kern_return_t SymphonyThunderbridge::ReadPort2Search(uint32_t *outWords)
+{
+    if (!ivars || !outWords) return kIOReturnBadArgument;
+    const uint32_t search = __atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE);
+    outWords[0] = search & 0xff;
+    outWords[1] = search >> 8;
     return kIOReturnSuccess;
 }
 
@@ -7000,12 +7397,21 @@ kern_return_t SymphonyThunderbridge::RequestPortMode(uint32_t selectorValue)
     if (selectorValue != kSymphonyPortSourcePort1 && selectorValue != kSymphonyPortSourcePorts1And2)
         return kIOReturnBadArgument;
     const uint32_t want = selectorValue == kSymphonyPortSourcePorts1And2 ? 64u : 32u;
-    ivars->port2ResumeProbes = 0;   // a new request: look for a returning unit again
-    __atomic_store_n(&ivars->requestedPortMode, want, __ATOMIC_RELEASE);
-    if (want == 32) ivars->port2ResumeUnitSeen = false;
+    if (!ivars->xlinkQueue) return kIOReturnNotReady;
+    __block bool cancelProbe = false;
+    ivars->xlinkQueue->DispatchSync(^{
+        __atomic_store_n(&ivars->requestedPortMode, want, __ATOMIC_RELEASE);
+        if (want == 64 && __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) != 64)
+            StartPortSearch(ivars);
+        else
+            PublishPortSearch(ivars, kSymphonyPort2SearchIdle);
+        cancelProbe = want == 32 && ivars->port2On && __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == 32;
+        if (cancelProbe) ivars->port2DisablePending = true;
+        ivars->port2ResumeUnitSeen = false;
+    });
     // Already there (the same entry picked again, or Core Audio restoring the
     // saved selection at start-up): no configuration change, so no IO restart.
-    if (__atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == want &&
+    if (!cancelProbe && __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == want &&
         __atomic_load_n(&ivars->ioChannels, __ATOMIC_ACQUIRE) == want &&
         !__atomic_load_n(&ivars->portSelectorsStale, __ATOMIC_ACQUIRE))
         return kIOReturnSuccess;
@@ -7034,24 +7440,47 @@ kern_return_t SymphonyThunderbridge::PerformPortModeChange()
     // configuration change with no port request pending).
     bool portModeChange = want != card;
     IODispatchQueue *queue = ivars->xlinkQueue;
+    if (queue && want == 32 && card == 32) {
+        queue->DispatchSync(^{
+            if (ivars->port2DisablePending && __atomic_load_n(&ivars->requestedPortMode, __ATOMIC_ACQUIRE) == 32 &&
+                __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == 32 && XLinkTxAdmissible(ivars))
+                SetPort2Enabled(ivars, false);
+        });
+    }
     if (queue && want != card) {
         queue->DispatchSync(^{
             card = __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE);
-            if (want == card) return;
+            if (want == card || want != __atomic_load_n(&ivars->requestedPortMode, __ATOMIC_ACQUIRE)) return;
+            const uint32_t search = __atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE);
+            if (want == 64 && (search & 0xff) == kSymphonyPort2SearchExpired && !ivars->port2ResumeUnitSeen) return;
+            if (want == 64 && (search & 0xff) == kSymphonyPort2SearchPending) {
+                if (ExpirePortSearch(ivars, SYMPHONY_PORT_SEARCH_NOW_NS())) return;
+                // An unrelated HAL configuration callback cannot bypass the backoff.
+                if ((search >> 8) && !ivars->port2ResumeUnitSeen) return;
+            }
             if (!XLinkTxAdmissible(ivars)) {
-                if (want == 64)
+                if (want == 64) {
                     Port2AudioNote(ivars, kSymphonyPort2AudioRefused, kSymphonyPort2ReasonUnreachable);
+                    __atomic_store_n(&ivars->requestedPortMode, 32u, __ATOMIC_RELEASE);
+                    PublishPortSearch(ivars, kSymphonyPort2SearchIdle);
+                }
                 STERR("Port selection: card not reachable (stopping or powered down) — staying at %u", card);
                 return;
             }
             if (want == 64) {
                 if (EnablePort2Audio(ivars)) {
                     card = 64;
+                    PublishPortSearch(ivars, kSymphonyPort2SearchIdle);
                     ivars->port2ResumeUnitSeen = true;
                 } else {
-                    // Keep the user's 64-channel intent. The link watch will
-                    // retry when a unit returns instead of silently selecting 32.
-                    __atomic_store_n(&ivars->requestedPortMode, 64u, __ATOMIC_RELEASE);
+                    const auto audio = __atomic_load_n(&ivars->port2AudioFlags, __ATOMIC_ACQUIRE);
+                    if (((audio >> kSymphonyPort2AudioReasonShift) & 0xff) == kSymphonyPort2ReasonNoUnit) {
+                        if ((__atomic_load_n(&ivars->port2Search, __ATOMIC_ACQUIRE) & 0xff) == kSymphonyPort2SearchPending)
+                            PublishPortSearch(ivars, kSymphonyPort2SearchPending, LastPort2Miss(ivars));
+                    } else {
+                        __atomic_store_n(&ivars->requestedPortMode, 32u, __ATOMIC_RELEASE);
+                        PublishPortSearch(ivars, kSymphonyPort2SearchIdle);
+                    }
                     ivars->port2ResumeUnitSeen = false;
                 }
             } else {
@@ -10668,7 +11097,9 @@ kern_return_t SymphonyThunderbridge::StartDevice(
           ivars->irqIndexUsed,
           ivars->irqTypeAtStart[0], ivars->irqTypeAtStart[1],
           ivars->irqTypeAtStart[2], ivars->irqTypeAtStart[3]);
-    __atomic_store_n(&ivars->ioRunning, true, __ATOMIC_RELEASE);
+    ivars->xlinkQueue->DispatchSync(^{
+        __atomic_store_n(&ivars->ioRunning, true, __ATOMIC_RELEASE);
+    });
 
     // Call super to update IO state — enables IOOperationHandler dispatch pipeline.
     kern_return_t ret = super::StartDevice(in_object_id, in_flags);
@@ -11166,7 +11597,9 @@ kern_return_t IMPL(SymphonyThunderbridge, SetPowerState)
             // releasing the queues — owns the drain and the teardown.
             if (!__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE)) {
                 if (ivars->interruptQueue) ivars->interruptQueue->DispatchSync(^{});
-                if (ivars->xlinkQueue)     ivars->xlinkQueue->DispatchSync(^{});
+                if (ivars->xlinkQueue) ivars->xlinkQueue->DispatchSync(^{
+                    ivars->converterRecoveryUsed[0] = ivars->converterRecoveryUsed[1] = false;
+                });
             }
             STLOG("SetPowerState: BAR access suspended for provider power-down");
         } else {

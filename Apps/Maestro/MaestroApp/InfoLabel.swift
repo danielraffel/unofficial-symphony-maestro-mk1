@@ -34,6 +34,10 @@ struct InfoLabel: View {
                 // The settings page is redacted while it loads; an explanation
                 // never is (it was drawn as grey bars).
                 .unredacted()
+                // Nor is it disabled with its row: inside a disabled control
+                // or section the Help link was drawn as plain text and did
+                // nothing.
+                .environment(\.isEnabled, true)
             }
         }
     }
@@ -70,6 +74,12 @@ enum SettingsInfoText {
         "When the **Speaker** knob's format on the Output page is **Line**, the speaker outputs run at a fixed line level and have no volume, so Audio Output changes to **Headphone 1** by itself. When you leave Line it goes back to the output it was on.",
         "Over USB the keys work only when **Symphony I/O : Maestro USB** is your Mac's output: macOS gives the Symphony's own **USB Audio** device no volume control.",
     ]
+    static let driverExtension = [
+        "This is the driver macOS loads for a **ThunderBridge** or **Symphony 64 PCIe** card. Over **USB** it is not used, and nothing here needs attention.",
+        "The number is the driver macOS has registered. **Upgrade pending** means this Maestro carries a newer driver; macOS switches to it the next time the ThunderBridge is connected, and may ask you to allow it. **Approval required** or **disabled** means it has to be turned on in System Settings.",
+        "**Open Driver Settings…** opens System Settings › General › Login Items & Extensions › Driver Extensions, where the Maestro driver can be allowed, or turned off and on again. Turning it off and on reloads the driver; audio through the ThunderBridge stops while it is off.",
+    ]
+
     static let followFrontPanel = [
         "Turn this on if you change speaker or headphone levels or mutes on the Symphony's front panel while Maestro is closed, so Maestro's background helper can keep track of them.",
         "While Maestro is closed, the helper then asks the Symphony for changes about once a second, including while you record or play.",

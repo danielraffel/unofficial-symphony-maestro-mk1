@@ -140,6 +140,7 @@ extension AppState {
     /// second time.
     @MainActor
     func syncSavedStateToHardware() async {
+        guard !isControlOnlyUnit else { return }
         if let usb = device as? XPCDeviceConnection {
             guard usbRestoredGeneration != unitAGeneration, unitAIdentityState != .pending else { return }
             await restoreUSBUnit(usb, helperMixer: lastSelectedMixer)
@@ -173,7 +174,7 @@ extension AppState {
         if usbRestoreHoldPeer !== connection {
             connection.observeHelperEpoch { [weak self, weak connection] in
                 Task { @MainActor in
-                    guard let self, let connection, connection.isConnected else { return }
+                    guard let self, let connection, connection.isConnected, !self.isControlOnlyUnit else { return }
                     if self.usbRestoreHoldPeer === connection {
                         await connection.requestRestoreUnlockHold()
                     } else if self.device === connection {
@@ -221,33 +222,51 @@ extension AppState {
     @MainActor
     func restoreUSBUnit(_ connection: XPCDeviceConnection, helperMixer: Int, owedOnly: Bool = false) async {
         let previous = usbRestoreTask
+        usbPlanCompletedRestore = nil
         previous?.cancel()
+        var publishAfterRestore = false
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled else { return }
+            if self.device === connection, let row = self.currentUSBPlanRow, row.isDirty {
+                let scope = row.discardIdentity, stamp = row.dirtyStamp, all = row.allStamp
+                if await connection.discardPlan(identity: scope, card0: row.card0, card1: row.card1).value,
+                   scope == 0, row.dirtyStamp == stamp { row.confirmDiscardAll(all) }
+                guard self.device === connection, !Task.isCancelled else { return }
+            }
             await self.refreshUSBRestoreHold(connection)
             self.monitorMutesSettled = nil
             guard self.device === connection, self.unitAIdentityState != .pending,
                   !self.hardwareWritesSuspended, !Task.isCancelled else { return }
-            var restored: (UUID, UInt64)?
-            await self.performUSBRestore(connection, helperMixer: helperMixer, owedOnly: owedOnly) {
-                restored = ($0, $1)
+            let failures = connection.planFailureSequence
+            var restored: (generation: UUID, epoch: UInt64, full: Bool)?
+            await XPCDeviceConnection.$performingRestore.withValue(true) {
+                await self.performUSBRestore(connection, helperMixer: helperMixer, owedOnly: owedOnly) {
+                    restored = ($0, $1, $2)
+                }
             }
             if await connection.restoreUnlockNeedsRelease(), await !connection.releaseRestoreUnlock() { return }
-            if let (generation, epoch) = restored, self.unitAGeneration == generation,
-               connection.helperEpoch == epoch, !self.usbRestoreOwed, !Task.isCancelled {
-                self.publishUSBProtectedPairs(on: connection)
+            if let restored, self.unitAGeneration == restored.generation,
+               connection.helperEpoch == restored.epoch, !self.usbRestoreOwed, !Task.isCancelled {
+                if restored.full { connection.completedFullPlanRestore(startingAt: failures) }
+                self.usbPlanCompletedRestore = self.publicationKey(connection)
+                self.usbPlanDebounce?.cancel()
+                self.usbPlanDebounce = nil
+                publishAfterRestore = true
             }
         }
         usbRestoreTask = task
         await task.value
-        if usbRestoreTask == task { usbRestoreTask = nil }
+        if usbRestoreTask == task {
+            usbRestoreTask = nil
+            if publishAfterRestore { publishUSBProtectedPairs(on: connection) }
+        }
         updateRestoreStatus()
     }
 
     @MainActor
     private func performUSBRestore(_ connection: XPCDeviceConnection, helperMixer: Int, owedOnly: Bool,
-                                   completed: (UUID, UInt64) -> Void) async {
+                                   completed: (UUID, UInt64, Bool) -> Void) async {
         let generation = unitAGeneration
         let preferences = mixerPreferences
         func isCurrent() -> Bool {
@@ -446,56 +465,46 @@ extension AppState {
             readASPMute()
             print("[Maestro] USB restore: the installed USB helper is older than this app; mixers are not written. Reinstall Maestro with USB support.")
         }
-        // 1. Every headphone and output away from the mixers about to be
-        //    written (`usbPointRoutesAwayFromMixers`).
-        var away = true
-        if symphony {
-            away = await usbPointRoutesAwayFromMixers(connection, keeping: kept)
-            guard isCurrent() else { return }
-            phase("routes before the mixers")
-        }
-        // 2. The mixers. Mixer state that cannot be read for this unit is
-        //    not written, and then no mixer is routed either; the rest is
-        //    still put back. Nor is one written while a destination could
-        //    not be taken off it.
-        if preferences.isWritable, away, !usbHelperOutdated {
-            usbMixerLifecycleRestoreGeneration = generation
-            mixers = await restoreUSBMixer(connection, generation: generation, helperMixer: helperMixer,
-                                           preferences: preferences)
-            mark = connection.restoreCountsNow
-        }
-        guard isCurrent() else { return }
-        usbMixersWritten = (generation, helperEpoch, mixers)
-        // A retry of owed mixers or routes (`serviceUSBRestore`) does not send
-        // the input routing and the device settings again, unless they have
-        // not been sent on this connection and helper.
-        if !owedOnly || frontPanelReset
-            || usbSettingsRestored.map({ $0.generation != generation || $0.helperEpoch != helperEpoch }) ?? true {
-            await syncInputRoutingToHardware()
-            guard isCurrent() else { return }
-            phase("input routing")
-            await syncDeviceSettingsToHardware()
-            guard isCurrent() else { return }
-            phase("device and channel settings")
-        }
-        var routed: Bool
-        if converterRoutingSurface {
-            // Converters: their own routes, not the Symphony I/O table.
-            await syncOutputRoutingToHardware()
-            routed = true
-        } else if hardwareWritesSuspended || (connectionMode == .hardware && unitAIdentity == nil) {
-            routed = false
-        } else {
-            // 5. Last: the routes a mixer feeds, then the headphones.
-            routed = await syncUSBOutputRouting(connection, mixerFedOnly: symphony)
-            phase("mixer routes")
-            if symphony, isCurrent() {
-                let headphones = await syncUSBHeadphoneCrosspoints(connection)
-                routed = routed && headphones
-                phase("headphones")
+        var applied = false
+        if symphony, !mutesOwed, !usbHelperOutdated, !owedOnly,
+           reset == SymphonyIOResetRequest.none, let identity,
+           (usbHelperVersion ?? 0) >= XPCDeviceConnection.restorePlanHelperVersion,
+           currentUSBPlanRow?.isDirty == false, usbRestoredHelperEpoch == nil || usbRestoredHelperEpoch == helperEpoch {
+            let cards = [primaryBoardType.rawValue, secondaryBoardType.rawValue]
+            let revision = usbPlanEditRevision
+            if let digest = await connection.appliedRestoreDigest(identity: identity, cards: cards, refresh: false),
+               let plan = await recordedUSBRestorePlan(on: connection), plan.digest == digest,
+               await connection.appliedRestoreDigest(identity: identity, cards: cards, refresh: true) == digest,
+               isCurrent(), self.unitAIdentity == identity, helperEpoch == connection.helperEpoch,
+               cards == [primaryBoardType.rawValue, secondaryBoardType.rawValue],
+               revision == usbPlanEditRevision, currentUSBPlanRow?.isDirty == false, !usbRestoreOwed {
+                applied = true
+                HeadphoneCrosspoint.seedAfterReplay(plan, device: connection, state: self)
+                connection.seedDisplaySettings(after: plan)
+                if let configure = connection.restoreHelperConfigures {
+                    let hex = digest.map { String(format: "%02x", $0) }.joined()
+                    print("[Maestro] USB restore skipped: helper applied plan \(hex) in configure \(configure)")
+                    connection.reportRestoreSkipped(digest, configure: configure)
+                }
+                usbMixerLifecycleRestoreGeneration = generation
+                mixers = [true, true]
+                speakerOutputMode = connection.settingsStore.value(for: PropertyAddress(selector: .speakerOutputMode))?.asUInt32
+                    ?? UInt32(SymphonyIOSpeakerMode.stereo.rawValue)
+                syncUSBHelperSoftwareReturn()
             }
+            guard isCurrent() else { return }
         }
-        routed = routed && away
+        let routed: Bool
+        if applied {
+            routed = true
+            usbMixersWritten = (generation, helperEpoch, mixers)
+        } else {
+            let settings = !owedOnly || frontPanelReset
+                || usbSettingsRestored.map { $0.generation != generation || $0.helperEpoch != helperEpoch } ?? true
+            guard let result = await applyUSBRestorePhases(connection, helperMixer: helperMixer, kept: kept,
+                includeSettings: settings, helperEpoch: helperEpoch, isCurrent: isCurrent, phase: phase) else { return }
+            (mixers, routed) = result
+        }
         // Launch reads the cards (and so runs this) only after the hardware is
         // marked ready; a run before that skipped the stored settings and
         // must not count as the connection's restore.
@@ -530,9 +539,73 @@ extension AppState {
             }
         }
         if symphony, isCurrent(), !usbRestoreOwed, !levelsOwed, connection.helperEpoch == helperEpoch {
-            completed(generation, helperEpoch)
+            completed(generation, helperEpoch, !owedOnly && !applied)
         }
         updateRestoreStatus()
+    }
+
+    /// Ordered vendor-write phases shared by the live restore and its recording transport.
+    @MainActor
+    func applyUSBRestorePhases(_ connection: XPCDeviceConnection, helperMixer: Int, kept: Set<Int>,
+                               includeSettings: Bool, helperEpoch: UInt64, recordingTo recorder: XPCDeviceConnection? = nil,
+                               isCurrent: () -> Bool, phase: (String) -> Void) async -> ([Bool], Bool)? {
+        let generation = unitAGeneration
+        let preferences = mixerPreferences
+        let symphony = !converterRoutingSurface && connectedUnit == nil
+        var mixers = [false, false]
+        // 1. Every headphone and output away from the mixers about to be
+        //    written (`usbPointRoutesAwayFromMixers`).
+        var away = true
+        if symphony {
+            away = await usbPointRoutesAwayFromMixers(connection, keeping: kept, recordingTo: recorder)
+            guard isCurrent() else { return nil }
+            phase("routes before the mixers")
+        }
+        // 2. The mixers. Mixer state that cannot be read for this unit is
+        //    not written, and then no mixer is routed either; the rest is
+        //    still put back. Nor is one written while a destination could
+        //    not be taken off it.
+        if preferences.isWritable, away, !usbHelperOutdated {
+            if recorder == nil { usbMixerLifecycleRestoreGeneration = generation }
+            mixers = await restoreUSBMixer(connection, generation: generation, helperMixer: helperMixer,
+                                           preferences: preferences, recordingTo: recorder)
+            phase("mixers")
+        }
+        guard isCurrent() else { return nil }
+        if recorder == nil { usbMixersWritten = (generation, helperEpoch, mixers) }
+        else if mixers != [true, true] { return nil }
+        // A retry of owed mixers or routes (`serviceUSBRestore`) does not send
+        // the input routing and the device settings again, unless they have
+        // not been sent on this connection and helper.
+        if includeSettings {
+            if let recorder { await syncUSBInputRoutingToHardware(recordingTo: recorder) }
+            else { await syncInputRoutingToHardware() }
+            guard isCurrent() else { return nil }
+            phase("input routing")
+            let settings = await syncDeviceSettingsToHardware(recordingTo: recorder)
+            if recorder != nil && !settings { return nil }
+            guard isCurrent() else { return nil }
+            phase("device and channel settings")
+        }
+        var routed: Bool
+        if converterRoutingSurface {
+            guard recorder == nil else { return nil }
+            // Converters: their own routes, not the Symphony I/O table.
+            await syncOutputRoutingToHardware()
+            routed = true
+        } else if hardwareWritesSuspended || (connectionMode == .hardware && unitAIdentity == nil) {
+            routed = false
+        } else {
+            // 5. Last: the routes a mixer feeds, then the headphones.
+            routed = await syncUSBOutputRouting(connection, mixerFedOnly: symphony, recordingTo: recorder)
+            phase("mixer routes")
+            if symphony, isCurrent() {
+                let headphones = await syncUSBHeadphoneCrosspoints(connection, recordingTo: recorder)
+                routed = routed && headphones
+                phase("headphones")
+            }
+        }
+        return (mixers, routed && away)
     }
 
     /// How many times (200 ms apart) the restore asks a unit that is still
@@ -557,6 +630,10 @@ extension AppState {
         guard due(), let restored = usbRestoredHelperConfigures,
               let now = await connection.helperConfigureCount(), now != restored,
               due(), usbRestoredHelperConfigures == restored else { return }
+        if (usbHelperVersion ?? 0) >= XPCDeviceConnection.restorePlanHelperVersion {
+            usbMixersWritten = nil
+            usbSettingsRestored = nil
+        }
         usbRestoredHelperConfigures = nil
         usbRestoreOwed = true
         usbRestoreRetryAfter = .distantPast
@@ -571,6 +648,11 @@ extension AppState {
     func serviceUSBRestore(_ connection: XPCDeviceConnection) {
         guard device === connection, connectionMode == .hardware, isHardwareInitialized,
               !hardwareWritesSuspended else { return }
+        if let due = usbPlanRetryAfter, Date() >= due, usbRestoreTask == nil, !usbRestoreOwed,
+           let failed = usbPairLastFailure, failed.update == publicationKey(connection), failed.revision == usbPlanEditRevision {
+            usbPlanRetryAfter = nil
+            publishUSBProtectedPairs(on: connection)
+        }
         if usbMixersWritten?.helperEpoch != connection.helperEpoch {
             usbMixersWritten = nil
         }
@@ -626,7 +708,7 @@ extension AppState {
     @MainActor
     @discardableResult
     func restoreUSBMixer(_ connection: XPCDeviceConnection, generation: UUID, helperMixer: Int,
-                         preferences: MixerPreferences) async -> [Bool] {
+                         preferences: MixerPreferences, recordingTo recorder: XPCDeviceConnection? = nil) async -> [Bool] {
         let current: @Sendable () async -> Bool = { @MainActor [weak self] in
             guard let self else { return false }
             return self.device === connection && self.unitAGeneration == generation
@@ -638,17 +720,18 @@ extension AppState {
             let saved: [MixerChannelState] = self?.channelStateStore.load(ChannelStateStore.mixerKey(mixer)) ?? []
             return strip < saved.count ? saved[strip] : nil
         }
-        let before = connection.restoreCountsNow
-        let strips = await connection.restoreMixerStrips(
+        let target = recorder ?? connection
+        let before = target.restoreCountsNow
+        let strips = await target.restoreMixerStrips(
             hardwareIndexes: cardLayout.mixerChannels.map(\.hardwareIndex),
-            spacing: usbMixerStripSpacing, savedStrip: savedStrip, isCurrent: current)
+            spacing: recorder == nil ? usbMixerStripSpacing : .zero, savedStrip: savedStrip, isCurrent: current)
         guard await current() else { return [false, false] }
-        let afterStrips = connection.restoreCountsNow
-        print("[Maestro] USB restore mixer strips: \((afterStrips - before).line), \(strips.failed) refused")
-        let returnAndMaster = await connection.restoreReturnAndMaster(
+        let afterStrips = target.restoreCountsNow
+        if recorder == nil { print("[Maestro] USB restore mixer strips: \((afterStrips - before).line), \(strips.failed) refused") }
+        let returnAndMaster = await target.restoreReturnAndMaster(
             helperMixer: helperMixer, preferences: preferences, routedToOutput: mixersRoutedToOutput())
         guard await current() else { return [false, false] }
-        print("[Maestro] USB restore mixer return and master: \((connection.restoreCountsNow - afterStrips).line)")
+        if recorder == nil { print("[Maestro] USB restore mixer return and master: \((target.restoreCountsNow - afterStrips).line)") }
         return strips.mixersWritten.map { $0 && returnAndMaster }
     }
 

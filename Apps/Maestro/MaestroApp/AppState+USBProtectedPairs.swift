@@ -9,6 +9,81 @@ struct USBPairPublicationKey: Equatable {
     let card0, card1: IOCardType
 }
 
+struct USBPlanRow: Equatable {
+    let identity: UInt64
+    let card0, card1: UInt8
+    private var dirtyKey: String { "usbRestorePlanDirty.\(identity)" }
+    private var acceptedKey: String { "usbRestorePlanAccepted.\(identity).\(card0).\(card1)" }
+    var allStamp: String { UserDefaults.standard.string(forKey: "usbRestorePlanDirty.0") ?? "" }
+    var dirtyStamp: String? {
+        let legacy = UserDefaults.standard.string(forKey: "usbRestorePlanDirty.\(identity).\(card0).\(card1)") ?? ""
+        let local = UserDefaults.standard.string(forKey: dirtyKey) ?? ""
+        let stamp = [allStamp,local,legacy].joined(separator: "/")
+        return stamp == "//" || UserDefaults.standard.string(forKey: acceptedKey) == stamp ? nil : stamp
+    }
+    var isDirty: Bool { dirtyStamp != nil }
+    var discardIdentity: UInt64 {
+        !allStamp.isEmpty && UserDefaults.standard.string(forKey: "usbRestorePlanDiscardedAll") != allStamp ? 0 : identity
+    }
+
+    // A unit-wide dirty stamp stays in defaults so every card row can compare
+    // against it. Once a current row was accepted, a launch must leave that
+    // freshly stored plan alone. Older stamps can also name a single card row.
+    static var pendingDiscardIdentities: Set<UInt64> {
+        let keys = UserDefaults.standard.dictionaryRepresentation().keys
+        var dirtyUnits = Set<UInt64>(), acceptedUnits = Set<UInt64>(), dirtyRows = Set<UInt64>()
+        for key in keys where key.hasPrefix("usbRestorePlan") {
+            let fields = key.split(separator: ".")
+            guard fields.count >= 2, let identity = UInt64(fields[1]) else { continue }
+            if fields[0] == "usbRestorePlanDirty", fields.count == 2 {
+                if identity == 0 {
+                    let row = Self(identity: 0, card0: 0, card1: 0)
+                    if UserDefaults.standard.string(forKey: "usbRestorePlanDiscardedAll") != row.allStamp {
+                        return [0]
+                    }
+                } else {
+                    dirtyUnits.insert(identity)
+                }
+            } else if fields.count == 4, let a = UInt8(fields[2]), let b = UInt8(fields[3]) {
+                let row = Self(identity: identity, card0: a, card1: b)
+                if fields[0] == "usbRestorePlanAccepted", !row.isDirty { acceptedUnits.insert(identity) }
+                if fields[0] == "usbRestorePlanDirty", row.isDirty { dirtyRows.insert(identity) }
+            }
+        }
+        return dirtyUnits.subtracting(acceptedUnits).union(dirtyRows)
+    }
+
+    func sendDiscard(on peer: XPCDeviceConnection?) -> Task<Bool, Never> {
+        if let peer, peer.isConnected {
+            return peer.discardPlan(identity: identity, card0: card0, card1: card1)
+        }
+        return MachXPCTransport().discardPlan(identity: identity, card0: card0, card1: card1)
+    }
+
+    static func retryDiscards(on peer: XPCDeviceConnection?, replies: DispatchGroup? = nil) {
+        for identity in pendingDiscardIdentities {
+            // The signed discard selects all card rows of the identity.
+            let row = USBPlanRow(identity: identity, card0: 0, card1: 0)
+            let all = row.allStamp
+            let reply = row.sendDiscard(on: peer)
+            replies?.enter()
+            Task.detached {
+                defer { replies?.leave() }
+                if await reply.value, identity == 0, row.allStamp == all { row.confirmDiscardAll(all) }
+            }
+        }
+    }
+
+    func markDirty() -> String? {
+        UserDefaults.standard.set(UUID().uuidString, forKey: dirtyKey)
+        return dirtyStamp
+    }
+    func clearDirty(ifMatching stamp: String?) {
+        if let stamp, dirtyStamp == stamp { UserDefaults.standard.set(stamp, forKey: acceptedKey) }
+    }
+    func confirmDiscardAll(_ sent: String) { UserDefaults.standard.set(sent, forKey: "usbRestorePlanDiscardedAll") }
+}
+
 extension AppState {
     @MainActor
     func usbProtectedPairMask() -> UInt32 {
@@ -30,64 +105,179 @@ extension AppState {
         return mask
     }
 
+    func publicationKey(_ usb: XPCDeviceConnection) -> USBPairPublicationKey? {
+        guard device === usb, !hardwareWritesSuspended, !converterRoutingSurface, connectedUnit == nil,
+              let identity = unitAIdentity, (usbHelperVersion ?? 0) >= XPCDeviceConnection.protectedPairsHelperVersion,
+              usbHelperVersionKey?.connection == ObjectIdentifier(usb), usbHelperVersionKey?.epoch == usb.helperEpoch
+        else { return nil }
+        return USBPairPublicationKey(connection: ObjectIdentifier(usb), generation: unitAGeneration, epoch: usb.helperEpoch,
+                                     identity: identity, card0: primaryBoardType, card1: secondaryBoardType)
+    }
+
+    var currentUSBPlanRow: USBPlanRow? {
+        guard device is XPCDeviceConnection, !isControlOnlyUnit, connectedUnit == nil,
+              let identity = unitAIdentity, cardLayout.isKnown else { return nil }
+        return USBPlanRow(identity: identity, card0: primaryBoardType.rawValue, card1: secondaryBoardType.rawValue)
+    }
+
+    // Bind the notification to the store captured by the edit. Its owner
+    // can differ from the visible unit by the time a hardware reply arrives.
+    var externalChannelSave: ((UInt64?) -> Void)? {
+        guard !(device is XPCDeviceConnection), !isControlOnlyUnit else { return nil }
+        return { [weak self] owner in self?.usbSavedPlanChanged(identity: owner ?? 0) }
+    }
+
+    func usbSavedPlanChanged(identity: UInt64? = nil) {
+        guard connectionMode != .simulated, !isControlOnlyUnit else { return }
+        let usb = device as? XPCDeviceConnection
+        if usb != nil, usbHelperVersionKnown, (usbHelperVersion ?? 0) < XPCDeviceConnection.restorePlanHelperVersion { return }
+        let row = USBPlanRow(identity: identity ?? channelStateStore.identity ?? 0,
+                             card0: primaryBoardType.rawValue, card1: secondaryBoardType.rawValue)
+        usbPlanEditRevision &+= 1
+        if let usb { Task { @MainActor in self.scheduleUSBPlanPublish(on: usb) } }
+        let stamp = row.markDirty(), all = row.allStamp
+        let peer = usb ?? lastUSBPlanConnection
+        let first = row.sendDiscard(on: peer)
+        Task { @MainActor in
+            var reply = first
+            var attempt = 1
+            while await !reply.value && row.dirtyStamp == stamp {
+                try? await Task.sleep(for: .seconds(Self.restoreRetryPause(attempt)))
+                guard !Task.isCancelled, row.dirtyStamp == stamp else { return }
+                reply = row.sendDiscard(on: peer)
+                attempt += 1
+            }
+            if row.identity == 0, row.dirtyStamp == stamp, await reply.value { row.confirmDiscardAll(all) }
+        }
+    }
+
     @MainActor
-    private func canPublishPairs(_ usb: XPCDeviceConnection) -> Bool {
-        device === usb && !hardwareWritesSuspended && !converterRoutingSurface && connectedUnit == nil &&
-            usbHelperVersionKey?.connection == ObjectIdentifier(usb) && usbHelperVersionKey?.epoch == usb.helperEpoch &&
-            (usbHelperVersion ?? 0) >= XPCDeviceConnection.protectedPairsHelperVersion &&
-            unitAIdentity != nil
+    func scheduleUSBPlanPublish(on usb: XPCDeviceConnection) {
+        guard let key = publicationKey(usb), (usbHelperVersion ?? 0) >= XPCDeviceConnection.restorePlanHelperVersion else { return }
+        usbPlanDebounce?.cancel()
+        usbPlanDebounce = Task { @MainActor [weak self, weak usb] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, let usb, self.usbRestoreTask == nil, self.publicationKey(usb) == key else { return }
+            self.publishUSBProtectedPairs(on: usb)
+        }
     }
 
     /// Capture the old saved mask before the edit. Call only once its route writes succeed.
     @MainActor
     func usbPairEditCompletion() -> (@MainActor () -> Void)? {
-        guard let usb = device as? XPCDeviceConnection, canPublishPairs(usb) else { return nil }
-        let old = usbProtectedPairMask(), generation = unitAGeneration, epoch = usb.helperEpoch
-        let cards = (primaryBoardType, secondaryBoardType)
+        guard let usb = device as? XPCDeviceConnection, let key = publicationKey(usb),
+              (usbHelperVersion ?? 0) < XPCDeviceConnection.restorePlanHelperVersion else { return nil }
+        let old = usbProtectedPairMask()
         return { [weak self] in
-            guard let self, self.unitAGeneration == generation, usb.helperEpoch == epoch,
-                  (self.primaryBoardType, self.secondaryBoardType) == cards, self.canPublishPairs(usb) else { return }
+            guard let self, self.publicationKey(usb) == key else { return }
             self.publishUSBProtectedPairs(on: usb, ifChangedFrom: old)
         }
     }
 
     @MainActor
     func publishUSBProtectedPairs(on usb: XPCDeviceConnection, ifChangedFrom previousMask: UInt32? = nil) {
-        guard canPublishPairs(usb), let identity = unitAIdentity else { return }
-        let saved = usbProtectedPairMask(), cards = (primaryBoardType, secondaryBoardType)
-        guard saved != previousMask else { return }
+        guard let update = publicationKey(usb) else { return }
+        let mask = usbProtectedPairMask()
+        let withPlan = (usbHelperVersion ?? 0) >= XPCDeviceConnection.restorePlanHelperVersion
+        guard withPlan || mask != previousMask else { return }
         let completedRestore = previousMask == nil ? usbRestoreTask : nil
         let clearOnly = usbRestoreOwed || usbRestoreTask != completedRestore
-        let generation = unitAGeneration, key = (ObjectIdentifier(usb), usb.helperEpoch)
-        let update = USBPairPublicationKey(connection: key.0, generation: generation, epoch: key.1,
-                                           identity: identity, card0: cards.0, card1: cards.1)
+        func canReportHeld() -> Bool {
+            usbPlanCompletedRestore == update && usbRestoreTask == nil && !usbRestoreOwed &&
+                !hardwareWritesSuspended && setupRecallDepth == 0 && mixerResetsInFlight == 0
+        }
+        let reportAfterRestore = canReportHeld()
         let configure = usbRestoredHelperConfigures
+        if withPlan { usbPlanPublicationSequence &+= 1 }
+        let revision = usbPlanEditRevision
+        let row = USBPlanRow(identity: update.identity, card0: update.card0.rawValue, card1: update.card1.rawValue)
+        if withPlan { lastUSBPlanConnection = usb }
+        let stamp = row.dirtyStamp
+        let sequence = usbPlanPublicationSequence
         let previous = usbPairPublication
         usbPairPublication = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self, self.canPublishPairs(usb), self.unitAGeneration == generation,
-                  self.unitAIdentity == identity, usb.helperEpoch == key.1,
-                  (self.primaryBoardType, self.secondaryBoardType) == cards else { return }
-            let intersect = saved != 0 && (clearOnly || self.usbRestoreOwed ||
+            guard let self, self.publicationKey(usb) == update else { return }
+            let intersect = (withPlan || mask != 0) && (clearOnly || self.usbRestoreOwed ||
                 (self.usbRestoreTask != nil && self.usbRestoreTask != completedRestore))
-            let mask = saved
-            if intersect, mask != 0, let last = self.usbPairLastSuccess,
-               last.key == update, last.mask == 0 { return }
-            if intersect, let last = self.usbPairLastSuccess, last.key == update, mask == last.mask { return }
             let retry = self.usbPairLastFailure?.update == update && self.usbPairLastFailure?.mask == mask
-            if retry, previousMask == nil, let configure, self.usbPairLastFailure?.retriedAt == configure { return }
-            // The nonisolated transport sends off actor. Only publications wait on one another.
-            if await usb.setProtectedPairs(identity: identity, card0: cards.0.rawValue,
-                                           card1: cards.1.rawValue, mask: mask, intersect: intersect) {
+            if !withPlan, retry, previousMask == nil, let configure, self.usbPairLastFailure?.retriedAt == configure { return }
+            func current() -> Bool {
+                self.publicationKey(usb) == update
+                    && (!withPlan || (sequence == self.usbPlanPublicationSequence &&
+                        revision == self.usbPlanEditRevision && stamp == row.dirtyStamp))
+            }
+            var plan: USBRecordedRestorePlan?
+            var result = USBPlanPublishResult.storageFailed
+            // Re-read the revision and re-record on contention. Continued
+            // contention uses the same bounded backoff as a lost reply.
+            for _ in 0..<3 {
+                guard current() else { return }
+                let status = withPlan ? await usb.helperPlanStatus() : nil
+                let base = status?.planRevision
+                guard current() else { return }
+                // A suspended or queued edit may never have reached the helper.
+                // Its previous, identical plan would otherwise still skip on launch.
+                if status?.supportsUnitHoldsPlan == true, status?.appliedPlanDigest != nil,
+                   self.usbRestoredGeneration == update.generation,
+                   intersect || usb.settledPlanWriteSequence == nil {
+                    if await !usb.discardPlan(identity: row.identity, card0: row.card0, card1: row.card1).value {
+                        if current() { self.usbSavedPlanChanged(identity: row.identity) }
+                        return
+                    }
+                    continue // The discard advanced the revision.
+                }
+                if intersect, let last = self.usbPairLastSuccess, last.key == update,
+                   last.mask == 0 || last.mask == mask { return }
+                if withPlan && base == nil && !intersect { break }
+                if withPlan {
+                    usb.settingsStore.refreshSavedValues()
+                    if self.usbProtectedPairMask() != mask {
+                        self.publishUSBProtectedPairs(on: usb)
+                        return
+                    }
+                }
+                let refused = self.refusedUSBPlan.map { $0.key == update && $0.revision == revision && $0.stamp == stamp } ?? false
+                if refused && !intersect { return }
+                let writes = usb.settledPlanWriteSequence
+                if withPlan && !clearOnly && !intersect && !self.usbRestoreOwed &&
+                    self.usbRestoredGeneration == update.generation && self.usbRestoredHelperEpoch == update.epoch {
+                    plan = await self.recordedUSBRestorePlan(on: usb)
+                    guard current(), !self.usbRestoreOwed, self.usbProtectedPairMask() == mask else { return }
+                } else { plan = nil }
+                var held = false
+                if reportAfterRestore, canReportHeld(), let plan, let writes, let status, status.supportsUnitHoldsPlan,
+                   status.configures == configure, status.headphoneUnitIdentity == row.identity {
+                    held = usb.confirmsPlan(plan, recordedAt: writes, status: status)
+                }
+                result = await usb.publishPairs(identity: row.identity, card0: row.card0, card1: row.card1,
+                                                 mask: mask, intersect: intersect, plan: plan, baseRevision: base, unitHoldsPlan: held)
+                guard current() else { return }
+                if result == .planRefused {
+                    self.refusedUSBPlan = (update,revision,stamp)
+                    plan = nil
+                    result = .accepted
+                }
+                if result != .staleRevision { break }
+            }
+            guard current() else { return }
+            if result == .accepted {
+                if plan != nil { row.clearDirty(ifMatching: stamp) }
+                self.usbPlanRetryAttempts = 0
+                self.usbPlanRetryAfter = nil
                 self.usbPairLastSuccess = (update, mask)
                 self.usbPairLastFailure = nil
                 return
             }
             // A refused narrowing is not a failed save: leave the retry state alone.
             if intersect { return }
-            self.usbPairLastFailure = (update, mask, retry ? configure : nil)
-            if self.usbPairFailureLogged.map({ $0 == key }) != true {
-                self.usbPairFailureLogged = key
+            self.usbPairLastFailure = (update, mask, retry ? configure : nil, revision)
+            if withPlan {
+                self.usbPlanRetryAttempts += 1
+                self.usbPlanRetryAfter = Date().addingTimeInterval(Self.restoreRetryPause(self.usbPlanRetryAttempts))
+            }
+            if self.usbPairFailureLogged != update {
+                self.usbPairFailureLogged = update
                 print("[Maestro] USB helper did not save the mixer-fed output pairs")
             }
         }

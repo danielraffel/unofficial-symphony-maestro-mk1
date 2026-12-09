@@ -260,7 +260,8 @@ struct DeviceSettingsView: View {
     /// Volume Keys is shown when there is something to choose: the unit
     /// (two Symphony I/Os at 64 channels) or the output the keys move.
     private var showsVolumeKeys: Bool {
-        hasTwoMonitorDevices || appState.keyboardVolumeOutputAvailable || appState.keyboardVolumeUnavailableReason != nil
+        !appState.isControlOnlyUnit &&
+            (hasTwoMonitorDevices || appState.keyboardVolumeOutputAvailable || appState.keyboardVolumeUnavailableReason != nil)
     }
 
     /// The unit whose outputs the Audio Output pop-up lists: the one chosen
@@ -271,23 +272,52 @@ struct DeviceSettingsView: View {
     private var isProToolsMode: Bool { deviceMode == 3 }
 
     var body: some View {
+        if let page = ControlOnlyPage(appState) {
+            settingsForm(page)
+                .disabled(appState.hardwareWritesSuspended)
+                .allowsHitTesting(!appState.controlOnlyBusy)   // no grey flash on every edit
+        } else {
+            audioSettings
+        }
+    }
+
+    @ViewBuilder private func controlPicker(_ page: ControlOnlyPage, _ key: ControlOnlyKey, _ title: String) -> some View {
+        if let row = page.settings[key] {
+            settingsPicker(title, selection: Binding(get: { row.value }, set: { page.edit(row, to: $0) }),
+                           choices: row.choices)
+        }
+    }
+
+    private func settingsPicker<Value: Hashable>(_ title: String, selection: Binding<Value>,
+                                                 choices: [(Value, String)]) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(choices, id: \.0) { value, name in Text(name).tag(value) }
+        }
+    }
+
+    private func settingsForm(_ page: ControlOnlyPage?) -> some View {
         Form {
+            if page != nil { Text(appState.controlOnlySettingsCaption).font(.caption) }
             // Above everything, and never greyed out by a load: this is the one
             // thing on the page that may explain why the rest misbehaves.
-            if let found = appState.originalApogeeDrivers, !found.isEmpty {
+            if page == nil, let found = appState.originalApogeeDrivers, !found.isEmpty {
                 OriginalApogeeDriversWarning(finding: found, conflict: appState.apogeeDriverConflict)
                     .unredacted()
             }
-            clockSection
+            clockSection(page)
             connectionSection
             vbusSection
             if showsVolumeKeys { volumeKeysSection }
-            frontPanelSection
-            cardsSection
-            namingSection
-            infoSection
+            frontPanelSection(page)
+            cardsSection(page)
+            if page == nil {
+                namingSection
+                infoSection
+            } else {
+                controlOnlyInfoSection
+            }
 
-            if let error = errorMessage {
+            if page == nil, let error = errorMessage {
                 Section("Status") {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.red)
@@ -296,6 +326,10 @@ struct DeviceSettingsView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Device Settings")
+    }
+
+    private var audioSettings: some View {
+        settingsForm(nil)
         .redacted(reason: showsPlaceholder ? .placeholder : [])
         // Redaction is cosmetic -- it greys the content out and still delivers every
         // click. Combined with the `guard !isLoading` in each onChange, that silently
@@ -372,9 +406,16 @@ struct DeviceSettingsView: View {
     // MARK: - Sections, in page order
 
     // P3F-21: Mode-aware Clock section
-    @ViewBuilder private var clockSection: some View {
+    @ViewBuilder private func clockSection(_ page: ControlOnlyPage?) -> some View {
         Section {
-            if appState.activeUnit == .b, let unitB = appState.unitB {
+            if let page {
+                if let rate = appState.controlOnlyMeasuredRate {
+                    LabeledContent("Sample Rate", value: formatSampleRate(Double(rate)))
+                }
+                if let row = page.settings[.loopSync] {
+                    Toggle(row.id, isOn: Binding(get: { row.value == 0 }, set: { page.edit(row, to: $0 ? 0 : 1) }))
+                }
+            } else if appState.activeUnit == .b, let unitB = appState.unitB {
                 if appState.loopSyncVisible {
                     LoopSyncControls(appState: appState)
                 } else {
@@ -528,6 +569,10 @@ struct DeviceSettingsView: View {
     }
 
     @ViewBuilder private var connectionSection: some View {
+        if !appState.isControlOnlyUnit { audioConnectionSection }
+    }
+
+    private var audioConnectionSection: some View {
         Section("Connection") {
             if appState.connectionMode == .hardware {
                 if appState.activeUnit == .b {
@@ -553,11 +598,8 @@ struct DeviceSettingsView: View {
                             if shown.isChecking {
                                 ProgressView().controlSize(.small)
                             }
-                            // A menu, not a Picker: a Picker whose value
-                            // stays at 32 while 64 is tried animates
-                            // the pick reverting (garbled label), and
-                            // showing 64 first then snapping back read
-                            // as broken. The label is what runs.
+                            // The menu can show the pending choice independently
+                            // of the channel count Core Audio currently publishes.
                             Menu {
                                 ForEach(PortSelection.allCases) { choice in
                                     Button {
@@ -785,27 +827,6 @@ struct DeviceSettingsView: View {
                 .pickerStyle(.menu)
                 .disabled(true)
             }
-            if appState.device is XPCDeviceConnection || appState.device is ThunderboltDeviceConnection {
-                Toggle(isOn: Binding(
-                    get: { appState.followFrontPanelHelperValue },
-                    set: { appState.requestFollowFrontPanelChange($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        InfoLabel(title: "Follow the front panel while Maestro is closed",
-                                  paragraphs: SettingsInfoText.followFrontPanel,
-                                  helpSection: .volumeKeys, appState: appState)
-                        Text("For people who use the Symphony's front-panel knobs while Maestro isn't running.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(!appState.followFrontPanelAvailable || appState.followFrontPanelWriteInProgress)
-                Text(appState.followFrontPanelCaption ?? " ")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(minHeight: 16, alignment: .leading)
-                    .opacity(appState.followFrontPanelCaption == nil ? 0 : 1)
-            }
         } header: {
             Text("Volume Keys")
         } footer: {
@@ -831,71 +852,88 @@ struct DeviceSettingsView: View {
     // the Peak/Over hold times (p. 77) used to sit on two different pages.
     // Clearing meters is on the toolbar as Clear Meters (Cmd+K), which is also
     // where Apogee puts it.
-    @ViewBuilder private var frontPanelSection: some View {
+    @ViewBuilder private func frontPanelSection(_ page: ControlOnlyPage?) -> some View {
         Section("Front Panel") {
-            // P3F-52: Per-bank source selection (eMaestroEnum_MetersShowValues).
-            // Element 1 = bank 1, element 2 = bank 2.
-            // Evidence: og_source/generic/mAEstroTypes.h:17-39,
-            //           og_source/maestro2/App/Controllers/APDeviceMetersViewController.m:205-246
-            Picker("Bank 1 Source", selection: $meterBank1Source) {
-                ForEach(meterSourceOptions, id: \.0) { opt in
-                    Text(opt.1).tag(opt.0)
+            if let page {
+                controlPicker(page, .bank(1), "Bank 1 Source")
+                controlPicker(page, .bank(2), "Bank 2 Source")
+                controlPicker(page, .peakHold, "Peak Hold")
+                controlPicker(page, .overHold, "Over Hold")
+            } else {
+                // P3F-52: Per-bank source selection (eMaestroEnum_MetersShowValues).
+                // Element 1 = bank 1, element 2 = bank 2.
+                // Evidence: og_source/generic/mAEstroTypes.h:17-39,
+                //           og_source/maestro2/App/Controllers/APDeviceMetersViewController.m:205-246
+                settingsPicker("Bank 1 Source", selection: $meterBank1Source, choices: meterSourceOptions)
+                .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
+                .onChange(of: meterBank1Source) { _, newValue in
+                    guard !isLoading else { return }
+                    Task {
+                        await writeProperty(.metersShowInput, element: 1, value: .uint32(newValue))
+                    }
                 }
-            }
-            .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
-            .onChange(of: meterBank1Source) { _, newValue in
-                guard !isLoading else { return }
-                Task {
-                    await writeProperty(.metersShowInput, element: 1, value: .uint32(newValue))
-                }
-            }
 
-            Picker("Bank 2 Source", selection: $meterBank2Source) {
-                ForEach(meterSourceOptions, id: \.0) { opt in
-                    Text(opt.1).tag(opt.0)
+                settingsPicker("Bank 2 Source", selection: $meterBank2Source, choices: meterSourceOptions)
+                .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
+                .onChange(of: meterBank2Source) { _, newValue in
+                    guard !isLoading else { return }
+                    Task {
+                        await writeProperty(.metersShowInput, element: 2, value: .uint32(newValue))
+                    }
                 }
-            }
-            .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
-            .onChange(of: meterBank2Source) { _, newValue in
-                guard !isLoading else { return }
-                Task {
-                    await writeProperty(.metersShowInput, element: 2, value: .uint32(newValue))
-                }
-            }
 
-            Picker("Peak Hold", selection: $peakHoldMode) {
-                ForEach(peakHoldOptions, id: \.0) { val, name in
-                    Text(name).tag(val)
+                settingsPicker("Peak Hold", selection: $peakHoldMode, choices: peakHoldOptions)
+                .maestroHelp("How long peak indications are held, on Maestro's meters and the Symphony's front panel.")
+                .onChange(of: peakHoldMode) { _, newValue in
+                    guard !isLoading else { return }
+                    Task {
+                        await writeProperty(.peakHoldMode, value: .uint32(newValue))
+                    }
                 }
-            }
-            .maestroHelp("How long peak indications are held, on Maestro's meters and the Symphony's front panel.")
-            .onChange(of: peakHoldMode) { _, newValue in
-                guard !isLoading else { return }
-                Task {
-                    await writeProperty(.peakHoldMode, value: .uint32(newValue))
-                }
-            }
 
-            Picker("Over Hold", selection: $overHoldMode) {
-                ForEach(overHoldOptions, id: \.0) { val, name in
-                    Text(name).tag(val)
+                settingsPicker("Over Hold", selection: $overHoldMode, choices: overHoldOptions)
+                .maestroHelp("How long over indications are held, on Maestro's meters and the Symphony's front panel.")
+                .onChange(of: overHoldMode) { _, newValue in
+                    guard !isLoading else { return }
+                    Task {
+                        await writeProperty(.oversHoldMode, value: .uint32(newValue))
+                    }
                 }
-            }
-            .maestroHelp("How long over indications are held, on Maestro's meters and the Symphony's front panel.")
-            .onChange(of: overHoldMode) { _, newValue in
-                guard !isLoading else { return }
-                Task {
-                    await writeProperty(.oversHoldMode, value: .uint32(newValue))
+
+                // About the front panel, so it lives here (owner, 2026-12-08);
+                // it was under Volume Keys.
+                if appState.device is XPCDeviceConnection || appState.device is ThunderboltDeviceConnection {
+                    Toggle(isOn: Binding(
+                        get: { appState.followFrontPanelHelperValue },
+                        set: { appState.requestFollowFrontPanelChange($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            InfoLabel(title: "Follow the front panel while Maestro is closed",
+                                      paragraphs: SettingsInfoText.followFrontPanel,
+                                      helpSection: .volumeKeys, appState: appState)
+                            Text("For people who use the Symphony's front-panel knobs while Maestro isn't running.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            // Status of the setting, only when there is something
+                            // to say: an always-present row left an empty line.
+                            if let caption = appState.followFrontPanelCaption {
+                                Text(caption)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(!appState.followFrontPanelAvailable || appState.followFrontPanelWriteInProgress)
                 }
             }
         }
-        .disabled(isLoading)
+        .disabled(page == nil && isLoading)
     }
 
     // S/PDIF Coax Replace/Mirror are not here — controls are in the Input tab
     // (SPDIF Replace) and Output tab (SPDIF Mirrors) inline with DIGITAL section.
     // Evidence: og_source APDeviceSettingsTabRowViewController.m has no SPDIF segments.
-    @ViewBuilder private var cardsSection: some View {
+    @ViewBuilder private func cardsSection(_ page: ControlOnlyPage?) -> some View {
         // Insert Labels — User's Guide p.65 item 4: "If you have a Mic Pre
         // module installed, this section lets you customize the Insert
         // labels." Shown only with a usable MicPre, exactly as the Guide
@@ -909,8 +947,9 @@ struct DeviceSettingsView: View {
         // These are app-side. Legacy held them in daemon memory as
         // kmAEstroPropertyInsertNameForID ('AEiv'); with no daemon they live
         // in UserDefaults, and the user-visible behaviour is the same.
-        let hasOptical = layout.hasOpticalPorts(slot: 0) || layout.hasOpticalPorts(slot: 1)
-        let hasMicPre = InputChannelLogic.micPreIsUsable(
+        let hasOptical = page.map { $0.settings[.optical(0)] != nil || $0.settings[.optical(1)] != nil }
+            ?? (layout.hasOpticalPorts(slot: 0) || layout.hasOpticalPorts(slot: 1))
+        let hasMicPre = page == nil && InputChannelLogic.micPreIsUsable(
             primary: appState.unitPrimaryBoardType, secondary: appState.unitSecondaryBoardType)
         if hasOptical || hasMicPre {
             Section("Cards") {
@@ -918,7 +957,10 @@ struct DeviceSettingsView: View {
                 // Per slot, and only for a module that HAS optical ports — a 16x16
                 // has none at all (user guide p. 11), so a format picker for it
                 // writes a setting nothing can act on.
-                if hasOptical {
+                if let page {
+                    controlPicker(page, .optical(0), "Card 1 Optical Format")
+                    controlPicker(page, .optical(1), "Card 2 Optical Format")
+                } else if hasOptical {
                     Group {
                         if layout.hasOpticalPorts(slot: 0) {
                             Picker("Card 1", selection: opticalFormatSelection(card: 0)) {
@@ -982,11 +1024,28 @@ struct DeviceSettingsView: View {
 
     /// Read-only facts: what hardware this is, and the driver extension serving it.
     /// The app's own version lines are in App Settings › About.
-    @ViewBuilder private var infoSection: some View {
+    /// Info for a unit in Pro Tools HD or Standalone mode, from what the
+    /// helper and the unit report in that mode.
+    @ViewBuilder private var controlOnlyInfoSection: some View {
         Section {
-            // P3F-20: Audio Interface Mode (read-only; set on the unit)
+            aimRow(appState.controlOnly?.identifier.mode == .standalone ? "Standalone" : "Pro Tools HD")
+            if let report = appState.controlOnlyReport {
+                if let identity = report.controlOnlyIdentity {
+                    LabeledContent("Hardware ID", value: String(identity, radix: 16).uppercased())
+                }
+                if let firmware = report.firmware { LabeledContent("Firmware", value: firmware) }
+            }
+            if let card = appState.controlOnlyCards.0 { LabeledContent("IOBoard1", value: card.productName) }
+            if let card = appState.controlOnlyCards.1 { LabeledContent("IOBoard2", value: card.productName) }
+        } header: {
+            Text("Info")
+        }
+    }
+
+    // P3F-20: Audio Interface Mode (read-only; set on the unit)
+    @ViewBuilder private func aimRow(_ mode: String) -> some View {
             LabeledContent {
-                Text(deviceModeNames[deviceMode] ?? "Unknown")
+                Text(mode)
                     .foregroundStyle(.secondary)
             } label: {
                 HStack(spacing: 6) {
@@ -1004,8 +1063,9 @@ struct DeviceSettingsView: View {
                     .popover(isPresented: $showAIMInfo, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(Self.aimExplainer)
-                            Text("Maestro works in Symphony and USB modes. What each "
-                                 + "of the four modes is for is in Help.")
+                            Text("Maestro works fully in Symphony and USB modes, and as a control "
+                                 + "panel in Pro Tools HD and Standalone modes. What each of the "
+                                 + "four modes is for is in Help.")
                                 .foregroundStyle(.secondary)
                             SeeHelpLink(section: .interfaceMode, appState: appState, popover: $showAIMInfo)
                         }
@@ -1017,6 +1077,11 @@ struct DeviceSettingsView: View {
                     }
                 }
             }
+    }
+
+    @ViewBuilder private var infoSection: some View {
+        Section {
+            aimRow(deviceModeNames[deviceMode] ?? "Unknown")
 
             if appState.connectionMode == .hardware {
                 if appState.activeUnit == .b {
@@ -1049,7 +1114,12 @@ struct DeviceSettingsView: View {
                         }
                         if appState.connectedUnit == nil {
                             LabeledContent("Firmware", value: DeviceInfoReport.versionText(info.firmwareVersion))
-                            LabeledContent("FPGA Version", value: DeviceInfoReport.versionText(info.fpgaVersion))
+                            // A version the unit does not report on this connection
+                            // (USB) is left out, not shown as "Unknown". Copy and
+                            // Diagnostics still state it.
+                            if DeviceInfoReport.versionText(info.fpgaVersion) != "Unknown" {
+                                LabeledContent("FPGA Version", value: DeviceInfoReport.versionText(info.fpgaVersion))
+                            }
                         }
                         // Board types, with provenance. Never present a cached
                         // value as a measurement — card detection fails on USB.
@@ -1062,11 +1132,13 @@ struct DeviceSettingsView: View {
                         } else {
                             LabeledContent("IOBoard 1", value: DeviceInfoReport.boardLine(
                                 board1Reading, version: info.ioBoard1Version,
-                                hardwareVersion: report.board1HardwareVersion))
+                                hardwareVersion: report.board1HardwareVersion)
+                                .replacingOccurrences(of: ", Version: Unknown", with: ""))
                                 .maestroHelp(board1Reading.detailedText)
                             LabeledContent("IOBoard 2", value: DeviceInfoReport.boardLine(
                                 board2Reading, version: info.ioBoard2Version,
-                                hardwareVersion: report.board2HardwareVersion))
+                                hardwareVersion: report.board2HardwareVersion)
+                                .replacingOccurrences(of: ", Version: Unknown", with: ""))
                                 .maestroHelp(board2Reading.detailedText)
                         }
                         if appState.connectedUnit == nil, let notice = boardDetectionNotice {
@@ -1076,7 +1148,8 @@ struct DeviceSettingsView: View {
                         }
                         // Over ThunderBridge the XMOS version is the Overall
                         // reading shown as Firmware above (SymphonyIO.cpp:1436-1442).
-                        if appState.connectedUnit == nil, report.showsXMOS {
+                        if appState.connectedUnit == nil, report.showsXMOS,
+                           DeviceInfoReport.versionText(info.xmosVersion) != "Unknown" {
                             LabeledContent("XMOS Version", value: DeviceInfoReport.versionText(info.xmosVersion))
                         }
                     } else {
@@ -1182,7 +1255,7 @@ struct DeviceSettingsView: View {
             // "what is running" for a hardware problem, previously only visible
             // with `systemextensionsctl list` in a terminal.
             let info = appState.softwareInfoReport
-            LabeledContent("Maestro ThunderBridge Driver Extension") {
+            LabeledContent {
                 HStack(spacing: 8) {
                     Text(info.dextStatusLine)
                         .foregroundStyle(info.dextNeedsAction ? .orange : .primary)
@@ -1220,6 +1293,10 @@ struct DeviceSettingsView: View {
                             .maestroHelp("Open macOS Login Items & Extensions for the Maestro driver")
                     }
                 }
+            } label: {
+                InfoLabel(title: "Maestro ThunderBridge Driver Extension",
+                          paragraphs: SettingsInfoText.driverExtension,
+                          helpSection: .troubleshooting, appState: appState)
             }
             if info.dextNeedsAction && info.installedDextVersion != nil && !info.driverUpdateUnfinished {
                 Text("To enable or disable: open System Settings → Login Items & Extensions → By App → Maestro → Driver Extension.")
@@ -2214,7 +2291,7 @@ struct AppSettingsView: View {
                 }
                     .maestroHelp("When you plug in the Symphony I/O, make it your Mac's output device automatically instead of having to pick it in the Sound menu.")
 
-                if autoSwitchToSymphony {
+                if autoSwitchToSymphony && !appState.isControlOnlyUnit {
                     Picker(selection: $preferredUSBOutput) {
                         Text("Maestro USB (Recommended)").tag(0)
                         Text("USB Audio (No Keyboard Volume)").tag(1)
@@ -2242,7 +2319,7 @@ struct AppSettingsView: View {
             Section("Diagnostics & Feedback") {
                 // Diagnostics is offered on Stable and Beta
                 // (DiagnosticsAvailability.showOnStable).
-                if DiagnosticsAvailability.showsSwitch(betaChannel: updates.effectiveChannel == .beta,
+                if appState.controlOnlySimulation == nil, DiagnosticsAvailability.showsSwitch(betaChannel: updates.effectiveChannel == .beta,
                                                        recording: diagnostics.isRecording) {
                     DiagnosticsSettingsRow()
                         .unredacted()

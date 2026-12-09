@@ -260,6 +260,7 @@ extension AppState {
         let includingCalibration = reset == .resetAll
         // Monitor settings.
         let store = connection.settingsStore
+        usbSavedPlanChanged()
         let boardsMeasured = frontPanelResetCardRefusal(connection: connection, generation: unitAGeneration) == nil
         let mode: SymphonyIOSpeakerMode = boardsMeasured
             ? SymphonyIOMonitorDefaults.speakerMode(

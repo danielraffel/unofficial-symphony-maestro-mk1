@@ -117,21 +117,23 @@ struct DeviceInfoVersionTests {
 
     // MARK: - Identity rows without repeats
 
+    /// The device name is the Symphony's own ("Symphony I/O : USB Audio"), so
+    /// the mode gets its own row; the mode says the channel count.
     @Test func usbNameAlreadySaysModeAndChannels() {
-        let report = DeviceInfoReport(deviceName: "Symphony I/O (16-Channel (up to 96 kHz))",
+        let report = DeviceInfoReport(deviceName: "Symphony I/O : USB Audio",
                                       connection: "USB Hardware", deviceModel: "Symphony I/O",
                                       mode: "16-Channel (up to 96 kHz)", channelCount: 16)
         let labels = report.identityRows.map(\.label)
-        #expect(labels == ["Device Name", "Connection"])
+        #expect(labels == ["Device Name", "Connection", "Mode"])
         let text = report.clipboardText
         #expect(!text.contains("Device Model"))
-        #expect(!text.contains("Mode:"))
+        #expect(text.contains("Mode: 16-Channel (up to 96 kHz)"))
         #expect(!text.contains("Channel Count"))
     }
 
     @Test func thunderboltShowsChannelCountOnce() {
         let report = DeviceInfoReport(deviceName: "Symphony I/O", connection: "Thunderbolt (ThunderBridge)",
-                                      deviceModel: "Symphony I/O (32-Channel (44.1/48 kHz))", channelCount: 64)
+                                      deviceModel: "Symphony I/O : USB Audio", channelCount: 64)
         let rows = report.identityRows.map { "\($0.label): \($0.value)" }
         let expected = ["Device Name: Symphony I/O", "Connection: Thunderbolt (ThunderBridge)", "Channel Count: 64"]
         #expect(rows == expected)

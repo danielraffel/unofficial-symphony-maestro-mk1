@@ -293,7 +293,7 @@ struct PortsWordingTests {
         #expect(help.contains("**\(PortSelection.port1.name)**"))
         #expect(help.contains("**\(PortSelection.ports1And2.name)**"))
         #expect(help.contains(PortSelection.ports1And2.pickerLabel))
-        #expect(help.contains("refuses 64 channels"))
+        #expect(help.contains("up to 10 minutes and 30 seconds"))
         // Same bytes become stable at promotion: nothing may call this a test build or a beta.
         for word in ["test build", "Test build", "beta", "Beta", "EXPERIMENT"] {
             #expect(!help.contains(word))

@@ -26,6 +26,7 @@
 // ── Backend: the simulated card + trace recorder (implemented by the test) ──
 struct HostBackend {
     virtual ~HostBackend() = default;
+    std::vector<uint64_t> wakeDeadlines;
     virtual void     ConfigRead32(uint64_t off, uint32_t *v) = 0;
     virtual void     ConfigRead16(uint64_t off, uint16_t *v) = 0;
     virtual void     ConfigWrite16(uint64_t off, uint16_t v) = 0;
@@ -41,6 +42,11 @@ struct HostBackend {
     std::map<std::string, std::string> personalityStrings;
 };
 extern HostBackend *gHostBackend;
+struct HostRecoveryTrace {
+    HostRecoveryTrace() { gHostBackend->HostEvent("converter-recovery-begin"); }
+    ~HostRecoveryTrace() { gHostBackend->HostEvent("converter-recovery-end"); }
+};
+#define SYMPHONY_TRACE_RECOVERY HostRecoveryTrace recoveryTrace
 
 void HostLog(const char *fmt, ...);
 #define OS_LOG_DEFAULT 0
@@ -55,6 +61,13 @@ static inline void IOSleep(uint64_t ms) { gHostBackend->Sleep(ms); }
 // recorded scenarios, set by the checks that test the hold.
 extern uint64_t gHostStartupOutputHoldNs;
 #define SYMPHONY_STARTUP_OUTPUT_HOLD_NS() gHostStartupOutputHoldNs
+extern uint64_t gHostPortSearchNs;
+extern bool gHostTimedSearch;
+inline uint64_t HostClockNow(clockid_t clock) {
+    return gHostTimedSearch && clock == CLOCK_MONOTONIC_RAW ? gHostPortSearchNs : clock_gettime_nsec_np(clock);
+}
+#define clock_gettime_nsec_np(clock) HostClockNow(clock)
+#define SYMPHONY_PORT_SEARCH_NOW_NS() gHostPortSearchNs
 extern uint64_t gHostMicPreClockOffsetNs;
 #define SYMPHONY_MICPRE_NOW_NS() (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + gHostMicPreClockOffsetNs)
 
@@ -178,7 +191,10 @@ public:
         return kIOReturnSuccess;
     }
     kern_return_t SetHandler(OSAction *) { return kIOReturnSuccess; }
-    kern_return_t WakeAtTime(uint64_t, uint64_t, uint64_t) { return kIOReturnSuccess; }
+    kern_return_t WakeAtTime(uint64_t, uint64_t deadline, uint64_t) {
+        gHostBackend->wakeDeadlines.push_back(deadline);
+        return kIOReturnSuccess;
+    }
     kern_return_t Cancel(HostBlock b) { HostDefer(&gHostCompletions, b); return kIOReturnSuccess; }
 };
 

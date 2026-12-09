@@ -63,7 +63,7 @@ final class DiagnosticsRecorder {
     // MARK: - Start / stop
 
     func start() {
-        guard !isRecording, !isSaving else { return }
+        guard appState?.controlOnlySimulation == nil, !isRecording, !isSaving else { return }
         let fm = FileManager.default
         try? fm.removeItem(at: Self.workDir)
         try? fm.createDirectory(at: Self.workDir, withIntermediateDirectories: true)
@@ -270,28 +270,31 @@ final class DiagnosticsRecorder {
         guard let appState else { return }
         var lines: [String] = []
         lines.append("connection=\(appState.connectionMode) transport=\(appState.transportType.map { "\($0)" } ?? "none") present=\(appState.transportPresent) status=\"\(appState.statusMessage)\"")
+        if let report = appState.controlOnlyDiagnostics { lines.append(report) }
         // The monitor controls as the app holds them, and whether it treats the
         // cable as converters only (which greys out speaker and headphones), with
         // the driver's probe word behind that, so a speaker or headphone report
         // can be checked against what the unit and Core Audio say.
-        lines.append(String(format: "monitor (app): speaker=%.1f dB muted=%@ mode=%u, HP1=%.1f dB muted=%@, HP2=%.1f dB muted=%@; converter mode=%@ (probe 0x%08x)",
-                            appState.speakerLevel, appState.speakerMuted ? "yes" : "no", appState.speakerOutputMode,
-                            appState.hp1Level, appState.hp1Muted ? "yes" : "no",
-                            appState.hp2Level, appState.hp2Muted ? "yes" : "no",
-                            appState.converterVolumeKeys ? "yes" : "no", appState.connectedUnitProbeWord))
-        // The clock as Maestro shows it: the source the unit reports, the
-        // unit's own lock flag (ThunderBridge and PCIe), the driver's Clock
-        // Source selector, and the Clock Status wording on screen. Snapshots
-        // are written when they change, so a change of source is timestamped.
-        do {
-            let key = appState.reportedClockSource
-            let name = key.flatMap { _ in appState.reportedClockSourceName(sampleRate: nil) } ?? "not reported"
-            let flag = (appState.device as? ThunderboltDeviceConnection)?.lastExternalClockLocked
-            let selector = (appState.device as? ThunderboltDeviceConnection).flatMap { $0.clockSelectorValue }
-            let shown = appState.reportedClockLocked.map { PortStatusMessage.clock(locked: $0) } ?? "from Core Audio rates"
-            lines.append("clock (app): source=\(name) key=\(key.map { String(format: "0x%04x", $0) } ?? "none")"
-                + " unit lock flag=\(flag.map { $0 ? "locked" : "not locked" } ?? "none")"
-                + " driver selector=\(selector.map(String.init) ?? "none") status=\(shown)")
+        if !appState.isControlOnlyUnit {
+            lines.append(String(format: "monitor (app): speaker=%.1f dB muted=%@ mode=%u, HP1=%.1f dB muted=%@, HP2=%.1f dB muted=%@; converter mode=%@ (probe 0x%08x)",
+                                appState.speakerLevel, appState.speakerMuted ? "yes" : "no", appState.speakerOutputMode,
+                                appState.hp1Level, appState.hp1Muted ? "yes" : "no",
+                                appState.hp2Level, appState.hp2Muted ? "yes" : "no",
+                                appState.converterVolumeKeys ? "yes" : "no", appState.connectedUnitProbeWord))
+            // The clock as Maestro shows it: the source the unit reports, the
+            // unit's own lock flag (ThunderBridge and PCIe), the driver's Clock
+            // Source selector, and the Clock Status wording on screen. Snapshots
+            // are written when they change, so a change of source is timestamped.
+            do {
+                let key = appState.reportedClockSource
+                let name = key.flatMap { _ in appState.reportedClockSourceName(sampleRate: nil) } ?? "not reported"
+                let flag = (appState.device as? ThunderboltDeviceConnection)?.lastExternalClockLocked
+                let selector = (appState.device as? ThunderboltDeviceConnection).flatMap { $0.clockSelectorValue }
+                let shown = appState.reportedClockLocked.map { PortStatusMessage.clock(locked: $0) } ?? "from Core Audio rates"
+                lines.append("clock (app): source=\(name) key=\(key.map { String(format: "0x%04x", $0) } ?? "none")"
+                    + " unit lock flag=\(flag.map { $0 ? "locked" : "not locked" } ?? "none")"
+                    + " driver selector=\(selector.map(String.init) ?? "none") status=\(shown)")
+            }
         }
         if let tb = appState.device as? ThunderboltDeviceConnection, appState.connectedUnit != nil {
             // Converters (dext 131+): flags, phase and health counters, so an

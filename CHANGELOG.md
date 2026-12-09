@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.9.45 (beta)
+
+Three things: over USB your mix now comes back by itself after the Symphony is switched off and on; Maestro works with a Symphony I/O in Pro Tools HD mode; and Apogee's older converters are found more reliably after re-cabling. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 160) and the USB helper, so macOS may ask you to allow the driver again.
+
+### Changes that may affect your setup
+
+- **USB: after the Symphony is switched off and on, or reconnected, your saved mix comes back by itself a few seconds later, even with Maestro closed.** In 0.9.44 an output or headphone fed from a mixer stayed silent until you opened Maestro. Opening Maestro afterwards no longer interrupts the sound, because there is nothing left for it to restore.
+  - The mix is left silent until you open Maestro when the helper cannot be sure it has your current settings: right after you changed something, with a Mic Pre card fitted, with a headphone saved muted, with Software Return muted, or with an output routed to a different software pair than the default.
+  - With Maestro open, nothing changes: Maestro restores your settings itself, as before.
+- **ThunderBridge and PCIe, 64 channels:** if the unit on port 2 does not answer straight away, Device Settings now shows **Looking for a unit on port 2…** and keeps trying for about ten minutes, instead of going back to 32 channels at once. If it gives up it says why (no clock, link down, or the unit did not answer). Choose 32 channels to stop the search.
+- The update replaces the ThunderBridge and PCIe driver and the USB helper. A Symphony I/O on ThunderBridge or PCIe starts exactly as before. The audio plug-in is unchanged.
+- Nothing saved is changed.
+
+### Added
+
+- **Pro Tools HD mode and Standalone mode.** A Symphony I/O set to **Pro Tools HD** or **Standalone** on its front panel is now recognised over USB. The usual Input and Output channel strips and Device Settings show the values the Symphony reports: reference levels and trim, soft limit, mic preamp settings (gain, 48 V, polarity, high pass, group, insert and insert return), meter hold, optical format and S/PDIF coax assignment. Input and Output show signal meters with peak and over hold. The Output page has speaker and headphone level, Mute, Dim and Sum to Mono controls. Main Output lets you set outputs 1–2 to Line or choose a speaker format for the fitted cards. Changing the Main Output format turns off Mute, Dim and Sum to Mono, as Apogee’s software did. In Pro Tools HD mode you can also choose the source for each headphone and turn Loop Sync on or off.
+  - Pro Tools (or the front panel, in Standalone mode) sets the clock, sample rate and routing, so the Routing and Mixer pages, presets and volume keys are not shown in these modes. The audio goes over the PC-32 cable, not through Maestro.
+  - Nothing is sent to the Symphony when it connects in these modes, except that in Pro Tools HD mode Maestro puts your headphone source back, as Apogee's software did, because the Symphony forgets it when it restarts.
+  - Not yet in Standalone mode: routing, clock source, sample rate and headphone source.
+
+### Fixed
+
+- **Converters on ThunderBridge or PCIe: a second, linked converter was not found after it had been moved to another port with the power on.** The driver now resets the chain once more after the link is up, as Apogee's driver did, and looks again. If it is still not found, switch the moved converter off and on.
+- **Converters on port 2: a converter that answered only when addressed directly was ignored** when 64 channels was chosen, so the choice had to be made several times.
+- **The Mixer page hid the scroll bar** when scroll bars are set to show always, or with an ordinary mouse.
+
+### Known
+
+- USB: a mix with a Mic Pre card fitted, a muted headphone, a muted Software Return or an output on a non-default software pair still waits for Maestro to be opened after a power-cycle.
+- An output you disconnected on Output Routing (no source at all) plays its default software pair again after the Symphony is switched off and on.
+- A mix's Software Return cannot take DAW pairs above 32 when converters are behind a Symphony I/O.
+
+### Please test
+
+- **USB, an output or headphone fed from a mixer, Maestro closed:** switch the Symphony off and on once. After a few seconds, is your mix back by itself? When you then open Maestro, does the sound carry on without a gap?
+- **The same after unplugging and reconnecting the USB cable** with the Symphony left on. Do you hear any click or dropout on outputs that play straight from the Mac?
+- **Pro Tools HD mode:** set the mode on the front panel, connect USB and open Maestro. Does it say Pro Tools HD mode? Change a setting such as Peak Hold or a reference level: does the Symphony follow? Does Pro Tools keep playing while you do, and after you unplug USB?
+- **Two linked converters:** after moving a converter to another port, are both found without switching anything off? If not, please send a Diagnostics report before and after switching the moved converter off and on.
+
 ## 0.9.44 (beta)
 
 Two things: routing for Apogee converters behind a Symphony I/O, and a change to what happens over USB when the Symphony is switched off and on. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 159) and the USB helper, so macOS may ask you to allow the driver again.

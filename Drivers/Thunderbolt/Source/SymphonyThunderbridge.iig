@@ -79,6 +79,7 @@ public:
     // EXPERIMENT (64ch, stage 1): what the last XLink port-2 probe found, as
     // the 16 words of SymphonyPort2StateOutput. No bus access.
     virtual kern_return_t ReadPort2State(uint32_t *outWords) LOCALONLY;
+    virtual kern_return_t ReadPort2Search(uint32_t *outWords) LOCALONLY;
     virtual kern_return_t LoopSyncConfig(uint32_t operation, uint32_t config, uint32_t *outWords) LOCALONLY;
     virtual kern_return_t ReadUnitBState(uint32_t *outWords) LOCALONLY;
     // dext 150: the host channel order each unit's routing tables were last

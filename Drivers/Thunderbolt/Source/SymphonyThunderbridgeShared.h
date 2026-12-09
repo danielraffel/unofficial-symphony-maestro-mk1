@@ -299,7 +299,20 @@ typedef struct {
                               // (including ones where nothing could be sent), since Start()
     uint32_t audio;           // stage 2: kSymphonyPort2Audio* (0 in a one-port build)
     uint32_t phase;           // stage 2: kSymphonyPort2Phase* (0 until an alignment has run)
-} SymphonyPort2StateOutput; // 64 bytes
+} SymphonyPort2StateOutput; // 64 bytes, retained for older clients
+
+#define kSymphonyPort2SearchIdle     0u
+#define kSymphonyPort2SearchPending  1u
+#define kSymphonyPort2SearchExpired  2u
+#define kSymphonyPort2MissNoClock    1u
+#define kSymphonyPort2MissLinkDown   2u
+#define kSymphonyPort2MissNoReply    3u
+
+typedef struct {
+    SymphonyPort2StateOutput legacy;
+    uint32_t search;
+    uint32_t lastMiss;
+} SymphonyPort2SearchOutput; // build 160, selector 8 with a 72-byte buffer
 
 // ── EXPERIMENT (64ch, stage 2): audio on port 2 and the port selector ────────
 // Two-port builds publish an input and an output data-source selector with the

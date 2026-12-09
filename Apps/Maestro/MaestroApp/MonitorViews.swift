@@ -9,6 +9,35 @@ import MaestroDevice
 
 // MARK: - Status Bar
 
+struct StatusBarClock {
+    let rate: Double?
+    let source: String?
+    let locked: Bool?
+    let link: PortStatusMessage.Link
+
+    @MainActor
+    init(state: AppState, observedRate: Double?, observedSource: String, observedLock: Bool) {
+        link = state.transportType == .thunderbolt ? state.thunderboltPortLink : .other
+        if let unit = state.controlOnly, state.isControlOnlyUnit {
+            rate = state.controlOnlyMeasuredRate.map(Double.init)
+            source = unit.identifier.mode == .proToolsHD ? "Pro Tools" : nil
+            locked = state.controlOnlyClock?.locked
+        } else {
+            rate = observedRate
+            source = observedSource == "—" ? observedSource : state.reportedClockSourceName(sampleRate: rate) ?? observedSource
+            locked = state.routingHardwareAvailable
+                ? state.clockLockSuppressed || ClockStatusRule.shownLocked(isUSB: state.transportType == .usb,
+                                                                          reported: state.reportedClockLocked ?? observedLock)
+                : nil
+        }
+    }
+
+    var rateText: String {
+        guard let rate, rate.isFinite, rate > 0 else { return "—" }
+        return SampleRateText.format(rate)
+    }
+}
+
 /// Persistent status bar above the detail pane.
 /// Shows clock lock status, source, sample rate, and system status.
 ///
@@ -21,23 +50,22 @@ struct StatusBarView: View {
     @State private var showPortMessageInfo = false
 
     var body: some View {
+        let clock = StatusBarClock(state: appState, observedRate: sampleRate, observedSource: clockSourceDisplayName, observedLock: clockLocked)
+        // A control-only unit can be present before its clock read succeeds.
+        let hardwareAvailable = clock.locked != nil
+        let shownClockLocked = clock.locked == true
         HStack(spacing: 16) {
             // Clock lock indicator
             HStack(spacing: 4) {
-                // No hardware: show a dash, never the last connection's Ready.
-                Image(systemName: !hardwareAvailable ? "lock.open" : shownClockLocked ? "lock.fill" : "lock.open")
+                Image(systemName: shownClockLocked ? "lock.fill" : "lock.open")
                     .foregroundStyle(!hardwareAvailable ? Color.secondary : shownClockLocked ? .green : .red)
                     .font(.system(size: 11))
-                Text(!hardwareAvailable ? "—" : PortStatusMessage.clock(locked: shownClockLocked, link: appState.transportType == .thunderbolt ? appState.thunderboltPortLink : .other))   // Apogee's wording (SymphonyIO.cpp:2961-2968)
+                Text(!hardwareAvailable ? "—" : PortStatusMessage.clock(locked: shownClockLocked, link: clock.link))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
-            .maestroHelp(!hardwareAvailable
-                ? "Clock Status: no hardware is connected."
-                : shownClockLocked
-                ? "Clock Status: the Symphony I/O is locked to its clock source."
-                : "Clock Status: the Symphony I/O is not locked to its clock source. Check Clock Source in Device Settings > Clock.")
+            .maestroHelp(clockHelp(locked: clock.locked))
 
             Divider().frame(height: 14)
 
@@ -46,24 +74,26 @@ struct StatusBarView: View {
                 Image(systemName: "waveform.badge.microphone")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text(formatSampleRate(sampleRate))
+                Text(clock.rateText)
                     .font(.system(size: 11, design: .monospaced))
             }
             .contentShape(Rectangle())
-            .maestroHelp("Sample Rate. Change it in Device Settings > Clock.")
+            .maestroHelp(appState.isControlOnlyUnit ? "Sample rate measured by the Symphony I/O." : "Sample Rate. Change it in Device Settings > Clock.")
 
-            Divider().frame(height: 14)
+            if let source = clock.source {
+                Divider().frame(height: 14)
 
-            // Clock source
-            HStack(spacing: 4) {
-                Image(systemName: "clock")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text(shownClockSourceName)
-                    .font(.system(size: 11))
+                // Clock source
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text(source)
+                        .font(.system(size: 11))
+                }
+                .contentShape(Rectangle())
+                .maestroHelp(appState.isControlOnlyUnit ? "Pro Tools sets the clock source." : "Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
             }
-            .contentShape(Rectangle())
-            .maestroHelp("Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
 
             Spacer()
 
@@ -130,6 +160,7 @@ struct StatusBarView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(appState.isControlOnlyUnit && !appState.canClearControlOnlyMeters)
             .maestroHelp("Clear all peak hold and over indicators (Cmd+K)")
 
         }
@@ -144,7 +175,7 @@ struct StatusBarView: View {
         }
         .background(.bar)
         .task(id: statusSourceID) {
-            await observeStatus()
+            if !appState.isControlOnlyUnit { await observeStatus() }
         }
         // Optical channel names follow the rate (`CardLayout.ChannelNaming`).
         .onChange(of: sampleRate) { _, rate in
@@ -175,22 +206,12 @@ struct StatusBarView: View {
                        reload: appState.viewReloadToken)
     }
 
-    /// The unit's own lock state where it reports one (ThunderBridge and PCIe),
-    /// held "locked" for the moments after a rate change as before; otherwise
-    /// the Core Audio rate comparison.
-    private var hardwareAvailable: Bool { appState.routingHardwareAvailable }
-
-    private var shownClockLocked: Bool {
-        if appState.clockLockSuppressed { return true }
-        return ClockStatusRule.shownLocked(isUSB: appState.transportType == .usb, reported: appState.reportedClockLocked ?? clockLocked)
-    }
-
-    /// The source the unit reports (`AppState.reportedClockSource`, from the
-    /// front panel sync); otherwise what the bar showed before ("Internal" once
-    /// connected, a dash while not).
-    private var shownClockSourceName: String {
-        guard clockSourceDisplayName != "—" else { return clockSourceDisplayName }
-        return appState.reportedClockSourceName(sampleRate: sampleRate) ?? clockSourceDisplayName
+    private func clockHelp(locked: Bool?) -> String {
+        guard appState.routingHardwareAvailable else { return "Clock Status: no hardware is connected." }
+        guard let locked else { return "Clock status is unavailable." }
+        if locked { return "Clock Status: the Symphony I/O is locked to its clock source." }
+        if appState.isControlOnlyUnit { return "The Symphony I/O reports a clock mismatch." }
+        return "Clock Status: the Symphony I/O is not locked to its clock source. Check Clock Source in Device Settings > Clock."
     }
 
     private var statusConnection: CoreAudioDeviceConnection? {
@@ -241,7 +262,7 @@ struct StatusBarView: View {
     }
 
     private func loadStatus() async {
-        guard !Task.isCancelled, appState.device != nil else { return }
+        guard !Task.isCancelled, !appState.isControlOnlyUnit, appState.device != nil else { return }
         guard let conn = statusConnection else {
             // No HAL device behind this connection (card simulation, or a
             // transport that presents none). Ask the connection directly rather
@@ -268,10 +289,6 @@ struct StatusBarView: View {
         print("[Maestro] loadStatus: rate=\(sampleRate ?? 0) clockSrc=\(clockSourceDisplayName) locked=\(clockLocked)")
     }
 
-    private func formatSampleRate(_ rate: Double?) -> String {
-        guard let rate, rate.isFinite, rate > 0 else { return "—" }
-        return SampleRateText.format(rate)
-    }
 }
 
 // MARK: - Monitor Toolbar
@@ -287,7 +304,54 @@ struct MonitorToolbarView: View {
     @State private var undoHP1Level: Double = -20
     @State private var undoHP2Level: Double = -20
 
+    @State private var controlKnobs = ControlOnlyKnobEdit()
+
     var body: some View {
+        if let page = ControlOnlyPage(appState) {
+            HStack(spacing: 12) {
+                ForEach(page.toolbarOutputs, id: \.self) { output in
+                    if output != page.toolbarOutputs.first { Divider().frame(height: 20) }
+                    controlOnlyOutput(output, page: page)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .disabled(appState.hardwareWritesSuspended)
+            .allowsHitTesting(!appState.controlOnlyBusy)   // no grey flash on every edit
+            .onDisappear { controlKnobs.end() }
+        } else {
+            audioToolbar
+        }
+    }
+
+    @ViewBuilder
+    private func controlOnlyOutput(_ output: KeyboardVolumeOutput, page: ControlOnlyPage) -> some View {
+        if let level = output.levelSelector, let mute = output.muteSelector {
+            let muted = page.monitorMuted(mute, level: level)
+            let speaker = output == .speakers
+            let label = speaker ? "Speaker" : output.label(speakerMode: 0)
+            HStack(spacing: 4) {
+                muteButton(icon: muted ? "speaker.slash.fill" : (speaker ? "speaker.wave.2.fill" : "headphones"),
+                           muted: muted, wide: speaker) {
+                    page.toggleToolbarMute(output)
+                }
+                .maestroHelp("\(label): " + (muted ? "Unmute" : "Mute"))
+                .modifier(MonitorReadingAvailability(unknown: page.reading(mute) == nil))
+
+                toolbarKnob(value: controlKnobs.binding(level, page: page), muted: muted,
+                            onDragStateChange: { dragging in
+                                if dragging { controlKnobs.begin(level, page: page) }
+                                else { controlKnobs.end() }
+                            })
+                    .maestroHelp("\(label) level — drag to adjust, double-tap to reset")
+                    .modifier(MonitorReadingAvailability(unknown: page.reading(level) == nil))
+            }
+            .disabled(speaker && !page.speakerControlsEnabled)
+            .opacity(speaker && !page.speakerControlsEnabled ? 0.4 : 1)
+        }
+    }
+
+    private var audioToolbar: some View {
         @Bindable var state = appState
         let um = undoManager
         let prevSpeakerLevel = undoSpeakerLevel
@@ -301,7 +365,7 @@ struct MonitorToolbarView: View {
         let speakerControlsEnabled = (convertersOnly && !converterKeysOff) || (!convertersOnly && SpeakerOutputLogic.speakerControlsEnabled(
             mode: appState.speakerOutputMode,
             analogOutputChannels: appState.cardLayout.analogOutputStripCount))
-        HStack(spacing: 12) {
+        return HStack(spacing: 12) {
             // Speaker: mute icon + knob
             HStack(spacing: 4) {
                 muteButton(
@@ -332,16 +396,8 @@ struct MonitorToolbarView: View {
                 .disabled(!speakerControlsEnabled)
                 .opacity(speakerControlsEnabled ? 1 : 0.4)
 
-                RotaryKnobView(
-                    value: $state.speakerLevel,
-                    range: -64...0,
-                    step: 1,
-                    label: "",
-                    unit: "dB",
-                    size: 28,
-                    defaultValue: -20,
-                    arcColor: appState.speakerMuted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
-                    externalReadout: true,
+                toolbarKnob(
+                    value: $state.speakerLevel, muted: appState.speakerMuted,
                     onUserChange: { level in
                         guard !isLoading else { return }
                         // Writes are suspended: the unit keeps its level.
@@ -396,16 +452,8 @@ struct MonitorToolbarView: View {
                 }
                 .maestroHelp(appState.hp1Muted ? "HP 1: Unmute" : "HP 1: Mute")
 
-                RotaryKnobView(
-                    value: $state.hp1Level,
-                    range: -64...0,
-                    step: 1,
-                    label: "",
-                    unit: "dB",
-                    size: 28,
-                    defaultValue: -20,
-                    arcColor: appState.hp1Muted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
-                    externalReadout: true,
+                toolbarKnob(
+                    value: $state.hp1Level, muted: appState.hp1Muted,
                     onUserChange: { level in
                         guard !isLoading else { return }
                         // Writes are suspended: the unit keeps its level.
@@ -458,16 +506,8 @@ struct MonitorToolbarView: View {
                 }
                 .maestroHelp(appState.hp2Muted ? "HP 2: Unmute" : "HP 2: Mute")
 
-                RotaryKnobView(
-                    value: $state.hp2Level,
-                    range: -64...0,
-                    step: 1,
-                    label: "",
-                    unit: "dB",
-                    size: 28,
-                    defaultValue: -20,
-                    arcColor: appState.hp2Muted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
-                    externalReadout: true,
+                toolbarKnob(
+                    value: $state.hp2Level, muted: appState.hp2Muted,
                     onUserChange: { level in
                         guard !isLoading else { return }
                         // Writes are suspended: the unit keeps its level.
@@ -502,6 +542,15 @@ struct MonitorToolbarView: View {
         }
     }
 
+    private func toolbarKnob(value: Binding<Double>, muted: Bool,
+                             onUserChange: ((Double) -> Void)? = nil,
+                             onDragStateChange: ((Bool) -> Void)? = nil) -> some View {
+        RotaryKnobView(value: value, range: -64...0, step: 1, label: "", unit: "dB",
+                       size: 28, defaultValue: -20,
+                       arcColor: muted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
+                       externalReadout: true, onUserChange: onUserChange, onDragStateChange: onDragStateChange)
+    }
+
     // MARK: - Mute Button
 
     private func muteButton(icon: String, muted: Bool, wide: Bool = false, action: @escaping () -> Void) -> some View {
@@ -527,20 +576,21 @@ struct MonitorToolbarView: View {
 
     private func loadMonitorState() async {
         defer { isLoading = false }
-        guard appState.device != nil else { return }
+        guard let device = appState.device, !(device is ControlOnlyConnection) else { return }
         let deadline = Date().addingTimeInterval(30)
         while !appState.isHardwareInitialized {
             if Date() > deadline {
                 print("[Maestro] loadMonitorState: timed out waiting for hardware init")
                 return
             }
-            try? await Task.sleep(for: .milliseconds(100))
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
         }
         // Not in Line mode: the unit's reading there is 0, not the speakers'
         // level (see `AppState.speakersInLine`).
-        let inLine = await AppState.speakersInLine(appState.device, known: appState.speakerOutputMode)
+        guard !Task.isCancelled, appState.device === device else { return }
+        let inLine = await AppState.speakersInLine(device, known: appState.speakerOutputMode)
         do {
-            if !inLine, let attenuation = (try await appState.device?.getProperty(PropertyAddress(selector: .outputLevel)))?.asUInt32 {
+            if !inLine, let attenuation = (try await device.getProperty(PropertyAddress(selector: .outputLevel))).asUInt32 {
                 let level = -Double(attenuation)
                 appState.speakerLevel = level
                 undoSpeakerLevel = level
@@ -548,9 +598,10 @@ struct MonitorToolbarView: View {
         } catch {
             print("[Maestro] ERROR: loadMonitorState outputLevel failed: \(error)")
         }
+        guard !Task.isCancelled, appState.device === device else { return }
         await Self.reloadSpeakerMute(appState, inLine: inLine)
         do {
-            if let attenuation = (try await appState.device?.getProperty(PropertyAddress(selector: .headphone1Level)))?.asUInt32 {
+            if let attenuation = (try await device.getProperty(PropertyAddress(selector: .headphone1Level))).asUInt32 {
                 let level = -Double(attenuation)
                 appState.hp1Level = level
                 undoHP1Level = level
@@ -560,7 +611,7 @@ struct MonitorToolbarView: View {
             print("[Maestro] ERROR: loadMonitorState headphone1Level failed: \(error)")
         }
         do {
-            if let mute = (try await appState.device?.getProperty(PropertyAddress(selector: .headphone1Mute)))?.asBool {
+            if let mute = (try await device.getProperty(PropertyAddress(selector: .headphone1Mute))).asBool {
                 appState.hp1Muted = mute
             }
         } catch DeviceConnectionError.unsupportedProperty(_) {
@@ -568,7 +619,7 @@ struct MonitorToolbarView: View {
             print("[Maestro] ERROR: loadMonitorState headphone1Mute failed: \(error)")
         }
         do {
-            if let attenuation = (try await appState.device?.getProperty(PropertyAddress(selector: .headphone2Level)))?.asUInt32 {
+            if let attenuation = (try await device.getProperty(PropertyAddress(selector: .headphone2Level))).asUInt32 {
                 let level = -Double(attenuation)
                 appState.hp2Level = level
                 undoHP2Level = level
@@ -578,7 +629,7 @@ struct MonitorToolbarView: View {
             print("[Maestro] ERROR: loadMonitorState headphone2Level failed: \(error)")
         }
         do {
-            if let mute = (try await appState.device?.getProperty(PropertyAddress(selector: .headphone2Mute)))?.asBool {
+            if let mute = (try await device.getProperty(PropertyAddress(selector: .headphone2Mute))).asBool {
                 appState.hp2Muted = mute
             }
         } catch DeviceConnectionError.unsupportedProperty(_) {

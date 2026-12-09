@@ -22,6 +22,10 @@ struct USBDeviceIdentifierTests {
         #expect(ApogeeUSB.SymphonyIO.pid16ch == 0x0010)
         #expect(ApogeeUSB.SymphonyIO.pid8ch == 0x0011)
         #expect(ApogeeUSB.SymphonyIO.pid32ch == 0x0012)
+        #expect(ApogeeUSB.SymphonyIO.pidProToolsHD == 0x000F)
+        #expect(ApogeeUSB.SymphonyIO.pidProToolsHDOld == 0x0009)
+        #expect(ApogeeUSB.SymphonyIO.pidStandalone == 0x000E)
+        #expect(ApogeeUSB.SymphonyIO.pidStandaloneOld == 0x0008)
         #expect(ApogeeUSB.SymphonyIO.allProductIDs.count == 3)
     }
 
@@ -29,6 +33,10 @@ struct USBDeviceIdentifierTests {
         #expect(USBMode(productID: 0x0010) == .channels16)
         #expect(USBMode(productID: 0x0011) == .channels8)
         #expect(USBMode(productID: 0x0012) == .channels32)
+        #expect(USBMode(productID: 0x000F) == .proToolsHD)
+        #expect(USBMode(productID: 0x0009) == .proToolsHD)
+        #expect(USBMode(productID: 0x000E) == .standalone)
+        #expect(USBMode(productID: 0x0008) == .standalone)
         #expect(USBMode(productID: 0x9999) == nil)
     }
 
@@ -36,6 +44,8 @@ struct USBDeviceIdentifierTests {
         #expect(USBMode.channels32.channelCount == 32)
         #expect(USBMode.channels16.channelCount == 16)
         #expect(USBMode.channels8.channelCount == 8)
+        #expect(USBMode.proToolsHD.channelCount == 0)
+        #expect(USBMode.standalone.channelCount == 0)
     }
 
     @Test func usbModeProductIDRoundTrip() {

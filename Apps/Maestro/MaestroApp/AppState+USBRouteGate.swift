@@ -20,12 +20,12 @@ extension AppState {
     @MainActor
     @discardableResult
     func writeUSBRoute(destination: UInt8, source: UInt8, device: any DeviceConnection,
-                       restoring: Bool = false) async throws -> CardWriteResult {
+                       restoring: Bool = false, recordingTo recorder: XPCDeviceConnection? = nil) async throws -> CardWriteResult {
         let address = PropertyAddress(selector: .routing, scope: .output, element: UInt32(destination))
         let generation = unitAGeneration
         do {
             if let mixer = CardOutputTableOrder.mixer(ofSource: source),
-               device is XPCDeviceConnection, !usbMixerIsWritten(mixer) {
+               recorder == nil, device is XPCDeviceConnection, !usbMixerIsWritten(mixer) {
                 try await device.setProperty(address, value: .uint32(UInt32(SymphonyIORoutingAddress.none)))
                 usbRestoreOwed = true
                 if !restoring {
@@ -35,7 +35,7 @@ extension AppState {
                 updateRestoreStatus()
                 return .deferred
             }
-            try await device.setProperty(address, value: .uint32(UInt32(source)))
+            try await (recorder ?? device).setProperty(address, value: .uint32(UInt32(source)))
             return .written
         } catch {
             if !restoring, self.device === device, unitAGeneration == generation,
@@ -84,7 +84,8 @@ extension AppState {
     /// Returns whether every write landed; when one did not, the caller
     /// writes no mixer.
     @MainActor
-    func usbPointRoutesAwayFromMixers(_ device: XPCDeviceConnection, keeping kept: Set<Int>) async -> Bool {
+    func usbPointRoutesAwayFromMixers(_ device: XPCDeviceConnection, keeping kept: Set<Int>,
+                                     recordingTo recorder: XPCDeviceConnection? = nil) async -> Bool {
         // An older helper puts Line 1/2 back on Mixer 1 at every configure,
         // so under it every output is written, every time.
         let unknown = RoutingMixerReset.isPending(.usbOutputRouting) || usbHelperOutdated
@@ -109,7 +110,7 @@ extension AppState {
         }
         let outputs = SymphonyIORoutingAddress.ioBoard0Base..<(SymphonyIORoutingAddress.ioBoard1Base
             &+ UInt8(SymphonyIORoutingAddress.channelsPerIOBoard))
-        let silenced = device.restoreSilencedPairs
+        let silenced = recorder == nil ? device.restoreSilencedPairs : usbProtectedPairMask()
         for destination in outputs {
             let pair = (destination - outputs.lowerBound) / 2
             if let source = saved[destination] {
@@ -124,7 +125,7 @@ extension AppState {
         for write in writes {
             guard self.device === device, !hardwareWritesSuspended else { return false }
             do {
-                try await device.setProperty(
+                try await (recorder ?? device).setProperty(
                     PropertyAddress(selector: .routing, scope: .output, element: UInt32(write.destination)),
                     value: .uint32(UInt32(write.source)))
             } catch {
@@ -132,8 +133,8 @@ extension AppState {
                 print("[Maestro] USB restore: destination \(write.destination) ← source \(write.source) failed: \(error)")
             }
         }
-        print("[Maestro] USB restore: \(writes.count - failed) of \(writes.count) routes on the unit before the mixers (sent or already there; see the sent/held line); no output or headphone is on a mixer that is not set")
-        if unknown, failed == 0 { RoutingMixerReset.clearPending(.usbOutputRouting) }
+        if recorder == nil { print("[Maestro] USB restore: \(writes.count - failed) of \(writes.count) routes on the unit before the mixers (sent or already there; see the sent/held line); no output or headphone is on a mixer that is not set") }
+        if recorder == nil, unknown, failed == 0 { RoutingMixerReset.clearPending(.usbOutputRouting) }
         return failed == 0
     }
 
@@ -157,7 +158,7 @@ extension AppState {
     /// The last step of the USB restore: both headphones' saved sources,
     /// through the gate. Returns whether nothing failed or is still owed.
     @MainActor
-    func syncUSBHeadphoneCrosspoints(_ device: XPCDeviceConnection) async -> Bool {
+    func syncUSBHeadphoneCrosspoints(_ device: XPCDeviceConnection, recordingTo recorder: XPCDeviceConnection? = nil) async -> Bool {
         var done = true
         for (headphone, selector) in [(SymphonyIOHeadphoneRouting.Headphone.headphone1, AudioPropertySelector.headphone1RoutingID),
                                       (.headphone2, .headphone2RoutingID)] {
@@ -169,7 +170,7 @@ extension AppState {
             guard usbHeadphoneSources(headphone, cachedRoutes: cachedOutputRouteMap()) != nil else { continue }
             if await !HeadphoneCrosspoint.apply(headphone, sourceID: id, device: device,
                                                 cachedRoutes: cachedOutputRouteMap(), transport: .usb,
-                                                state: self, restoring: true) {
+                                                state: self, restoring: true, recordingTo: recorder) {
                 done = false
             }
         }

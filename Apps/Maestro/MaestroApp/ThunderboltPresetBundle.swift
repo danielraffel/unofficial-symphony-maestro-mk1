@@ -209,7 +209,9 @@ extension AppState {
               !recallB || admissionFence.1 == commitFence.1 else {
             throw ThunderboltPreset.RecallError.failed("the link or unit-B generation changed before persistence")
         }
+        usbSavedPlanChanged(identity: channelStateStore.identity ?? 0)
         if recallB, let saved = preset.unitB, let bLayout, unitBDevice === b {
+            usbSavedPlanChanged(identity: bStore.identity ?? 0)
             if !saved.metadata.channelNames.isEmpty {
                 UserDefaults.standard.set(String(data: try JSONEncoder().encode(saved.metadata.channelNames), encoding: .utf8), forKey: mixerNamesKey(unit: .b))
             }

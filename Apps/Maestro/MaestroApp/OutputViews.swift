@@ -39,8 +39,27 @@ private func monitorRingColor(muted: Bool, dimmed: Bool, summed: Bool) -> Color 
 /// Evidence: `og_source/maestro2/App/Controllers/Output/`
 /// Evidence: `og_source/generic/CoreAudio/mAEstro.h` — output properties
 struct OutputControlsView: View {
+    let appState: AppState
+
+    var body: some View {
+        if let page = ControlOnlyPage(appState) {
+            ControlOnlyRack(page: page, area: .output)
+                .id(page.unit.token)
+                .navigationTitle("Output")
+        } else {
+            AudioOutputControlsView(appState: appState)
+        }
+    }
+}
+
+struct AudioOutputControlsView: View {
+    // A control-only rack embeds just the same monitor section. Its bindings
+    // use the read snapshot, never the audio-mode store, overlay or ASP.
+    private let controlPage: ControlOnlyPage?
+    @State private var controlKnobs = ControlOnlyKnobEdit()
     private let appState: AppState
     @State private var loadedScope: PreferenceViewScope
+    private var converterVolumeKeys: Bool { controlPage == nil && appState.converterVolumeKeys }
     private var canEditPreferences: Bool {
         loadedScope.isWritable && loadedScope == appState.preferenceViewScope(for: appState.activeUnit)
     }
@@ -100,15 +119,23 @@ struct OutputControlsView: View {
     @State private var aHp2Mono: Bool = false
     @State private var aHp2Source: UInt32 = 0
     private var hp1Source: UInt32 {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone1RoutingID]?.asUInt32 ?? UInt32.max : aHp1Source }
+        get {
+            if let page = controlPage { return UInt32(page.reading(.headphone1RoutingID) ?? 0) }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone1RoutingID]?.asUInt32 ?? UInt32.max : aHp1Source
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone1RoutingID] = .uint32(newValue) }
             else { aHp1Source = newValue }
         }
     }
     private var hp2Source: UInt32 {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone2RoutingID]?.asUInt32 ?? UInt32.max : aHp2Source }
+        get {
+            if let page = controlPage { return UInt32(page.reading(.headphone2RoutingID) ?? 0) }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone2RoutingID]?.asUInt32 ?? UInt32.max : aHp2Source
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone2RoutingID] = .uint32(newValue) }
             else { aHp2Source = newValue }
         }
@@ -138,11 +165,17 @@ struct OutputControlsView: View {
     @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
-    init(appState: AppState) {
+    init(appState: AppState, monitorFor page: ControlOnlyPage? = nil) {
+        controlPage = page
         self.appState = appState
         _loadedScope = State(initialValue: appState.preferenceViewScope(for: appState.activeUnit))
         monitorTarget = appState.unitWriteTarget
         bMonitor = appState.unitBMonitor
+        if page != nil {
+            _channels = State(initialValue: [])
+            _scrollPosition = State(initialValue: ScrollPosition(x: 0))
+            return
+        }
         let count = max(appState.unitCardLayout.analogOutputStripCount, 1)
         let restored: [OutputChannelState]? = appState.unitChannelStateStore.load(ChannelStateStore.outputKey)
         if let restored, !restored.isEmpty {
@@ -189,7 +222,8 @@ struct OutputControlsView: View {
     /// outputs 1/2 into plain line outputs and takes the monitor functions with
     /// it (`SymphonyIO.cpp:7327-7333`; User's Guide p. 60).
     private var speakerControlsEnabled: Bool {
-        if appState.converterVolumeKeys {
+        if let controlPage { return controlPage.speakerControlsEnabled }
+        if converterVolumeKeys {
             // Volume Keys › Audio Output on None: the mixer level stays at
             // 0 dB and there is nothing to turn.
             return !(appState.keyboardVolumeOutputAvailable && appState.keyboardVolumeOutput(for: .a) == .none)
@@ -205,7 +239,10 @@ struct OutputControlsView: View {
     }
 
     /// The installed cards' layout — every count on this page comes from here.
-    private var layout: CardLayout { appState.unitCardLayout }
+    private var layout: CardLayout {
+        if let controlPage { return controlPage.layout ?? CardLayout(slot1: .none, slot2: .none) }
+        return appState.unitCardLayout
+    }
 
     /// Headphone Output Source options, as **source IDs 0-15**.
     ///
@@ -278,6 +315,11 @@ struct OutputControlsView: View {
     private var hasDigitalIO: Bool { layout.showsDigitalSection(isInput: false) }
 
     var body: some View {
+        if controlPage != nil { outputMonitorSection }
+        else { audioPage }
+    }
+
+    private var audioPage: some View {
         VStack(spacing: 0) {
             // Toolbar row — Show/Hide Trims, Reset Trims
             HStack {
@@ -371,18 +413,16 @@ struct OutputControlsView: View {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
                     // Analog output strips
-                    ForEach(Array(0..<min(channels.count, analogOutputStripCount)), id: \.self) { i in
+                    AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init)) { item in
+                        let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: false).first(where: { $0.first == i + 1 }) {
                             Divider().opacity(0.4)
                             ConverterUnitLabelColumn(range: range, input: false,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
-                        if i > 0 {
-                            Divider()
-                                .frame(height: nil)
-                                .opacity(0.4)
-                        }
+                    } strip: { item in
+                        let i = item.strip
                         OutputChannelStripView(
                             channel: $channels[i],
                             label: i < outputChannelLabels.count ? outputChannelLabels[i] : "Out \(i + 1)",
@@ -421,24 +461,11 @@ struct OutputControlsView: View {
                     if hasDigitalIO && !channels.isEmpty {
                         Divider().opacity(0.4)
 
-                        VStack(spacing: 8) {
-                            Text("DIGITAL")
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 2)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(Color.primary.opacity(0.08))
-                                )
+                        DigitalCoaxColumn(isInput: false) {
 
                             if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
                             if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
                         }
-                        .frame(width: 110)
-                        .padding(.vertical, 4)
-                        .padding(.horizontal, 5)
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
 
                         Divider().opacity(0.4)
@@ -592,8 +619,12 @@ struct OutputControlsView: View {
     }
 
     private var speakerDim: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.outputDim]?.asBool ?? false : aSpeakerDim }
+        get {
+            if let page = controlPage { return page.reading(.outputDim) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.outputDim]?.asBool ?? false : aSpeakerDim
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.outputDim] = .bool(newValue) }
             else { aSpeakerDim = newValue }
         }
@@ -603,8 +634,12 @@ struct OutputControlsView: View {
     }
 
     private var speakerMono: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.outputSumToMono]?.asBool ?? false : aSpeakerMono }
+        get {
+            if let page = controlPage { return page.reading(.outputSumToMono) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.outputSumToMono]?.asBool ?? false : aSpeakerMono
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.outputSumToMono] = .bool(newValue) }
             else { aSpeakerMono = newValue }
         }
@@ -614,8 +649,12 @@ struct OutputControlsView: View {
     }
 
     private var speakerConfig: UInt32 {
-        get { monitorTarget.unit == .b ? bMonitor.values[.speakerOutputMode]?.asUInt32 ?? 2 : aSpeakerConfig }
+        get {
+            if let page = controlPage { return UInt32(page.reading(.speakerOutputMode) ?? 0) }
+            return monitorTarget.unit == .b ? bMonitor.values[.speakerOutputMode]?.asUInt32 ?? 2 : aSpeakerConfig
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.speakerOutputMode] = .uint32(newValue) }
             else { aSpeakerConfig = newValue }
         }
@@ -623,8 +662,12 @@ struct OutputControlsView: View {
 
 
     private var speakerSetMask: UInt32 {
-        get { monitorTarget.unit == .b ? bMonitor.values[.activeSpeakerSet]?.asUInt32 ?? 1 : aSpeakerSetMask }
+        get {
+            if let page = controlPage { return UInt32(page.reading(.activeSpeakerSet) ?? 0) }
+            return monitorTarget.unit == .b ? bMonitor.values[.activeSpeakerSet]?.asUInt32 ?? 1 : aSpeakerSetMask
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.activeSpeakerSet] = .uint32(newValue) }
             else { aSpeakerSetMask = newValue }
         }
@@ -632,8 +675,12 @@ struct OutputControlsView: View {
 
 
     private var hp1Dim: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone1Dim]?.asBool ?? false : aHp1Dim }
+        get {
+            if let page = controlPage { return page.reading(.headphone1Dim) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone1Dim]?.asBool ?? false : aHp1Dim
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone1Dim] = .bool(newValue) }
             else { aHp1Dim = newValue }
         }
@@ -643,8 +690,12 @@ struct OutputControlsView: View {
     }
 
     private var hp1Mono: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone1SumToMono]?.asBool ?? false : aHp1Mono }
+        get {
+            if let page = controlPage { return page.reading(.headphone1SumToMono) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone1SumToMono]?.asBool ?? false : aHp1Mono
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone1SumToMono] = .bool(newValue) }
             else { aHp1Mono = newValue }
         }
@@ -654,8 +705,12 @@ struct OutputControlsView: View {
     }
 
     private var hp2Dim: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone2Dim]?.asBool ?? false : aHp2Dim }
+        get {
+            if let page = controlPage { return page.reading(.headphone2Dim) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone2Dim]?.asBool ?? false : aHp2Dim
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone2Dim] = .bool(newValue) }
             else { aHp2Dim = newValue }
         }
@@ -665,8 +720,12 @@ struct OutputControlsView: View {
     }
 
     private var hp2Mono: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone2SumToMono]?.asBool ?? false : aHp2Mono }
+        get {
+            if let page = controlPage { return page.reading(.headphone2SumToMono) == 1 }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone2SumToMono]?.asBool ?? false : aHp2Mono
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone2SumToMono] = .bool(newValue) }
             else { aHp2Mono = newValue }
         }
@@ -676,19 +735,26 @@ struct OutputControlsView: View {
     }
 
     private var speakerLevel: Double {
-        get { monitorTarget.unit == .b ? -Double(bMonitor.values[.outputLevel]?.asUInt32 ?? 64) : appState.speakerLevel }
+        get {
+            return monitorTarget.unit == .b ? -Double(bMonitor.values[.outputLevel]?.asUInt32 ?? 64) : appState.speakerLevel
+        }
         nonmutating set {
             if monitorTarget.unit == .b { bMonitor.values[.outputLevel] = .uint32(UInt32(max(0, -newValue))) }
             else { appState.speakerLevel = newValue }
         }
     }
     private var speakerLevelBinding: Binding<Double> {
-        Binding(get: { speakerLevel }, set: { speakerLevel = $0 })
+        if let page = controlPage { return controlKnobs.binding(.outputLevel, page: page) }
+        return Binding(get: { speakerLevel }, set: { speakerLevel = $0 })
     }
 
     private var speakerMuted: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.outputMute]?.asBool ?? false : appState.speakerMuted }
+        get {
+            if let page = controlPage { return page.monitorMuted(.outputMute, level: .outputLevel) }
+            return monitorTarget.unit == .b ? bMonitor.values[.outputMute]?.asBool ?? false : appState.speakerMuted
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.outputMute] = .bool(newValue) }
             else { appState.speakerMuted = newValue }
         }
@@ -698,19 +764,26 @@ struct OutputControlsView: View {
     }
 
     private var hp1Level: Double {
-        get { monitorTarget.unit == .b ? -Double(bMonitor.values[.headphone1Level]?.asUInt32 ?? 64) : appState.hp1Level }
+        get {
+            return monitorTarget.unit == .b ? -Double(bMonitor.values[.headphone1Level]?.asUInt32 ?? 64) : appState.hp1Level
+        }
         nonmutating set {
             if monitorTarget.unit == .b { bMonitor.values[.headphone1Level] = .uint32(UInt32(max(0, -newValue))) }
             else { appState.hp1Level = newValue }
         }
     }
     private var hp1LevelBinding: Binding<Double> {
-        Binding(get: { hp1Level }, set: { hp1Level = $0 })
+        if let page = controlPage { return controlKnobs.binding(.headphone1Level, page: page) }
+        return Binding(get: { hp1Level }, set: { hp1Level = $0 })
     }
 
     private var hp1Muted: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone1Mute]?.asBool ?? false : appState.hp1Muted }
+        get {
+            if let page = controlPage { return page.monitorMuted(.headphone1Mute, level: .headphone1Level) }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone1Mute]?.asBool ?? false : appState.hp1Muted
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone1Mute] = .bool(newValue) }
             else { appState.hp1Muted = newValue }
         }
@@ -720,19 +793,26 @@ struct OutputControlsView: View {
     }
 
     private var hp2Level: Double {
-        get { monitorTarget.unit == .b ? -Double(bMonitor.values[.headphone2Level]?.asUInt32 ?? 64) : appState.hp2Level }
+        get {
+            return monitorTarget.unit == .b ? -Double(bMonitor.values[.headphone2Level]?.asUInt32 ?? 64) : appState.hp2Level
+        }
         nonmutating set {
             if monitorTarget.unit == .b { bMonitor.values[.headphone2Level] = .uint32(UInt32(max(0, -newValue))) }
             else { appState.hp2Level = newValue }
         }
     }
     private var hp2LevelBinding: Binding<Double> {
-        Binding(get: { hp2Level }, set: { hp2Level = $0 })
+        if let page = controlPage { return controlKnobs.binding(.headphone2Level, page: page) }
+        return Binding(get: { hp2Level }, set: { hp2Level = $0 })
     }
 
     private var hp2Muted: Bool {
-        get { monitorTarget.unit == .b ? bMonitor.values[.headphone2Mute]?.asBool ?? false : appState.hp2Muted }
+        get {
+            if let page = controlPage { return page.monitorMuted(.headphone2Mute, level: .headphone2Level) }
+            return monitorTarget.unit == .b ? bMonitor.values[.headphone2Mute]?.asBool ?? false : appState.hp2Muted
+        }
         nonmutating set {
+            guard controlPage == nil else { return }
             if monitorTarget.unit == .b { bMonitor.values[.headphone2Mute] = .bool(newValue) }
             else { appState.hp2Muted = newValue }
         }
@@ -751,7 +831,14 @@ struct OutputControlsView: View {
 
 
     private func monitorUnknown(_ selector: AudioPropertySelector) -> Bool {
-        monitorTarget.unit == .b && bMonitor.values[selector] == nil
+        if let controlPage { return controlPage.reading(selector) == nil }
+        return monitorTarget.unit == .b && bMonitor.values[selector] == nil
+    }
+
+    private func controlDrag(_ selector: AudioPropertySelector, dragging: Bool) {
+        guard let page = controlPage else { return }
+        if dragging { controlKnobs.begin(selector, page: page) }
+        else { controlKnobs.end() }
     }
 
     // MARK: - Speaker / HP Inline Section
@@ -759,144 +846,10 @@ struct OutputControlsView: View {
     @ViewBuilder
     private var outputMonitorSection: some View {
         VStack(spacing: 6) {
-            // Speaker section
-            VStack(spacing: 4) {
-                HStack(spacing: 6) {
-                    RotaryKnobView(
-                        value: speakerLevelBinding,
-                        range: -64...0,
-                        step: 1,
-                        label: appState.converterVolumeKeys ? "Volume" : "Speaker",
-                        unit: "dB",
-                        size: 32,
-                        defaultValue: -20,
-                        arcColor: monitorRingColor(muted: speakerMuted, dimmed: speakerDim, summed: speakerMono && speakerSumEnabled),
-                        onUserChange: { level in
-                            guard !isMonitorLoading else { return }
-                            appState.showLevelOverlay(source: .speaker, level: level, muted: speakerMuted)
-                            Task { await writeMonitorProperty(.outputLevel, value: .uint32(UInt32(max(0, -level)))) }
-                            if monitorTarget.unit == .a { appState.writeASPVolume(level) }
-                        }
-                    )
-                    .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputLevel)))
-                    .maestroHelp(appState.converterVolumeKeys ? ConverterMonitorText.volume
-                          : "Speaker Level — controls the speaker output level. In 2 or 3 "
-                          + "Speaker Sets mode every active set is adjusted together. "
-                          + "Drag to adjust, double-tap to reset.")
-                    .disabled(!speakerControlsEnabled)
-                    .opacity(speakerControlsEnabled ? 1 : 0.4)
-
-                    // M / D / Σ, in the original's order and with the original's
-                    // meanings: M is Mute, Σ is Sum to Mono. We used to label
-                    // Sum to Mono "M", which reads as Mute and is what a public
-                    // bug report called out. Art: `Mute_Medium_On.png` renders
-                    // "M", `Dim_Medium_On.png` "D", `Sum_Medium_On.png` "Σ".
-                    outputToggle("M", isOn: speakerMutedBinding, tint: .red,
-                                 tooltip: appState.converterVolumeKeys ? ConverterMonitorText.mute
-                                     : "Mute — silences the speaker output.",
-                                 enabled: speakerControlsEnabled) {
-                        appState.showLevelOverlay(source: .speaker, level: speakerLevel, muted: speakerMuted)
-                        applyMonitorToggle(.mute, clicked: .speaker, value: speakerMuted)
-                    }
-                    .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputMute)))
-                    outputToggle("D", isOn: speakerDimBinding, tint: .orange,
-                                 tooltip: Self.dimTooltip("speaker"),
-                                 enabled: speakerControlsEnabled) {
-                        applyMonitorToggle(.dim, clicked: .speaker, value: speakerDim)
-                    }
-                    .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputDim)))
-                    .symphonyOnly(appState.converterVolumeKeys)
-                    outputToggle("Σ", isOn: speakerMonoBinding, tint: .purple,
-                                 tooltip: Self.sumTooltip("speaker"),
-                                 enabled: speakerSumEnabled) {
-                        applyMonitorToggle(.sum, clicked: .speaker, value: speakerMono)
-                    }
-                    .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputSumToMono)))
-                    .symphonyOnly(appState.converterVolumeKeys)
-                }
-
-                // Analog Out Format below the knob, Speaker Select pills inline
-                // to its right — the original's arrangement.
-                HStack(spacing: 3) {
-                    PillMenu(
-                        text: speakerConfigLabels.first(where: { $0.0 == speakerConfig })?.1
-                            ?? speakerConfigLabels.first?.1 ?? "Line",
-                        fontSize: 8,
-                        pillHeight: 18,
-                        toolTip: "Analog Out Format — how the analog outputs are configured. "
-                               + "Line leaves outputs 1/2 as plain line outputs with level, "
-                               + "Mute, Dim and Sum disabled; Stereo makes them speaker outputs; "
-                               + "2 or 3 Speaker Sets pairs them up for the Speaker Select "
-                               + "buttons; 5.1 and 7.1 need 6 and 8 analog outputs.",
-                        options: speakerConfigLabels.map { val, name in
-                            (name, {
-                                let oldMode = speakerConfig
-                                speakerConfig = val
-                                speakerOutputMode = val
-                                guard SpeakerOutputLogic.modeChangeClearsMonitorState(from: oldMode,
-                                                                                       to: val) else { return }
-                                let changedUnit = monitorTarget.unit
-                                // Legacy clears these controls on every user
-                                // mode transition before applying the new
-                                // format. Keep the UI and both transports in
-                                // the same state even when the hardware was
-                                // previously muted or dimmed.
-                                speakerMuted = false
-                                speakerDim = false
-                                speakerMono = false
-                                // The Mac's mute control follows where the speaker is its output.
-                                if monitorTarget.unit == .a { appState.writeASPMute(false) }
-                                Task {
-                                    let muteWriteSucceeded = await writeMonitorProperty(.outputMute, value: .bool(false))
-                                    if muteWriteSucceeded, changedUnit == .a {
-                                        appState.recordMonitorMuteWritten(.speakers, muted: false)
-                                    }
-                                    await writeMonitorProperty(.outputDim, value: .bool(false))
-                                    await writeMonitorProperty(.outputSumToMono, value: .bool(false))
-                                    if await writeMonitorProperty(.speakerOutputMode, value: .uint32(val)) {
-                                        await appState.applySpeakerSetRouting(from: oldMode, to: val,
-                                                                              device: monitorTarget.device)
-                                    }
-                                    if oldMode == 0, val != 0 {
-                                        // Out of Line: the unit puts its speakers back on the
-                                        // level they had before. Show that level, read from
-                                        // the unit once it has changed mode.
-                                        try? await Task.sleep(for: .milliseconds(300))
-                                        if !(await AppState.speakersInLine(monitorTarget.device, known: val)),
-                                           let attenuation = (try? await monitorTarget.device?.getProperty(
-                                               PropertyAddress(selector: .outputLevel)))?.asUInt32 {
-                                            speakerLevel = -Double(attenuation)
-                                        }
-                                    }
-                                    // Volume Keys names unit B's Speaker entry after its mode.
-                                    if monitorTarget.unit == .b { appState.unitBSpeakerOutputMode = val }
-                                    // Line makes Headphone 1 the volume keys' output, as in
-                                    // the original, and leaving Line puts the earlier one
-                                    // back. Only now that the unit has the new format: the
-                                    // driver reads the chosen output's level when it is
-                                    // told the choice, and a speaker level read while the
-                                    // unit was still in Line is not the speakers' level
-                                    // (the keys then had nothing to move).
-                                    appState.speakerModeChangedByUser(from: oldMode, to: val, unit: changedUnit)
-                                    if oldMode == 0, val != 0, changedUnit == .a {
-                                        await appState.refreshUSBSpeakerVolumeAfterLine()
-                                    }
-                                }
-                            })
-                        }
-                    )
-                    .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.speakerOutputMode)))
-                    .frame(maxWidth: .infinity)
-
-                    ForEach(0..<3, id: \.self) { index in
-                        speakerSelectButton(index)
-                            .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.activeSpeakerSet)))
-                    }
-                }
-                .symphonyOnly(appState.converterVolumeKeys)
+            if controlPage == nil || analogOutputStripCount > 0 {
+                speakerMonitorSection
+                Divider().opacity(0.3)
             }
-
-            Divider().opacity(0.3)
 
             // Headphone 1 section — level/mute via AppState for monitor panel sync
             VStack(spacing: 4) {
@@ -911,11 +864,12 @@ struct OutputControlsView: View {
                         defaultValue: -20,
                         arcColor: monitorRingColor(muted: hp1Muted, dimmed: hp1Dim, summed: hp1Mono),
                         onUserChange: { level in
-                            guard !isMonitorLoading else { return }
+                            guard controlPage == nil, !isMonitorLoading else { return }
                             appState.showLevelOverlay(source: .headphone1, level: level, muted: hp1Muted)
                             Task { await writeMonitorProperty(.headphone1Level, value: .uint32(UInt32(max(0, -level)))) }
                             if monitorTarget.unit == .a { appState.writeASPVolume(level, output: .headphone1) }
-                        }
+                        },
+                        onDragStateChange: { dragging in controlDrag(.headphone1Level, dragging: dragging) }
                     )
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1Level)))
                     .maestroHelp("Headphone Level — controls the output level of Headphone 1. "
@@ -923,7 +877,7 @@ struct OutputControlsView: View {
 
                     outputToggle("M", isOn: hp1MutedBinding, tint: .red,
                                  tooltip: "Mute — silences Headphone 1.") {
-                        appState.showLevelOverlay(source: .headphone1, level: hp1Level, muted: hp1Muted)
+                        if controlPage == nil { appState.showLevelOverlay(source: .headphone1, level: hp1Level, muted: hp1Muted) }
                         applyMonitorToggle(.mute, clicked: .headphone1, value: hp1Muted)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1Mute)))
@@ -939,24 +893,27 @@ struct OutputControlsView: View {
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1SumToMono)))
                 }
 
-                // HP 1 routing dropdown below knob
-                PillMenu(
-                    text: hpSourceOptions.first(where: { $0.0 == hp1Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
-                    fontSize: 8,
-                    pillHeight: 18,
-                    toolTip: "HP 1 Routing — selects the software outputs routed to "
-                           + "Headphone Out 1.",
-                    options: hpSourceOptions.map { val, name in
-                        (name, {
-                            if monitorTarget.unit == .a { hp1Source = val }
-                            Task { await selectHeadphoneSource(.headphone1, sourceID: val) }
-                        })
-                    }
-                )
-                .frame(maxWidth: .infinity)
-                .disabled(monitorTarget.unit == .b && isMonitorLoading)
+                if controlPage == nil || controlPage?.settings[.headphone(1)] != nil {
+                    // HP 1 routing dropdown below knob
+                    PillMenu(
+                        text: controlPage?.settings[.headphone(1)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp1Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
+                        fontSize: 8,
+                        pillHeight: 18,
+                        toolTip: "HP 1 Routing — selects the software outputs routed to "
+                               + "Headphone Out 1.",
+                        options: hpSourceOptions.map { val, name in
+                            (name, {
+                                if let page = controlPage { page.editMonitor(.headphone1RoutingID, value: UInt8(val)); return }
+                                if monitorTarget.unit == .a { hp1Source = val }
+                                Task { await selectHeadphoneSource(.headphone1, sourceID: val) }
+                            })
+                        }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .disabled(controlPage == nil && monitorTarget.unit == .b && isMonitorLoading)
+                }
             }
-            .symphonyOnly(appState.converterVolumeKeys)
+            .symphonyOnly(converterVolumeKeys)
 
             Divider().opacity(0.3)
 
@@ -973,11 +930,12 @@ struct OutputControlsView: View {
                         defaultValue: -20,
                         arcColor: monitorRingColor(muted: hp2Muted, dimmed: hp2Dim, summed: hp2Mono),
                         onUserChange: { level in
-                            guard !isMonitorLoading else { return }
+                            guard controlPage == nil, !isMonitorLoading else { return }
                             appState.showLevelOverlay(source: .headphone2, level: level, muted: hp2Muted)
                             Task { await writeMonitorProperty(.headphone2Level, value: .uint32(UInt32(max(0, -level)))) }
                             if monitorTarget.unit == .a { appState.writeASPVolume(level, output: .headphone2) }
-                        }
+                        },
+                        onDragStateChange: { dragging in controlDrag(.headphone2Level, dragging: dragging) }
                     )
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2Level)))
                     .maestroHelp("Headphone Level — controls the output level of Headphone 2. "
@@ -985,7 +943,7 @@ struct OutputControlsView: View {
 
                     outputToggle("M", isOn: hp2MutedBinding, tint: .red,
                                  tooltip: "Mute — silences Headphone 2.") {
-                        appState.showLevelOverlay(source: .headphone2, level: hp2Level, muted: hp2Muted)
+                        if controlPage == nil { appState.showLevelOverlay(source: .headphone2, level: hp2Level, muted: hp2Muted) }
                         applyMonitorToggle(.mute, clicked: .headphone2, value: hp2Muted)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2Mute)))
@@ -1001,28 +959,173 @@ struct OutputControlsView: View {
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2SumToMono)))
                 }
 
-                // HP 2 routing dropdown below knob
-                PillMenu(
-                    text: hpSourceOptions.first(where: { $0.0 == hp2Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
-                    fontSize: 8,
-                    pillHeight: 18,
-                    toolTip: "HP 2 Routing — selects the software outputs routed to "
-                           + "Headphone Out 2.",
-                    options: hpSourceOptions.map { val, name in
-                        (name, {
-                            if monitorTarget.unit == .a { hp2Source = val }
-                            Task { await selectHeadphoneSource(.headphone2, sourceID: val) }
-                        })
-                    }
-                )
-                .frame(maxWidth: .infinity)
-                .disabled(monitorTarget.unit == .b && isMonitorLoading)
+                if controlPage == nil || controlPage?.settings[.headphone(2)] != nil {
+                    // HP 2 routing dropdown below knob
+                    PillMenu(
+                        text: controlPage?.settings[.headphone(2)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp2Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
+                        fontSize: 8,
+                        pillHeight: 18,
+                        toolTip: "HP 2 Routing — selects the software outputs routed to "
+                               + "Headphone Out 2.",
+                        options: hpSourceOptions.map { val, name in
+                            (name, {
+                                if let page = controlPage { page.editMonitor(.headphone2RoutingID, value: UInt8(val)); return }
+                                if monitorTarget.unit == .a { hp2Source = val }
+                                Task { await selectHeadphoneSource(.headphone2, sourceID: val) }
+                            })
+                        }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .disabled(controlPage == nil && monitorTarget.unit == .b && isMonitorLoading)
+                }
             }
-            .symphonyOnly(appState.converterVolumeKeys)
+            .symphonyOnly(converterVolumeKeys)
         }
+        .onDisappear { controlKnobs.end() }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+    }
+
+    private var speakerMonitorSection: some View {
+        // Speaker section
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                RotaryKnobView(
+                    value: speakerLevelBinding,
+                    range: -64...0,
+                    step: 1,
+                    label: converterVolumeKeys ? "Volume" : "Speaker",
+                    unit: "dB",
+                    size: 32,
+                    defaultValue: -20,
+                    arcColor: monitorRingColor(muted: speakerMuted, dimmed: speakerDim, summed: speakerMono && speakerSumEnabled),
+                    onUserChange: { level in
+                        guard controlPage == nil, !isMonitorLoading else { return }
+                        appState.showLevelOverlay(source: .speaker, level: level, muted: speakerMuted)
+                        Task { await writeMonitorProperty(.outputLevel, value: .uint32(UInt32(max(0, -level)))) }
+                        if monitorTarget.unit == .a { appState.writeASPVolume(level) }
+                    },
+                    onDragStateChange: { dragging in controlDrag(.outputLevel, dragging: dragging) }
+                )
+                .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputLevel)))
+                .maestroHelp(converterVolumeKeys ? ConverterMonitorText.volume
+                      : "Speaker Level — controls the speaker output level. In 2 or 3 "
+                      + "Speaker Sets mode every active set is adjusted together. "
+                      + "Drag to adjust, double-tap to reset.")
+                .disabled(!speakerControlsEnabled)
+                .opacity(speakerControlsEnabled ? 1 : 0.4)
+
+                // M / D / Σ, in the original's order and with the original's
+                // meanings: M is Mute, Σ is Sum to Mono. We used to label
+                // Sum to Mono "M", which reads as Mute and is what a public
+                // bug report called out. Art: `Mute_Medium_On.png` renders
+                // "M", `Dim_Medium_On.png` "D", `Sum_Medium_On.png` "Σ".
+                outputToggle("M", isOn: speakerMutedBinding, tint: .red,
+                             tooltip: converterVolumeKeys ? ConverterMonitorText.mute
+                                 : "Mute — silences the speaker output.",
+                             enabled: speakerControlsEnabled) {
+                    if controlPage == nil { appState.showLevelOverlay(source: .speaker, level: speakerLevel, muted: speakerMuted) }
+                    applyMonitorToggle(.mute, clicked: .speaker, value: speakerMuted)
+                }
+                .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputMute)))
+                outputToggle("D", isOn: speakerDimBinding, tint: .orange,
+                             tooltip: Self.dimTooltip("speaker"),
+                             enabled: speakerControlsEnabled) {
+                    applyMonitorToggle(.dim, clicked: .speaker, value: speakerDim)
+                }
+                .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputDim)))
+                .symphonyOnly(converterVolumeKeys)
+                outputToggle("Σ", isOn: speakerMonoBinding, tint: .purple,
+                             tooltip: Self.sumTooltip("speaker"),
+                             enabled: speakerSumEnabled) {
+                    applyMonitorToggle(.sum, clicked: .speaker, value: speakerMono)
+                }
+                .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputSumToMono)))
+                .symphonyOnly(converterVolumeKeys)
+            }
+
+            // Analog Out Format below the knob, Speaker Select pills inline
+            // to its right — the original's arrangement.
+            HStack(spacing: 3) {
+                PillMenu(
+                    text: speakerConfigLabels.first(where: { $0.0 == speakerConfig })?.1
+                        ?? speakerConfigLabels.first?.1 ?? "Line",
+                    fontSize: 8,
+                    pillHeight: 18,
+                    toolTip: "Analog Out Format — how the analog outputs are configured. "
+                           + "Line leaves outputs 1/2 as plain line outputs with level, "
+                           + "Mute, Dim and Sum disabled; Stereo makes them speaker outputs; "
+                           + "2 or 3 Speaker Sets pairs them up for the Speaker Select "
+                           + "buttons; 5.1 and 7.1 need 6 and 8 analog outputs.",
+                    options: speakerConfigLabels.map { val, name in
+                        (name, {
+                            if let page = controlPage { page.editMonitor(.speakerOutputMode, value: UInt8(val)); return }
+                            let oldMode = speakerConfig
+                            speakerConfig = val
+                            speakerOutputMode = val
+                            guard SpeakerOutputLogic.modeChangeClearsMonitorState(from: oldMode,
+                                                                                   to: val) else { return }
+                            let changedUnit = monitorTarget.unit
+                            // Legacy clears these controls on every user
+                            // mode transition before applying the new
+                            // format. Keep the UI and both transports in
+                            // the same state even when the hardware was
+                            // previously muted or dimmed.
+                            speakerMuted = false
+                            speakerDim = false
+                            speakerMono = false
+                            // The Mac's mute control follows where the speaker is its output.
+                            if monitorTarget.unit == .a { appState.writeASPMute(false) }
+                            Task {
+                                let muteWriteSucceeded = await writeMonitorProperty(.outputMute, value: .bool(false))
+                                if muteWriteSucceeded, changedUnit == .a {
+                                    appState.recordMonitorMuteWritten(.speakers, muted: false)
+                                }
+                                await writeMonitorProperty(.outputDim, value: .bool(false))
+                                await writeMonitorProperty(.outputSumToMono, value: .bool(false))
+                                if await writeMonitorProperty(.speakerOutputMode, value: .uint32(val)) {
+                                    await appState.applySpeakerSetRouting(from: oldMode, to: val,
+                                                                          device: monitorTarget.device)
+                                }
+                                if oldMode == 0, val != 0 {
+                                    // Out of Line: the unit puts its speakers back on the
+                                    // level they had before. Show that level, read from
+                                    // the unit once it has changed mode.
+                                    try? await Task.sleep(for: .milliseconds(300))
+                                    if !(await AppState.speakersInLine(monitorTarget.device, known: val)),
+                                       let attenuation = (try? await monitorTarget.device?.getProperty(
+                                           PropertyAddress(selector: .outputLevel)))?.asUInt32 {
+                                        speakerLevel = -Double(attenuation)
+                                    }
+                                }
+                                // Volume Keys names unit B's Speaker entry after its mode.
+                                if monitorTarget.unit == .b { appState.unitBSpeakerOutputMode = val }
+                                // Line makes Headphone 1 the volume keys' output, as in
+                                // the original, and leaving Line puts the earlier one
+                                // back. Only now that the unit has the new format: the
+                                // driver reads the chosen output's level when it is
+                                // told the choice, and a speaker level read while the
+                                // unit was still in Line is not the speakers' level
+                                // (the keys then had nothing to move).
+                                appState.speakerModeChangedByUser(from: oldMode, to: val, unit: changedUnit)
+                                if oldMode == 0, val != 0, changedUnit == .a {
+                                    await appState.refreshUSBSpeakerVolumeAfterLine()
+                                }
+                            }
+                        })
+                    }
+                )
+                .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.speakerOutputMode)))
+                .frame(maxWidth: .infinity)
+
+                ForEach(0..<3, id: \.self) { index in
+                    speakerSelectButton(index)
+                        .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.activeSpeakerSet)))
+                }
+            }
+            .symphonyOnly(converterVolumeKeys)
+        }
     }
 
     /// Meter level at `index + offset`, or silence when the payload has no word
@@ -1165,6 +1268,7 @@ struct OutputControlsView: View {
             let next = SpeakerOutputLogic.speakerSetMask(
                 clicking: index, current: speakerSetMask, extending: extending)
             guard next != speakerSetMask else { return }
+            if let page = controlPage { page.editMonitor(.activeSpeakerSet, value: UInt8(next)); return }
             speakerSetMask = next
             Task { await writeMonitorProperty(.activeSpeakerSet, value: .uint32(next)) }
         } label: {
@@ -1506,6 +1610,10 @@ struct OutputControlsView: View {
         clicked: SymphonyIORequestBuilder.MonitorOutput,
         value: Bool
     ) {
+        if let page = controlPage, let selector = monitorToggleSelector(control, target: clicked) {
+            page.editMonitor(selector, value: value ? 0 : 1)
+            return
+        }
         let targets = MonitorOutputToggle.targets(
             for: control,
             clicked: clicked,
@@ -1746,8 +1854,28 @@ struct OutputChannelStripView: View {
     var onDigitalRefChange: ((UInt32) -> Void)?
     var onTrimChange: ((Double) -> Void)?
 
+    var controlStrip: ControlOnlyStrip?
+    var rackHeight: CGFloat?
+    var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
+    @State private var draftLevel: Double?
+
+    // A control-only drag previews locally and commits once at release. A
+    // refresh after every drag sample would drop the final user selection.
+    private func dragChanged(_ dragging: Bool) {
+        guard let controlStrip else { return }
+        let confirmed = controlStrip.trim
+        if dragging {
+            draftLevel = confirmed
+        } else if let value = draftLevel {
+            draftLevel = nil
+            guard value != confirmed else { return }
+            onTrimChange?(value)
+        }
+    }
+
     private var trimBinding: Binding<Double> {
-        Binding(get: { channel.trim }, set: { trim in
+        Binding(get: { draftLevel ?? channel.trim }, set: { trim in
+            if draftLevel != nil { draftLevel = trim; return }
             guard channel.trim != trim else { return }
             channel.trim = trim
             onTrimChange?(trim)
@@ -1818,7 +1946,9 @@ struct OutputChannelStripView: View {
                         text: analogRefLabels.first(where: { $0.0 == channel.analogRefLevel })?.1 ?? "+4 dBu",
                         toolTip: "Analog Ref Level — the analog reference for this D/A channel. "
                                + "+4 dBu for 'pro' gear; -10 dBV for semi-pro, hi-fi or musical "
-                               + "instrument gear. Option-click to set every channel at once.",
+                               + "instrument gear."
+                               // Pro Tools HD / Standalone strips change one channel per edit.
+                               + (controlStrip == nil ? " Option-click to set every channel at once." : ""),
                         options: analogRefLabels.map { val, name in
                             // The parent owns the mutation so the option-click
                             // fan-out and the trim clamp see one consistent array.
@@ -1828,15 +1958,18 @@ struct OutputChannelStripView: View {
                 }
 
                 // Digital reference level
-                PillMenu(
-                    text: digitalRefLabels.first(where: { $0.0 == channel.digitalRefLevel })?.1 ?? "-16 dBfs",
-                    toolTip: "Digital Ref Level — the digital reference for this D/A channel; "
-                           + "a lower setting leaves more headroom. At -20 dBfs the Trim range "
-                           + "shrinks to 0 … -2 dB. Option-click to set every channel at once.",
-                    options: digitalRefLabels.map { val, name in
-                        (name, { onDigitalRefChange?(val) })
-                    }
-                )
+                if controlStrip == nil || onDigitalRefChange != nil {
+                    PillMenu(
+                        text: digitalRefLabels.first(where: { $0.0 == channel.digitalRefLevel })?.1 ?? "-16 dBfs",
+                        toolTip: "Digital Ref Level — the digital reference for this D/A channel; "
+                               + "a lower setting leaves more headroom. At -20 dBfs the Trim range "
+                               + "shrinks to 0 … -2 dB."
+                               + (controlStrip == nil ? " Option-click to set every channel at once." : ""),
+                        options: digitalRefLabels.map { val, name in
+                            (name, { onDigitalRefChange?(val) })
+                        }
+                    )
+                }
             }
             // Analog and Digital Ref are Symphony I/O settings.
             .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
@@ -1855,6 +1988,7 @@ struct OutputChannelStripView: View {
                         height: 200,
                         showScale: true,
                         externalReadout: true,
+                        onDragStateChange: { dragChanged($0) },
                         thumbHeight: 20,
                         thumbWidth: 18
                     )
@@ -1867,21 +2001,25 @@ struct OutputChannelStripView: View {
                 }
 
                 // Scale always on left side of meter
-                LEDMeterView(
-                    level: resolvedMeterLevel,
-                    peak: resolvedMeterPeakHold,
-                    label: "",
-                    height: 200,
-                    width: showTrims ? 10 : 14,
-                    showScale: true,
-                    scaleOnLeft: true,
-                    rangeDB: 48,
-                    showZoneColoring: showZoneColoring,
-                    isOver: appState?.outputMeterIsOver(meterIndex) == true,
-                    onClear: appState.map { state in { state.clearMeters() } }
-                )
-                .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
-                      + "-48 to 0 dBfs. It does not show the analog output level.")
+                if showsSignalMeter {
+                    LEDMeterView(
+                        level: resolvedMeterLevel,
+                        peak: resolvedMeterPeakHold,
+                        label: "",
+                        height: 200,
+                        width: showTrims ? 10 : 14,
+                        showScale: true,
+                        scaleOnLeft: true,
+                        rangeDB: 48,
+                        showZoneColoring: showZoneColoring,
+                        isOver: appState?.outputMeterIsOver(meterIndex) == true,
+                        onClear: appState.map { state in { state.clearMeters() } }
+                    )
+                    .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
+                          + "-48 to 0 dBfs. It does not show the analog output level.")
+                } else {
+                    LEDMeterView.emptyScaledLane(height: 200, width: showTrims ? 10 : 14)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .offset(x: showTrims ? 0 : -8) // center the group visually within the strip
@@ -1904,16 +2042,18 @@ struct OutputChannelStripView: View {
                     // Tenths of a dB, as the original (User's Guide p. 55
                     // item 8). Both boxes share the row equally and the digits
                     // are monospaced, so the width never changes.
-                    Text(String(format: "%.1f", resolvedMeterLevel))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
-                        .maestroHelp("Meter Level Readout: \(String(format: "%.1f", resolvedMeterLevel)) dBfs. "
-                              + "This reading is pre-Trim, so moving the Trim fader does not "
-                              + "change it — calibrate with an external voltmeter.")
+                    if showsSignalMeter {
+                        Text(String(format: "%.1f", resolvedMeterLevel))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                            .maestroHelp("Meter Level Readout: \(String(format: "%.1f", resolvedMeterLevel)) dBfs. "
+                                  + "This reading is pre-Trim, so moving the Trim fader does not "
+                                  + "change it — calibrate with an external voltmeter.")
+                    }
                 }
                 .offset(x: 0)
                 .padding(.top, 4)
@@ -1924,10 +2064,23 @@ struct OutputChannelStripView: View {
         .frame(width: 112)
         .padding(.vertical, 4)
         .padding(.horizontal, 5)
+        .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
         )
         .animation(.easeInOut(duration: 0.15), value: showTrims)
+    }
+}
+
+extension OutputChannelStripView {
+    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil) -> Self {
+        Self(channel: .constant(strip.output), label: "Line \(strip.id + 1)",
+             appState: strip.page.state, meterIndex: strip.id,
+             showTrims: showTrims && strip[.trim] != nil,
+             onAnalogRefChange: strip.action(.level, encode: UInt8.init),
+             onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
+             onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,
+             showZoneColoring: strip.page.state.showMeterZoneColoring)
     }
 }

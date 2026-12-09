@@ -54,6 +54,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <math.h>
 #include <dispatch/dispatch.h>
@@ -257,9 +258,12 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    them under PreferenceLoadLock, and binds headphone observations and
    connect mutes to its instance and configure. 5: the optional background
    front-panel follow setting and poll. 6: app-owned configure unlock.
-   7: signed publication of mixer-fed stereo pairs.
+   7: signed publication of mixer-fed stereo pairs. 8: control-only USB.
+   9: signed restore-plan storage. 10–11: earlier replay protocols.
+   12: deferred replay after unlock and settle. 13: preserves held routes
+   and digital format across app restores and reports replay gate failures.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 7u
+#define MAESTRO_HELPER_VERSION 13u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -349,6 +353,22 @@ static unsigned direct_route_table(uint8_t table[DIRECT_ROUTE_COUNT][2])
 static IOUSBDeviceInterface245 **gUSBDev = NULL;
 static uint64_t gUSBRegistryID;  /* Enumeration opened by gUSBDev; 0 = unknown. */
 
+/* This EP0 handle is never installed as gUSBDev. The audio recovery,
+   configure, volume, power and timer paths cannot transfer to it. */
+static IOUSBDeviceInterface245 **gControlDev;
+static uint64_t gControlRegistryID, gControlRetryAt, gControlMetadataRetryAt;
+static unsigned gControlRetrySeconds;
+static bool gControlHPVerified, gControlLastReplyWasHP;
+static int gControlLastReplyByte = -1, gControlLastWriteByte = -1;
+static uint8_t gControlCards[2]; /* verified slot reads for this enumeration */
+static _Atomic uint16_t gControlPID;
+static pthread_mutex_t gControlStatusLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gControlIdentity, gControlToken;
+static char gControlFirmware[16];
+static uint64_t gRefusalCount;
+static xpc_object_t gRefusals; /* counts by command and opcode since launch */
+static bool reconcile_control_only_usb(void);
+
 static os_log_t sLog;
 
 /* ── Volume/mute state cache ──────────────────────────────────────────── */
@@ -374,6 +394,7 @@ typedef struct {
 
 static HeadphoneBlock gHeadphones;
 static uint64_t gUnitIdentity; /* believed identity of the open USB handle */
+static uint8_t gReadinessReply, gIdentityResetReply;
 static bool gHeadphoneRestoreReady; /* 0xDB has left WaitForInit on this configure */
 static uint8_t gHeadphoneLevelVerified[2];
 static uint8_t gHeadphoneMuteVerified[2];
@@ -384,7 +405,20 @@ static bool gHeadphoneMuteChanged[2];
 static bool gVolumeStateDirty;
 static bool gVolumeSaveScheduled;
 static uint64_t gHelperInstance;
-static uint64_t gConfigureCount;
+static uint64_t gConfigureCount, gOpenedAtNs;
+static AudioObjectID gReplayAudioDevice;
+static const char *gReplayState = "none", *gReplayReason;
+static bool gReplayActive, gConfigureTableComplete;
+static uint64_t gReplayDue;
+static unsigned gReplayRemainingMs;
+static void stop_replay(const char *reason)
+{
+    if (!gReplayActive) return;
+    gReplayActive = false;
+    gReplayReason = reason;
+    gReplayState = "stopped";
+    LOG("Restore plan stopped: %s",reason);
+}
 static xpc_connection_t gAudioPluginPeer; /* retained only for the current audio ring client */
 extern dispatch_queue_t gQueue;
 /* The output the cached level and mute belong to (MONITOR_OUTPUT_*), set by
@@ -823,7 +857,7 @@ static int open_volume_state_directory(void)
 }
 
 /* A reader sees either the previous file or the complete new one. */
-static bool replace_state_file(const char *name, const char *text, size_t length)
+static bool replace_state_file(const char *name, const char *text, size_t length, int (^attributes)(int))
 {
     if (mkdir(gVolumeStateDirectory, 0755) != 0 && errno != EEXIST) return false;
     int dir = open_volume_state_directory();
@@ -843,6 +877,7 @@ static bool replace_state_file(const char *name, const char *text, size_t length
             text += n;
             length -= (size_t)n;
         }
+        if (!error && attributes && attributes(fd) != 0) error = errno ? errno : EIO;
         if (!error && fsync(fd) != 0) error = errno;
         if (close(fd) != 0 && !error) error = errno;
         if (!error && renameat(dir, temp, dir, name) != 0) error = errno;
@@ -866,7 +901,7 @@ static bool save_volume_state(void)
     int length = format_volume_state(text, sizeof text, &st);
     bool formatted = length >= 0 && (size_t)length < sizeof text;
     if (!formatted) errno = EOVERFLOW;
-    gVolumeStateDirty = !formatted || !replace_state_file(VOLUME_STATE_NAME, text, (size_t)length);
+    gVolumeStateDirty = !formatted || !replace_state_file(VOLUME_STATE_NAME, text, (size_t)length, NULL);
     if (gVolumeStateDirty)
         LOG_ERR("Could not save volume state in %s: %s", gVolumeStateDirectory, strerror(errno));
     return !gVolumeStateDirty;
@@ -1747,6 +1782,7 @@ static AudioObjectID find_usb_device(void)
 /* Create and start a HAL output AudioUnit targeting the USB device. */
 static void start_audio_output(MaestroAudioShm* shm)
 {
+    if (gControlPID) return;
     AudioObjectID devID = find_usb_device();
     if (devID == kAudioObjectUnknown) {
         LOG("start_audio_output: USB device not yet available — listener will retry");
@@ -2073,6 +2109,7 @@ static int ensure_audio_ring(void)
     }
     gAudioRing = (MaestroAudioShm*)addr;
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
+    if (gControlPID) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -2098,6 +2135,10 @@ static int ensure_audio_ring(void);
 
 static void reconcile_audio_binding(void)
 {
+    if (reconcile_control_only_usb()) {
+        maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+        return;
+    }
     if (!gAudioRing) return;                 /* nothing to play into yet */
 
     AudioObjectID want = find_usb_device();
@@ -2223,6 +2264,7 @@ static void start_reconcile_timer(void)
 static int open_usb_device(void);
 static void close_usb_device(void);
 static void shadow_reset(void);
+enum { USB_CONFIGURE_SUPERSEDED = -2 };
 static int configure_fpga_routing(void);
 static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
                            void *outBuf, uint16_t len);
@@ -2547,8 +2589,7 @@ static int try_recover_usb(void)
                 close_usb_device();
                 if (open_usb_device() == 0 && ep0_is_live()) {
                     LOG("USB recovery: the handle was from before a replug — reopened the unit that is here");
-                    configure_fpga_routing();
-                    restore_cached_volume();
+                    if (configure_fpga_routing() != USB_CONFIGURE_SUPERSEDED) restore_cached_volume();
                     gRecoveryFailures  = 0;
                     gRecoveryInProgress = 0;
                     return 0;
@@ -2557,6 +2598,7 @@ static int try_recover_usb(void)
             return defer_to_device_listener("the unit is off the bus");
         }
         if (kr == kIOReturnSuccess) {
+            gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
             if (!recovery_can_wait(500 * NSEC_PER_MSEC)) {
                 gRecoveryInProgress = 0;
                 return -1;
@@ -2564,8 +2606,7 @@ static int try_recover_usb(void)
             usleep(500000);  /* 500ms for device to stabilize after reset */
             if (ep0_is_live()) {
                 LOG("ResetDevice succeeded — EP0 answers");
-                configure_fpga_routing();
-                restore_cached_volume();
+                if (configure_fpga_routing() != USB_CONFIGURE_SUPERSEDED) restore_cached_volume();
                 gRecoveryFailures  = 0;
                 gRecoveryInProgress = 0;
                 return 0;
@@ -2615,8 +2656,7 @@ static int try_recover_usb(void)
                     return defer_to_device_listener(
                         "the unit answers but its audio device is not published yet");
                 }
-                configure_fpga_routing();
-                restore_cached_volume();
+                if (configure_fpga_routing() != USB_CONFIGURE_SUPERSEDED) restore_cached_volume();
                 gRecoveryFailures  = 0;
                 gRecoveryInProgress = 0;
                 LOG("USB recovery succeeded on attempt %d (reopen, EP0 answers)", i + 1);
@@ -2692,8 +2732,10 @@ static void shadow_note_write(uint8_t bRequest, uint32_t nValue, const uint8_t *
     }
 }
 
+enum { USB_WRITE_NORMAL = -1, USB_WRITE_REPLAY = -2, USB_WRITE_CONFIGURE = -3 };
+
 static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue, void *data, uint16_t len,
-                                int configurePair);
+                                int configurePair, bool *complete);
 
 static int usb_vendor_write(uint8_t bRequest, uint32_t nValue,
                             void *data, uint16_t len)
@@ -2702,7 +2744,7 @@ static int usb_vendor_write(uint8_t bRequest, uint32_t nValue,
     bool hpMute = bRequest == VCMD_HEADPHONE_MUTE;
     bool headphone = nValue <= 1 && (hpLevel || hpMute);
     if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
-    const int err = usb_vendor_write_raw(bRequest, nValue, data, len, -1);
+    const int err = usb_vendor_write_raw(bRequest, nValue, data, len, USB_WRITE_NORMAL, NULL);
     if (headphone) forget_unidentified_headphone(nValue, hpLevel, hpMute);
     shadow_note_write(bRequest, nValue, (const uint8_t *)data, len, err == 0);
     /* Configure writes use usb_vendor_write_raw directly.  A successful
@@ -2745,9 +2787,51 @@ static int set_property_write(uint8_t bRequest, uint32_t nValue, void *data, uin
     return usb_vendor_write(bRequest, nValue, data, len);
 }
 
-static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
-                                void *data, uint16_t len, int configurePair)
+/* App protocol opcodes with defined effects. Only a firmware routing reset
+   or an unknown operation invalidates routes wholesale. Digital format is
+   tracked per write until the handle closes or the port resets. */
+static bool invalidates_route_shadow(uint8_t command)
 {
+    switch (command) {
+    case 0x03: case 0x04:                                  // clock
+    case 0x10: case 0x11: case 0x12: case 0x13:            // meters
+    case 0x20: case 0x21: case 0x22: case VCMD_SPEAKER_MODE:
+    case 0x30: case VCMD_AUDIO_ROUTING: case 0x32: case 0x33:
+    case VCMD_OPTICAL_FORMAT: case 0x35: case 0x36:
+    case VCMD_CLOCK_MODE: case 0x51: case 0x52: case 0x53: case 0x54:
+    case 0x60: case 0x81: case 0x82: case 0x83: case 0x84:
+    case 0x91: case 0x92: case 0x93: case 0x94:
+    case 0xa0: case 0xa1: case 0xa6:                      // unit and boards
+    case 0xb0: case 0xb1: case 0xb2: case 0xb3:            // mixer
+    case 0xc0: case 0xc3: case 0xc4: case 0xc5: case 0xc6:
+    case 0xc7: case 0xc8: case 0xc9: case 0xca:            // preamp
+    case 0xdb: case 0xde: case 0xe7: case 0xe8: case 0xe9:
+    case 0xf1: case 0xf2: case 0xf3: case 0xfe: case 0xff:
+        return false;
+    case VCMD_RESET_ROUTING:
+    default:
+        return true;
+    }
+}
+
+static bool prepare_app_write(ProtectedRow target, uint8_t command, const uint8_t *data, uint16_t length)
+{
+    if (!discard_for_write(command)) return true;
+    bool reset = invalidates_route_shadow(command);
+    discard_plans(identified_row(target) ? target.identity : 0,"app write",reset);
+    /* Any app write that discards a plan may have changed what the replay
+       left on the unit (an older app's restore begins by silencing the
+       mixer-fed pairs). The unit no longer provably holds the applied plan,
+       so the next app launch must restore in full. */
+    gAppliedConfigure = 0;
+    if (reset) memset(gRouteShadow,-1,sizeof gRouteShadow);
+    return command != VCMD_AUDIO_ROUTING || observe_routes(target,data,length,false);
+}
+
+static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
+                                void *data, uint16_t len, int configurePair, bool *complete)
+{
+    if (complete && !gUSBDev) *complete = false;
     if (!gUSBDev) return -1;
 
     IOUSBDevRequest req;
@@ -2759,22 +2843,32 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     req.pData         = data;
     req.wLenDone      = 0;
 
-    /* Configure may re-enter on another unit. Its mask governs both the
-       retried transfer and the remainder of the outer table. */
-    uint8_t *route = data;
-    uint8_t direct = configurePair >= 0 ? route[1] : 0;
-    if (configurePair >= 0 && (gConfigurePairMask & (1u << configurePair))) route[1] = ROUTE_SRC_NONE;
+    const uint64_t configure = gConfigureCount;
+    if (configurePair >= 0) {
+        gAppliedConfigure = 0;
+        if (gConfigurePairMask & (1u << configurePair)) ((uint8_t *)data)[1] = ROUTE_SRC_NONE;
+    }
+    ProtectedRow target = open_plan_key();
+    bool identified = identified_row(target);
+    if (configurePair == USB_WRITE_NORMAL && !prepare_app_write(target,bRequest,data,len)) return -1;
     IOReturn kr = usb_control_request(&req);
-    if (kr != kIOReturnSuccess && is_stale_handle_error(kr)) {
+    if (configurePair != USB_WRITE_REPLAY && kr != kIOReturnSuccess && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
-            if (configurePair >= 0)
-                route[1] = (gConfigurePairMask & (1u << configurePair)) ? ROUTE_SRC_NONE : direct;
+            if (configurePair != USB_WRITE_NORMAL && configure != gConfigureCount) return -1;
+            if (configurePair == USB_WRITE_NORMAL) {
+                if (!identified || !identified_row(open_plan_key()) || !same_pair_key(target,open_plan_key())) return -1;
+                if (!prepare_app_write(target,bRequest,data,len)) return -1;
+            }
             req.wLenDone = 0;
             kr = usb_control_request(&req);
         }
     }
-    if (kr == kIOReturnSuccess) {
+    const bool full = kr == kIOReturnSuccess && req.wLenDone == len;
+    if (full && configurePair == USB_WRITE_NORMAL && bRequest == VCMD_AUDIO_ROUTING) observe_routes(target,data,len,true);
+    if (complete) *complete &= full;
+    if (configurePair == USB_WRITE_CONFIGURE) shadow_note_write(bRequest,nValue,data,len,kr == kIOReturnSuccess);
+    if (kr == kIOReturnSuccess && (configurePair != USB_WRITE_REPLAY || full)) {
         if (bRequest == VCMD_PREF_LOAD_LOCK && nValue == 0 && len == 1 && *(uint8_t *)data == 0)
             clear_owed_unlock("unlock write", true);
         return 0;
@@ -2785,7 +2879,7 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
 }
 
 /* Match the same Symphony IO service for opening and enumeration checks. */
-static CFMutableDictionaryRef usb_device_matching(void)
+static CFMutableDictionaryRef usb_matching_pid(uint16_t product)
 {
     /* Match IOUSBHostDevice by vendor + product ID */
     CFMutableDictionaryRef matchDict = IOServiceMatching("IOUSBHostDevice");
@@ -2798,18 +2892,75 @@ static CFMutableDictionaryRef usb_device_matching(void)
     CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType,
                                      &(int){APOGEE_VID});
     CFNumberRef pid = CFNumberCreate(NULL, kCFNumberIntType,
-                                     &(int){SYMPH_IO_PID});
+                                     &(int){product});
     CFDictionarySetValue(matchDict, CFSTR(kUSBVendorID),  vid);
     CFDictionarySetValue(matchDict, CFSTR(kUSBProductID), pid);
+    // Only the legacy IDs collided (JAM / unused). Apogee matched both
+    // current products by VID/PID alone in SymphonyIOUSB.cpp.
+    if (product == 0x09 || product == 0x08) {
+        const void *key = CFSTR("USB Product Name");
+        const void *name = product == 0x09 ? CFSTR("Symphony I/O : Pro Tools HD") : CFSTR("Symphony I/O : Standalone");
+        CFDictionaryRef properties = CFDictionaryCreate(NULL, &key, &name, 1,
+                                      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(matchDict, CFSTR(kIOPropertyMatchKey), properties);
+        CFRelease(properties);
+    }
     CFRelease(vid);
     CFRelease(pid);
     return matchDict;
+}
+
+static CFMutableDictionaryRef usb_device_matching(void)
+{
+    return usb_matching_pid(SYMPH_IO_PID);
 }
 
 static uint64_t usb_registry_entry_id(io_service_t svc)
 {
     uint64_t id = 0;
     return IORegistryEntryGetRegistryEntryID(svc, &id) == kIOReturnSuccess ? id : 0;
+}
+
+static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize)
+{
+    /* Create plugin interface → USB device interface */
+    IOCFPlugInInterface **plugin = NULL;
+    SInt32 score = 0;
+    IOReturn kr = IOCreatePlugInInterfaceForService(
+        svc, kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID,
+        &plugin, &score);
+    IOObjectRelease(svc);
+
+    if (kr != kIOReturnSuccess || !plugin) {
+        if (!gUnlockOwed) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
+        return NULL;
+    }
+
+    IOUSBDeviceInterface245 **dev = NULL;
+    HRESULT hr = (*plugin)->QueryInterface(
+        plugin,
+        CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID245),
+        (LPVOID *)&dev);
+    IODestroyPlugInInterface(plugin);
+
+    if (hr != S_OK || !dev) {
+        if (!gUnlockOwed) LOG_ERR("QueryInterface for USB device failed");
+        return NULL;
+    }
+
+    /* Open the device (non-exclusive — we only need EP0 vendor requests) */
+    kr = (*dev)->USBDeviceOpen(dev);
+    if (seize && kr == kIOReturnExclusiveAccess) {
+        /* Another process has exclusive access — seize it (we're root) */
+        kr = (*dev)->USBDeviceOpenSeize(dev);
+    }
+    if (kr != kIOReturnSuccess) {
+        if (!gUnlockOwed) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
+        (*dev)->Release(dev);
+        return NULL;
+    }
+
+    return dev;
 }
 
 /* Open the Symphony IO USB device by VID/PID.  Returns 0 on success. */
@@ -2830,43 +2981,10 @@ static int open_usb_device(void)
     }
 
     const uint64_t registryID = usb_registry_entry_id(svc);
-    /* Create plugin interface → USB device interface */
-    IOCFPlugInInterface **plugin = NULL;
-    SInt32 score = 0;
-    IOReturn kr = IOCreatePlugInInterfaceForService(
-        svc, kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID,
-        &plugin, &score);
-    IOObjectRelease(svc);
-
-    if (kr != kIOReturnSuccess || !plugin) {
-        if (!gUnlockOwed) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
-        return -1;
-    }
-
-    IOUSBDeviceInterface245 **dev = NULL;
-    HRESULT hr = (*plugin)->QueryInterface(
-        plugin,
-        CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID245),
-        (LPVOID *)&dev);
-    IODestroyPlugInInterface(plugin);
-
-    if (hr != S_OK || !dev) {
-        if (!gUnlockOwed) LOG_ERR("QueryInterface for USB device failed");
-        return -1;
-    }
-
-    /* Open the device (non-exclusive — we only need EP0 vendor requests) */
-    kr = (*dev)->USBDeviceOpen(dev);
-    if (kr == kIOReturnExclusiveAccess) {
-        /* Another process has exclusive access — seize it (we're root) */
-        kr = (*dev)->USBDeviceOpenSeize(dev);
-    }
-    if (kr != kIOReturnSuccess) {
-        if (!gUnlockOwed) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
-        (*dev)->Release(dev);
-        return -1;
-    }
-
+    IOUSBDeviceInterface245 **dev = open_ep0(svc, true);
+    if (!dev) return -1;
+    gReplayAudioDevice = find_usb_device();
+    gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     gUSBDev = dev;
     gUSBRegistryID = registryID;
     if (!gUnlockOwed) LOG("USB device opened (VID=0x%04X PID=%u)", APOGEE_VID, SYMPH_IO_PID);
@@ -2875,6 +2993,8 @@ static int open_usb_device(void)
 
 static void close_usb_device(void)
 {
+    stop_replay("unit closed");
+    gAppliedConfigure = 0;
     gConfigurePairMask = gSilencedPairs = 0;
     gSilencedChannels = 0;
     gEmptyCardConfirmAt = 0;
@@ -2891,6 +3011,173 @@ static void close_usb_device(void)
     (*gUSBDev)->Release(gUSBDev);
     gUSBDev = NULL;
     if (!gUnlockOwed) LOG("USB device closed");
+}
+
+enum { ControlRequestMS = 150, ControlBootMS = 30000 };
+
+static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_t index,
+                             void *data, uint16_t length, uint32_t timeoutMS)
+{
+    if (!gControlDev) return false;
+    IOUSBDevRequestTO req = {
+        .bmRequestType = USBmakebmRequestType(read ? kUSBIn : kUSBOut, kUSBVendor, kUSBDevice),
+        .bRequest = command, .wValue = value, .wIndex = index, .wLength = length,
+        .pData = data, .noDataTimeout = timeoutMS, .completionTimeout = timeoutMS
+    };
+    /* A write that reports success with fewer bytes than sent did not land:
+       a sequence such as "clear Dim, clear Mute, change format" must stop there. */
+    bool ok = (*gControlDev)->DeviceRequestTO(gControlDev, &req) == kIOReturnSuccess &&
+              req.wLenDone == length;
+    if (read || !ok) {
+        gControlLastReplyWasHP = false;
+        gControlLastReplyByte = ok && length ? *(uint8_t *)data : -1;
+        gControlLastWriteByte = -1;
+    } else {
+        gControlLastWriteByte = length ? *(uint8_t *)data : -1;
+    }
+    return ok;
+}
+
+/* XMOS can return the previous transfer's bytes for an unsupported GET.
+   Prove this address overwrites that buffer, while gQueue owns EP0. The
+   comparison reads are existing, read-only main-board/status registers. */
+static bool control_read(uint8_t command, uint16_t value, uint16_t index,
+                         uint8_t *bytes, size_t length)
+{
+    uint8_t again[8], other[8];
+    const struct { uint8_t op, length; } probes[] = {{0xa0, 3}, {0xc0, 8}, {0xde, 4}};
+    if (!length || length > sizeof again ||
+        !control_transfer(true, command, value, index, bytes, length, ControlRequestMS)) return false;
+    for (size_t i = 0; i < sizeof probes / sizeof *probes; ++i) {
+        if (probes[i].op == command) continue;
+        size_t commonLength = length < probes[i].length ? length : probes[i].length;
+        if (control_transfer(true, probes[i].op, 0, 0, other, probes[i].length, ControlRequestMS) &&
+            memcmp(other, bytes, commonLength) != 0)
+            return control_transfer(true, command, value, index, again, length, ControlRequestMS) &&
+                   memcmp(bytes, again, length) == 0;
+    }
+    return false;
+}
+
+static unsigned control_bcd(uint8_t byte)
+{
+    return 10 * (byte >> 4) + (byte & 15);
+}
+
+static void refresh_control_metadata(void)
+{
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if ((gControlIdentity && *gControlFirmware) || now < gControlMetadataRetryAt) return;
+    uint8_t uid[8], fw[3];
+    uint64_t identity = 0;
+    if (!gControlIdentity && control_read(0xc0, 0, 0, uid, sizeof uid))
+        for (unsigned i = 0; i < sizeof uid; ++i) identity = (identity << 8) | uid[i];
+    bool firmware = !*gControlFirmware && control_read(0xa0, 0, 0, fw, sizeof fw);
+    pthread_mutex_lock(&gControlStatusLock);
+    if (identity) gControlIdentity = identity;
+    if (firmware) snprintf(gControlFirmware, sizeof gControlFirmware, "%u.%u.%u",
+                           control_bcd(fw[0]), control_bcd(fw[1]), control_bcd(fw[2]));
+    pthread_mutex_unlock(&gControlStatusLock);
+    if (!gControlToken || identity || firmware) {
+        char id[24] = "unavailable";
+        if (gControlIdentity) snprintf(id, sizeof id, "0x%016llX", gControlIdentity);
+        LOG("Control-only unit: identity %s, firmware %s", id, *gControlFirmware ? gControlFirmware : "unavailable");
+    }
+    gControlMetadataRetryAt = now + 2 * NSEC_PER_SEC;
+}
+
+static void close_control_device(void)
+{
+    if (!gControlDev) return;
+    (*gControlDev)->USBDeviceClose(gControlDev);
+    (*gControlDev)->Release(gControlDev);
+    gControlDev = NULL;
+}
+
+/* Only the four non-audio PIDs in ApogeeUSBProductID.h are new matches.
+   The existing audio path still matches exactly 0x10. */
+static bool reconcile_control_only_usb(void)
+{
+    const uint16_t pids[] = {0x0f, 0x09, 0x0e, 0x08};
+    io_service_t svc = 0;
+    uint16_t pid = 0;
+    CFMutableDictionaryRef match = usb_device_matching();
+    if (!match) return gControlDev != NULL;
+    io_service_t audio = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (audio) IOObjectRelease(audio);
+    else for (size_t i = 0; i < sizeof pids / sizeof *pids; i++) {
+        match = usb_matching_pid(pids[i]);
+        if (match) svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+        if (svc) { pid = pids[i]; break; }
+    }
+    // These audio modes keep the shipping Core Audio path too. Checking
+    // for them here never opens an EP0 handle for either audio PID.
+    for (uint16_t audioPID = 0x11; svc && audioPID <= 0x12; ++audioPID) {
+        match = usb_matching_pid(audioPID);
+        io_service_t other = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
+        if (other) {
+            IOObjectRelease(other);
+            IOObjectRelease(svc);
+            svc = 0;
+            pid = 0;
+        }
+    }
+    uint64_t registry = svc ? usb_registry_entry_id(svc) : 0;
+    if (svc && registry && pid == gControlPID && registry == gControlRegistryID) {
+        if (gControlDev) {
+            IOObjectRelease(svc);
+            refresh_control_metadata();
+            return true;
+        }
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < gControlRetryAt) {
+            IOObjectRelease(svc);
+            return true;
+        }
+    } else {
+        gControlRetrySeconds = 0;
+        gControlRetryAt = gControlMetadataRetryAt = 0;
+    }
+    if (gControlToken) LOG("Control-only unit: detached PID 0x%02X", (unsigned)gControlPID);
+    if (gControlPID || pid) {
+        pthread_mutex_lock(&gControlStatusLock);
+        gControlPID = pid;
+        gControlToken = gControlIdentity = 0;
+        gControlFirmware[0] = 0;
+        pthread_mutex_unlock(&gControlStatusLock);
+        gControlHPVerified = false;
+        gControlLastReplyByte = gControlLastWriteByte = -1;
+        memset(gControlCards, 0xff, sizeof gControlCards);
+        gControlRegistryID = registry;
+    }
+    close_control_device();
+    if (!svc) return false;
+    if (gOutputUnit) { unregister_rate_listener(); stop_audio_output(); }
+    if (gUSBDev) close_usb_device();
+    clear_owed_unlock("audio enumeration ended", false);
+    // Restore enrollment belongs to the live peer. Its old unlock was
+    // retired above, and a later USB Audio configure consults that peer again.
+    if (!registry) { IOObjectRelease(svc); return true; }
+    gControlDev = open_ep0(svc, false);
+    uint8_t card;
+    const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    // Same packet as the audio path's first slot read. DeviceRequest has
+    // a platform default no-data deadline; explicitly allow 30 seconds here.
+    if (!gControlDev || !control_transfer(true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
+        close_control_device();
+        if (!gControlRetrySeconds) gControlRetrySeconds = 2;
+        else if (gControlRetrySeconds < 8) gControlRetrySeconds *= 2;
+        else gControlRetrySeconds = 15;
+        gControlRetryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + gControlRetrySeconds * NSEC_PER_SEC;
+        return true;
+    }
+    LOG("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
+        (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
+        (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
+    refresh_control_metadata();
+    pthread_mutex_lock(&gControlStatusLock);
+    do { arc4random_buf(&gControlToken, sizeof gControlToken); } while (!gControlToken);
+    pthread_mutex_unlock(&gControlStatusLock);
+    return true;
 }
 
 typedef struct {
@@ -3164,7 +3451,10 @@ static bool wait_for_headphone_restore_until(uint64_t deadline)
     if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) return false;
     do {
         uint8_t reset;
-        if (headphone_read((HeadphoneRead){0xDB, 0, 1}, &reset) && reset >= 1 && reset <= 4) return true;
+        if (headphone_read((HeadphoneRead){0xDB, 0, 1}, &reset) && reset >= 1 && reset <= 4) {
+            gReadinessReply = reset;
+            return true;
+        }
         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) + 40 * NSEC_PER_MSEC >= deadline) break;
         usleep(40 * 1000);
     } while (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline);
@@ -3191,7 +3481,10 @@ static bool headphone_read_believed(HeadphoneRead read, uint8_t *data)
     for (unsigned i = gHeadphoneRestoreReady ? 0 : 1; i < sizeof decoys / sizeof decoys[0]; i++) {
         uint8_t decoy[4], again[8];
         size_t commonLength = read.length < decoys[i].length ? read.length : decoys[i].length;
-        if (headphone_read(decoys[i], decoy) && memcmp(data, decoy, commonLength) != 0)
+        bool answered = headphone_read(decoys[i], decoy);
+        if (read.command == 0xc0 && decoys[i].command == 0xdb)
+            gIdentityResetReply = answered ? decoy[0] : 0;
+        if (answered && memcmp(data, decoy, commonLength) != 0)
             return headphone_read(read, again) && memcmp(data, again, read.length) == 0;
     }
     return false;
@@ -3401,10 +3694,13 @@ static bool proxy_boot_sends_optical_format(int boardType)
 
 /* The option board fitted on a slot (OptionBoardType 0xA1, board in wIndex),
    -1 when the read fails. */
-static int read_card_type(uint32_t board)
+static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+                               void *outBuf, uint16_t len, uint64_t configure);
+
+static int read_card_type(uint32_t board, uint64_t configure)
 {
     uint8_t type = 0;
-    if (usb_vendor_read(0xA1, 0, (uint16_t)board, &type, 1) != 1) return -1;
+    if (usb_vendor_read_raw(0xA1, 0, (uint16_t)board, &type, 1, configure) != 1) return -1;
     return type <= 7 ? type : -1;
 }
 
@@ -3427,7 +3723,7 @@ static void confirm_empty_cards(int cards[2], uint64_t confirmAt, uint64_t lastS
 
 static int current_board_type(uint32_t board)
 {
-    int type = read_card_type(board);
+    int type = read_card_type(board,0);
     return type > 0 ? type : -1;
 }
 
@@ -3477,6 +3773,199 @@ static void service_owed_unlock(void)
     }
 }
 
+static void digest_hex(const uint8_t *digest, char hex[65])
+{
+    for (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) snprintf(hex+2*i, 3, "%02x", digest[i]);
+}
+
+/* The XPC peer validates and hashes its immutable payload before entering
+   the device queue. A rejected proposal has no image. Only the final
+   revision/attachment check and the durable commit can change a row. */
+typedef struct {
+    CachedPlan plan;
+    bool supplied;
+} PlanProposal;
+
+static PlanProposal prepare_plan(xpc_object_t msg, ProtectedRow row)
+{
+    PlanProposal proposal = {0};
+    proposal.supplied = xpc_dictionary_get_value(msg, "restorePlan") || xpc_dictionary_get_value(msg, "restoreDigest");
+    if (!proposal.supplied) return proposal;
+    size_t length = 0, digestLength = 0;
+    const void *bytes = xpc_dictionary_get_data(msg, "restorePlan", &length);
+    const void *digest = xpc_dictionary_get_data(msg, "restoreDigest", &digestLength);
+    PlanImage *image = &proposal.plan.image;
+    if (!bytes || !digest || digestLength != sizeof image->digest ||
+        !valid_plan_records(bytes, length, row, &proposal.plan.summary)) return proposal;
+    CC_SHA256(bytes, (CC_LONG)length, image->digest);
+    if (memcmp(image->digest, digest, digestLength)) return proposal;
+    image->version = 1;
+    image->row = row;
+    memcpy(image->bytes, bytes, length);
+    CC_SHA256(image, offsetof(PlanImage, checksum), image->checksum);
+    proposal.plan.length = plan_header_size() + length;
+    return proposal;
+}
+
+static void record_applied_plan(const CachedPlan *plan)
+{
+    gAppliedConfigure = gConfigureCount;
+    memcpy(gAppliedDigest, plan->image.digest, sizeof gAppliedDigest);
+    gReplayState = "applied";
+    gReplayReason = NULL;
+    gSilencedChannels &= ~plan->summary.outputChannels;
+    refresh_silenced_pairs();
+}
+
+static void record_app_held_plan(const CachedPlan *plan)
+{
+    record_applied_plan(plan);
+    char hex[65];
+    digest_hex(gAppliedDigest, hex);
+    LOG("Restore plan %.8s held by the unit: reported by Maestro in configure %llu",
+        hex, (unsigned long long)gConfigureCount);
+}
+
+static int publish_plan_row(xpc_object_t msg, ProtectedRow row, bool attached, bool intersect,
+                            const PlanProposal *proposal)
+{
+    xpc_object_t base = xpc_dictionary_get_value(msg, "baseRevision");
+    PlanRowState *state = plan_row(row);
+    if (proposal->supplied && !base) return -4;
+    if (base && (xpc_get_type(base) != XPC_TYPE_UINT64 || xpc_uint64_get_value(base) != state->revision)) return -4;
+    if (proposal->supplied && (!attached || intersect)) return -1;
+    /* Older peers express a signed clear by omitting intersect on a zero mask. */
+    bool narrow = intersect || (!row.mask && !proposal->supplied && base && !xpc_dictionary_get_value(msg,"intersect"));
+    if ((!attached || narrow) && (!base || !narrow)) return -1;
+    if (attached && !narrow) row.mask |= gOpenProtectedMask | state->additionalMask;
+    const CachedPlan *plan = proposal->plan.length && proposal->plan.image.row.mask == row.mask ? &proposal->plan : NULL;
+    const CachedPlan *old = cached_plan(row);
+    // Check before publication can stop an active replay.
+    bool held = plan && gConfigureTableComplete && !gReplayActive && xpc_dictionary_get_bool(msg, "unitHoldsPlan");
+    if (plan && old && !memcmp(&plan->image, &old->image, plan_header_size())) {
+        if (held) record_app_held_plan(old);
+        return 0;
+    }
+    if (same_pair_key(row,open_plan_key())) {
+        stop_replay("publication");
+        gAppliedConfigure = 0;
+    }
+    ++state->revision;
+    __block int status;
+    __block uint32_t effective;
+    uint32_t remove = narrow && !intersect ? PROTECTED_MASK : 0;
+    dispatch_sync(protected_file_queue(), ^{
+        status = save_protected_pairs(row,attached,intersect,remove,plan,&effective);
+    });
+    if (status == -1) {
+        LOG("Restore plan not published: %s",narrow ? "mask narrowing refused or save failed" : "storage failed");
+        if (attached && !narrow) {
+            set_additional_mask(state,state->additionalMask | row.mask);
+            gOpenProtectedMask |= row.mask;
+            discard_plans(row.identity,"storage failed",true);
+        }
+        return -1;
+    }
+    if (same_pair_key(row,open_plan_key())) {
+        uint32_t added = effective & ~gOpenProtectedMask;
+        for (unsigned i = 0; i < 18; ++i)
+            if (added & (1u << i)) state->directChannels &= ~(3ull << (2*i));
+        gOpenProtectedMask = effective;
+    }
+    set_additional_mask(state,0);
+    if (proposal->supplied && !plan) status = -3;
+    if (!status && plan) {
+        char hex[65];
+        digest_hex(plan->image.digest, hex);
+        LOG("Restore plan %.8s stored: %u writes, mask 0x%x",hex,plan->summary.writes,row.mask);
+        if (held) record_app_held_plan(plan);
+    } else LOG("Restore plan not published: %s",status ? "admission refused" : "mask only");
+    return status;
+}
+
+static bool usb_enumeration_matches_open_handle(void);
+
+#ifndef REPLAY_AFTER
+/* A strict one-shot timer. dispatch_after on this daemon fired about 30 ms
+   late per call (hardware, 2026-12-08: 367 writes took 14.4 s where the gaps
+   add up to about 4 s), because the system coalesces a background daemon's
+   timers. The gaps themselves are the app's: 5 ms and 25 ms. */
+static void replay_after_strict(uint64_t delay, dispatch_block_t block)
+{
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, gQueue);
+    if (!timer) {   // never seen; fall back to the ordinary timer rather than lose the step
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay), gQueue, block);
+        return;
+    }
+    dispatch_block_t work = Block_copy(block);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay), DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(timer, ^{
+        dispatch_source_cancel(timer);
+        work();
+    });
+    dispatch_source_set_cancel_handler(timer, ^{
+        Block_release(work);
+        dispatch_release(timer);
+    });
+    dispatch_resume(timer);
+}
+#define REPLAY_AFTER(delay, block) replay_after_strict((delay),(block))
+#endif
+/* Only this configure can own a continuation. Re-look up its row on each
+   turn: a publication can move a cached image to another slot. */
+static void replay_step(uint64_t configure, size_t offset, uint64_t start, unsigned writes, unsigned held)
+{
+    if (!gReplayActive || configure != gConfigureCount) return;
+    CachedPlan *plan = cached_plan(open_plan_key());
+    if (!gUSBDev || !plan || app_requested_restore_hold() || gPowerLockRequested) {
+        stop_replay("unit or enrollment changed");
+        return;
+    }
+    if (!offset) {
+        AudioObjectID device = find_usb_device();
+        if (device == kAudioObjectUnknown || !usb_enumeration_matches_open_handle()) {
+            stop_replay("unit gone");
+            return;
+        }
+        start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (device != gReplayAudioDevice) {
+            gReplayAudioDevice = device;
+            gReplayDue = start + 3*NSEC_PER_SEC;
+            REPLAY_AFTER(3*NSEC_PER_SEC, ^{ replay_step(configure,0,0,0,0); });
+            return;
+        }
+    }
+    gReplayState = "running";
+    size_t end = plan->length-plan_header_size();
+    while (offset < end) {
+        uint8_t *r = plan->image.bytes+offset;
+        unsigned gap = replay_gap_ms(r[0]);
+        offset += 6+r[5];
+        gReplayRemainingMs -= gap+3;
+        if (r[0] == VCMD_AUDIO_ROUTING && r[5] == 2 && plan_output_channel(r[6]) >= 0 &&
+            gRouteShadow[r[6]] == r[7]) {
+            ++held;
+            continue;
+        }
+        uint32_t address = ((uint32_t)(r[1] | r[2]<<8) << 16) | r[3] | r[4]<<8;
+        int err = usb_vendor_write_raw(r[0],address,r+6,r[5],USB_WRITE_REPLAY,NULL);
+        shadow_note_write(r[0],address,r+6,r[5],!err);
+        if (err) { stop_replay("write failed"); return; }
+        if (note_speaker_mode(r[0],address,r+6,r[5])) gVolumeStateDirty = true;
+        ++writes;
+        if (offset < end) {
+            REPLAY_AFTER(gap*NSEC_PER_MSEC, ^{ replay_step(configure,offset,start,writes,held); });
+            return;
+        }
+    }
+    gReplayActive = false;
+    record_applied_plan(plan);
+    char hex[65];
+    digest_hex(gAppliedDigest,hex);
+    LOG("Restore plan %s applied in configure %llu: %u writes, %u already held in %llu ms",hex,
+        (unsigned long long)configure,writes,held,(clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/NSEC_PER_MSEC);
+}
+
 static int configure_fpga_routing(void)
 {
     if (!gUSBDev) {
@@ -3484,7 +3973,18 @@ static int configure_fpga_routing(void)
         return -1;
     }
     flush_volume_state();
+    stop_replay("new configure");
+    gReplayState = "none";
+    gReplayReason = NULL;
     const uint64_t configure = ++gConfigureCount;
+    gConfigureTableComplete = false;
+    // A delayed report from before this configure cannot describe its table.
+    uint64_t allIdentities = 0;
+    if (gPlanRows) CFDictionaryApplyFunction(gPlanRows, advance_revision, &allIdentities);
+    gAppliedConfigure = 0;
+    gReadinessReply = gIdentityResetReply = 0;
+    gOpenProtectedMask = 0;
+    bool speakerOK = true;
     gConfigurePairMask = gSilencedPairs = 0;
     gSilencedChannels = 0;
     gEmptyCardConfirmAt = 0;
@@ -3500,7 +4000,9 @@ static int configure_fpga_routing(void)
 
     /* ── Step 1: Lock/mute XMOS while we configure ─────────────────────── */
     uint8_t lock = 1;
-    err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &lock, 1);
+    bool lockComplete = true;
+    err = usb_vendor_write_raw(VCMD_PREF_LOAD_LOCK, 0, &lock, 1, USB_WRITE_CONFIGURE, &lockComplete);
+    if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
     const bool locked = err == 0;
     LOG("PreferenceLoadLock(true): %s", err ? "FAILED" : "OK");
 
@@ -3518,48 +4020,22 @@ static int configure_fpga_routing(void)
        overwrites it — the hardware hears only one volume value. */
     uint8_t vol = gHasReceivedVolume ? gCachedAttenuation : 20;
     uint8_t muteVal = gHasReceivedVolume ? (gCachedMuted ? 1 : 0) : 0;
-    if (!gFollowFrontPanel) {
-        /* Option OFF is byte-for-byte 0.9.36. It always writes the speaker
-           pair when speakers are selected, including the 20 dB/unmuted first
-           run, and writes both fields from the kept speaker state otherwise. */
-        if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
-            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &vol, 1);
-            LOG("SpeakerVolume(%ddB atten%s): %s", vol,
-                gHasReceivedVolume ? " [cached]" : " [default]", err ? "FAILED" : "OK");
-            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &muteVal, 1);
-            LOG("SpeakerMute(%s%s): %s", muteVal ? "muted" : "unmuted",
-                gHasReceivedVolume ? " [cached]" : " [default]", err ? "FAILED" : "OK");
-        } else if (gHasSpeakerLevel) {
-            uint8_t spk = gSpeakerAttenuation, spkMute = gSpeakerMuted ? 1 : 0;
-            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &spk, 1);
-            LOG("SpeakerVolume(%ddB atten [kept]): %s", spk, err ? "FAILED" : "OK");
-            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &spkMute, 1);
-            LOG("SpeakerMute(%s [kept]): %s", spkMute ? "muted" : "unmuted", err ? "FAILED" : "OK");
-        }
-    } else if (gMonitorOutput == MONITOR_OUTPUT_SPEAKERS) {
-        /* Follow mode only writes the fields it has learned from the poll. */
-        if (gHasSpeakerLevel) {
-            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &gSpeakerAttenuation, 1);
-            LOG("SpeakerVolume(%ddB atten [known]): %s", gSpeakerAttenuation,
-                err ? "FAILED" : "OK");
-        }
-        if (gHasSpeakerMute) {
-            muteVal = gSpeakerMuted ? 1 : 0;
-            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &muteVal, 1);
-            LOG("SpeakerMute(%s [known]): %s", muteVal ? "muted" : "unmuted",
-                err ? "FAILED" : "OK");
-        }
-    } else {
-        if (gHasSpeakerLevel) {
-            uint8_t spk = gSpeakerAttenuation;
-            err = usb_vendor_write(VCMD_SPEAKER_VOL, 0, &spk, 1);
-            LOG("SpeakerVolume(%ddB atten [kept]): %s", spk, err ? "FAILED" : "OK");
-        }
-        if (gHasSpeakerMute) {
-            uint8_t spkMute = gSpeakerMuted ? 1 : 0;
-            err = usb_vendor_write(VCMD_SPEAKER_MUTE, 0, &spkMute, 1);
-            LOG("SpeakerMute(%s [kept]): %s", spkMute ? "muted" : "unmuted", err ? "FAILED" : "OK");
-        }
+    const bool speakers = gMonitorOutput == MONITOR_OUTPUT_SPEAKERS;
+    const bool useCache = speakers && !gFollowFrontPanel;
+    const char *source = useCache ? (gHasReceivedVolume ? "cached" : "default") : speakers ? "known" : "kept";
+    if (useCache || gHasSpeakerLevel) {
+        uint8_t level = useCache ? vol : gSpeakerAttenuation;
+        err = usb_vendor_write_raw(VCMD_SPEAKER_VOL, 0, &level, 1, USB_WRITE_CONFIGURE, &speakerOK);
+        if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
+        LOG("SpeakerVolume(%ddB atten [%s]): %s",level,source,err ? "FAILED" : "OK");
+    }
+    // With follow off, the kept speaker level/mute are one saved pair.
+    if (useCache || (gFollowFrontPanel ? gHasSpeakerMute : gHasSpeakerLevel)) {
+        uint8_t muted = useCache ? muteVal : gSpeakerMuted;
+        if (speakers) muteVal = muted;
+        err = usb_vendor_write_raw(VCMD_SPEAKER_MUTE, 0, &muted, 1, USB_WRITE_CONFIGURE, &speakerOK);
+        if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
+        LOG("SpeakerMute(%s [%s]): %s",muted ? "muted" : "unmuted",source,err ? "FAILED" : "OK");
     }
 
     /* ── Step 3: Clock source → Internal, Master mode ──────────────────── */
@@ -3574,7 +4050,8 @@ static int configure_fpga_routing(void)
        LoopSync: 0=off, 1=on
        boardClockSrc: 0=SPDIFCoax, 1=Optical1-2, etc. */
     uint8_t clock_data[4] = { 0x01, 0x01, 0x00, 0x00 };  /* Internal, Master, no LoopSync */
-    err = usb_vendor_write(VCMD_CLOCK_MODE, 0, clock_data, 4);
+    err = usb_vendor_write_raw(VCMD_CLOCK_MODE, 0, clock_data, 4, USB_WRITE_CONFIGURE, NULL);
+    if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
     LOG("ClockSource(Internal, Master): %s", err ? "FAILED" : "OK");
 
     /* ── Step 3a: Set optical format to ADAT/SMUX on both IOBoards ───── */
@@ -3589,7 +4066,7 @@ static int configure_fpga_routing(void)
        one is), and the remembered S/PDIF Coax Replaces / Mirrors go back too;
        see "Per-board digital settings" above. */
     ProtectedFile savedPairs = load_protected_pairs(NULL);
-    bool readEarly = locked && savedPairs.count && configure == gConfigureCount && gUSBDev;
+    bool readEarly = locked && (savedPairs.count || gVolatileMaskCount) && configure == gConfigureCount && gUSBDev;
     int cards[2];
     uint64_t confirmAt = 0;
     {
@@ -3599,7 +4076,8 @@ static int configure_fpga_routing(void)
             bool replay = false;
             /* Read once: the type decides both the replay and whether the
                optical format goes out at all. */
-            cards[b] = read_card_type(b);
+            cards[b] = read_card_type(b,configure);
+            if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
             if (cards[b] == 0) confirmAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 100 * NSEC_PER_MSEC;
             int type = cards[b] > 0 ? cards[b] : -1;
             if (digital_has_replay(b)) {
@@ -3616,7 +4094,8 @@ static int configure_fpga_routing(void)
                only a slot that positively reads as AES; a failed read keeps
                the old behaviour. */
             if (proxy_boot_sends_optical_format(type)) {
-                int e = usb_vendor_write(VCMD_OPTICAL_FORMAT, b, &format, 1);
+                int e = usb_vendor_write_raw(VCMD_OPTICAL_FORMAT, b, &format, 1, USB_WRITE_CONFIGURE, NULL);
+                if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
                 LOG("OpticalFormat board%u = %s: %s", b, format ? "SPDIF" : "ADAT/SMUX",
                     e ? "FAILED" : "OK");
             } else {
@@ -3625,7 +4104,8 @@ static int configure_fpga_routing(void)
             for (int idx = 1; replay && idx <= 2; idx++) {
                 if (gSavedDigital[idx][b] < 0) continue;
                 uint8_t value = (uint8_t)gSavedDigital[idx][b];
-                int err = usb_vendor_write(idx == 1 ? 0x35 : 0x36, b, &value, 1);
+                int err = usb_vendor_write_raw(idx == 1 ? 0x35 : 0x36, b, &value, 1, USB_WRITE_CONFIGURE, NULL);
+                if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
                 LOG("S/PDIF Coax %s board%u = %u: %s", idx == 1 ? "Replaces" : "Mirrors",
                     b, value, err ? "FAILED" : "OK");
             }
@@ -3642,6 +4122,7 @@ static int configure_fpga_routing(void)
         (1500 - HEADPHONE_TRANSFER_TIMEOUT_MS) * NSEC_PER_MSEC;
     if (readEarly) gHeadphoneRestoreReady = wait_for_headphone_restore();
 
+    bool tableComplete = true, tableOK = true;
     /* ── Step 4: Default routes, with silence for saved mixer-fed pairs ── */
     /* USB ch0-15 straight to IOBoard0 ch0-15, Line 1/2 included, and no
        mixer routed to any output. This is the original's default: its reset
@@ -3668,13 +4149,17 @@ static int configure_fpga_routing(void)
             if (readEarly && gHeadphoneRestoreReady) {
                 gUnitIdentity = read_headphone_unit_identity();
                 gConfigurePairMask = protected_mask(&savedPairs, gUnitIdentity, cards);
+                ProtectedRow row = {gUnitIdentity, {cards[0], cards[1]}, 0};
+                if (row.identity) gConfigurePairMask |= plan_row(row)->additionalMask;
+                gOpenProtectedMask = gConfigurePairMask;
             }
         }
         unsigned count = direct_route_table(table);
         int ok[3] = {0, 0, 0}, fail[3] = {0, 0, 0};
         for (unsigned i = 0; i < count; i++) {
             int group = i < 16 ? 0 : i < 32 ? 1 : 2;
-            int rerr = usb_vendor_write_raw(VCMD_AUDIO_ROUTING, 0, table[i], 2, (int)(i / 2));
+            int rerr = usb_vendor_write_raw(VCMD_AUDIO_ROUTING, 0, table[i], 2, (int)(i / 2), &tableComplete);
+            if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
             shadow_note_write(VCMD_AUDIO_ROUTING, 0, table[i], 2, rerr == 0);
             if (configure == gConfigureCount && table[i][1] == ROUTE_SRC_NONE) {
                 unsigned bit = silenced_channel_bit(table[i][0]);
@@ -3682,6 +4167,7 @@ static int configure_fpga_routing(void)
             }
             if (rerr) fail[group]++; else ok[group]++;
         }
+        tableOK = !fail[0] && !fail[1] && !fail[2];
         if (configure == gConfigureCount) refresh_silenced_pairs();
         LOG("IOBoard0 routes: %d OK, %d failed", ok[0], fail[0]);
         /* Step 4b: the same USB channels feed IOBoard1 ch0-15 (ADAT 9-24);
@@ -3709,6 +4195,8 @@ static int configure_fpga_routing(void)
 
     /* A recovery during the existing speaker/routing steps can supersede
        this configure. Only the configure that owns the lock may restore. */
+    uint8_t earlyReadiness = gReadinessReply, earlyIdentityReset = gIdentityResetReply;
+    uint64_t earlyIdentity = gUnitIdentity;
     uint8_t beforeHeadphoneLevel = gCachedAttenuation;
     bool beforeHeadphoneMute = gCachedMuted;
     if (configure == gConfigureCount) {
@@ -3721,12 +4209,13 @@ static int configure_fpga_routing(void)
         }
     }
 
+    if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
+    bool unlockComplete = true;
     /* ── Step 5: Unlock XMOS — audio can now flow ──────────────────────── */
     const bool restoreRequested = app_requested_restore_hold();
     const bool powerOwnsLock = restoreRequested && gPowerLockRequested;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    /* An inner configure reached by USB recovery may already have taken the
-       lock. Keep that obligation on the same deadline when the caller unwinds. */
+    /* Preserve the deadline of a hold already owed on entry. */
     const bool hold = restoreRequested && !powerOwnsLock && gUSBDev &&
                       (gUnlockOwed ? now < gUnlockDueNs : locked && configure == gConfigureCount);
     if (powerOwnsLock) {
@@ -3736,7 +4225,8 @@ static int configure_fpga_routing(void)
         err = 0;
     } else {
         uint8_t unlock = 0;
-        err = usb_vendor_write(VCMD_PREF_LOAD_LOCK, 0, &unlock, 1);
+        err = usb_vendor_write_raw(VCMD_PREF_LOAD_LOCK, 0, &unlock, 1, USB_WRITE_CONFIGURE, &unlockComplete);
+        if (configure != gConfigureCount) return USB_CONFIGURE_SUPERSEDED;
         LOG("PreferenceLoadLock(false): %s — XMOS %s",
             err ? "FAILED" : "OK",
             err ? "STILL MUTED" : "UNLOCKED, audio should flow");
@@ -3777,6 +4267,50 @@ static int configure_fpga_routing(void)
         gUnlockReleaseAsked = gUnlockTimer == NULL;
     }
     service_owed_unlock();
+    CachedPlan *plan = cached_plan(open_plan_key());
+    if (configure != gConfigureCount) return err;
+    gConfigureTableComplete = tableOK && tableComplete;
+    const char *gate = NULL;
+    if (restoreRequested) gate = "app enrolled";
+    else if (gPowerLockRequested) gate = "power lock";
+    else if (!lockComplete) gate = "lock";
+    else if (err || !unlockComplete) gate = "unlock";
+    else if (!speakerOK) gate = "speaker protection";
+    else if (!tableOK) gate = "route table write";
+    else if (!tableComplete) gate = "route table length";
+    else if (gReadinessReply != 2 || (readEarly && earlyReadiness != 2)) gate = "readiness";
+    else if (!plan || !identified_row(open_plan_key()) || (readEarly && !earlyIdentity)) gate = "identity or cards";
+    else if (gIdentityResetReply != 2 || (readEarly && earlyIdentityReset != 2)) gate = "identity readiness";
+    else if (!gHeadphoneLevelVerified[0]) gate = "headphone 1 level";
+    else if (!gHeadphoneMuteVerified[0]) gate = "headphone 1 mute";
+    else if (!gHeadphoneLevelVerified[1]) gate = "headphone 2 level";
+    else if (!gHeadphoneMuteVerified[1]) gate = "headphone 2 mute";
+    else if (!gPlanCacheComplete) gate = "plan cache incomplete";
+    else if (plan->image.row.mask != gOpenProtectedMask) gate = "protected mask";
+    if (gate) {
+        // An inconclusive identity/card read can itself be the first veto.
+        for (unsigned i = 0; i < PLAN_SLOTS; ++i) {
+            if (!gPlans[i].length) continue;
+            LOG("Restore plan not replayed: %s",gate);
+            break;
+        }
+    } else {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        /* Three seconds after the unlock, not after the handle opened: a unit
+           that has just been switched on holds its first request for seconds,
+           so counting from the open would start the replay the moment it
+           first answers. The app's restore never arrives that early. */
+        gReplayDue = now + 3*NSEC_PER_SEC;
+        if (gReplayDue < gOpenedAtNs + 3*NSEC_PER_SEC) gReplayDue = gOpenedAtNs + 3*NSEC_PER_SEC;
+        uint64_t delay = gReplayDue > now ? gReplayDue-now : 0;
+        gReplayRemainingMs = plan->summary.estimateMs;
+        gReplayActive = true;
+        gReplayState = "pending";
+        char hex[65];
+        digest_hex(plan->image.digest,hex);
+        LOG("Restore plan %.8s scheduled: start in %llu ms",hex,delay/NSEC_PER_MSEC);
+        REPLAY_AFTER(delay, ^{ replay_step(configure,0,0,0,0); });
+    }
     return err;
 }
 
@@ -3801,7 +4335,7 @@ static void restore_cached_volume(void)
    bmRequestType = 0xC0 (vendor, device-to-host) for reads.
    Returns bytes read, or -1 on error.  Data written to `outBuf`. */
 static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
-                               void *outBuf, uint16_t len, bool allowRecovery)
+                               void *outBuf, uint16_t len, uint64_t configure)
 {
     if (!gUSBDev) return -1;
 
@@ -3817,9 +4351,10 @@ static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wInde
     IOReturn kr = usb_control_request(&req);
     if (kr == kIOReturnSuccess) return (int)req.wLenDone;
 
-    if (allowRecovery && is_stale_handle_error(kr)) {
+    if (is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor read cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
         if (try_recover_usb() == 0) {
+            if (configure && configure != gConfigureCount) return -1;
             /* Retry the read on the new handle */
             req.wLenDone = 0;
             kr = usb_control_request(&req);
@@ -3834,7 +4369,7 @@ static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wInde
 static int usb_vendor_read(uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
                            void *outBuf, uint16_t len)
 {
-    return usb_vendor_read_raw(bRequest, wValue, wIndex, outBuf, len, true);
+    return usb_vendor_read_raw(bRequest, wValue, wIndex, outBuf, len, 0);
 }
 
 /* Set the chosen output's level directly via USB (the speakers, or a
@@ -3859,6 +4394,7 @@ static int set_hw_mute(uint32_t output, bool muted)
    Called when USB device appears (from CoreAudio device listener). */
 static void init_usb_hardware(void)
 {
+    if (reconcile_control_only_usb()) return;
     if (open_usb_device() != 0) return;
 
     IOReturn probe = ep0_probe();
@@ -3900,8 +4436,7 @@ static void init_usb_hardware(void)
             (unsigned long long)((nowNs - gConfiguredAtNs) / 1000000ull));
         return;
     }
-    configure_fpga_routing();
-    restore_cached_volume();
+    if (configure_fpga_routing() != USB_CONFIGURE_SUPERSEDED) restore_cached_volume();
 }
 
 /* ── CoreAudio device list listener ────────────────────────────────────── */
@@ -3958,6 +4493,12 @@ static OSStatus devices_changed_callback(
     dispatch_async(gQueue, ^{
         AudioObjectID devID = find_usb_device();
 
+        if (reconcile_control_only_usb()) {
+            maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+            return;
+        }
+
+        if (gReplayActive && devID == kAudioObjectUnknown) stop_replay("unit gone");
         /* Tell the plugin immediately. The 2s reconcile tick would get there on
            its own, but this callback is the moment the hardware actually left,
            and the gap between the two is a window where the user can still pick
@@ -4078,6 +4619,7 @@ static void setup_audio_shmem(xpc_connection_t peer)
        clockGen stays 0 until the render callback first publishes, which is how
        the plugin knows the hardware clock is not live yet. */
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
+    if (gControlPID) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -4504,6 +5046,224 @@ static void mark_peer_command(xpc_connection_t peer, bool isPluginCommand, bool 
     });
 }
 
+static bool control_insert_value(uint8_t op, uint8_t byte)
+{
+    return op == 0xc8 ? (byte & (byte - 1)) == 0 : byte <= 1;
+}
+
+/* SymphonyIOControl.cpp (og_source), in the common Symphony I/O
+   controller used by HD and Standalone: meter banks/holds 48-135,
+   soft limit and reference levels 535-788, headphones 826-856,
+   optical/coax 1301-1458, MicPre 1605-1786 and 1862-1887.
+   HD alone uses inverse Loop Sync (SymphonyIO.cpp:1863-1874). */
+static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
+                                    uint16_t value, uint16_t index, size_t length,
+                                    const uint8_t *payload)
+{
+    if (pid != 0x0f && pid != 0x09 && pid != 0x0e && pid != 0x08) return false;
+    size_t expected = 1;
+    switch (op) {
+    case 0x30: expected = 64; break;
+    case 0x20: case 0x31: expected = 2; break;
+    case 0x51: expected = 5; break;
+    case 0xa0: expected = 3; break;
+    case 0xc0: expected = 8; break;
+    case 0xde: expected = 4; break;
+    }
+    if (length != expected) return false;
+    uint8_t byte = read ? 0 : payload[0];
+    bool global = value == 0 && index == 0;
+    // Channel counts in DeviceDescriptor.IOCardType, in wire-enum order.
+    static const uint8_t inputs[] = {0, 0, 8, 8, 16, 0, 16, 2};
+    static const uint8_t outputs[] = {0, 0, 8, 8, 0, 16, 16, 6};
+    bool known = gControlCards[0] < sizeof inputs && gControlCards[1] < sizeof inputs;
+    unsigned inputCount = known ? inputs[gControlCards[0]] + inputs[gControlCards[1]] : 0;
+    unsigned outputCount = known ? outputs[gControlCards[0]] + outputs[gControlCards[1]] : 0;
+    bool channel = !value && index < inputCount;
+    bool input = (value & 0x8000) != 0;
+    bool analog = (value == 0 || value == 0x8000) && index < (input ? inputCount : outputCount);
+    bool board = !value && index < 2;
+    unsigned card = board ? gControlCards[index] : UINT8_MAX;
+    bool coax = card >= 2 && card <= 7;
+    bool optical = card == 3 || card == 4 || card == 5 || card == 7;
+    bool preampChannel = known && gControlCards[1] == 1 && index < 8 && index < inputs[gControlCards[0]];
+    bool preamp = !value && preampChannel;
+    bool hd = pid == 0x0f || pid == 0x09;
+    bool insert = !value && index < 8 && gControlCards[1] == 1;
+    switch (op) {
+    case 0x10: return !read && board && byte <= 15;
+    case 0x11: return !read && global && byte <= 2;
+    case 0x12: return !read && global && byte <= 3;
+    case 0x20: {
+        uint16_t type = read ? value & 0x7fff : byte;
+        if (!read && !analog) return false;
+        if (index >= (input ? inputCount : outputCount)) return false;
+        if (!input && type != 1 && type != 2) return false;
+        if (type > 4 || (type >= 3 && !preampChannel) || (type == 4 && index >= 4)) return false;
+        if (read) return true;
+        if (payload[1] == 127) return true;
+        if (byte == 0) return payload[1] <= 50;
+        return byte <= 2 && (int8_t)payload[1] >= -20 && (int8_t)payload[1] <= 20;
+    }
+    case 0x25: return global && (read || byte == 0 || byte == 2 || byte == 6 ||
+                                 byte == 8 || byte == 9 || byte == 10);
+    case 0x13: return !read && global && byte == 1;
+    case 0x23: return board && byte <= 64;
+    case 0x24: return board && byte <= 1;
+    case 0x26: return global && byte <= 64;
+    case 0x27: return global && byte <= 1;
+    case 0xe7: case 0xe8: return !value && index <= 2 && byte <= 1;
+    case 0xe9: return global && (read || (byte >= 1 && byte <= 7));
+    case 0x30: return read && board;
+    case 0x21: return analog && byte <= 5;
+    case 0x22: return channel && byte <= 4;
+    case 0x34: return optical && byte <= 1;
+    case 0x35: return coax && byte <= 8;
+    case 0x36: return coax && (read || (byte >= 1 && byte <= 8));
+    case 0x31: {
+        if (read || !hd || !global || byte < 224 || byte > 227) return false;
+        uint8_t source = payload[1];
+        if (source >= 32 || (source & 1) != (byte & 1)) return false;
+        // Each converter card (IDs 2..7) exposes 16 output channels in its
+        // XLink bank; an empty slot or the delegate-only Mic Pre exposes none.
+        uint8_t sourceCard = gControlCards[source / 16];
+        return sourceCard >= 2 && sourceCard <= 7;
+    }
+    case 0x53: return global && byte <= 1 && hd;
+    case 0x54: return global && (read || hd);
+    case 0xc8: case 0xc9: return insert && control_insert_value(op, byte);
+    case 0xc3: return preamp && byte <= 85;
+    case 0xc4: return preamp && index < 4 && byte <= 65;
+    case 0xc5: case 0xc6: case 0xca: return preamp && byte <= 1;
+    case 0xc7: return preamp && byte <= 8;
+    case 0x51: case 0xa0: case 0xc0: case 0xde: return read && global;
+    case 0x60: return read && analog;
+    case 0xa1: return read && board;
+    default: return false;
+    }
+}
+
+static void control_status_reply(xpc_object_t reply)
+{
+    pthread_mutex_lock(&gControlStatusLock);
+    uint16_t pid = gControlToken ? gControlPID : 0;
+    if (pid) {
+        xpc_dictionary_set_bool(reply, "controlOnlyHeadphonesAndInserts", true);
+        xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true);
+        xpc_dictionary_set_bool(reply, "controlOnlyMainOutputClears", true);
+        xpc_dictionary_set_bool(reply, "controlOnlyMonitor", true);
+        xpc_dictionary_set_bool(reply, "controlOnlyMeters", true);
+        xpc_dictionary_set_uint64(reply, "controlOnlyProductID", pid);
+        xpc_dictionary_set_string(reply, "controlOnlyMode", pid == 0x0f || pid == 0x09 ? "proToolsHD" : "standalone");
+        xpc_dictionary_set_uint64(reply, "controlOnlyToken", gControlToken);
+        if (gControlIdentity) xpc_dictionary_set_uint64(reply, "controlOnlyIdentity", gControlIdentity);
+        if (*gControlFirmware) xpc_dictionary_set_string(reply, "controlOnlyFirmware", gControlFirmware);
+    }
+    xpc_dictionary_set_bool(reply, "controlOnly", pid != 0);
+    xpc_dictionary_set_uint64(reply, "controlOnlyRefusedRequests", gRefusalCount);
+    if (gRefusals) {
+        xpc_object_t copy = xpc_copy(gRefusals);
+        xpc_dictionary_set_value(reply, "controlOnlyRefusals", copy);
+        xpc_release(copy);
+    }
+    pthread_mutex_unlock(&gControlStatusLock);
+}
+
+static bool has_uint64(xpc_object_t message, const char *key)
+{
+    xpc_object_t field = xpc_dictionary_get_value(message, key);
+    return field && xpc_get_type(field) == XPC_TYPE_UINT64;
+}
+
+static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool flagged)
+{
+    const bool signedApp = flagged && signed_maestro_message(msg);
+    xpc_retain(peer);
+    xpc_retain(msg);
+    dispatch_async(gQueue, ^{
+        const char *cmd = xpc_dictionary_get_string(msg, "command");
+        bool read = strcmp(cmd, "getProperty") == 0;
+        bool write = strcmp(cmd, "setProperty") == 0;
+        uint64_t op = xpc_dictionary_get_uint64(msg, "bRequest");
+        uint64_t value = xpc_dictionary_get_uint64(msg, "wValue");
+        uint64_t index = xpc_dictionary_get_uint64(msg, "wIndex");
+        size_t length = 0;
+        uint8_t bytes[64];
+        const void *payload = xpc_dictionary_get_data(msg, "data", &length);
+        if (read) length = xpc_dictionary_get_uint64(msg, "dataLength");
+        bool hpEdit = xpc_dictionary_get_bool(msg, "headphoneEdit");
+        bool singleHPRead = read && op == 0x54 && (gControlPID == 0x0f || gControlPID == 0x09) &&
+            gControlHPVerified && gControlLastReplyByte >= 0;
+        const char *refusal = NULL;
+        if (!flagged) refusal = "missing control-only flag";
+        else if (!signedApp) refusal = "unsigned peer";
+        else if (!gControlDev || !gControlToken) refusal = "unit not ready";
+        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != gControlToken) refusal = "stale attachment";
+        else if (!read && !write) refusal = "unsupported command";
+        else if (hpEdit && !singleHPRead) refusal = "headphone edit read unavailable";
+        else if (!has_uint64(msg, "bRequest") || !has_uint64(msg, "wValue") || !has_uint64(msg, "wIndex") ||
+                 op > UINT8_MAX || value > UINT16_MAX || index > UINT16_MAX ||
+                 !length || length > sizeof bytes || (write && !payload)) refusal = "malformed request";
+        else if (!control_command_allowed(op, read, gControlPID, value, index, length, payload))
+            refusal = "command, address or payload outside allowlist";
+        bool ok = false;
+        if (!refusal) {
+            if (write) memcpy(bytes, payload, length);
+            if (hpEdit) {
+                // This enumeration has already answered a verified 0x54. Keep
+                // the edit to one GET. An indistinguishable echo of a different
+                // register is a failed edit; the app then does a verified refresh.
+                int previous = gControlLastReplyByte, previousWrite = gControlLastWriteByte;
+                bool wasHP = gControlLastReplyWasHP;
+                ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS) &&
+                     (bytes[0] != previous || wasHP) && bytes[0] != previousWrite;
+            } else if (read && op == 0x30) {
+                // Live samples change between reads. Never run the static-register echo probe here.
+                ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS);
+            } else {
+                ok = read ? control_read(op, value, index, bytes, length)
+                          : control_transfer(false, op, value, index, bytes, length, ControlRequestMS);
+            }
+            if (read && op == 0x54) gControlLastReplyWasHP = gControlHPVerified = ok;
+            if (ok && read && (op == 0xc8 || op == 0xc9)) ok = control_insert_value(op, bytes[0]);
+            if (write) {
+                char hex[3 * sizeof bytes];
+                for (size_t i = 0; i < length; ++i)
+                    snprintf(hex + 3 * i, sizeof hex - 3 * i, "%02X%s", bytes[i], i + 1 < length ? " " : "");
+                LOG("Control-only WRITE 0x%02llX index %llu wValue 0x%04llX bytes [%s] %s",
+                    op, index, value, hex, ok ? "OK" : "FAILED");
+            }
+            if (read && op == 0xa1) {
+                uint8_t previous = gControlCards[index];
+                gControlCards[index] = ok ? bytes[0] : UINT8_MAX;
+                if (ok && previous != bytes[0])
+                    LOG("Control-only unit: card in slot %llu = %u", index + 1, bytes[0]);
+            }
+        } else {
+            char key[96];
+            if (read || write) snprintf(key, sizeof key, "%s 0x%02llX", cmd, op);
+            else snprintf(key, sizeof key, "%.64s", cmd);
+            LOG("Control-only refused %s: %s", key, refusal);
+            pthread_mutex_lock(&gControlStatusLock);
+            ++gRefusalCount;
+            if (!gRefusals) gRefusals = xpc_dictionary_create(NULL, NULL, 0);
+            if (!xpc_dictionary_get_value(gRefusals, key) && xpc_dictionary_get_count(gRefusals) >= 600)
+                strcpy(key, "other requests");
+            xpc_dictionary_set_uint64(gRefusals, key, 1 + xpc_dictionary_get_uint64(gRefusals, key));
+            pthread_mutex_unlock(&gControlStatusLock);
+        }
+        xpc_object_t reply = xpc_dictionary_create_reply(msg);
+        if (reply) {
+            xpc_dictionary_set_int64(reply, "status", ok ? 0 : read && !flagged ? HELPER_STATUS_UNIT_NOT_OPEN : -1);
+            if (ok && read) xpc_dictionary_set_data(reply, "data", bytes, length);
+            xpc_connection_send_message(peer, reply);
+            xpc_release(reply);
+        }
+        xpc_release(msg);
+        xpc_release(peer);
+    });
+}
+
 static void handle_peer(xpc_connection_t peer) {
     LOG("New XPC peer connected");
     xpc_retain(peer);
@@ -4530,7 +5290,8 @@ static void handle_peer(xpc_connection_t peer) {
            xpc_copy_description allocates and formats the entire dictionary, and
            its output is multi-line, so an always-on copy of this was ~95% of the
            log file by volume at metering rate. */
-        if (sTrace) {
+        if (sTrace && !(xpc_get_type(msg) == XPC_TYPE_DICTIONARY &&
+                        xpc_dictionary_get_bool(msg, "controlOnly"))) {
             char *desc = xpc_copy_description(msg);
             LOG("XPC raw event: type=%s desc=%.200s",
                 xpc_get_type(msg) == XPC_TYPE_DICTIONARY ? "dict" : "other",
@@ -4543,6 +5304,12 @@ static void handle_peer(xpc_connection_t peer) {
         const char *cmd = xpc_dictionary_get_string(msg, "command");
         if (!cmd) return;
 
+        const bool flagged = xpc_dictionary_get_bool(msg, "controlOnly");
+        if (flagged || (gControlPID && strcmp(cmd, "helperVersion") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
+                        strcmp(cmd, "requestAudioShmem"))) {
+            handle_control_request(peer, msg, flagged);
+            return;
+        }
         const bool isPluginCommand = plugin_command(cmd);
         const bool isShmemRequest = strcmp(cmd, "requestAudioShmem") == 0;
         if (!isPluginCommand) {
@@ -4575,6 +5342,7 @@ static void handle_peer(xpc_connection_t peer) {
 
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
+                if (gControlPID) { xpc_release(peer); return; }
                 /* Speakers chosen in Line mode: the set is ignored, as the
                    original did (SymphonyIO.cpp:2345-2351). Nothing is kept
                    either, so the speaker level is what it was. */
@@ -4632,6 +5400,7 @@ static void handle_peer(xpc_connection_t peer) {
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                if (gControlPID) { xpc_release(peer); return; }
                 if (startup_mute_refusal_should_report(nowNs, muted) ||
                     (gMuteWaitUntilNs != 0 &&
                      !slider_set_admitted(nowNs, &gMuteWaitUntilNs,
@@ -5058,7 +5827,24 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_dictionary_set_data(reply, "digital", digital, sizeof digital);
                 xpc_dictionary_set_data(reply, "digitalKnown", digitalKnown, sizeof digitalKnown);
                 xpc_dictionary_set_uint64(reply, "configures", gConfigureCount);
+                xpc_dictionary_set_bool(reply, "supportsUnitHoldsPlan", true);
                 xpc_dictionary_set_uint64(reply, "silencedPairs", gSilencedPairs);
+                const char *replay = !gAppliedConfigure && !strcmp(gReplayState,"applied") ? "none" : gReplayState;
+                xpc_dictionary_set_string(reply,"replayState",replay);
+                if (gReplayReason) xpc_dictionary_set_string(reply,"replayReason",gReplayReason);
+                if (gReplayActive) {
+                    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                    xpc_dictionary_set_uint64(reply,"replayRemainingMs",gReplayRemainingMs +
+                        (gReplayDue > now ? (gReplayDue-now)/NSEC_PER_MSEC : 0));
+                }
+                if (gUSBDev && gUnitIdentity)
+                    xpc_dictionary_set_uint64(reply,"planRevision",plan_row(open_plan_key())->revision);
+                if (gUSBDev && gAppliedConfigure && gAppliedConfigure == gConfigureCount) {
+                    uint8_t cards[] = {gConfigureCards[0], gConfigureCards[1]};
+                    xpc_dictionary_set_data(reply, "appliedPlanDigest", gAppliedDigest, sizeof gAppliedDigest);
+                    xpc_dictionary_set_data(reply, "appliedPlanCards", cards, sizeof cards);
+                    xpc_dictionary_set_uint64(reply, "appliedPlanConfigure", gAppliedConfigure);
+                }
                 xpc_dictionary_set_uint64(reply, "helperInstance", gHelperInstance);
                 xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
                 if (gUnitIdentity) xpc_dictionary_set_uint64(reply, "headphoneUnitIdentity", gUnitIdentity);
@@ -5071,55 +5857,73 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_release(peer);
             });
 
-        } else if (strcmp(cmd, "setProtectedPairs") == 0) {
+        } else if (!strcmp(cmd, "restoreSkipped")) {
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             if (!reply) return;
-            bool valid = true;
-            bool intersect = false;
-            const char *fields[] = {"identity", "card0", "card1", "mask"};
-            uint64_t values[4] = {0};
-            for (unsigned i = 0; valid && i < 4; ++i) {
-                xpc_object_t value = xpc_dictionary_get_value(msg, fields[i]);
-                valid = value && xpc_get_type(value) == XPC_TYPE_UINT64;
-                if (valid) values[i] = xpc_uint64_get_value(value);
-            }
-            valid = valid && values[0] && values[1] <= 7 && values[2] <= 7 && values[3] <= PROTECTED_MASK;
-            xpc_object_t intersectValue = xpc_dictionary_get_value(msg, "intersect");
-            if (intersectValue) {
-                valid = valid && xpc_get_type(intersectValue) == XPC_TYPE_BOOL;
-                if (valid) intersect = xpc_bool_get_value(intersectValue);
-            }
-            ProtectedRow row = {values[0], {values[1], values[2]}, values[3]};
-            valid = valid && fitted_pair_mask(row);
+            size_t n = 0;
+            const void *digest = xpc_dictionary_get_data(msg, "digest", &n);
+            uint64_t configure = xpc_dictionary_get_uint64(msg, "configures");
+            bool authorized = digest && n == sizeof gAppliedDigest && signed_maestro_message(msg);
             xpc_retain(msg);
             xpc_retain(peer);
-            dispatch_async(protected_file_queue(), ^{
-                __block bool matches = false;
-                bool authorized = valid && signed_maestro_message(msg);
-                if (authorized) {
-                    dispatch_sync(gQueue, ^{
-                        if (!gUSBDev || !gHeadphoneRestoreReady || row.identity != gUnitIdentity ||
-                            !usb_enumeration_matches_open_handle()) return;
-                        if (gEmptyCardConfirmAt) {
-                            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-                            if (now < gEmptyCardConfirmAt) return;
-                            confirm_empty_cards(gConfigureCards, gEmptyCardConfirmAt,
-                                                now + HEADPHONE_TRANSFER_TIMEOUT_MS * NSEC_PER_MSEC);
-                            gEmptyCardConfirmAt = 0;
-                        }
-                        /* A 0.9.43 app paired with this helper and a row left
-                           by a newer app is an unsupported mixed install.
-                           The app and helper ship together, so this match is
-                           intentionally not extended with an older-app path. */
-                        matches = gConfigureCards[0] == row.cards[0] && gConfigureCards[1] == row.cards[1];
-                    });
+            dispatch_async(gQueue, ^{
+                bool matches = authorized && configure && configure == gAppliedConfigure &&
+                               !memcmp(digest, gAppliedDigest, n);
+                if (matches) {
+                    char hex[65];
+                    digest_hex(digest, hex);
+                    LOG("USB restore skipped: helper applied plan %s in configure %llu", hex, (unsigned long long)configure);
                 }
-                xpc_release(msg);
-                bool ok = authorized && (intersect ? save_protected_pairs(row, false, true)
-                                                   : save_protected_pairs(row, matches, false));
-                xpc_dictionary_set_int64(reply, "status", ok ? 0 : -1);
+                xpc_dictionary_set_int64(reply, "status", matches ? 0 : -1);
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
+                xpc_release(msg);
+                xpc_release(peer);
+            });
+        } else if (!strcmp(cmd, "setProtectedPairs") || !strcmp(cmd, "discardPlan")) {
+            bool discard = !strcmp(cmd,"discardPlan");
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (!reply) return;
+            uint64_t values[4] = {0};
+            const char *fields[] = {"identity","card0","card1","mask"};
+            bool valid = signed_maestro_message(msg);
+            for (unsigned i = 0; valid && i < (discard ? 3u : 4u); ++i) {
+                xpc_object_t v = xpc_dictionary_get_value(msg,fields[i]);
+                valid = v && xpc_get_type(v) == XPC_TYPE_UINT64;
+                if (valid) values[i] = xpc_uint64_get_value(v);
+            }
+            ProtectedRow row = {values[0],{values[1],values[2]},values[3]};
+            valid = valid && (discard || row.identity) && values[1] <= 7 && values[2] <= 7 &&
+                    values[3] <= PROTECTED_MASK && fitted_pair_mask(row);
+            xpc_object_t iv = xpc_dictionary_get_value(msg,"intersect");
+            valid = valid && (!iv || xpc_get_type(iv) == XPC_TYPE_BOOL);
+            bool intersect = iv && xpc_dictionary_get_bool(msg,"intersect");
+            PlanProposal proposal = valid && !discard ? prepare_plan(msg, row) : (PlanProposal){0};
+            xpc_retain(msg);
+            xpc_retain(peer);
+            dispatch_async(gQueue, ^{
+                int status = -1;
+                if (valid && discard) {
+                    status = discard_plans(row.identity,"saved state changed",true) ? 0 : -1;
+                } else if (valid) {
+                    bool attached = gUSBDev && gHeadphoneRestoreReady && row.identity == gUnitIdentity &&
+                                    usb_enumeration_matches_open_handle();
+                    if (attached && gEmptyCardConfirmAt) {
+                        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                        if (now < gEmptyCardConfirmAt) attached = false;
+                        else {
+                            confirm_empty_cards(gConfigureCards,gEmptyCardConfirmAt,
+                                                now + HEADPHONE_TRANSFER_TIMEOUT_MS*NSEC_PER_MSEC);
+                            gEmptyCardConfirmAt = 0;
+                        }
+                    }
+                    attached = attached && same_pair_key(row,open_plan_key());
+                    status = publish_plan_row(msg, row, attached, intersect, &proposal);
+                }
+                xpc_dictionary_set_int64(reply,"status",status);
+                xpc_connection_send_message(peer,reply);
+                xpc_release(reply);
+                xpc_release(msg);
                 xpc_release(peer);
             });
 
@@ -5130,6 +5934,7 @@ static void handle_peer(xpc_connection_t peer) {
                classification was queued above before any command block. */
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             if (reply) {
+                if (signed_maestro_message(msg)) control_status_reply(reply);
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
                 xpc_dictionary_set_uint64(reply, "monitorOutput", gMonitorOutput);
                 xpc_dictionary_set_bool(reply, "followFrontPanel",
@@ -5150,6 +5955,7 @@ static void handle_peer(xpc_connection_t peer) {
                 int status = 0;
                 if (requestHold && valid && record && !record->plugin) {
                     const bool wasHeld = record->holdUnlockForRestore;
+                    if (enabled) stop_replay("app enrolled");
                     record->holdUnlockForRestore = enabled;
                     if (wasHeld && !enabled && !app_requested_restore_hold())
                         service_owed_unlock();
@@ -5190,25 +5996,20 @@ static void handle_peer(xpc_connection_t peer) {
             uint16_t channel = (uint16_t)xpc_dictionary_get_uint64(msg, "channel");
             uint8_t value    = (uint8_t)xpc_dictionary_get_uint64(msg, "value");
 
-            /* Reply immediately — fire-and-forget messages from user processes
-               to LaunchDaemons are silently dropped on macOS 26. */
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
-            if (reply) {
-                xpc_dictionary_set_int64(reply, "status", 0);
-                xpc_connection_send_message(peer, reply);
-                xpc_release(reply);
-            }
-
+            xpc_retain(peer);
             dispatch_async(gQueue, ^{
-                if (!gUSBDev) {
-                    LOG_ERR("setMixerParam: USB device not open");
-                    return;
-                }
                 uint32_t nValue = ((uint32_t)mixer << 16) | (uint32_t)channel;
                 uint8_t val = value;
                 int err = usb_vendor_write(usbCmd, nValue, &val, 1);
                 LOG("setMixerParam cmd=0x%02X mixer=%u ch=%u val=%u: %s",
                     usbCmd, mixer, channel, value, err ? "FAILED" : "OK");
+                if (reply) {
+                    xpc_dictionary_set_int64(reply,"status",err ? -1 : 0);
+                    xpc_connection_send_message(peer,reply);
+                    xpc_release(reply);
+                }
+                xpc_release(peer);
             });
 
         } else if (strcmp(cmd, "setSwReturnMute") == 0) {
@@ -5523,6 +6324,7 @@ static void set_power_lock(bool lock)
 {
     /* Only when the power lock really takes the unit over. With no handle
        nothing is locked here, and the owed unlock is still sent after wake. */
+    if (lock) stop_replay("sleep");
     if (lock && gUSBDev) clear_owed_unlock("power lock took over", false);
     gPowerLockGeneration++;
     gPowerLockRequested = true;  /* recovery during this transfer must not arm a restore hold */
@@ -5608,6 +6410,7 @@ int main(void) {
     /* Load persisted volume/mute state from previous run (survives proxy restarts) */
     load_volume_state();
     load_digital_state();
+    dispatch_sync(protected_file_queue(), ^{ load_saved_plans(); });
     gFollowHelperStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     if (gFollowFrontPanel) start_follow_front_panel_timer();
 
@@ -5616,6 +6419,7 @@ int main(void) {
     signal(SIGTERM, SIG_IGN);
     dispatch_source_t termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, gQueue);
     dispatch_source_set_event_handler(termination, ^{
+        stop_replay("helper stopping");
         /* Never exit with a unit left muted by an unlock this helper owes. */
         /* One bounded attempt; never a recovery on the way out. */
         if (gUnlockOwed) { gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; service_owed_unlock(); }
@@ -5629,7 +6433,7 @@ int main(void) {
     dispatch_async(gQueue, ^{ init_usb_hardware(); });
 
     /* Also try daemon connection as fallback (may not work on macOS 26) */
-    dispatch_async(gQueue, ^{ daemon_connect(&gDaemon); });
+    dispatch_async(gQueue, ^{ if (!gControlPID) daemon_connect(&gDaemon); });
 
     /* Register CoreAudio device listener — handles USB plug/unplug/sleep/wake */
     dispatch_async(gQueue, ^{

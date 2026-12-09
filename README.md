@@ -63,6 +63,7 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 - Appearance controls with **Auto**, **Light**, and **Dark** modes
 - Support for Apogee Converters with up to four units on each port, in cable order with the nearest first: [AD-16X](https://www.apogeedigital.com/pdf/ad16x_usersguide.pdf), [DA-16X](https://apogeedigital.com/pdf/da16x_usersguide.pdf) and [Rosetta 800](https://apogeedigital.com/pdf/rosetta800_usersguide.pdf) converters.
 - Support for up two Symphony I/O units (64 channels), over [ThunderBridge or the Symphony 64 PCIe card](https://knowledge.apogeedigital.com/symphony64-pcie-thundebridge-users-guide-documentation-and-downloads).
+- Control of a Symphony I/O in **Pro Tools HD** or **Standalone** mode over USB (beta; see [Pro Tools HD and Standalone modes](#pro-tools-hd-and-standalone-modes))
 - Optional in-app updates through Sparkle, with **Stable** and **Beta** channels: stay on a stable build, or choose Beta to get updates before they reach Stable (see [Beta versions](#beta-versions))
 
 ### Connecting over USB and ThunderBridge
@@ -70,6 +71,32 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 The Symphony's front-panel mode decides which one Maestro uses: in **Symphony** mode audio and control go through ThunderBridge (or PCIe), and in a **USB** mode they go through USB. Switching modes on the front panel is followed automatically.
 
 Over USB the Mac sees two devices. Use **Symphony I/O : Maestro USB** for the Mac’s sound output and volume keys. It has no inputs. For recording, or a DAW that wants one device for inputs and outputs, choose **Symphony I/O : USB Audio**. USB carries 16 channels each way; ThunderBridge carries 32.
+
+### Pro Tools HD and Standalone modes
+
+*In beta from 0.9.45.* A Symphony I/O set to **Pro Tools HD** on its front panel sends its audio over the PC-32 (DigiLink) cable to an Avid card, where each I/O module appears to Pro Tools as an Avid HD I/O. USB then carries control only, and Maestro works as a control panel for the Symphony, as Apogee's software did:
+
+- **In Maestro:** input and output meters, speaker and headphone levels, Mute, Dim, Sum to Mono, reference levels and trim (calibration), Soft Limit, the Main Output format (speaker or Line), headphone sources, mic preamp settings with an 8MicPre (48 V, polarity, high pass, Group, Insert), meter banks and Peak/Over Hold, optical format and S/PDIF coax assignment, and Loop Sync.
+- **In Pro Tools:** clock source, sample rate and all routing. Maestro shows no Routing or Mixer pages in this mode.
+- **On the front panel or in Maestro:** adjust speaker and headphone levels or mic preamp gain.
+
+Connect USB to change settings; the Symphony keeps them, so USB can be unplugged afterwards. Maestro sends nothing to the Symphony when it connects in this mode, except that it puts your headphone sources back, because the Symphony forgets them when it restarts.
+
+**Standalone** mode is recognised the same way, with the same settings except headphone source and Loop Sync. In Standalone mode the front panel sets the clock source and sample rate, and the Symphony keeps the routing it has; Maestro cannot change Standalone routing yet.
+
+What you need for Pro Tools HD mode is Apogee's and Avid's to say, not ours: an Avid HDX, HD Native (PCIe or Thunderbolt), HD Core, HD Accel or HD Process card, Pro Tools HD or Pro Tools Ultimate, the right DigiLink cable or adapter, and for Pro Tools 12.6 and later a DigiLink I/O license. Apogee's articles:
+
+- [Setting up and configuring Symphony I/O for Pro Tools HD](https://knowledge.apogeedigital.com/setting-up-and-configuring-symphony-i/o-for-pro-tools-hd) and the [Pro Tools HD Quick Start Guide](https://knowledge.apogeedigital.com/symphony-i/o-pro-tools-hd-quick-start-guide)
+- [Connecting to Pro Tools HD PCI cards](https://knowledge.apogeedigital.com/symphony-i/o-connecting-to-pro-tools-hd-pci-cards) and [Does Symphony I/O connect to the Pro Tools HD Native PCIe card?](https://knowledge.apogeedigital.com/does-symphony-i/o-connect-to-the-pro-tools-hd-native-pcie-card)
+- [Compatibility with Pro Tools HD 11 and beyond](https://knowledge.apogeedigital.com/symphony-i/o-ad/da-16x-and-rosetta-series-compatibility-with-pro-tools-hd-11)
+- [Do I use the same PC-32 or DigiLink cable for both Symphony and Pro Tools HD?](https://knowledge.apogeedigital.com/do-i-use-the-same-pc-32-or-digi-link-cable-for-both-symphony-and-pro-tools-hd) and [How do I switch between a Pro Tools HD card and Logic/Symphony 64?](https://knowledge.apogeedigital.com/how-do-i-switch-between-pro-tools-hd-card-and-logic/symphony-64)
+- [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim): how to change the mode on the front panel
+- [Outputs 1-2 are lower than the other outputs](https://knowledge.apogeedigital.com/outputs-1-2-on-my-symphony-i/o-are-lower-than-the-other-outputs) and [how to set outputs 1/2 for Line level](https://knowledge.apogeedigital.com/no-sound-or-lower-level-on-symphony-i/o-outputs-1/2-how-to-set-outputs-1/2-for-line-level)
+- [The routing is incorrect / no audio in Pro Tools HD Native](https://knowledge.apogeedigital.com/the-routing-is-incorrect/no-audio-in-pro-tools-hd-native-with-symphony-i/o), [how the 2x6 module shows up in Pro Tools HD](https://knowledge.apogeedigital.com/how-does-the-routing-for-the-symphony-i/o-2x6-i/o-module-show-up-in-pro-tools-hd) and [Pro Tools delay compensation](https://knowledge.apogeedigital.com/symphony-i/o-pro-tools-delay-compensation)
+- [No Loop Sync option in Maestro](https://knowledge.apogeedigital.com/symphony-i/o-no-loop-sync-option-in-maestro)
+- [Using Symphony I/O connected to Pro Tools HD for the audio output of other apps](https://knowledge.apogeedigital.com/how-do-i-use-symphony-i/o-connected-to-protools-hd-for-audio-output-of-other-apps)
+
+This mode has been checked on a Symphony I/O without an Avid card (detection, reading and changing settings, switching modes). It has not yet been verified with Pro Tools playing through an HD card; if you have such a system, a [Diagnostics report](#feedback) would help.
 
 ### Mic Pre
 

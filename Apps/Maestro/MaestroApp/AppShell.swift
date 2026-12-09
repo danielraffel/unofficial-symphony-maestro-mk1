@@ -28,6 +28,11 @@ enum NavigationArea: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    static func visible(forControlOnly controlOnly: Bool) -> [NavigationArea] {
+        guard controlOnly else { return Array(allCases) }
+        return [.input, .output, .deviceSettings, .appSettings]
+    }
+
     /// Screen the app opens on, overridable by a launch argument.
     ///
     ///   /Applications/Maestro.app/Contents/MacOS/MaestroApp -MaestroInitialArea outputRouting
@@ -154,8 +159,10 @@ struct ContentView: View {
             ))
             .modifier(DiagnosticsAlerts())
             .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    MonitorToolbarView()
+                if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMonitor == true {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        MonitorToolbarView()
+                    }
                 }
             }
             // Keep the shared title bar independent of the selected page's
@@ -164,7 +171,7 @@ struct ContentView: View {
             .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
             .background(UnborderedToolbarApplicator())
             .background(WindowDocumentBridge())
-            .navigationTitle(appState.setupDocumentTitle)
+            .navigationTitle(appState.isControlOnlyUnit ? DetailView.destination(for: appState.selectedArea, state: appState).rawValue : appState.setupDocumentTitle)
         }
         .onAppear {
             WindowDocumentBridge.currentAppState = appState
@@ -172,12 +179,23 @@ struct ContentView: View {
             if UserDefaults.standard.string(forKey: "MaestroInitialArea") == nil {
                 appState.selectedArea = NavigationArea.named(storedSelectedArea) ?? .input
             }
+            if appState.isControlOnlyUnit,
+               !NavigationArea.visible(forControlOnly: true).contains(appState.selectedArea) {
+                appState.selectedArea = .deviceSettings
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             _ = appState.existingSetupURL()
         }
         .onChange(of: appState.selectedArea) { _, area in
-            storedSelectedArea = area.rawValue
+            if !appState.isControlOnlyUnit { storedSelectedArea = area.rawValue }
+        }
+        .onChange(of: appState.isControlOnlyUnit) { _, controlOnly in
+            if !controlOnly {
+                appState.selectedArea = NavigationArea.named(storedSelectedArea) ?? .input
+            } else if !NavigationArea.visible(forControlOnly: true).contains(appState.selectedArea) {
+                appState.selectedArea = .deviceSettings
+            }
         }
         .sheet(isPresented: $state.showAbout) {
             AboutView()
@@ -186,6 +204,11 @@ struct ContentView: View {
             HelpView()
         }
         .task {
+            if appState.controlOnlySimulation != nil {
+                await appState.completeLaunchDiscovery()
+                appState.initialSetupRestoreFinished = true
+                return
+            }
             // Keep the driver-update banner current after an activation
             // (DriverHandover.swift). Maestro never retires the old driver.
             appState.installDriverHandoverObserver()
@@ -199,12 +222,13 @@ struct ContentView: View {
             // Find the Symphony from a background thread now that the window is
             // up, and connect to it (0.9.8; see AppState.completeLaunchDiscovery).
             await appState.completeLaunchDiscovery()
+            appState.startControlOnlyMonitoring()
             // Auto-switch to Symphony when it's plugged in (device-list listener).
             appState.installHardwareDeviceListener()
             // Initialize hardware on launch (speaker mode, routing, unmute)
             await appState.initializeHardwareIfNeeded()
             // Read I/O card types for routing labels (P3G-15c).
-            if appState.connectionMode == .hardware {
+            if appState.connectionMode == .hardware && !appState.isControlOnlyUnit {
                 await appState.readCardTypes()
                 // Sync persisted output routing to hardware after card types are known.
                 // This overwrites proxy boot defaults with any user-customized routes.
@@ -219,7 +243,7 @@ struct ContentView: View {
             appState.startFrontPanelSync()
             // Start meter polling immediately so Input/Output tab meter bars
             // show live levels without requiring the user to visit the Meters tab.
-            if appState.connectionMode == .hardware {
+            if appState.connectionMode == .hardware && !appState.isControlOnlyUnit {
                 appState.startMeterPolling()
             }
             // A ThunderBridge can remain enumerated while the downstream
@@ -234,14 +258,15 @@ struct ContentView: View {
             // Connected over USB with a ThunderBridge also present: keep probing
             // it so a dext that comes back (same Core Audio ID, no device-list
             // change) still wins, as the front-panel rule says it should.
-            if appState.transportType == .usb {
+            if appState.transportType == .usb && !appState.isControlOnlyUnit {
                 appState.startThunderboltWatchWhileOnUSB(
                     appState.lastLaunchDiscovered ?? CoreAudioDeviceConnection.discoverAllSymphonyIO())
             }
             appState.initialSetupRestoreFinished = true
-            appState.scheduleRecentSetupRecall()
+            if !appState.isControlOnlyUnit { appState.scheduleRecentSetupRecall() }
         }
         .task(id: appState.connectionMode) {
+            guard appState.controlOnlySimulation == nil else { return }
             while !Task.isCancelled {
                 appState.refreshInstalledDexts()
                 try? await Task.sleep(for: .seconds(2))
@@ -411,6 +436,10 @@ struct SidebarView: View {
                                         transportPresent: appState.transportPresent,
                                         cardName: appState.connectionShortName,
                                         isSimulatingCards: appState.cardSimulation != nil)
+                        if let line = appState.controlOnlyStatusLine {
+                            Text(line).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     } else {
                         HStack {
                             Image(systemName: "hifispeaker.slash")
@@ -429,7 +458,7 @@ struct SidebarView: View {
             }
 
             Section("Controls") {
-                ForEach(NavigationArea.allCases) { area in
+                ForEach(NavigationArea.visible(forControlOnly: appState.isControlOnlyUnit)) { area in
                     // Every icon gets the same centred slot so the labels line up,
                     // wide enough for hifireceiver (much wider than the other
                     // symbols), plus a gap so no icon touches its label.
@@ -607,11 +636,14 @@ struct DetailView: View {
                                    slot1: slot1, slot2: slot2)
     }
 
-    @ViewBuilder
-    private var page: some View {
-        switch area {
-        case .input where hasNoIOCards(on: appState.activeUnit),
-             .output where hasNoIOCards(on: appState.activeUnit),
+    static func destination(for area: NavigationArea, state: AppState) -> NavigationArea {
+        NavigationArea.visible(forControlOnly: state.isControlOnlyUnit).contains(area) ? area : .deviceSettings
+    }
+
+    @ViewBuilder private var page: some View {
+        switch Self.destination(for: area, state: appState) {
+        case .input where !appState.isControlOnlyUnit && hasNoIOCards(on: appState.activeUnit),
+             .output where !appState.isControlOnlyUnit && hasNoIOCards(on: appState.activeUnit),
              .mixer where hasNoIOCards(on: .a) && (!appState.unitBOnCard || hasNoIOCards(on: .b)):
             Text("No I/O cards detected.")
                 .foregroundStyle(.secondary)

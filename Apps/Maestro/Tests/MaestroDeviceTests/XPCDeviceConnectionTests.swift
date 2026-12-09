@@ -10,6 +10,8 @@ final class MockXPCTransport: XPCTransport, @unchecked Sendable {
     var _isConnected = true
     var setPropertyCalls: [(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data)] = []
     var getPropertyCalls: [(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16)] = []
+    var controlOnlySetPropertyCalls: [(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data)] = []
+    var controlOnlyGetPropertyCalls: [(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16)] = []
 
     /// Reply to return for getProperty calls.
     var nextReply: XPCPropertyReply = XPCPropertyReply(status: 0, data: Data([0]))
@@ -40,6 +42,16 @@ final class MockXPCTransport: XPCTransport, @unchecked Sendable {
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
         getPropertyCalls.append((bRequest, wValue, wIndex, dataLength))
         if let err = nextError { throw err }
+        if let data = replies[bRequest] { return XPCPropertyReply(status: 0, data: data) }
+        return nextReply
+    }
+
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        controlOnlySetPropertyCalls.append((bRequest, wValue, wIndex, data))
+    }
+
+    func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        controlOnlyGetPropertyCalls.append((bRequest, wValue, wIndex, dataLength))
         if let data = replies[bRequest] { return XPCPropertyReply(status: 0, data: data) }
         return nextReply
     }
@@ -114,6 +126,12 @@ private func makeTestIdentifier() -> USBDeviceIdentifier {
         productID: ApogeeUSB.SymphonyIO.pid16ch,
         deviceUID: "test-xpc-device"
     )!
+}
+
+private func makeControlOnlyIdentifier() -> USBDeviceIdentifier {
+    USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
+                        productID: ApogeeUSB.SymphonyIO.pidProToolsHD,
+                        deviceUID: "test-control-only")!
 }
 
 // MARK: - XPCDeviceConnection Tests
@@ -220,6 +238,38 @@ struct XPCDeviceConnectionTests {
         #expect(transport.setPropertyCalls.count == 1)
         let call = transport.setPropertyCalls[0]
         #expect(call.bRequest == SymphonyIOCommand.speakerOutputMute.rawValue)
+    }
+
+    @Test("control-only connections use explicit control-only XPC requests")
+    func controlOnlyRequestsAreFlagged() async throws {
+        let transport = MockXPCTransport()
+        transport.replies[SymphonyIOCommand.softLimit.rawValue] = Data([2])
+        let info = XPCHelperVersionReply(version: 8, followFrontPanel: false, controlOnlyProductID: 15,
+            controlOnlyMode: .proToolsHD, token: 1)
+        let conn = try #require(ControlOnlyConnection(info: info, transport: transport))
+        let address = PropertyAddress(selector: .softLimit, scope: .input)
+        _ = try await conn.getProperty(address)
+        try await conn.userWrite(SymphonyIOPropertyMapper.buildWriteRequest(for: address, value: .uint32(2)))
+        #expect(transport.controlOnlyGetPropertyCalls.count == 1)
+        #expect(transport.controlOnlyGetPropertyCalls[0].bRequest == 0x22)
+        #expect(transport.controlOnlySetPropertyCalls.count == 1)
+        #expect(transport.controlOnlySetPropertyCalls[0].bRequest == 0x22)
+        #expect(transport.getPropertyCalls.isEmpty)
+        #expect(transport.setPropertyCalls.isEmpty)
+    }
+
+    @Test func insertMaskReadIsScopedToControlOnly() async throws {
+        let transport = MockXPCTransport()
+        transport.replies[0xc8] = Data([0x80])
+        let info = XPCHelperVersionReply(version: 8, followFrontPanel: false, controlOnlyProductID: 14,
+            controlOnlyMode: .standalone, controlOnlyHeadphonesAndInserts: true, token: 1)
+        let unit = try #require(ControlOnlyConnection(info: info, transport: transport))
+        let address = PropertyAddress(selector: .insertID, element: 6)
+        #expect(try await unit.getProperty(address) == .uint32(128))
+        let call = try #require(transport.controlOnlyGetPropertyCalls.first)
+        #expect(call.bRequest == 0xc8 && call.wIndex == 6 && call.wValue == 0 && call.dataLength == 1)
+        #expect(throws: DeviceConnectionError.self) { try SymphonyIOPropertyMapper.buildReadRequest(for: address) }
+        #expect(transport.getPropertyCalls.isEmpty)
     }
 
     @Test func getPropertyThrowsWhenDisconnected() async {

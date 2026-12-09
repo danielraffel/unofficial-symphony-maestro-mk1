@@ -73,6 +73,9 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public var onRead: (@Sendable (UInt8) -> Void)?
     public var boards: (primary: UInt8?, secondary: UInt8?)?
     public var unitB: UnitBState?
+    public func writePortSelection(_ selection: PortSelection, deviceID: AudioDeviceID) throws {
+        portSelectionOverride = selection.rawValue
+    }
     public var port2: SecondPortState?
     public var portSelectionOverride: UInt32? = PortSelection.port1.rawValue
     public var linkReported = true
