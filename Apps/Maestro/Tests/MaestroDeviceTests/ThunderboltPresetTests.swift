@@ -296,6 +296,29 @@ struct ThunderboltPresetTests {
         #expect(preset.metadata.channelNames == ["Old name"])
     }
 
+    @Test func uncapturedMeterBanksAreOmittedFromRecall() throws {
+        let metadata = MaestroPreset()
+        let preset = try ThunderboltPreset.legacy(metadata, layout: layout)
+        let writes = try preset.writes(layout: layout, legacy: true)
+        #expect(!writes.contains {
+            guard case .property(let address, _) = $0 else { return false }
+            return address.selector == .metersShowInput
+        })
+    }
+
+    @Test func failedMeterReadsKeepFirmwareDefaultsButUncaptured() throws {
+        var seed = ThunderboltPreset(layout: layout, metadata: MaestroPreset())
+        seed.inputRoutes = Array(repeating: SymphonyIORoutingAddress.none, count: 32)
+        let captured = try ThunderboltPreset.capture(seed, layout: layout, hostChannels: 32,
+            readProperty: { _ in throw DeviceConnectionError.notConnected },
+            readRaw: { _, _, _ in throw DeviceConnectionError.notConnected },
+            onSkipped: { _ in })
+        #expect(captured.metadata.meterBank1Source == 1)
+        #expect(captured.metadata.meterBank2Source == 0)
+        #expect(!captured.metadata.meterBank1SourceCaptured)
+        #expect(!captured.metadata.meterBank2SourceCaptured)
+    }
+
     @Test func switchedOutputTrimUsesExistingPresetWireEncoding() throws {
         var preset = try fixture()
         let address = PropertyAddress(selector: .analogIOType, scope: .output, element: 0)

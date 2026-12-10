@@ -35,6 +35,41 @@ struct MaestroPresetTests {
         #expect(preset.version == 1)
     }
 
+    @Test func meterBankDefaultsMatchFirmwareWithoutBecomingCaptured() throws {
+        let preset = MaestroPreset()
+        #expect(preset.meterBank1Source == 1)
+        #expect(preset.meterBank2Source == 0)
+        #expect(!preset.meterBank1SourceCaptured)
+        #expect(!preset.meterBank2SourceCaptured)
+        let data = try PropertyListEncoder().encode(preset)
+        let plist = try #require(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
+        #expect(plist["meterBank1Source"] == nil)
+        #expect(plist["meterBank2Source"] == nil)
+    }
+
+    @Test func legacyFileWithoutMeterBanksKeepsThemUncaptured() throws {
+        var source = MaestroPreset()
+        source.meterBank1Source = 1
+        source.meterBank2Source = 0
+        let encoded = try PropertyListEncoder().encode(source)
+        var plist = try #require(PropertyListSerialization.propertyList(from: encoded, options: [], format: nil) as? [String: Any])
+        plist.removeValue(forKey: "meterBank1Source")
+        plist.removeValue(forKey: "meterBank2Source")
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        let preset = try PropertyListDecoder().decode(MaestroPreset.self, from: data)
+        #expect(preset.meterBank1Source == 1)
+        #expect(preset.meterBank2Source == 0)
+        #expect(!preset.meterBank1SourceCaptured)
+        #expect(!preset.meterBank2SourceCaptured)
+    }
+
+    @Test func missingNonBankFieldStillFailsLikeSynthesizedCodable() throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: ["version": 1], format: .xml, options: 0)
+        #expect(throws: (any Error).self) {
+            try PropertyListDecoder().decode(MaestroPreset.self, from: data)
+        }
+    }
+
     // MARK: - Codable round-trip
 
     @Test func roundTripOutputLevel() throws {

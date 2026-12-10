@@ -40,8 +40,24 @@ extension ThunderboltPreset {
                 onSkipped("setting \(selector)"); return 0
             }
         }
-        preset.metadata.meterBank1Source = read(.metersShowInput, element: 1)
-        preset.metadata.meterBank2Source = read(.metersShowInput, element: 2)
+        func readOptional(_ selector: AudioPropertySelector, element: UInt32 = 0) -> UInt32? {
+            do {
+                guard let value = try readProperty(PropertyAddress(selector: selector, element: element)).asUInt32 else {
+                    onSkipped("setting \(selector)")
+                    return nil
+                }
+                return value
+            } catch {
+                onSkipped("setting \(selector)")
+                return nil
+            }
+        }
+        if let value = readOptional(.metersShowInput, element: 1) {
+            preset.metadata.meterBank1Source = value
+        }
+        if let value = readOptional(.metersShowInput, element: 2) {
+            preset.metadata.meterBank2Source = value
+        }
         preset.metadata.peakHoldMode = read(.peakHoldMode)
         preset.metadata.overHoldMode = read(.oversHoldMode)
         for slot in 0..<2 {

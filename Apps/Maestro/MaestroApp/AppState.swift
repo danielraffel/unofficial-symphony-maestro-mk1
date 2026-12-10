@@ -3447,6 +3447,12 @@ final class AppState: @unchecked Sendable {
     @MainActor
     private func connectAtLaunch(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) -> Bool {
         if let pref = Self.preferredDevice(in: discovered) {
+            // A control-only poll can finish while Core Audio is still
+            // enumerating. Retire its gate before the discovered audio device
+            // replaces it, so queued writes cannot reach the old attachment.
+            if device is ControlOnlyConnection {
+                device?.hardwareWriteGate?.retire()
+            }
             let best = pref.device
             let audioDeviceID = best.audioDeviceID
             let identifier = best.identifier
@@ -7287,8 +7293,12 @@ final class AppState: @unchecked Sendable {
                 .first { $0.wireValue == preset.overHoldMode }?.userFacingValue.wireValue
                 ?? MeterDisplaySettings.OverHoldMode.twoSeconds.wireValue
             await write(PropertyAddress(selector: .oversHoldMode), .uint32(overHold))
-            await write(PropertyAddress(selector: .metersShowInput, element: 1), .uint32(preset.meterBank1Source))
-            await write(PropertyAddress(selector: .metersShowInput, element: 2), .uint32(preset.meterBank2Source))
+            if preset.meterBank1SourceCaptured {
+                await write(PropertyAddress(selector: .metersShowInput, element: 1), .uint32(preset.meterBank1Source))
+            }
+            if preset.meterBank2SourceCaptured {
+                await write(PropertyAddress(selector: .metersShowInput, element: 2), .uint32(preset.meterBank2Source))
+            }
         }
 
         // Restore input channel states to UserDefaults (applied by InputControlsView on reload)

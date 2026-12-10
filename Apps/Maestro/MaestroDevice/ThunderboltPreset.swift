@@ -267,8 +267,9 @@ public struct ThunderboltPreset: Codable, Sendable, Equatable {
             try require((1...2).contains(state.analogRefLevel) && state.digitalRefLevel <= 5
                         && state.trim.isFinite && abs(state.trim) <= 2, "invalid output settings.")
         }
-        try require(metadata.peakHoldMode <= 2 && metadata.overHoldMode <= 3
-                    && metadata.meterBank1Source <= 15 && metadata.meterBank2Source <= 15, "invalid meter settings.")
+        try require(metadata.peakHoldMode <= 2 && metadata.overHoldMode <= 3, "invalid meter settings.")
+        if metadata.meterBank1SourceCaptured { try require(metadata.meterBank1Source <= 15, "invalid meter settings.") }
+        if metadata.meterBank2SourceCaptured { try require(metadata.meterBank2Source <= 15, "invalid meter settings.") }
         let digitalSettings = PresetDigitalWrites.settings(of: metadata)
         for slot in 0..<2 {
             let card = layout.card(atSlot: slot)
@@ -355,8 +356,12 @@ public struct ThunderboltPreset: Codable, Sendable, Equatable {
             if !recallsMonitorLevels && Self.monitorLevelSelectors.contains(selector) { continue }
             put(selector, Self.booleanSelectors.contains(selector) ? .bool(value != 0) : .uint32(value))
         }
-        put(.metersShowInput, .uint32(metadata.meterBank1Source), element: 1)
-        put(.metersShowInput, .uint32(metadata.meterBank2Source), element: 2)
+        if metadata.meterBank1SourceCaptured {
+            put(.metersShowInput, .uint32(metadata.meterBank1Source), element: 1)
+        }
+        if metadata.meterBank2SourceCaptured {
+            put(.metersShowInput, .uint32(metadata.meterBank2Source), element: 2)
+        }
         if let selection = frontPanelSelection { result.append(.frontPanel(selection)) }
         put(.peakHoldMode, .uint32(metadata.peakHoldMode))
         put(.oversHoldMode, .uint32(metadata.overHoldMode))

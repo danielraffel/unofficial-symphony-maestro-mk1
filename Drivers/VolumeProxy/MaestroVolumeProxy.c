@@ -3143,6 +3143,9 @@ static void log_apogee_usb_registry(bool onlyWithoutAudioUnit)
     CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType, &(int){APOGEE_VID});
     if (!vid) { CFRelease(match); return; }
     CFDictionarySetValue(match, CFSTR(kUSBVendorID), vid);
+    /* Vendor-only USB matching needs the product wildcard; without it macOS
+       reports success and matches nothing. */
+    CFDictionarySetValue(match, CFSTR(kUSBProductID), CFSTR("*"));
     CFRelease(vid);
     io_iterator_t iterator = 0;
     /* match is consumed by IOServiceGetMatchingServices */
@@ -6398,6 +6401,7 @@ static void handle_peer(xpc_connection_t peer) {
 #define LOG_SIZE_CHECK_SECS  60ull
 
 static dispatch_source_t sLogCapTimer;
+static bool sLogCapDisabled;
 
 static off_t gHelperLogStart = -1;
 
@@ -6410,9 +6414,20 @@ static bool truncate_helper_log(int output, const char *path)
     size_t keep = 0;
     int input = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat in, out;
-    if (input >= 0 && gHelperLogStart >= 0 && fstat(input, &in) == 0 && fstat(output, &out) == 0 &&
-        S_ISREG(in.st_mode) && in.st_dev == out.st_dev && in.st_ino == out.st_ino &&
-        (prefix = malloc(PrefixLimit))) {
+    const char *reason = NULL;
+    bool verified = false;
+    if (input < 0) {
+        reason = "expected log path could not be opened without following symlinks";
+    } else if (fstat(input, &in) != 0 || !S_ISREG(in.st_mode)) {
+        reason = "expected log path is not a regular file";
+    } else if (fstat(output, &out) != 0 || !S_ISREG(out.st_mode)) {
+        reason = "stderr is not a regular file";
+    } else if (in.st_dev != out.st_dev || in.st_ino != out.st_ino) {
+        reason = "stderr is a different file from the expected log";
+    } else {
+        verified = true;
+    }
+    if (verified && gHelperLogStart >= 0 && (prefix = malloc(PrefixLimit))) {
         ssize_t n = pread(input, prefix, PrefixLimit, gHelperLogStart);
         unsigned lines = 0;
         for (ssize_t i = 0; i < n; ++i) {
@@ -6423,6 +6438,11 @@ static bool truncate_helper_log(int output, const char *path)
         }
     }
     if (input >= 0) close(input);
+    if (!verified) {
+        LOG_KEEP("helper log cap disabled: %s", reason ?: "log identity could not be verified");
+        free(prefix);
+        return false;
+    }
     bool ok = ftruncate(output, 0) == 0 && lseek(output, 0, SEEK_SET) >= 0;
     if (ok) {
         gHelperLogStart = keep ? 0 : -1;
@@ -6448,12 +6468,14 @@ static void start_log_cap_timer(void) {
                               LOG_SIZE_CHECK_SECS * NSEC_PER_SEC,
                               10ull * NSEC_PER_SEC);
     dispatch_source_set_event_handler(sLogCapTimer, ^{
+        if (sLogCapDisabled) return;
         struct stat st;
         if (fstat(fileno(stderr), &st) != 0) return;
         if (!S_ISREG(st.st_mode)) return;          /* piped or to a tty: not ours to trim */
         if ((unsigned long long)st.st_size < LOG_SIZE_CAP_BYTES) return;
         fflush(stderr);
         if (!truncate_helper_log(fileno(stderr), "/tmp/MaestroVolumeProxy.log")) {
+            sLogCapDisabled = true;
             LOG_ERR("Log hit %llu MB but could not be truncated: %s",
                     (unsigned long long)(st.st_size / (1024 * 1024)), strerror(errno));
             return;

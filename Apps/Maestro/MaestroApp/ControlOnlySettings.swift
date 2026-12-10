@@ -15,9 +15,10 @@ struct ControlOnlyClock {
         guard validRateReply != nil || updates != nil else { return nil }
         self.bytes = reply
         self.updates = updates
-        // SymphonyIO.cpp:6460-6471,6588-6598,2962-2968. In HD the external
-        // lock bit alone cannot distinguish an internal master from a lost clock.
-        if mode == .proToolsHD {
+        // SymphonyIO.cpp:6460-6471,6588-6598,2962-2968. In HD and Standalone
+        // the external lock bit alone cannot distinguish an internal master from
+        // a lost clock. The original reports Internal as locked in both modes.
+        if mode == .proToolsHD || mode == .standalone {
             if let updates, let source = SymphonyIOClockSource(rawValue: updates.clockSource), source != .unknown {
                 locked = ClockSourceMenu.isLocked(sourceKey: UInt32(source.rawValue), externalClockLocked: updates.externalClockLocked)
             } else { locked = nil }

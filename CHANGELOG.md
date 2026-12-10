@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.47 (beta)
+
+A small update on top of 0.9.46 with fixes found in review. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45 and 0.9.46.
+
+### Changes that may affect your setup
+
+- **Recalling a preset or setup file no longer changes the front-panel meter bank sources unless the file holds sources that were read from a Symphony.** Before, a preset saved while the sources could not be read wrote Analog Out 1-8 and Analog Out 9-16 when recalled. A file that already holds sources applies them as before; nothing saved is changed.
+
+### Fixed
+
+- **Standalone mode: the status row could show the wrong clock status.** It now follows Apogee's rule: on its internal clock the Symphony is shown as locked.
+- **A Symphony switched from Pro Tools HD or Standalone mode to USB while Maestro was starting** could leave Maestro still treating it as the earlier mode for a moment. Maestro now lets go of the earlier connection first.
+- **The USB helper checks that its log file is the expected one before emptying it** when the log reaches its size limit.
+- **The USB helper's start-up note about which Apogee USB devices it sees was always empty** in 0.9.46, even with a Symphony attached. It now lists them, so a Diagnostics report shows what macOS had on USB when the helper started.
+
+### Please test
+
+- The same as 0.9.46, below.
+
 ## 0.9.46 (beta)
 
 Fixes from the first test of Pro Tools HD mode on a real Avid system, meters that move like Apogee's, and fuller Diagnostics reports. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45.

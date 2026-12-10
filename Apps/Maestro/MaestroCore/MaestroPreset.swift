@@ -132,12 +132,105 @@ public struct MaestroPreset: Codable, Sendable, Equatable {
     public var overHoldMode: UInt32 = 1
 
     /// Front panel meter bank 1 source. Maps to 'AEmi' element=1 (metersShowInput).
-    public var meterBank1Source: UInt32 = 0
+    /// The default matches firmware for a card with analog inputs. It is written
+    /// only after a hardware read or an explicit assignment.
+    public var meterBank1Source: UInt32 = 1 {
+        didSet { meterBank1SourceCaptured = true }
+    }
 
     /// Front panel meter bank 2 source. Maps to 'AEmi' element=2 (metersShowInput).
-    public var meterBank2Source: UInt32 = 4
+    /// The default matches firmware for a card with analog outputs. It is written
+    /// only after a hardware read or an explicit assignment.
+    public var meterBank2Source: UInt32 = 0 {
+        didSet { meterBank2SourceCaptured = true }
+    }
+
+    /// Whether the corresponding source came from hardware or an explicit choice.
+    /// These flags are intentionally not persisted. The presence of the source key
+    /// in an older file is itself the saved choice.
+    public private(set) var meterBank1SourceCaptured = false
+    public private(set) var meterBank2SourceCaptured = false
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case version, createdAt, outputLevel, outputMuted, outputDimmed, outputSumToMono
+        case hp1Level, hp1Muted, hp1RoutingID, hp2Level, hp2Muted, hp2RoutingID
+        case inputChannelStates, outputChannelStates, channelNames
+        case opticalInFormat, spdifReplaceID, spdifMirrorID
+        case slot2OpticalFormat, slot2SPDIFReplaceID, slot2SPDIFMirrorID
+        case peakHoldMode, overHoldMode, meterBank1Source, meterBank2Source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        createdAt = try values.decode(Date.self, forKey: .createdAt)
+        outputLevel = try values.decode(Double.self, forKey: .outputLevel)
+        outputMuted = try values.decode(Bool.self, forKey: .outputMuted)
+        outputDimmed = try values.decode(Bool.self, forKey: .outputDimmed)
+        outputSumToMono = try values.decode(Bool.self, forKey: .outputSumToMono)
+        hp1Level = try values.decode(Double.self, forKey: .hp1Level)
+        hp1Muted = try values.decode(Bool.self, forKey: .hp1Muted)
+        hp1RoutingID = try values.decode(UInt32.self, forKey: .hp1RoutingID)
+        hp2Level = try values.decode(Double.self, forKey: .hp2Level)
+        hp2Muted = try values.decode(Bool.self, forKey: .hp2Muted)
+        hp2RoutingID = try values.decode(UInt32.self, forKey: .hp2RoutingID)
+        inputChannelStates = try values.decode([InputChannelState].self, forKey: .inputChannelStates)
+        outputChannelStates = try values.decode([OutputChannelState].self, forKey: .outputChannelStates)
+        channelNames = try values.decode([String].self, forKey: .channelNames)
+        opticalInFormat = try values.decode(UInt32.self, forKey: .opticalInFormat)
+        spdifReplaceID = try values.decode(UInt32.self, forKey: .spdifReplaceID)
+        spdifMirrorID = try values.decode(UInt32.self, forKey: .spdifMirrorID)
+        slot2OpticalFormat = try values.decodeIfPresent(UInt32.self, forKey: .slot2OpticalFormat)
+        slot2SPDIFReplaceID = try values.decodeIfPresent(UInt32.self, forKey: .slot2SPDIFReplaceID)
+        slot2SPDIFMirrorID = try values.decodeIfPresent(UInt32.self, forKey: .slot2SPDIFMirrorID)
+        peakHoldMode = try values.decode(UInt32.self, forKey: .peakHoldMode)
+        overHoldMode = try values.decode(UInt32.self, forKey: .overHoldMode)
+        if values.contains(.meterBank1Source) {
+            meterBank1Source = try values.decode(UInt32.self, forKey: .meterBank1Source)
+            meterBank1SourceCaptured = true
+        } else {
+            meterBank1Source = 1
+            meterBank1SourceCaptured = false
+        }
+        if values.contains(.meterBank2Source) {
+            meterBank2Source = try values.decode(UInt32.self, forKey: .meterBank2Source)
+            meterBank2SourceCaptured = true
+        } else {
+            meterBank2Source = 0
+            meterBank2SourceCaptured = false
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(version, forKey: .version)
+        try values.encode(createdAt, forKey: .createdAt)
+        try values.encode(outputLevel, forKey: .outputLevel)
+        try values.encode(outputMuted, forKey: .outputMuted)
+        try values.encode(outputDimmed, forKey: .outputDimmed)
+        try values.encode(outputSumToMono, forKey: .outputSumToMono)
+        try values.encode(hp1Level, forKey: .hp1Level)
+        try values.encode(hp1Muted, forKey: .hp1Muted)
+        try values.encode(hp1RoutingID, forKey: .hp1RoutingID)
+        try values.encode(hp2Level, forKey: .hp2Level)
+        try values.encode(hp2Muted, forKey: .hp2Muted)
+        try values.encode(hp2RoutingID, forKey: .hp2RoutingID)
+        try values.encode(inputChannelStates, forKey: .inputChannelStates)
+        try values.encode(outputChannelStates, forKey: .outputChannelStates)
+        try values.encode(channelNames, forKey: .channelNames)
+        try values.encode(opticalInFormat, forKey: .opticalInFormat)
+        try values.encode(spdifReplaceID, forKey: .spdifReplaceID)
+        try values.encode(spdifMirrorID, forKey: .spdifMirrorID)
+        try values.encodeIfPresent(slot2OpticalFormat, forKey: .slot2OpticalFormat)
+        try values.encodeIfPresent(slot2SPDIFReplaceID, forKey: .slot2SPDIFReplaceID)
+        try values.encodeIfPresent(slot2SPDIFMirrorID, forKey: .slot2SPDIFMirrorID)
+        try values.encode(peakHoldMode, forKey: .peakHoldMode)
+        try values.encode(overHoldMode, forKey: .overHoldMode)
+        if meterBank1SourceCaptured { try values.encode(meterBank1Source, forKey: .meterBank1Source) }
+        if meterBank2SourceCaptured { try values.encode(meterBank2Source, forKey: .meterBank2Source) }
+    }
 }
 
 // MARK: - File I/O

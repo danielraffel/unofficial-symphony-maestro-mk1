@@ -200,8 +200,12 @@ static kern_return_t test_matching_services(mach_port_t port, CFDictionaryRef ma
     if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IOServiceGetMatchingServices(port, match, iterator);
     const void *vendor = CFDictionaryGetValue(match, CFSTR(kUSBVendorID));
     int vid = 0;
+    /* macOS matches a USB device on the vendor alone only when the product is
+       the wildcard "*"; without it the lookup succeeds and finds nothing
+       (seen on hardware with 0.9.46: "no Apogee USB device" with a unit attached). */
+    const void *product = CFDictionaryGetValue(match, CFSTR(kUSBProductID));
     bool apogee = vendor && CFNumberGetValue((CFNumberRef)vendor, kCFNumberIntType, &vid) && vid == 0x0c60 &&
-                  !CFDictionaryContainsKey(match, CFSTR(kUSBProductID));
+                  product && CFGetTypeID(product) == CFStringGetTypeID() && CFEqual(product, CFSTR("*"));
     CFRelease(match);
     ++scriptedApogeeListings;
     if (!apogee || scriptedListingFails) return kIOReturnError;
@@ -2711,6 +2715,53 @@ static void test_log_cap_keeps_current_start(void)
     gHelperLogStart = -1;
 }
 
+static void test_log_cap_requires_verified_stderr(void)
+{
+    char expected[] = "/tmp/proxy-log-expected-XXXXXX";
+    char other[] = "/tmp/proxy-log-other-XXXXXX";
+    int expectedFD = mkstemp(expected);
+    int otherFD = mkstemp(other);
+    assert(expectedFD >= 0 && otherFD >= 0);
+    dprintf(expectedFD, "expected\n");
+    dprintf(otherFD, "other\n");
+
+    gHelperLogStart = -1;
+    keptLength = 0;
+    keptLog[0] = 0;
+    CHECK(truncate_helper_log(expectedFD, expected),
+          "verified log identity allows truncation");
+    CHECK(lseek(expectedFD, 0, SEEK_END) == 0,
+          "verified log is truncated");
+
+    dprintf(expectedFD, "expected remains\n");
+    const off_t otherBefore = lseek(otherFD, 0, SEEK_END);
+    CHECK(!truncate_helper_log(otherFD, expected),
+          "different regular stderr is refused");
+    CHECK(lseek(otherFD, 0, SEEK_END) == otherBefore,
+          "different regular stderr is left intact");
+
+    char link[] = "/tmp/proxy-log-link-XXXXXX";
+    int linkFD = mkstemp(link);
+    assert(linkFD >= 0);
+    close(linkFD);
+    unlink(link);
+    CHECK(symlink(expected, link) == 0, "test symlink is created");
+    const off_t expectedBefore = lseek(expectedFD, 0, SEEK_END);
+    CHECK(!truncate_helper_log(expectedFD, link),
+          "symlink at expected path is refused");
+    CHECK(lseek(expectedFD, 0, SEEK_END) == expectedBefore,
+          "symlink refusal leaves the log intact");
+    CHECK(occurrences(keptLog, "helper log cap disabled") == 2,
+          "each verification failure keeps one diagnostic line");
+
+    close(expectedFD);
+    close(otherFD);
+    unlink(expected);
+    unlink(other);
+    unlink(link);
+    gHelperLogStart = -1;
+}
+
 static void test_control_discovery_kept_log(void)
 {
     scriptedUSBEnvironment = true;
@@ -3417,6 +3468,7 @@ int main(void)
     test_control_open_failure_logged_once();
     test_control_discovery_kept_log();
     test_log_cap_keeps_current_start();
+    test_log_cap_requires_verified_stderr();
     test_control_only_lifecycle_and_handlers();
     test_latency_defaults_scale_with_rate();
     test_power_actions();

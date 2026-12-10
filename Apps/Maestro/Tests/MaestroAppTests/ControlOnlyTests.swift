@@ -354,7 +354,7 @@ struct ControlOnlyTests {
             func status() -> StatusBarClock {
                 StatusBarClock(state: state, observedRate: 44_100, observedSource: "Internal", observedLock: false)
             }
-            #expect(status().locked == (pid == 15 ? nil : true) && status().rateText == "96 kHz")
+            #expect(status().locked == nil && status().rateText == "96 kHz")
             #expect(status().source == (pid == 15 ? "Pro Tools" : nil))
             #expect(state.endpointStatusMessage == "Connected via USB")
             let views = VStack { StatusBarView(); MonitorToolbarView() }.environment(state)
@@ -366,7 +366,7 @@ struct ControlOnlyTests {
             #expect(fixture.readOps.filter { $0 == 0x51 }.count == 1 && !fixture.readOps.contains(0x50))
             fixture.clockBytes = [0, 0, 0, 0xbb, 0x80]
             await state.refreshControlOnlySettings(unit)
-            #expect(status().locked == (pid == 15 ? nil : false) && status().rateText == "48 kHz")
+            #expect(status().locked == nil && status().rateText == "48 kHz")
             fixture.failRead = 0x51
             await state.refreshControlOnlySettings(unit)
             #expect(status().locked == nil && status().rateText == "—")
@@ -1515,6 +1515,45 @@ struct ControlOnlyTests {
         }
         await state.completeLaunchDiscovery()
         #expect(state.isControlOnlyUnit && fixture.writes == initialHeadphoneRoutes)
+    }
+
+    @Test func coreAudioLaunchReplacesControlOnlyUnitAndRetiresItsWriteGate() async throws {
+        let fixture = ControlFixture()
+        let state = AppState(defaults: fixture.defaults)
+        let audioID = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
+                                                        productID: 16,
+                                                        deviceUID: "launch-race"))
+        state.launchPCIIsPresent = { false }
+        state.controlOnlyDiscovery = { true }
+        state.controlOnlyTransport = { fixture }
+        state.makeUSBConnection = { identifier in
+            XPCDeviceConnection(identifier: identifier, transport: fixture,
+                                settingsStore: DeviceSettingsStore(defaults: fixture.defaults,
+                                                                    productID: identifier.productID))
+        }
+        var replaced: ControlOnlyConnection?
+        state.launchDiscoveryOperation = {
+            await state.pollControlOnlyPresence()
+            replaced = state.controlOnly
+            return [.init(audioDeviceID: 812, identifier: audioID, transportType: .usb,
+                          name: "Symphony USB Audio")]
+        }
+        state.launchDiscoveryPending = true
+        await state.completeLaunchDiscovery()
+        let old = try #require(replaced)
+        #expect(state.device is XPCDeviceConnection)
+        #expect(!state.isControlOnlyUnit)
+        #expect(old.hardwareWriteGate?.allowsWrites == false)
+    }
+
+    @Test func standaloneClockUsesOriginalInternalLockRule() throws {
+        let updates = try #require(SymphonyIOParameterUpdates(data: Data([
+            0, 0, 0xbb, 0x80, 0, 1, 0, 0, 2, 20, 0, 0
+        ])))
+        let clock = try #require(ControlOnlyClock(Data([0, 0, 0xbb, 0x80, 0]),
+                                                  mode: .standalone, updates: updates))
+        #expect(clock.measuredRate == 48_000)
+        #expect(clock.locked == true)
     }
 
     @Test func hdClockFollowsVisiblePagesAndValidatedWake() async throws {
