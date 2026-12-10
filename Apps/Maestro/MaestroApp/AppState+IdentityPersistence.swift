@@ -797,7 +797,7 @@ extension AppState {
     func claimLegacyUnitState(unit: DeviceUnit, identity: UInt64) -> Bool {
         let layout = unit == .a ? cardLayout : unitBLayout
         guard let scope = layout?.savedStateScope else { return false }
-        return UnitStateMigration.claim(scope: "\(unit == .a ? "unitA" : "unitB").\(scope)", identity: identity)
+        return UnitStateMigration.claim(defaults: stateDefaults, scope: "\(unit == .a ? "unitA" : "unitB").\(scope)", identity: identity)
     }
 
     func allowsLegacyUnitState(unit: DeviceUnit) -> Bool {
@@ -820,13 +820,13 @@ extension AppState {
             let generation = unit == .a ? unitAGeneration : unitBGeneration
             return "pending.\(generation).\(category)"
         }
-        return UnitStateMigration.key(legacy: legacy, identity: identity,
+        return UnitStateMigration.key(defaults: stateDefaults, legacy: legacy, identity: identity,
                                       category: "\(category).\(layout?.savedStateScope ?? "unknown")",
                                       allowMigration: allowsLegacyUnitState(unit: unit))
     }
 
     var mixerPreferencesCacheKey: String {
-        "\(unitAGeneration)|\(unitAIdentityState)|\(connectionMode)|\(cardSimulation != nil)|\(cardLayout)|\(device != nil)|\(UserDefaults.standard.string(forKey: "mixerWideState.migratedTo") ?? "")"
+        "\(unitAGeneration)|\(unitAIdentityState)|\(connectionMode)|\(cardSimulation != nil)|\(cardLayout)|\(device != nil)|\(stateDefaults.string(forKey: "mixerWideState.migratedTo") ?? "")"
     }
 
     var mixerPreferences: MixerPreferences {
@@ -858,29 +858,29 @@ extension AppState {
         if direction == "output", connectionMode == .hardware,
            unitAIdentity == nil || (unitBOnCard && unitBIdentity == nil) {
             let key = "pending.cardOutput.\(cardIdentityTopology).\(unit)"
-            return RoutingStateCache(key: key, multiKey: key + "_multi")
+            return RoutingStateCache(key: key, multiKey: key + "_multi", defaults: stateDefaults)
         }
         let product = device?.identifier.productID ?? 0
         let layout = unit == .a ? cardLayout : unitBLayout
         let oldDirection = unit == .a ? direction : "\(direction).unitB.\(layout?.savedStateScope ?? "unknown")"
         let legacy = "routing_\(oldDirection)_\(product)_v2"
         if direction == "input", unit == .a, transportType == .thunderbolt,
-           unitAIdentity != nil, !UserDefaults.standard.bool(forKey: ThunderboltInputRoutingMigration.doneKey) {
+           unitAIdentity != nil, !stateDefaults.bool(forKey: ThunderboltInputRoutingMigration.doneKey) {
             // The old grid's pre-0.8.40 choices remain quarantined. Keep its
             // source for inspection, but never revive it via a new UID key.
-            UserDefaults.standard.set("discarded-pre0840", forKey: legacy + ".migratedTo")
+            stateDefaults.set("discarded-pre0840", forKey: legacy + ".migratedTo")
         }
         if direction == "output", connectionMode != .simulated, cardSimulation == nil,
            layout?.converterLayout == nil, layout?.converter == nil {
             let destination = "cardRouting.v3.\(product).\(cardIdentityTopology).\(unit).\(layout?.savedStateScope ?? "unknown")"
             let allowed = allowsLegacyUnitState(unit: unit)
-            let key = UnitStateMigration.propertyKey(legacy: legacy, destination: destination, allowMigration: allowed)
-            let multi = UnitStateMigration.propertyKey(legacy: legacy + "_multi", destination: destination + "_multi", allowMigration: allowed)
-            return RoutingStateCache(key: key, multiKey: multi)
+            let key = UnitStateMigration.propertyKey(defaults: stateDefaults, legacy: legacy, destination: destination, allowMigration: allowed)
+            let multi = UnitStateMigration.propertyKey(defaults: stateDefaults, legacy: legacy + "_multi", destination: destination + "_multi", allowMigration: allowed)
+            return RoutingStateCache(key: key, multiKey: multi, defaults: stateDefaults)
         }
         let category = direction == "output" ? "cardOutput" : "inputRouting"
         let key = unitPreferenceKey(legacy: legacy, category: category, unit: unit)
         let multi = unitPreferenceKey(legacy: legacy + "_multi", category: category + "_multi", unit: unit)
-        return RoutingStateCache(key: key, multiKey: multi)
+        return RoutingStateCache(key: key, multiKey: multi, defaults: stateDefaults)
     }
 }

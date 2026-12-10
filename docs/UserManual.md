@@ -64,7 +64,7 @@ In Maestro the same setting is **Ports** in Device Settings › Connection, with
 
 ## Pro Tools HD and Standalone modes
 
-In beta from 0.9.45. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
+In beta from 0.9.45; verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
 
 In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. Connect USB and open Maestro: the sidebar says **Pro Tools HD mode**, and the Input, Output and Device Settings pages show what the Symphony reports.
 
@@ -77,7 +77,9 @@ In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Av
 Things to know:
 
 - There are no Routing or Mixer pages, presets or volume keys in this mode, and the Mac has no Symphony audio device: Pro Tools owns the audio.
-- Maestro shows the Symphony's own settings and does not replay settings saved on the Mac. The one exception is the headphone sources, which the Symphony forgets when it restarts; Maestro puts them back when it connects, as Apogee's software did.
+- Maestro shows the Symphony's own settings and does not replay settings saved on the Mac. One exception: the headphone sources, which the Symphony forgets when it restarts (Apogee's software put them back too). The Symphony stores the front-panel meter bank sources itself in these modes, a few seconds after you change them, so leave it switched on for a moment after a change.
+- The status row shows the sample rate the Symphony measures and **Pro Tools** as the clock. It follows within about ten seconds when you open a session at another rate. **Ready** means the clock is internal or the external source is locked.
+- If Maestro says **Disconnected** with the Symphony in this mode and USB connected, unplug and reconnect the USB cable, or switch the Symphony off and on.
 - Changing the **Main Output** format turns off Mute, Dim and Sum to Mono, as in Apogee's software. Outputs 1-2 are a volume-controlled speaker output by default (about 20 dB down); choose **Line** to make them fixed line level, for example with an external monitor controller. Turn that controller down first.
 - Once the settings are made you can unplug USB; Pro Tools does not need it.
 - Changing the mode back to **USB** or **Symphony** on the front panel returns Maestro to its normal pages, and your saved settings for that connection come back.

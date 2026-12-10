@@ -13,6 +13,11 @@ struct HelpSearchTests {
         }
     }
 
+    @Test func hdHelpCoversTestedSystemAndRestart() {
+        #expect(titles("tested on an HD Native").contains("What does Maestro control in Pro Tools HD mode?"))
+        #expect(titles("after a Mac restart").contains("Symphony is powered on and connected, but Maestro can't see it."))
+    }
+
     @Test("An empty or blank query keeps every section and question")
     func emptyQuery() {
         for query in ["", "   ", "\n\t"] {

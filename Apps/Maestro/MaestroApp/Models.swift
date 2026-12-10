@@ -100,11 +100,13 @@ final class PresetLibrary {
 ///   1. Save on a user action (tap, preset load) — and only the rows they touched
 ///   2. In view .task: derive the default grid, then overlay these saved edits
 ///   3. A hardware read, where one ever becomes possible, outranks both
-struct RoutingStateCache {
+struct RoutingStateCache: @unchecked Sendable {   // UserDefaults is thread-safe
+    private let defaults: UserDefaults
     let key: String
     let multiKey: String
 
-    init(key: String, multiKey: String) {
+    init(key: String, multiKey: String, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.key = key
         self.multiKey = multiKey
     }
@@ -114,6 +116,7 @@ struct RoutingStateCache {
     ///   - productID: USB product ID differentiates card models
     ///     (e.g. 0x0010 = Symphony IO MKI 16-ch, 0x0011 = 8-ch, 0x0012 = 32-ch).
     init(direction: String, productID: UInt16) {
+        defaults = .standard
         self.key = "routing_\(direction)_\(productID)_v2"
         self.multiKey = self.key + "_multi"
         Self.discardPreV2(direction: direction, productID: productID)
@@ -136,19 +139,19 @@ struct RoutingStateCache {
     /// Supports both single-route [Int: Int] (input) and multi-route [Int: Set<Int>] (output).
     func save(_ routes: [Int: Int]) {
         let dict = Dictionary(uniqueKeysWithValues: routes.map { (String($0.key), $0.value) })
-        UserDefaults.standard.set(dict, forKey: key)
+        defaults.set(dict, forKey: key)
     }
 
     func save(_ routes: [Int: Set<Int>]) {
         // Serialize as [String: [Int]] — each row maps to array of column indices
         let dict = Dictionary(uniqueKeysWithValues: routes.map { (String($0.key), Array($0.value.sorted())) })
-        UserDefaults.standard.set(dict, forKey: multiKey)
+        defaults.set(dict, forKey: multiKey)
     }
 
     /// Load the last persisted routing state (single-route, for input routing).
     /// Returns nil if no state exists for this device/direction yet.
     func load() -> [Int: Int]? {
-        guard let raw = UserDefaults.standard.dictionary(forKey: key) as? [String: Int],
+        guard let raw = defaults.dictionary(forKey: key) as? [String: Int],
               !raw.isEmpty else { return nil }
         return Dictionary(uniqueKeysWithValues: raw.compactMap { k, v -> (Int, Int)? in
             guard let i = Int(k) else { return nil }
@@ -160,7 +163,7 @@ struct RoutingStateCache {
     /// Falls back to single-route cache and converts to Set if multi cache is empty.
     func loadMulti() -> [Int: Set<Int>]? {
         // Try multi-route cache first
-        if let raw = UserDefaults.standard.dictionary(forKey: multiKey) as? [String: [Int]],
+        if let raw = defaults.dictionary(forKey: multiKey) as? [String: [Int]],
            !raw.isEmpty {
             return Dictionary(uniqueKeysWithValues: raw.compactMap { k, v -> (Int, Set<Int>)? in
                 guard let i = Int(k) else { return nil }

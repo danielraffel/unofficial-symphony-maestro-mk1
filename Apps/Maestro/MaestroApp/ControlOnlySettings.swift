@@ -5,14 +5,25 @@ import SwiftUI
 
 /// The existing 0x51 reply carries the lock byte and a big-endian measured rate.
 struct ControlOnlyClock {
-    let locked: Bool
+    let locked: Bool?
     let measuredRate: Int?
+    let bytes: Data?
+    let updates: SymphonyIOParameterUpdates?
 
-    init?(_ reply: Data?) {
-        guard let reply, reply.count == 5, reply[0] <= 1 else { return nil }
-        locked = reply[0] == 1
-        let hz = reply.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
-        measuredRate = (32_000...200_000).contains(hz) ? hz : nil
+    init?(_ reply: Data?, mode: USBMode, updates: SymphonyIOParameterUpdates?) {
+        let validRateReply = reply.flatMap { $0.count == 5 && $0[0] <= 1 ? $0 : nil }
+        guard validRateReply != nil || updates != nil else { return nil }
+        self.bytes = reply
+        self.updates = updates
+        // SymphonyIO.cpp:6460-6471,6588-6598,2962-2968. In HD the external
+        // lock bit alone cannot distinguish an internal master from a lost clock.
+        if mode == .proToolsHD {
+            if let updates, let source = SymphonyIOClockSource(rawValue: updates.clockSource), source != .unknown {
+                locked = ClockSourceMenu.isLocked(sourceKey: UInt32(source.rawValue), externalClockLocked: updates.externalClockLocked)
+            } else { locked = nil }
+        } else { locked = validRateReply.map { $0[0] == 1 } }
+        let hz = validRateReply?.dropFirst().reduce(0) { ($0 << 8) | Int($1) } ?? 0
+        measuredRate = updates.map { Int($0.measuredSampleRate) } ?? ((32_000...200_000).contains(hz) ? hz : nil)
     }
 }
 
@@ -26,6 +37,8 @@ struct ControlOnlySetting: Identifiable {
     let choices: [(UInt8, String)]
     var value: UInt8
     var frontPanelRead: USBControlRequest?
+    var trimReadback: USBControlRequest?
+    var validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)?
     var unavailable: Set<UInt8> = []
     var retryOnFailure = false
     let edit: (@MainActor (UInt8, ControlOnlyEdit) async throws -> Void)?
@@ -139,8 +152,36 @@ private func hdHeadphoneRoutes(_ hp: Headphone, pair: UInt8) -> [USBControlReque
 }
 
 extension AppState {
+    private func meterSourceKey(bank: Int, unit: ControlOnlyConnection) -> String? {
+        guard let report = controlOnlyReport, report.token == unit.token,
+              let identity = report.controlOnlyIdentity, identity != 0 else { return nil }
+        let mode = unit.identifier.mode == .proToolsHD ? "proToolsHD" : "standalone"
+        let scope = controlOnlySimulation == nil ? "" : "sim."
+        return "controlOnlyMeterSource.v1.\(scope)\(String(identity, radix: 16)).\(mode).\(bank)"
+    }
+
+    func updateControlOnlyReport(_ report: XPCHelperVersionReply, unit: ControlOnlyConnection) {
+        controlOnlyReport = report
+        unitAIdentity = report.controlOnlyIdentity
+        if report.controlOnlyIdentity != nil {
+            for (bank, value) in controlOnlyUnidentifiedBankEdits {
+                saveControlOnlyMeterSource(value.byte, bank: bank, unit: unit, at: value.date)
+            }
+        }
+    }
+
+    private func saveControlOnlyMeterSource(_ value: UInt8, bank: Int, unit: ControlOnlyConnection, at date: Date = Date()) {
+        if let key = meterSourceKey(bank: bank, unit: unit) {
+            stateDefaults.set(Int(value), forKey: key)
+            stateDefaults.set(date, forKey: key + ".date")
+            controlOnlyUnidentifiedBankEdits[bank] = nil
+        } else {
+            controlOnlyUnidentifiedBankEdits[bank] = (value, date)
+        }
+    }
+
     @MainActor
-    func refreshControlOnlySettings(_ unit: ControlOnlyConnection, recallHeadphones: Bool = true) async {
+    func refreshControlOnlySettings(_ unit: ControlOnlyConnection, recallAtConnect: Bool = true) async {
         guard device === unit, !hardwareWritesSuspended else { return }
         let generation = unitAGeneration
         let wake = wakeValidationGeneration
@@ -151,10 +192,13 @@ extension AppState {
             device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         var missing = false
+        var bankBytes: [UInt8]?
         func read(_ request: USBControlRequest) async -> Data? {
             guard current() else { return nil }
             let data = try? await unit.read(request)
             if data == nil { missing = true }
+            if bankBytes == nil, request.request == SymphonyIOCommand.getCurrentPreferenceSettings.rawValue,
+               let data, data.count == 4 { bankBytes = Array(data.prefix(2)) }
             return data
         }
         func card(_ slot: UInt16) async -> IOCardType? {
@@ -171,17 +215,18 @@ extension AppState {
         typealias Choices = [(UInt8, String)]
         let switches: Choices = [(0, "Off"), (1, "On")]
         func appendEdit(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
-                        frontPanelRead: USBControlRequest? = nil, unavailable: Set<UInt8> = [], retryOnFailure: Bool = true,
+                        frontPanelRead: USBControlRequest? = nil, trimReadback: USBControlRequest? = nil, validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)? = nil, unavailable: Set<UInt8> = [], retryOnFailure: Bool = true,
                         edit: @escaping @MainActor (UInt8, ControlOnlyEdit) async throws -> Void) {
             guard let value else { missing = true; return }
             guard choices.contains(where: { $0.0 == value }) else { return }
             rows.append(ControlOnlySetting(key: key, area: area, choices: choices, value: value,
-                                           frontPanelRead: frontPanelRead, unavailable: unavailable, retryOnFailure: retryOnFailure, edit: edit))
+                                           frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: retryOnFailure, edit: edit))
         }
         func append(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
-                    frontPanelRead: USBControlRequest? = nil,
+                    frontPanelRead: USBControlRequest? = nil, trimReadback: USBControlRequest? = nil,
+                    validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)? = nil,
                     write: @escaping (UInt8, ControlOnlyConnection) async throws -> USBControlRequest) {
-            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, retryOnFailure: false) { value, edit in
+            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, retryOnFailure: false) { value, edit in
                 try await edit.write(write(value, edit.unit))
             }
         }
@@ -202,8 +247,8 @@ extension AppState {
             return value
         }
 
-        let rate = await read(SymphonyIORequestBuilder.getClockRateAndLock())
-        if current() { controlOnlyClock = ControlOnlyClock(rate) }
+        await refreshControlOnlyClock(unit)
+        if controlOnlyClock == nil { missing = true }
 
         if unit.identifier.mode == .proToolsHD {
             let op = SymphonyIOCommand.proToolsStarSync.rawValue
@@ -217,6 +262,7 @@ extension AppState {
         await property(.deviceSettings, .peakHold, holds, PropertyAddress(selector: .peakHoldMode))
         await property(.deviceSettings, .overHold, holds + [(3, "Auto clear")], PropertyAddress(selector: .oversHoldMode))
 
+        var meterBanks: [(bank: Int, address: PropertyAddress, reported: UInt8)] = []
         var savedHeadphones: [(Headphone, UInt8)] = []
         if unit.supportsMainOutputFormat {
             let mode = await read(SymphonyIORequestBuilder.getSpeakerMode())?.first
@@ -285,14 +331,10 @@ extension AppState {
                 }
                 if complete { assignments = table }
             }
-            let sources: Choices = SymphonyIOFrontPanelMeterSource.allCases.compactMap { source in
-                guard layout.hasMeterSource(UInt32(source.rawValue)) else { return nil }
-                return (source.rawValue, "\(source.isAnalog ? "Analog" : "Digital") \(source.isInput ? "in" : "out") \(source.firstChannel)–\(source.firstChannel + 7)")
-            }
             if SymphonyIOPropertyMapper.allowFrontPanelMeterWrites {
                 for bank in 1...2 {
-                    await property(.deviceSettings, .bank(bank), sources,
-                                   PropertyAddress(selector: .metersShowInput, element: UInt32(bank)))
+                    let address = PropertyAddress(selector: .metersShowInput, element: UInt32(bank))
+                    if let bankBytes { meterBanks.append((bank, address, bankBytes[bank - 1])) }
                 }
             }
             for (slot, board) in [layout.slot1, layout.slot2].enumerated() {
@@ -347,9 +389,10 @@ extension AppState {
                                                           by: spec.step).map { db in
                                 (UInt8(bitPattern: Int8((db / spec.step).rounded())), String(format: "%.1f dB", db))
                             }
-                            append(area, key(.trim), choices, trim[1]) { value, connection in
+                            append(area, key(.trim), choices, trim[1], trimReadback: query, validateTrim: { connection in
                                 guard try await connection.read(levelRead).first == byte else { throw DeviceConnectionError.notConnected }
-                                return SymphonyIORequestBuilder.setAnalogReferenceLevel(channel: UInt16(channel),
+                            }) { value, _ in
+                                SymphonyIORequestBuilder.setAnalogReferenceLevel(channel: UInt16(channel),
                                     isOutput: !input, type: byte, trimValue: value)
                             }
                         }
@@ -400,6 +443,25 @@ extension AppState {
             }
         }
         guard current() else { return }
+        controlOnlyLatestBanks = bankBytes
+        if controlOnlyConnectBanks == nil {
+            controlOnlyConnectBanks = bankBytes ?? []
+            let bytes = bankBytes?.map { String(format: "%02X", $0) }.joined(separator: " ") ?? "not read"
+            noteUSBEvent("Control-only connect 0xDE bank bytes: " + bytes)
+        }
+        if !meterBanks.isEmpty {
+            let choices: Choices = SymphonyIOFrontPanelMeterSource.allCases.compactMap { source in
+                layout.hasMeterSource(UInt32(source.rawValue)) ? (source.rawValue, Self.bankLabel(source.rawValue)) : nil
+            }
+            for (bank, address, reported) in meterBanks {
+                guard current() else { return }
+                let setSource: @MainActor (UInt8, ControlOnlyEdit) async throws -> Void = { value, edit in
+                    try await edit.write(SymphonyIOPropertyMapper.buildWriteRequest(for: address, value: .uint32(UInt32(value))))
+                }
+                appendEdit(.deviceSettings, .bank(bank), choices, reported, retryOnFailure: false, edit: setSource)
+            }
+        }
+        guard current() else { return }
         controlOnlyRows = rows
         for (hp, pair) in savedHeadphones {
             if controlOnlyAppliedRoutes[hp.destinations.left] != nil &&
@@ -408,15 +470,19 @@ extension AppState {
             // behind savedHeadphones), as the original: an unrelated setting
             // the unit does not answer must not keep the saved source from
             // being put back.
-            guard recallHeadphones else { missing = true; continue }
+            guard recallAtConnect else { missing = true; continue }
             for route in hdHeadphoneRoutes(hp, pair: pair) {
                 guard current() else { return }
                 let destination = route.data[0], source = route.data[1]
                 if controlOnlyAppliedRoutes[destination] == source { continue }
                 do {
                     try await unit.userWrite(route)
+                    guard current() else { return }
+                    controlOnlyConnectRoutes[destination] = true
                     noteHDHeadphoneRoute(route, token: unit.token)
                 } catch {
+                    guard current() else { return }
+                    controlOnlyConnectRoutes[destination] = false
                     missing = true
                     break
                 }
@@ -434,8 +500,24 @@ extension AppState {
     }
 
     private func noteHDHeadphoneRoute(_ route: USBControlRequest, token: UInt64) {
-        guard controlOnlyHeadphoneToken == token else { return }
+        guard controlOnlyAttachmentToken == token else { return }
         controlOnlyAppliedRoutes[route.data[0]] = route.data[1]
+    }
+
+    @MainActor
+    private func refreshControlOnlyClock(_ unit: ControlOnlyConnection) async {
+        let wake = wakeValidationGeneration
+        func current() -> Bool {
+            device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+        }
+        guard current() else { return }
+        let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
+        var updates: SymphonyIOParameterUpdates?
+        if current(), unit.supportsHDClockStatus,
+           let bytes = try? await unit.read(SymphonyIOParameterUpdates.readRequest) {
+            updates = SymphonyIOParameterUpdates(data: bytes)
+        }
+        if current() { controlOnlyClock = ControlOnlyClock(rate, mode: unit.identifier.mode, updates: updates) }
     }
 
     @MainActor
@@ -448,7 +530,8 @@ extension AppState {
         defer { if device === unit && wakeValidationGeneration == wake { controlOnlyBusy = false } }
         controlOnlyPanelPollAt = controlOnlyNow() + 10
         let area = selectedArea
-        guard area == .input || area == .output else { return }
+        await refreshControlOnlyClock(unit)
+        guard area == .input || (area == .output && unit.supportsMonitor) else { return }
         let gains = controlOnlyRows.filter { $0.frontPanelRead != nil && ($0.area == area || $0.area == .output) }
         for row in gains {
             guard current(), selectedArea == area, usbMeterWindowVisible(), let query = row.frontPanelRead else { return }
@@ -460,10 +543,6 @@ extension AppState {
                 controlOnlyRows.remove(at: index)
                 controlOnlyRetryAt = min(controlOnlyRetryAt, controlOnlyNow() + 2)
             }
-        }
-        if unit.identifier.mode == .standalone, current(), selectedArea == .input, usbMeterWindowVisible() {
-            let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
-            if current() { controlOnlyClock = ControlOnlyClock(rate) }
         }
     }
 
@@ -478,25 +557,36 @@ extension AppState {
                   ControlOnlyMonitor.permits(selector, value: value, format: page.reading(.speakerOutputMode),
                                              analog: page.layout?.analogOutputStripCount ?? 0) else { return }
         }
+        supersedeControlOnlyKnob(row.key)
         controlOnlyBusy = true
         let wake = wakeValidationGeneration
         let generation = unitAGeneration
         func current() -> Bool {
             device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
         }
+        var acknowledged = false
         do {
             let edit = ControlOnlyEdit(unit: unit, current: current) { route in
                 self.noteHDHeadphoneRoute(route, token: unit.token)
             }
+            try await row.validateTrim?(unit)
             try await apply(value, edit)
-            if current() { controlOnlyFailedEdits[row.id] = nil }
+            if current() {
+                acknowledged = true
+                controlOnlyFailedEdits[row.id] = nil
+                if case let .bank(bank) = row.key { saveControlOnlyMeterSource(value, bank: bank, unit: unit) }
+            }
         } catch {
             // The saved assignment may already match the menu even if a later
             // crosspoint failed. Leave the user a way to finish the operation.
             if current(), row.retryOnFailure { controlOnlyFailedEdits[row.id] = value }
         }
         guard current() else { return }
-        await refreshControlOnlySettings(unit, recallHeadphones: false)
+        await refreshControlOnlySettings(unit, recallAtConnect: false)
+        if current(), case let .bank(bank) = row.key {
+            let readback = controlOnlyLatestBanks?[bank - 1]
+            noteUSBEvent("Meter bank \(bank) edit: wrote \(value) (\(acknowledged ? "acknowledged" : "unconfirmed")), read-back \(readback.map(String.init) ?? "not read")")
+        }
     }
 
     @MainActor
@@ -507,16 +597,27 @@ extension AppState {
             self.device === unit && self.wakeValidationGeneration == wake && !self.hardwareWritesSuspended
         }, didRoute: { _ in })
         let changed = controlOnlyRows.filter {
-            if case let .channel(side, _, .trim) = $0.key { return side == area && $0.value != 0 }
+            if case let .channel(side, _, .trim) = $0.key, side == area {
+                supersedeControlOnlyKnob($0.key)
+                return $0.value != 0
+            }
             return false
         }
         guard !changed.isEmpty else { return }
         controlOnlyBusy = true
         for row in changed {
-            do { try await row.edit?(0, edit) }
+            do {
+                try await row.validateTrim?(unit)
+                try await row.edit?(0, edit)
+            }
             catch { break }
         }
-        if edit.current() { await refreshControlOnlySettings(unit, recallHeadphones: false) }
+        if edit.current() { await refreshControlOnlySettings(unit, recallAtConnect: false) }
+    }
+
+    private static func bankLabel(_ raw: UInt8) -> String {
+        guard let source = SymphonyIOFrontPanelMeterSource(rawValue: raw) else { return "Unknown" }
+        return "\(source.isAnalog ? "Analog" : "Digital") \(source.isInput ? "in" : "out") \(source.firstChannel)–\(source.firstChannel + 7)"
     }
 
     var controlOnlyDiagnostics: String? {
@@ -526,6 +627,31 @@ extension AppState {
                      "Firmware: \(report.firmware ?? "unavailable")",
                      "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
                      "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
+        lines.append("Helper version: \(report.version); token: \(report.token == 0 ? "zero" : "non-zero")")
+        let bytes = controlOnlyClock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
+        lines.append("0x51: \(bytes ?? "not read")")
+        if unit.identifier.mode == .proToolsHD {
+            let packet = controlOnlyClock?.updates.map { "source \($0.clockSource), external lock \($0.externalClockLocked ? 1 : 0), measured \($0.measuredSampleRate) Hz" }
+            lines.append("0x28: \(packet ?? "not read")")
+            if unit.supportsHeadphonesAndInserts {
+                let confirmed = controlOnlyConnectRoutes.values.filter { $0 }.count
+                lines.append("HD headphone source re-write: \(confirmed) of 4 destinations confirmed")
+                for destination in controlOnlyConnectRoutes.keys.sorted() where controlOnlyConnectRoutes[destination] == false {
+                    lines.append("HD headphone source re-write: failed destination \(destination)")
+                }
+            } else { lines.append("HD headphone source re-write: helper does not support it") }
+        }
+        func describe(_ byte: UInt8) -> String { "\(Self.bankLabel(byte)) (raw \(byte))" }
+        for bank in 1...2 {
+            let key = meterSourceKey(bank: bank, unit: unit)
+            let pending = controlOnlyUnidentifiedBankEdits[bank]
+            let byte = pending?.byte ?? key.flatMap { stateDefaults.object(forKey: $0) as? Int }.flatMap(UInt8.init(exactly:))
+            let date = pending?.date ?? key.flatMap { stateDefaults.object(forKey: $0 + ".date") as? Date }
+            let saved = byte.map { describe($0) + " at " + (date?.formatted() ?? "unknown time") }
+            lines.append("Bank \(bank) last set in Maestro: \(saved ?? "no recorded edit")")
+            let reported = controlOnlyConnectBanks.flatMap { $0.indices.contains(bank - 1) ? $0[bank - 1] : nil }
+            lines.append("Bank \(bank) unit reported at connect: \(reported.map(describe) ?? "not read")")
+        }
         if let hz = controlOnlyMeasuredRate { lines.append("Measured rate: \(hz) Hz") }
         lines += controlOnlyRows.map { "\($0.id): \($0.displayed)" }
         lines.append("Refused helper requests since launch: \(report.controlOnlyRefusedRequests)")

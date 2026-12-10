@@ -75,7 +75,7 @@ extension ControlOnlyPage {
     func monitorLevel(_ selector: AudioPropertySelector) -> Double {
         if let gesture = state.controlOnlyLevelGesture, gesture.unit === unit,
            gesture.row.key == ControlOnlyMonitor.key(selector) {
-            return -Double(gesture.lastAttenuation)
+            return -Double(gesture.lastValue)
         }
         return -Double(reading(selector) ?? 64)
     }
@@ -98,41 +98,122 @@ extension ControlOnlyPage {
 }
 
 /// Owned by one view so a disappearing knob cannot finish another view's drag.
-@MainActor
+@Observable @MainActor
 final class ControlOnlyKnobEdit {
-    private var dragging = false
+    @MainActor private struct Target {
+        let page: ControlOnlyPage
+        let row: ControlOnlySetting
+        let generation: UUID
+        let wake: Int
+        let id = UUID()
+
+        var current: Bool {
+            let state = page.state
+            return state.device === page.unit && state.unitAGeneration == generation &&
+                state.wakeValidationGeneration == wake && !state.hardwareWritesSuspended &&
+                state.controlOnlyKnobOwners[row.key] == id
+        }
+
+        func gesture(for byte: UInt8) -> ControlOnlyLevelGesture? {
+            guard current, let livePage = ControlOnlyPage(page.state), let live = livePage.settings[row.key],
+                  live.trimReadback?.value == row.trimReadback?.value,
+                  live.frontPanelRead?.request == row.frontPanelRead?.request,
+                  live.choices.contains(where: { $0.0 == byte }), !live.unavailable.contains(byte)
+            else { return nil }
+            return ControlOnlyLevelGesture(page: livePage, row: live)
+        }
+    }
+
+    private var target: Target?
+    private var draft: UInt8?
+    private var released: (target: Target, value: UInt8)?
+
+    private func draftValue(_ key: ControlOnlyKey?, page: ControlOnlyPage) -> UInt8? {
+        if let target, target.page.unit === page.unit, target.row.key == key, target.current { return draft }
+        if let released, released.target.page.unit === page.unit, released.target.row.key == key,
+           released.target.current { return released.value }
+        return nil
+    }
     private var drag: ControlOnlyLevelGesture?
 
-    func binding(_ selector: AudioPropertySelector, page: ControlOnlyPage) -> Binding<Double> {
-        Binding(get: { page.monitorLevel(selector) }, set: { [self] level in
-            guard level.isFinite else { return }
-            let attenuation = UInt8(min(64, max(0, -level.rounded())))
-            if dragging {
-                guard let drag, drag.unit === page.unit, drag.row.key == ControlOnlyMonitor.key(selector) else { return }
-                drag.send(attenuation)
-            } else if let single = ControlOnlyLevelGesture(page: page, selector: selector) {
-                single.send(attenuation)
-                Task { await single.finish() }
+    func binding(_ field: ControlOnlyChannelField, strip: ControlOnlyStrip) -> Binding<Double> {
+        let row = strip[field]
+        return Binding(get: {
+            let gesture = strip.page.state.controlOnlyLevelGesture
+            let byte = self.draftValue(row?.key, page: strip.page) ?? (gesture?.row.revision == row?.revision ? gesture?.lastValue : row?.value)
+            return field == .gain ? Double(byte ?? 0) : Double(Int8(bitPattern: byte ?? 0)) * strip.trimStep
+        }, set: { value in
+            guard let row, value.isFinite else { return }
+            let byte: UInt8?
+            if field == .gain {
+                byte = UInt8(exactly: InputChannelLogic.clampGain(value, level: strip.level).rounded())
+            } else {
+                byte = Int8(exactly: (value / strip.trimStep).rounded()).map(UInt8.init(bitPattern:))
             }
+            if let byte { self.send(byte, row: row, page: strip.page) }
         })
     }
 
+    func begin(_ field: ControlOnlyChannelField, strip: ControlOnlyStrip) {
+        begin(strip[field], page: strip.page)
+    }
+
+    func binding(_ selector: AudioPropertySelector, page: ControlOnlyPage) -> Binding<Double> {
+        Binding(get: { self.draftValue(ControlOnlyMonitor.key(selector), page: page).map { -Double($0) } ?? page.monitorLevel(selector) }, set: { level in
+            guard level.isFinite, let row = page.settings[ControlOnlyMonitor.key(selector)] else { return }
+            self.send(UInt8(min(64, max(0, -level.rounded()))), row: row, page: page)
+        })
+    }
+
+    private func send(_ byte: UInt8, row: ControlOnlySetting, page: ControlOnlyPage) {
+        let single = target == nil
+        if single { begin(row, page: page) }
+        guard let target, target.current, target.page.unit === page.unit, target.row.key == row.key else { return }
+        draft = byte
+        if drag == nil { drag = target.gesture(for: byte) }
+        drag?.send(byte)
+        if single { end() }
+    }
+
     func begin(_ selector: AudioPropertySelector, page: ControlOnlyPage) {
-        guard !dragging else { return }
-        dragging = true
-        drag = ControlOnlyLevelGesture(page: page, selector: selector)
+        begin(page.settings[ControlOnlyMonitor.key(selector)], page: page)
+    }
+
+    private func begin(_ row: ControlOnlySetting?, page: ControlOnlyPage) {
+        guard target == nil, let row, page.state.device === page.unit, !page.state.hardwareWritesSuspended else { return }
+        let next = Target(page: page, row: row, generation: page.state.unitAGeneration, wake: page.state.wakeValidationGeneration)
+        page.state.controlOnlyKnobOwners[row.key] = next.id
+        page.state.controlOnlyKnobWaiters.removeValue(forKey: row.key)?.resume()
+        target = next
+        drag = ControlOnlyLevelGesture(page: page, row: row)
     }
 
     @discardableResult
     func end() -> Task<Void, Never>? {
-        dragging = false
-        guard let drag else { return nil }
-        self.drag = nil
-        return Task { await drag.finish() }
+        guard let target else { return nil }
+        let value = draft
+        self.target = nil
+        draft = nil
+        if let drag {
+            self.drag = nil
+            return Task { await drag.finish() }
+        }
+        guard let value, target.current else { return nil }
+        released = (target, value)
+        return Task {
+            defer { if released?.target.id == target.id { released = nil } }
+            let state = target.page.state
+            while target.current && (state.controlOnlyBusy || state.controlOnlyLevelGesture != nil) {
+                await withCheckedContinuation { state.controlOnlyKnobWaiters[target.row.key] = $0 }
+            }
+            guard let final = target.gesture(for: value) else { return }
+            final.send(value)
+            await final.finish()
+        }
     }
 }
 
-/// One gesture owns a FIFO of changed knob samples. Every queued write is
+/// One gesture sends the latest sample after each write completes. Each write is
 /// scoped to the originating attachment and wake generation. Finish reads
 /// just this register, including when a write completed short or timed out.
 @Observable @MainActor
@@ -140,42 +221,67 @@ final class ControlOnlyLevelGesture {
     let unit: ControlOnlyConnection
     let row: ControlOnlySetting
     private let state: AppState
+    private let generation: UUID
     private let wake: Int
+    private let owner: UUID?
     private var tail: Task<Void, Never>?
-    private(set) var lastAttenuation: UInt8
+    private var pending: UInt8?
+    private var validated = false
+    private(set) var lastValue: UInt8
     private var failed = false
     private var finishing = false
 
-    init?(page: ControlOnlyPage, selector: AudioPropertySelector) {
-        guard let row = page.settings[ControlOnlyMonitor.key(selector)],
-              ControlOnlyMonitor.levels.contains(selector),
-              ControlOnlyMonitor.permits(selector, value: row.value, format: page.reading(.speakerOutputMode),
-                                         analog: page.layout?.analogOutputStripCount ?? 0),
-              page.state.controlOnlyLevelGesture == nil, !page.state.controlOnlyBusy,
+    convenience init?(page: ControlOnlyPage, selector: AudioPropertySelector) {
+        guard let row = page.settings[ControlOnlyMonitor.key(selector)] else { return nil }
+        self.init(page: page, row: row)
+    }
+
+    init?(page: ControlOnlyPage, row: ControlOnlySetting) {
+        switch row.key {
+        case let .monitor(selector) where ControlOnlyMonitor.levels.contains(selector):
+            guard ControlOnlyMonitor.permits(selector, value: row.value, format: page.reading(.speakerOutputMode),
+                                             analog: page.layout?.analogOutputStripCount ?? 0) else { return nil }
+        case .channel(_, _, .gain), .channel(_, _, .trim): break
+        default: return nil
+        }
+        guard page.state.controlOnlyLevelGesture == nil, !page.state.controlOnlyBusy,
               let currentRow = page.state.controlOnlyRows.first(where: { $0.revision == row.revision }),
               page.state.device === page.unit, !page.state.hardwareWritesSuspended else { return nil }
         unit = page.unit
         state = page.state
+        generation = state.unitAGeneration
         wake = state.wakeValidationGeneration
+        owner = state.controlOnlyKnobOwners[row.key]
         self.row = currentRow
-        lastAttenuation = currentRow.value
+        lastValue = currentRow.value
         state.controlOnlyLevelGesture = self
     }
 
     private var current: Bool {
-        state.device === unit && !state.hardwareWritesSuspended && state.wakeValidationGeneration == wake
-            && state.controlOnlyLevelGesture === self
+        state.device === unit && state.unitAGeneration == generation && !state.hardwareWritesSuspended && state.wakeValidationGeneration == wake
+            && state.controlOnlyLevelGesture === self && state.controlOnlyKnobOwners[row.key] == owner
     }
 
-    func send(_ attenuation: UInt8) {
-        guard !finishing, current, attenuation <= 64, attenuation != lastAttenuation, let apply = row.edit else { return }
-        lastAttenuation = attenuation
-        let previous = tail
+    func send(_ value: UInt8) {
+        guard !finishing, current, value != lastValue, row.choices.contains(where: { $0.0 == value }),
+              let apply = row.edit else { return }
+        lastValue = value
+        pending = value
+        guard tail == nil else { return }
         tail = Task {
-            await previous?.value
-            guard current, !failed else { return }
+            defer { tail = nil }
             let edit = ControlOnlyEdit(unit: unit, current: { self.current }, didRoute: { _ in })
-            do { try await apply(attenuation, edit) } catch { failed = true }
+            do {
+                guard current, !failed else { return }
+                if !validated {
+                    try await row.validateTrim?(unit)
+                    validated = true
+                }
+                while current, let next = pending {
+                    pending = nil
+                    try await apply(next, edit)
+                }
+            } catch { failed = true }
         }
     }
 
@@ -184,10 +290,11 @@ final class ControlOnlyLevelGesture {
         finishing = true
         await tail?.value
         defer { if state.controlOnlyLevelGesture === self { state.controlOnlyLevelGesture = nil } }
-        guard current, let request = row.frontPanelRead else { return }
-        let value = try? await unit.read(request).first
+        guard current, let request = row.trimReadback ?? row.frontPanelRead else { return }
+        let bytes = try? await unit.read(request)
+        let value = row.trimReadback == nil ? bytes?.first : (bytes?.first == 1 ? bytes?.last : nil)
         guard current, let i = state.controlOnlyRows.firstIndex(where: { $0.revision == row.revision }) else { return }
-        if let value, value <= 64 { state.controlOnlyRows[i].value = value }
+        if let value, row.choices.contains(where: { $0.0 == value }) { state.controlOnlyRows[i].value = value }
         else {
             state.controlOnlyRows.remove(at: i)
             state.controlOnlyRetryAt = min(state.controlOnlyRetryAt, state.controlOnlyNow() + 2)

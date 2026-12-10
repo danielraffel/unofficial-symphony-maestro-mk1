@@ -1857,25 +1857,16 @@ struct OutputChannelStripView: View {
     var controlStrip: ControlOnlyStrip?
     var rackHeight: CGFloat?
     var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
-    @State private var draftLevel: Double?
+    @State private var stripKnob = ControlOnlyKnobEdit()
 
-    // A control-only drag previews locally and commits once at release. A
-    // refresh after every drag sample would drop the final user selection.
     private func dragChanged(_ dragging: Bool) {
         guard let controlStrip else { return }
-        let confirmed = controlStrip.trim
-        if dragging {
-            draftLevel = confirmed
-        } else if let value = draftLevel {
-            draftLevel = nil
-            guard value != confirmed else { return }
-            onTrimChange?(value)
-        }
+        if dragging { stripKnob.begin(.trim, strip: controlStrip) } else { stripKnob.end() }
     }
 
     private var trimBinding: Binding<Double> {
-        Binding(get: { draftLevel ?? channel.trim }, set: { trim in
-            if draftLevel != nil { draftLevel = trim; return }
+        if let controlStrip { return stripKnob.binding(.trim, strip: controlStrip) }
+        return Binding(get: { channel.trim }, set: { trim in
             guard channel.trim != trim else { return }
             channel.trim = trim
             onTrimChange?(trim)
@@ -1992,6 +1983,7 @@ struct OutputChannelStripView: View {
                         thumbHeight: 20,
                         thumbWidth: 18
                     )
+                    .onDisappear { stripKnob.end() }
                     .transition(.opacity)
                     .maestroHelp("Trim Fader — trims the D/A conversion level in 0.1 dB steps "
                           + "(\(Self.rangeText(trimSpec.range))). The D/A meter shows the "

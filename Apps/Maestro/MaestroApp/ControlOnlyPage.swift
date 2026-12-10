@@ -205,7 +205,12 @@ struct ControlOnlyRack: View {
             while !Task.isCancelled, page.state.controlOnly === page.unit {
                 let next = clock.now + ControlOnlyMeterPoll.interval
                 await poll.tick(page.state, unit: page.unit, area: area)
-                let retry = poll.secondsUntilEligible(now: page.state.controlOnlyNow())
+                let now = clock.now
+                if now > next {
+                    // The page awaited the read. Count nominal ticks that elapsed during it.
+                    poll.missedDeadlines(1 + Int(next.duration(to: now) / ControlOnlyMeterPoll.interval))
+                }
+                let retry = min(10, poll.secondsUntilEligible(now: page.state.controlOnlyNow()))
                 try? await clock.sleep(until: max(next, clock.now + .seconds(retry)))
             }
         }
@@ -219,7 +224,6 @@ struct ControlOnlyRack: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(page.state.hardwareWritesSuspended)
-        .allowsHitTesting(!page.state.controlOnlyBusy)   // no grey flash on every edit
     }
 
     private func rack(_ strips: [ControlOnlyStrip], height: CGFloat) -> some View {

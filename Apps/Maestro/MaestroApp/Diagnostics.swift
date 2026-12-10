@@ -200,6 +200,83 @@ extension AppState {
         return report
     }
 
+    // Read the handle already selected by the mixer. Opening a new one here
+    // could claim legacy preferences just because someone opened Diagnostics.
+    var savedMixerDiagnostics: String {
+        var lines = ["Saved mixer state (levels in dB)"]
+        let legacy = MixerPreferences(legacyDefaults: stateDefaults, readOnly: true)
+        if let cached = cachedMixerPreferences, cached.key == mixerPreferencesCacheKey {
+            lines.append("Storage key: " + (cached.value.storageKey ?? "legacy global keys"))
+            lines += Self.savedMixerLevels(cached.value)
+        } else {
+            lines.append("Storage key: no mixer scope active for this connection")
+        }
+        if MixerPreferences.legacyKeys.contains(where: { legacy.object(forKey: $0) != nil }) {
+            lines += Self.savedMixerLevels(legacy).map { "Legacy " + $0 }
+        }
+        let owner = stateDefaults.string(forKey: "mixerWideState.migratedTo") ?? "none"
+        let receipt = stateDefaults.dictionary(forKey: "mixerWideState.migrationReceipt") != nil
+        lines.append("Migration owner: \(owner), receipt: \(receipt ? "present" : "absent")")
+        let recall = stateDefaults.bool(forKey: "openMostRecentSetupAtLaunch")
+        let exists = currentSetupURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        lines.append("Open most recent setup at launch: \(recall ? "on" : "off"), current setup file: \(exists ? "present" : "absent")")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func savedMixerLevels(_ preferences: MixerPreferences) -> [String] {
+        func strip(_ key: String) -> String? {
+            guard let data = preferences.data(forKey: key) else { return nil }
+            guard let value = try? JSONDecoder().decode(MixerChannelState.self, from: data) else { return "undecodable" }
+            return String(value.level)
+        }
+        var lines = (0..<2).map { mixer in
+            func number(_ key: String) -> String {
+                (preferences.object(forKey: "\(key)_\(mixer)") as? NSNumber)?.stringValue ?? "unset"
+            }
+            let indexed = strip(MixerStateSnapshot.softwareReturnKey(mixer: mixer)) ?? "unset"
+            return "Mixer \(mixer + 1): Software Return L \(number("mixerSWReturnLeftLevel")), R \(number("mixerSWReturnRightLevel")), strip \(indexed)"
+                + " | Master \(number("mixerMasterLevel")), L \(number("mixerMasterLeftLevel")), R \(number("mixerMasterRightLevel"))"
+        }
+        var pairSettings: [String] = []
+        if let shared = strip(MixerStateSnapshot.sharedSoftwareReturnKey) {
+            pairSettings.append("Shared Software Return strip: " + shared)
+        }
+        for (label, key) in [("Software Return", "mixerSWReturnFadersLinked"), ("Master", "mixerMasterFadersLinked")] {
+            if let linked = preferences.object(forKey: key) as? Bool {
+                pairSettings.append("\(label) linked: \(linked ? "yes" : "no")")
+            }
+        }
+        if !pairSettings.isEmpty { lines.append(pairSettings.joined(separator: ", ")) }
+        return lines
+    }
+
+    func noteUSBEvent(_ message: String) {
+        let line = "[\(Date().ISO8601Format())] \(message)"
+        print("[Maestro] " + line)
+        usbDiagnosticEvents.append(line)
+        if usbDiagnosticEvents.count > 128 { usbDiagnosticEvents.removeFirst() }
+    }
+
+    func noteMeterEvent(_ message: String) {
+        let line = "[\(Date().ISO8601Format())] \(message)"
+        print("[Maestro] " + line)
+        usbMeterEvents.append(line)
+        if usbMeterEvents.count > 60 { usbMeterEvents.removeFirst() }
+    }
+
+    func noteControlPresence(present: Bool, token: UInt64?) {
+        let result = "registry " + (present ? "present" : "absent") + ", helper token "
+            + (token.map { $0 == 0 ? "zero" : "non-zero" } ?? "not read")
+        guard result != lastControlPresence else { return }
+        lastControlPresence = result
+        noteUSBEvent("Control-only presence: " + result)
+    }
+
+    var usbLaunchDiagnostics: String {
+        let delay = firstControlConnect.map { String(format: "%.3f s after app launch", $0) } ?? "none"
+        return (["Control-only first connect: " + delay] + usbDiagnosticEvents + usbMeterEvents + MixerPreferences.launchLog).joined(separator: "\n")
+    }
+
     /// Hardware then software, in the shape someone can paste into a bug report:
     /// Device (name, connection, hardware ID, firmware, FPGA, cards, unit B,
     /// port 2), then Software (Maestro, macOS, audio path, driver extension,
@@ -217,6 +294,8 @@ extension AppState {
         }
         if !isControlOnlyUnit, let phantom = micPrePhantomDiagnostics { blocks.append(phantom) }
         blocks.append(softwareInfoReport.clipboardText)
+        if !isControlOnlyUnit { blocks.append(savedMixerDiagnostics) }
+        blocks.append(usbLaunchDiagnostics)
         // Not supported alongside Maestro (issue 31), so every report says
         // whether they are there. Omitted until the launch check has run.
         if let originalApogeeDrivers {

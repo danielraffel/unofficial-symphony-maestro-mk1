@@ -67,7 +67,7 @@ actor SimulatedControlOnlyTransport: XPCTransport {
         let outputBank = SymphonyIOMonitorDefaults.meterSourceBank2(hasAnalogOutputs: pair.analogOutputChannels > 0)
         preferences = [inputBank.rawValue, outputBank.rawValue, 2, 1]
         cards = [pair.slot1.rawValue, pair.slot2.rawValue]
-        report = XPCHelperVersionReply(version: 13, followFrontPanel: false,
+        report = XPCHelperVersionReply(version: 14, followFrontPanel: false,
             controlOnlyProductID: simulation.mode.productID, controlOnlyMode: simulation.mode,
             controlOnlyIdentity: 0x1234, controlOnlyHeadphonesAndInserts: true,
             controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
@@ -129,6 +129,9 @@ actor SimulatedControlOnlyTransport: XPCTransport {
     func helperVersionInfo() async -> XPCHelperVersionReply? { report }
 
     func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        if bRequest == 0x28, report.controlOnlyMode == .proToolsHD, wValue == 0, wIndex == 1, dataLength == 12 {
+            return XPCPropertyReply(status: 0, data: Data([0, 1, 0x77, 0, 0, 1, 0, 0, 0, 20, 0, 0]))
+        }
         guard let command = SymphonyIOCommand(rawValue: bRequest) else { throw DeviceConnectionError.notConnected }
         let key = Register(command, wValue, wIndex)
         let bytes: [UInt8]

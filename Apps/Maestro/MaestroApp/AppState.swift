@@ -322,6 +322,7 @@ final class AppState: @unchecked Sendable {
         unitAIdentityTask?.cancel()
         unitAIdentityTask = nil
         unitAGeneration = UUID()
+        wakeControlOnlyKnobs()
         usbIdentityRestoreGeneration = nil
         // A loss seen on the connection that is going away is not this new
         // connection's: its discovery restores the unit once.
@@ -481,26 +482,56 @@ final class AppState: @unchecked Sendable {
     var controlOnlyFailedEdits: [String: UInt8] = [:]
     var controlOnlyCards: (IOCardType?, IOCardType?) = (nil, nil)
     // Kept across reconnect/wake when the helper reports the same attachment.
-    @ObservationIgnored var controlOnlyHeadphoneToken: UInt64 = 0
+    @ObservationIgnored var controlOnlyAttachmentToken: UInt64 = 0
+    @ObservationIgnored var controlOnlyConnectBanks: [UInt8]?
+    @ObservationIgnored var controlOnlyLatestBanks: [UInt8]?
+    // A successful edit can precede the helper's first successful hardware ID read.
+    @ObservationIgnored var controlOnlyUnidentifiedBankEdits: [Int: (byte: UInt8, date: Date)] = [:]
+    @ObservationIgnored var controlOnlyConnectRoutes: [UInt8: Bool] = [:]
     @ObservationIgnored var controlOnlyAppliedRoutes: [UInt8: UInt8] = [:]
     @ObservationIgnored var controlOnlyRetryDelay = 0
     @ObservationIgnored var controlOnlyRetryAt: TimeInterval = .infinity
     @ObservationIgnored var controlOnlyPanelPollAt: TimeInterval = .infinity
-    @ObservationIgnored private var oldHelperProbeAt: TimeInterval = 0
+    @ObservationIgnored private var controlOnlyPresenceCheck: Task<Void, Never>?
     /// One probe connection reused until it binds to a unit, so a unit that
     /// has not answered yet does not cost a new helper connection per poll.
     @ObservationIgnored private var controlOnlyProbe: (any XPCTransport)?
-    var controlOnlyBusy = false
+    @ObservationIgnored let launchUptime = ProcessInfo.processInfo.systemUptime
+    @ObservationIgnored var firstControlConnect: TimeInterval?
+    @ObservationIgnored var lastControlPresence: String?
+    @ObservationIgnored var usbDiagnosticEvents: [String] = []
+    @ObservationIgnored var usbMeterEvents: [String] = []
+    @ObservationIgnored var usbMeterStatistics = MeterReadStatistics()
+    @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
+    @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
+
+    func supersedeControlOnlyKnob(_ key: ControlOnlyKey) {
+        controlOnlyKnobOwners.removeValue(forKey: key)
+        controlOnlyKnobWaiters.removeValue(forKey: key)?.resume()
+    }
+
+    func wakeControlOnlyKnobs() {
+        let waiters = controlOnlyKnobWaiters
+        controlOnlyKnobWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume() }
+    }
+
+    var controlOnlyBusy = false {
+        didSet { if !controlOnlyBusy { wakeControlOnlyKnobs() } }
+    }
     var controlOnlyReport: XPCHelperVersionReply?
     var controlOnlyMetersUnavailable = false
     @ObservationIgnored var controlOnlyMeterPoll: ControlOnlyMeterPoll?
-    var controlOnlyLevelGesture: ControlOnlyLevelGesture?
+    var controlOnlyLevelGesture: ControlOnlyLevelGesture? {
+        didSet { if controlOnlyLevelGesture == nil { wakeControlOnlyKnobs() } }
+    }
     var controlOnlyClock: ControlOnlyClock?
     var controlOnlyMeasuredRate: Int? { controlOnlyClock?.measuredRate }
     @ObservationIgnored private var controlOnlyMonitor: Task<Void, Never>?
-    @ObservationIgnored var reconnectUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
+    @ObservationIgnored var makeUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
     @ObservationIgnored var controlOnlyNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     @ObservationIgnored var bridgeWatchProbe: (@Sendable (AudioDeviceID) -> Bool)?
+    @ObservationIgnored var launchPCIIsPresent = { SystemExtensionInstaller.shared.isThunderBridgePresent() }
     @ObservationIgnored var controlOnlyDiscovery: () -> Bool = { IOUSBHostDiscovery.hasControlOnlyUnit() }
     @ObservationIgnored var controlOnlyTransport: @Sendable () -> any XPCTransport = { MachXPCTransport() }
     /// The debug card-simulation request this process was launched with, or nil.
@@ -510,11 +541,12 @@ final class AppState: @unchecked Sendable {
     /// board types can never be clobbered by a real `0xA1` read, and nothing the
     /// harness does can reach a real unit. See `CardSimulation`.
     let cardSimulation: CardConfiguration?
+    let stateDefaults: UserDefaults
+
     /// Per-channel saved state, scoped to the installed card pair.
-    /// See `ChannelStateStore` for the migration rules.
     var channelStateStore: ChannelStateStore {
         // The converter simulation keeps its own (`sim:`) state too.
-        ChannelStateStore(layout: cardLayout,
+        ChannelStateStore(defaults: stateDefaults, layout: cardLayout,
                           isSimulatingCards: cardSimulation != nil || connectionMode == .simulated,
                           identity: unitAIdentity,
                           awaitingIdentity: connectionMode == .hardware && unitAIdentityState == .pending && device != nil && cardLayout.converterLayout == nil && cardLayout.converter == nil,
@@ -642,8 +674,8 @@ final class AppState: @unchecked Sendable {
         didSet { if hp2Muted != oldValue { noteMonitorMute(.headphone2, muted: hp2Muted) } }
     }
     /// The setup file currently associated with the document window.
-    var currentSetupURL: URL? = AppState.loadCurrentSetupURL() {
-        didSet { UserDefaults.standard.set(currentSetupURL?.path, forKey: "currentSetupURL") }
+    var currentSetupURL: URL? {
+        didSet { stateDefaults.set(currentSetupURL?.path, forKey: "currentSetupURL") }
     }
     /// Whether a stored setup value changed since the last save or recall.
     var setupDocumentEdited = false
@@ -658,10 +690,10 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored private var setupEditRevision = 0
     var setupDocumentTitle: String { SetupDocumentTitle.title(for: currentSetupURL) }
 
-    static func loadCurrentSetupURL() -> URL? {
-        guard let path = UserDefaults.standard.string(forKey: "currentSetupURL"),
+    static func loadCurrentSetupURL(defaults: UserDefaults = .standard) -> URL? {
+        guard let path = defaults.string(forKey: "currentSetupURL"),
               FileManager.default.fileExists(atPath: path) else {
-            UserDefaults.standard.removeObject(forKey: "currentSetupURL")
+            defaults.removeObject(forKey: "currentSetupURL")
             return nil
         }
         return URL(fileURLWithPath: path)
@@ -2112,6 +2144,7 @@ final class AppState: @unchecked Sendable {
         // The wake generation advances before sleep, which can last well past the overlay delay.
         didSet {
             if hardwareSleepState != .awake {
+                controlOnlyClock = nil
                 controlOnlyLevelGesture = nil
                 controlOnlyMeterPoll?.stop(self)
             }
@@ -2505,7 +2538,7 @@ final class AppState: @unchecked Sendable {
     /// measurement, and `readCardTypes()` upgrades a slot to `.detected` only when
     /// a live read actually succeeds.
     func loadCachedBoardTypes() {
-        let defaults = UserDefaults.standard
+        let defaults = stateDefaults
         // Earlier versions cached "both slots empty" whenever the card-type read
         // went unanswered. That pair is not a reading of anything; restoring it
         // would label two failed reads as cached knowledge.
@@ -2532,7 +2565,7 @@ final class AppState: @unchecked Sendable {
         // a unit that never answered ended up "known" to have no cards.
         guard CardLayout.readingsDescribeAUnit(
             slot1: primaryBoardType, slot2: secondaryBoardType) else { return }
-        let defaults = UserDefaults.standard
+        let defaults = stateDefaults
         defaults.set(Int(primaryBoardType.rawValue), forKey: "cachedPrimaryBoardType")
         defaults.set(Int(secondaryBoardType.rawValue), forKey: "cachedSecondaryBoardType")
     }
@@ -2634,9 +2667,8 @@ final class AppState: @unchecked Sendable {
     private var unitOutputMeterWindowDurations: [TimeInterval] = []
     private var thunderboltOutputMeterWordsPollStamp: Int = -1
     private var thunderboltOutputMeterLayout: CardLayout?
-    /// Count of consecutive all-zero TDM reads. Used to detect when signal stops
-    /// and begin decaying held meter values (firmware returns zeros when idle too).
-    private var tdmZeroReadCount: Int = 0
+    /// Last update of each independently polled meter bank.
+    @ObservationIgnored var meterUpdatedAt: [KeyPath<AppState, [Double]>: TimeInterval] = [:]
 
     // MARK: - ASP Volume Sync
 
@@ -3029,7 +3061,9 @@ final class AppState: @unchecked Sendable {
         stride(from: 1, to: outputPeakHold.count, by: 2).map { outputPeakHold[$0] }.max() ?? -60.0
     }
 
-    init(arguments: [String] = CommandLine.arguments) {
+    init(arguments: [String] = CommandLine.arguments, defaults: UserDefaults = .standard) {
+        stateDefaults = defaults
+        currentSetupURL = Self.loadCurrentSetupURL(defaults: defaults)
         do {
             controlOnlySimulation = try ControlOnlySimulation.request(in: arguments)
         } catch {
@@ -3254,11 +3288,11 @@ final class AppState: @unchecked Sendable {
         if connectAtLaunch(discovered) {
             if let usb = device as? XPCDeviceConnection { await refreshUSBRestoreHold(usb) }
             viewReloadToken = UUID()
-        } else if await connectControlOnlyIfPresent() {
-            viewReloadToken = UUID()
         } else {
-            print("[Maestro] AppState.init: No Symphony IO device found via CoreAudio")
-            statusMessage = AppState.simulatedStatusMessage(configuration: nil)
+            launchDiscoveryInProgress = false
+            await pollControlOnlyPresence()
+            if isControlOnlyUnit { viewReloadToken = UUID() }
+            else if connectionMode == .disconnected { statusMessage = AppState.simulatedStatusMessage(configuration: nil) }
         }
     }
 
@@ -3270,13 +3304,17 @@ final class AppState: @unchecked Sendable {
     func connectControlOnlyIfPresent() async -> Bool {
         if controlOnlySimulation != nil { return isControlOnlyUnit }
         let generation = unitAGeneration
-        guard controlOnlyNow() >= oldHelperProbeAt, controlOnlyDiscovery() else { return false }
+        guard controlOnlyDiscovery() else {
+            noteControlPresence(present: false, token: nil)
+            return false
+        }
         let previous = device
         let transport: any XPCTransport
         if let bound = controlOnly?.transport { transport = bound }
         else if let probe = controlOnlyProbe { transport = probe }
         else { transport = controlOnlyTransport(); controlOnlyProbe = transport }
         guard let info = await transport.helperVersionInfo() else {
+            noteControlPresence(present: true, token: nil)
             // No reply: the helper may have gone. Probe on a new connection next time.
             if controlOnly == nil { controlOnlyProbe = nil }
             return false
@@ -3287,18 +3325,18 @@ final class AppState: @unchecked Sendable {
             if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
             return false
         }
+        noteControlPresence(present: true, token: info.token)
         guard info.version >= ControlOnlyConnection.minimumHelperVersion else {
-            oldHelperProbeAt = controlOnlyNow() + 30
+            // Keep the probe peer. A helper upgrade can answer the next poll.
             return false
         }
         if let unit = controlOnly, isControlOnlyUnit,
            controlOnlyReport?.token == info.token, controlOnly?.identifier.productID == info.controlOnlyProductID,
            controlOnly?.identifier.mode == info.controlOnlyMode {
-            controlOnlyReport = info
-            unitAIdentity = info.controlOnlyIdentity
+            updateControlOnlyReport(info, unit: unit)
             if !controlOnlyBusy, controlOnlyLevelGesture == nil {
                 if controlOnlyNow() >= controlOnlyRetryAt { await refreshControlOnlySettings(unit) }
-                else if controlOnlyNow() >= controlOnlyPanelPollAt, (selectedArea == .input || (unit.supportsMonitor && selectedArea == .output)), usbMeterWindowVisible() {
+                else if controlOnlyNow() >= controlOnlyPanelPollAt, usbMeterWindowVisible() {
                     await refreshControlOnlyFrontPanel(unit)
                 }
             }
@@ -3327,6 +3365,8 @@ final class AppState: @unchecked Sendable {
     }
 
     private func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply) {
+        if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
+        noteControlPresence(present: true, token: report.token)
         device = connection
         controlOnlyRows = []
         controlOnlyBusy = false
@@ -3336,7 +3376,6 @@ final class AppState: @unchecked Sendable {
         controlOnlyRetryAt = .infinity
         deviceInfoSnapshot = nil
         activeAudioDeviceID = nil
-        controlOnlyReport = report
         controlOnlyMetersUnavailable = false
         controlOnlyMeterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
         inputMeterLevels = []
@@ -3344,12 +3383,16 @@ final class AppState: @unchecked Sendable {
         digitalInputMeterLevels = []
         digitalOutputMeterLevels = []
         clearDisplayedMeterHolds()
-        if controlOnlyHeadphoneToken != report.token {
-            controlOnlyHeadphoneToken = report.token
+        if controlOnlyAttachmentToken != report.token {
+            controlOnlyAttachmentToken = report.token
+            controlOnlyConnectBanks = nil
+            controlOnlyLatestBanks = nil
+            controlOnlyUnidentifiedBankEdits.removeAll()
+            controlOnlyConnectRoutes.removeAll()
             controlOnlyAppliedRoutes.removeAll()
             controlOnlyFailedEdits.removeAll()
         }
-        unitAIdentity = report.controlOnlyIdentity
+        updateControlOnlyReport(report, unit: connection)
         transportType = .usb
         transportPresent = true
         connectionMode = controlOnlySimulation == nil ? .hardware : .simulated
@@ -3373,8 +3416,22 @@ final class AppState: @unchecked Sendable {
 
     @MainActor
     func pollControlOnlyPresence() async {
-        guard cardSimulation == nil, !isReconnecting, !hardwareWritesSuspended,
-              !launchDiscoveryPending, !launchDiscoveryInProgress, connectionMode == .disconnected || isControlOnlyUnit else { return }
+        if let check = controlOnlyPresenceCheck {
+            await check.value
+            return
+        }
+        guard cardSimulation == nil, !isReconnecting, !hardwareWritesSuspended, !Task.isCancelled,
+              !launchDiscoveryPending, connectionMode == .disconnected || isControlOnlyUnit else { return }
+        // Preserve the existing PCI priority while HAL enumerates its devices.
+        guard !launchDiscoveryInProgress || !launchPCIIsPresent() else { return }
+        let check = Task { @MainActor in await checkControlOnlyPresence() }
+        controlOnlyPresenceCheck = check
+        defer { controlOnlyPresenceCheck = nil }
+        await check.value
+    }
+
+    @MainActor
+    private func checkControlOnlyPresence() async {
         let previous = controlOnly
         if await connectControlOnlyIfPresent() { return }
         if let previous, device === previous, isControlOnlyUnit, !isReconnecting, !Task.isCancelled, !hardwareWritesSuspended {
@@ -3429,7 +3486,7 @@ final class AppState: @unchecked Sendable {
                 }
             } else {
                 // ── USB path: XPC proxy → USB vendor EP0 commands
-                let xpcDevice = XPCDeviceConnection(identifier: identifier,
+                let xpcDevice = makeUSBConnection?(identifier) ?? XPCDeviceConnection(identifier: identifier,
                         settingsStore: DeviceSettingsStore())
                 self.device = xpcDevice
                 self.connectionMode = .hardware
@@ -4607,7 +4664,7 @@ final class AppState: @unchecked Sendable {
                     // Nothing is sent to a unit that is still starting up.
                     await waitForUSBUnitToSettle()
                     guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
-                    let xpcDevice = reconnectUSBConnection?(identifier) ?? XPCDeviceConnection(identifier: identifier,
+                    let xpcDevice = makeUSBConnection?(identifier) ?? XPCDeviceConnection(identifier: identifier,
                         settingsStore: DeviceSettingsStore())
                     self.device = xpcDevice
                     self.connectionMode = .hardware
@@ -4784,6 +4841,11 @@ final class AppState: @unchecked Sendable {
                     ? USBMeterPlan.plan(area: self.selectedArea, windowVisible: self.usbMeterWindowVisible(),
                                         outputGroupUsable: !self.tdmOutputMeteringUnavailable)
                     : nil
+                if let usbPlan, usbPlan.active {
+                    if let line = self.usbMeterStatistics.tick("USB Audio", now: self.controlOnlyNow()) {
+                        self.noteMeterEvent(line)
+                    }
+                } else { self.usbMeterStatistics = MeterReadStatistics() }
                 if let usbPlan, !usbPlan.active {
                     // No meter on screen: nothing is read from the unit. The
                     // unit's health is watched by `startUSBHealthTick`.
@@ -4836,7 +4898,6 @@ final class AppState: @unchecked Sendable {
                         // routing for a few samples" (SymphonyIOMeterManager.cpp:159-163).
                         // Everything read on the switching cycle is discarded.
                         let routingSwitched = (self.lastMeterPollWantedOutput != wantsOutput)
-                        self.lastMeterPollWantedOutput = wantsOutput
 
                         var inVal: PropertyValue? = nil
                         var outVal: PropertyValue? = nil
@@ -4844,8 +4905,7 @@ final class AppState: @unchecked Sendable {
 
                         if wantsOutput {
                             if hwOutputUsable {
-                                outVal = try await xpcDev.getProperty(
-                                    PropertyAddress(selector: .meterData, scope: .output))
+                                outVal = try await self.readUSBMeter(xpcDev, scope: .output)
                                 // Residue check before anything else looks at the bytes.
                                 if case .data(let reply)? = outVal, !self.tdmOutputReplyLogged, !routingSwitched {
                                     self.tdmOutputReplyLogged = true
@@ -4873,15 +4933,16 @@ final class AppState: @unchecked Sendable {
                             // state, so reading both in one cycle costs nothing:
                             // the routing does not change between them, which is
                             // precisely what lets the second read see a refresh.
-                            inVal = try await xpcDev.getProperty(
-                                PropertyAddress(selector: .meterData, scope: .input))
+                            inVal = try await self.readUSBMeter(xpcDev, scope: .input)
                             // Mixer meters are shown on the Mixer page only.
                             if hwOutputUsable, usbPlan.mixer {
-                                mixVal = try await xpcDev.getProperty(
-                                    PropertyAddress(selector: .meterData, scope: .global))
+                                mixVal = try await self.readUSBMeter(xpcDev, scope: .global)
                             }
                         }
-                        if usbPlan.reads > 0 { self.noteUSBReadSucceeded() }
+                        if usbPlan.reads > 0 {
+                            self.lastMeterPollWantedOutput = wantsOutput
+                            self.noteUSBReadSucceeded()
+                        }
                         if routingSwitched {
                             inVal = nil; outVal = nil; mixVal = nil
                         }
@@ -4891,44 +4952,32 @@ final class AppState: @unchecked Sendable {
                         // only software-meter call in the cycle; SW Return L/R are
                         // channels 0/1 of it.
                         let softwareOutputPeaks = await xpcDev.getSoftwareOutputPeaks()
-                        // FPGA meter registers return all-zero when no new data is ready.
-                        // Real data arrives ~3Hz (every ~300ms). All-zero means "no update" —
-                        // NOT silence. Skip zero reads to hold the last valid meter values.
-                        // After 20+ consecutive zero reads (~1s), start decaying toward silence
-                        // so meters don't hang when signal truly stops.
-                        let inHasData: Bool
-                        if let inVal, case .data(let inBytes) = inVal,
-                           !inBytes.allSatisfy({ $0 == 0 }) {
+                        // A valid zero word is silence. Only the routing-switch reply is discarded.
+                        if let inVal, case .data(let inBytes) = inVal {
                             let analog = self.tdmMeterReadings(from: inBytes, count: self.inputMeterLevels.count,
                                                                isInput: true)
                             newInput = analog.map(\.level)
                             let digital = TDMMeterPayload.digitalReadings(inBytes, layout: self.cardLayout,
                                                                          isInput: true)
                             self.digitalInputMeterLevels = self.smoothMeterLevels(
-                                self.digitalInputMeterLevels, raw: digital.map(\.level))
+                                \.digitalInputMeterLevels, raw: digital.map(\.level))
                             over[.input] = Self.overChannels(analog)
                             over[.digitalInput] = Self.overChannels(digital)
-                            inHasData = true
                         } else {
                             newInput = self.inputMeterLevels
-                            inHasData = false
                         }
-                        let outHasData: Bool
-                        if let outVal, case .data(let outBytes) = outVal,
-                           !outBytes.allSatisfy({ $0 == 0 }) {
+                        if let outVal, case .data(let outBytes) = outVal {
                             let analog = self.tdmMeterReadings(from: outBytes, count: self.outputMeterLevels.count,
                                                                isInput: false)
                             newOutput = analog.map(\.level)
                             let digital = TDMMeterPayload.digitalReadings(outBytes, layout: self.cardLayout,
                                                                          isInput: false)
                             self.digitalOutputMeterLevels = self.smoothMeterLevels(
-                                self.digitalOutputMeterLevels, raw: digital.map(\.level))
+                                \.digitalOutputMeterLevels, raw: digital.map(\.level))
                             over[.output] = Self.overChannels(analog)
                             over[.digitalOutput] = Self.overChannels(digital)
-                            outHasData = true
                         } else {
                             newOutput = self.outputMeterLevels
-                            outHasData = false
                         }
                         // Software output meters once the hardware group is known
                         // to be residue: each output shows the level of the source
@@ -4936,43 +4985,23 @@ final class AppState: @unchecked Sendable {
                         // would (SymphonyIOAudioRouteManager.cpp:672-715), using
                         // the proxy's per-USB-channel peaks as the source levels.
                         // Updated on every page so Input/Output tab bars stay live.
-                        var softwareOutputApplied = false
                         if !hwOutputUsable, let peaks = softwareOutputPeaks {
                             self.refreshSoftwareOutputRoutesIfNeeded(pollCount: pollCount)
                             newOutput = self.softwareOutputLevels(peaks: peaks, count: self.outputMeterLevels.count)
                             self.digitalOutputMeterLevels = self.smoothMeterLevels(
-                                self.digitalOutputMeterLevels,
+                                \.digitalOutputMeterLevels,
                                 raw: self.softwareDigitalOutputLevels(peaks: peaks))
-                            softwareOutputApplied = true
-                        }
-                        // Track consecutive zero HARDWARE reads to detect when signal
-                        // stops. Software output levels are authoritative and do not
-                        // feed this counter -- otherwise a live software path would
-                        // keep silent hardware inputs from ever decaying.
-                        if inHasData || outHasData {
-                            self.tdmZeroReadCount = 0
-                        } else {
-                            self.tdmZeroReadCount += 1
-                            // After ~1s of all-zero reads (20 × 50ms), decay held values
-                            if self.tdmZeroReadCount > 20 {
-                                let silence = [Double](repeating: -60.0, count: newInput.count)
-                                newInput = silence
-                                if !softwareOutputApplied {
-                                    let silenceOut = [Double](repeating: -60.0, count: newOutput.count)
-                                    newOutput = silenceOut
-                                }
-                            }
                         }
                         // Mixer TDM meters (group 2) — SW Return + Master per mixer.
                         // Already fetched above alongside input when the visible
                         // page needs them; only the first 8 words are meaningful
                         // regardless of the length the firmware reports.
-                        if let mixVal, case .data(let mixBytes) = mixVal,
-                           !mixBytes.allSatisfy({ $0 == 0 }) {
+                        var rawMixer: [Double]?
+                        if let mixVal, case .data(let mixBytes) = mixVal {
                             let readings = TDMMeterPayload.mixerReadings(mixBytes)
-                            var rawMixer = readings.map(\.level)
+                            var hardware = readings.map(\.level)
                             over[.mixer] = Self.overChannels(readings)
-                            if !self.usbUnitMixerMetersSeen {
+                            if !self.usbUnitMixerMetersSeen, mixBytes.contains(where: { $0 != 0 }) {
                                 self.usbUnitMixerMetersSeen = true
                                 print("[MeterPoll] USB: the unit reports mixer meters; Software Return and Master meters read from it. First reply: "
                                     + mixBytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))
@@ -4981,18 +5010,15 @@ final class AppState: @unchecked Sendable {
                             // before the strip's fader and mute: with
                             // Pre-Mute Metering off, show what the strip
                             // passes on, as the input strips do.
-                            if rawMixer.count >= 4 {
+                            if hardware.count >= 4 {
                                 for mixer in 0..<2 {
                                     let trim = self.softwareReturnMeterGains[mixer]
                                     for (slot, gain) in [(mixer * 2, trim.left), (mixer * 2 + 1, trim.right)] {
-                                        rawMixer[slot] = gain <= 0 ? -60.0 : max(-60.0, rawMixer[slot] + 20.0 * log10(gain))
+                                        hardware[slot] = gain <= 0 ? -60.0 : max(-60.0, hardware[slot] + 20.0 * log10(gain))
                                     }
                                 }
                             }
-                            self.mixerMeterLevels = self.smoothMeterLevels(self.mixerMeterLevels, raw: rawMixer)
-                        } else if self.tdmZeroReadCount > 20 {
-                            let silenceMix = [Double](repeating: -60.0, count: 8)
-                            self.mixerMeterLevels = self.smoothMeterLevels(self.mixerMeterLevels, raw: silenceMix)
+                            rawMixer = hardware
                         }
 
                         // Software return meters — measured in proxy render callback.
@@ -5000,55 +5026,24 @@ final class AppState: @unchecked Sendable {
                         // FPGA meter tap configuration (which requires XLink register
                         // writes, not possible via USB EP0).
                         // Only until the unit has shown it reports these itself.
-                        if !self.usbUnitMixerMetersSeen, let peaks = softwareOutputPeaks, peaks.count >= 2 {
-                            // Each mixer can select a different USB playback pair through
-                            // AEsR.  The proxy reports one peak pair per USB pair, so do
-                            // not mirror channels 0/1 into both mixer strips.
-                            func softwareReturnPeaks(mixer: Int) -> (Float, Float) {
+                        if !self.usbUnitMixerMetersSeen || !hwOutputUsable {
+                            var blended = rawMixer ?? Array(repeating: -60.0, count: 8)
+                            let peaks = softwareOutputPeaks ?? []
+                            for mixer in 0..<2 {
                                 let source = self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)")
-                                let left = source * 2
-                                guard left >= 0, left + 1 < peaks.count else { return (0, 0) }
-                                return (peaks[left], peaks[left + 1])
+                                for side in 0..<2 {
+                                    let slot = 2 * mixer + side
+                                    let peak: Float = (0..<(peaks.count / 2)).contains(source) ? peaks[2 * source + side] : 0
+                                    blended[slot] = SoftwareOutputMeterMap.dBFS(linearPeak: peak)
+                                    blended[4 + slot] = USBMasterMeter.level(
+                                        unitMaster: blended[4 + slot], softwareReturnPeak: peak,
+                                        gain: self.usbMasterMeterGains[mixer])
+                                }
                             }
-                            let mixer0Linear = softwareReturnPeaks(mixer: 0)
-                            let mixer1Linear = softwareReturnPeaks(mixer: 1)
-                            let mixer0Peaks = (SoftwareOutputMeterMap.dBFS(linearPeak: mixer0Linear.0),
-                                               SoftwareOutputMeterMap.dBFS(linearPeak: mixer0Linear.1))
-                            let mixer1Peaks = (SoftwareOutputMeterMap.dBFS(linearPeak: mixer1Linear.0),
-                                               SoftwareOutputMeterMap.dBFS(linearPeak: mixer1Linear.1))
-
-                            // Slots [0..1] = Mixer 0 SW Return L/R, [2..3] = Mixer 1 SW Return L/R.
-                            if self.mixerMeterLevels.count >= 4 {
-                                // Software peaks arrive from the proxy render callback and are
-                                // reset on every read.  Do not assign them directly: unlike the
-                                // TDM path, that made SW Return flash between callback windows
-                                // while Master used the normal meter decay.  Keep the same
-                                // snap-up/decay contract for every mixer meter source.
-                                let swL0 = self.smoothMeterLevels([self.mixerMeterLevels[0]], raw: [mixer0Peaks.0])[0]
-                                let swR0 = self.smoothMeterLevels([self.mixerMeterLevels[1]], raw: [mixer0Peaks.1])[0]
-                                let swL1 = self.smoothMeterLevels([self.mixerMeterLevels[2]], raw: [mixer1Peaks.0])[0]
-                                let swR1 = self.smoothMeterLevels([self.mixerMeterLevels[3]], raw: [mixer1Peaks.1])[0]
-                                self.mixerMeterLevels[0] = swL0
-                                self.mixerMeterLevels[1] = swR0
-                                self.mixerMeterLevels[2] = swL1
-                                self.mixerMeterLevels[3] = swR1
-                            }
-                            // Blend SW Return into Master meter (slots [4..7]).
-                            // The helper's peaks are taken before the unit's
-                            // mixer, so each mixer's part goes through that
-                            // mixer's Software Return fader and mute and its
-                            // Master fader first (USBMasterMeter).
-                            if self.mixerMeterLevels.count >= 8 {
-                                let gains = self.usbMasterMeterGains
-                                self.mixerMeterLevels[4] = USBMasterMeter.level(
-                                    unitMaster: self.mixerMeterLevels[4], softwareReturnPeak: mixer0Linear.0, gain: gains[0])
-                                self.mixerMeterLevels[5] = USBMasterMeter.level(
-                                    unitMaster: self.mixerMeterLevels[5], softwareReturnPeak: mixer0Linear.1, gain: gains[0])
-                                self.mixerMeterLevels[6] = USBMasterMeter.level(
-                                    unitMaster: self.mixerMeterLevels[6], softwareReturnPeak: mixer1Linear.0, gain: gains[1])
-                                self.mixerMeterLevels[7] = USBMasterMeter.level(
-                                    unitMaster: self.mixerMeterLevels[7], softwareReturnPeak: mixer1Linear.1, gain: gains[1])
-                            }
+                            rawMixer = blended
+                        }
+                        if let rawMixer {
+                            self.mixerMeterLevels = self.smoothMeterLevels(\.mixerMeterLevels, raw: rawMixer)
                         }
                     } catch {
                         // A failed read: `USBLossDetector` decides whether
@@ -5163,9 +5158,9 @@ final class AppState: @unchecked Sendable {
                         }
                         if self.activeUnit == .b, let unitOutputs {
                             self.unitBOutputMeterLevels = self.smoothMeterLevels(
-                                self.unitBOutputMeterLevels, raw: unitOutputs.analog)
+                                \.unitBOutputMeterLevels, raw: unitOutputs.analog)
                             self.unitBDigitalOutputMeterLevels = self.smoothMeterLevels(
-                                self.unitBDigitalOutputMeterLevels, raw: unitOutputs.digital)
+                                \.unitBDigitalOutputMeterLevels, raw: unitOutputs.digital)
                         }
                         if self.activeUnit == .a, let unitOutputs {
                             // The Symphony's own meters, taken at each output.
@@ -5173,12 +5168,12 @@ final class AppState: @unchecked Sendable {
                                 $0 < unitOutputs.analog.count ? unitOutputs.analog[$0] : -60.0
                             }
                             self.digitalOutputMeterLevels = self.smoothMeterLevels(
-                                self.digitalOutputMeterLevels, raw: unitOutputs.digital)
+                                \.digitalOutputMeterLevels, raw: unitOutputs.digital)
                         } else if let outputWords {
                             newOutput = ThunderboltOutputMeterMap.levels(
                                 outputWords.analog, count: self.outputMeterLevels.count, level: dbW)
                             self.digitalOutputMeterLevels = self.smoothMeterLevels(
-                                self.digitalOutputMeterLevels,
+                                \.digitalOutputMeterLevels,
                                 raw: ThunderboltOutputMeterMap.levels(outputWords.digital, level: dbW))
                         } else {
                             // Cards or table not known yet, or converters:
@@ -5217,7 +5212,7 @@ final class AppState: @unchecked Sendable {
                         newInput = ThunderboltInputMeterMap.stripLevels(
                             host: hostInputs, words: meterWords, count: self.inputMeterLevels.count)
                         self.digitalInputMeterLevels = self.smoothMeterLevels(
-                            self.digitalInputMeterLevels,
+                            \.digitalInputMeterLevels,
                             raw: ThunderboltInputMeterMap.digitalLevels(host: hostInputs, words: meterWords))
                         // Keep the clip flag on the same routed word as the Mixer strip.
                         if overSources.mixer {
@@ -5237,27 +5232,8 @@ final class AppState: @unchecked Sendable {
                         // host-playback peaks as a bounded fallback. This is
                         // also the correct source for SW Return because that
                         // strip represents host playback before the card mixer.
-                        if let softwarePeaks = self.hardwareSoftwarePeaks(self.meterDevice?.softwareOutputPeaks()),
-                           softwarePeaks.count >= 2 {
-                            func softwareReturnDBFS(mixer: Int, post: Bool = false) -> (Double, Double) {
-                                let source = self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)")
-                                let left = source * 2
-                                guard left >= 0, left + 1 < softwarePeaks.count else {
-                                    return (-60.0, -60.0)
-                                }
-                                // Mirror what the card mixer delivers: USB meters
-                                // SW Return after its level and mute, so
-                                // apply the same trims to the host-playback peaks
-                                // here (SoftwareReturnMeterGain) rather than
-                                // showing the pre-mixer signal.
-                                let trim = (post ? self.softwareReturnPostFaderGains : self.softwareReturnMeterGains)[min(max(0, mixer), 1)]
-                                return (
-                                    SoftwareOutputMeterMap.dBFS(linearPeak: softwarePeaks[left] * Float(trim.left)),
-                                    SoftwareOutputMeterMap.dBFS(linearPeak: softwarePeaks[left + 1] * Float(trim.right))
-                                )
-                            }
-                            let mixer0Peaks = softwareReturnDBFS(mixer: 0)
-                            let mixer1Peaks = softwareReturnDBFS(mixer: 1)
+                        let softwarePeaks = self.hardwareSoftwarePeaks(self.meterDevice?.softwareOutputPeaks())
+                        if let softwarePeaks, softwarePeaks.count >= 2 {
                             // Prefer the software source when the FPGA snapshot
                             // is all silence. Keep real FPGA values when present.
                             if unitOutputs != nil {
@@ -5278,23 +5254,6 @@ final class AppState: @unchecked Sendable {
                                 newOutput = self.linearMeterLevels(
                                     from: softwarePeaks, count: self.outputMeterLevels.count)
                             }
-                            if self.mixerMeterLevels.count >= 4 {
-                                var rawMixer = self.mixerMeterLevels
-                                rawMixer[0] = max(rawMixer[0], mixer0Peaks.0)
-                                rawMixer[1] = max(rawMixer[1], mixer0Peaks.1)
-                                rawMixer[2] = max(rawMixer[2], mixer1Peaks.0)
-                                rawMixer[3] = max(rawMixer[3], mixer1Peaks.1)
-                                if self.mixerMeterLevels.count >= 8 {
-                                    let post0 = softwareReturnDBFS(mixer: 0, post: true)
-                                    let post1 = softwareReturnDBFS(mixer: 1, post: true)
-                                    rawMixer[4] = max(rawMixer[4], post0.0)
-                                    rawMixer[5] = max(rawMixer[5], post0.1)
-                                    rawMixer[6] = max(rawMixer[6], post1.0)
-                                    rawMixer[7] = max(rawMixer[7], post1.1)
-                                }
-                                self.mixerMeterLevels = self.smoothMeterLevels(
-                                    self.mixerMeterLevels, raw: rawMixer)
-                            }
                         }
                         // Mixer meters: SW Return (Mix 1) L/R = playback 64/65;
                         // master outputs are two stereo pairs in the FPGA meter
@@ -5304,7 +5263,7 @@ final class AppState: @unchecked Sendable {
                         // assigning these words directly made a one-poll zero or
                         // torn value appear as an intermittent blink in Maestro.
                         if self.mixerMeterLevels.count >= 6 {
-                            var rawMixer = self.mixerMeterLevels
+                            var rawMixer = Array(repeating: -60.0, count: self.mixerMeterLevels.count)
                             // Playback words 64/65 are the host signal before the
                             // card mixer's level/pan/mute; apply the strip's trims
                             // so the SW Return meters read as they do on USB.
@@ -5313,65 +5272,40 @@ final class AppState: @unchecked Sendable {
                             func trimmed(_ dB: Double, _ gain: Double) -> Double {
                                 gain <= 0 ? -60.0 : max(-60.0, dB + 20.0 * log10(gain))
                             }
-                            var mixerOvers: Set<Int> = []
-                            for mixer in 0..<2 {
-                                let trim = self.softwareReturnMeterGains[mixer]
-                                let word = SoftwareReturnMeterGain.playbackWord(
-                                    source: self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)"))
-                                rawMixer[mixer * 2] = trimmed(dbW(word), trim.left)
-                                rawMixer[mixer * 2 + 1] = trimmed(dbW(word + 1), trim.right)
-                                if isOver(word) { mixerOvers.insert(mixer * 2) }
-                                if isOver(word + 1) { mixerOvers.insert(mixer * 2 + 1) }
-                            }
                             rawMixer[4] = dbW(128); rawMixer[5] = dbW(129)
                             if self.mixerMeterLevels.count >= 8 {
                                 rawMixer[6] = dbW(130); rawMixer[7] = dbW(131)
+                            }
+                            var mixerOvers: Set<Int> = []
+                            for mixer in 0..<2 {
+                                let trim = self.softwareReturnMeterGains[mixer]
+                                let selected = self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)")
+                                let word = SoftwareReturnMeterGain.playbackWord(source: selected)
+                                let source = max(0, min(self.softwareReturnPairCount - 1, selected))
+                                let post = self.softwareReturnPostFaderGains[mixer]
+                                for side in 0..<2 {
+                                    let slot = mixer * 2 + side
+                                    let gain = side == 0 ? trim.left : trim.right
+                                    let masterGain = side == 0 ? post.left : post.right
+                                    let index = source * 2 + side
+                                    let peak = softwarePeaks.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+                                    let hostDB = peak.flatMap { $0.isFinite ? Double($0) : nil } ?? -Double.infinity
+                                    rawMixer[slot] = max(trimmed(dbW(word + side), gain),
+                                                         trimmed(hostDB, gain))
+                                    if rawMixer.indices.contains(4 + slot) {
+                                        rawMixer[4 + slot] = max(rawMixer[4 + slot],
+                                                                 trimmed(hostDB, masterGain))
+                                    }
+                                }
+                                if isOver(word) { mixerOvers.insert(mixer * 2) }
+                                if isOver(word + 1) { mixerOvers.insert(mixer * 2 + 1) }
                             }
                             for index in 4..<rawMixer.count where isOver(128 + index - 4) {
                                 mixerOvers.insert(index)
                             }
                             if overSources.mixer { over[.mixer] = mixerOvers }
                             self.mixerMeterLevels = self.smoothMeterLevels(
-                                self.mixerMeterLevels, raw: rawMixer)
-                        }
-                        // Keep the SW Return source visible even when the FPGA
-                        // snapshot has no mixer tap data. The Core Audio IOProc
-                        // measures the same host playback that feeds PCI_OUT.
-                        if let softwarePeaks = self.hardwareSoftwarePeaks(self.meterDevice?.softwareOutputPeaks()),
-                           softwarePeaks.count >= 2,
-                           self.mixerMeterLevels.count >= 4 {
-                            func softwareReturnDBFS(mixer: Int, post: Bool = false) -> (Double, Double) {
-                                let source = max(0, min(self.softwareReturnPairCount - 1, self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)")))
-                                let left = source * 2
-                                guard left + 1 < softwarePeaks.count else { return (-60.0, -60.0) }
-                                // Mirror what the card mixer delivers: USB meters
-                                // SW Return after its level and mute, so
-                                // apply the same trims to the host-playback peaks
-                                // here (SoftwareReturnMeterGain) rather than
-                                // showing the pre-mixer signal.
-                                let trim = (post ? self.softwareReturnPostFaderGains : self.softwareReturnMeterGains)[min(max(0, mixer), 1)]
-                                return (
-                                    SoftwareOutputMeterMap.dBFS(linearPeak: softwarePeaks[left] * Float(trim.left)),
-                                    SoftwareOutputMeterMap.dBFS(linearPeak: softwarePeaks[left + 1] * Float(trim.right))
-                                )
-                            }
-                            let mix0 = softwareReturnDBFS(mixer: 0)
-                            let mix1 = softwareReturnDBFS(mixer: 1)
-                            var rawMixer = self.mixerMeterLevels
-                            rawMixer[0] = max(rawMixer[0], mix0.0)
-                            rawMixer[1] = max(rawMixer[1], mix0.1)
-                            rawMixer[2] = max(rawMixer[2], mix1.0)
-                            rawMixer[3] = max(rawMixer[3], mix1.1)
-                            if rawMixer.count >= 8 {
-                                let post0 = softwareReturnDBFS(mixer: 0, post: true)
-                                let post1 = softwareReturnDBFS(mixer: 1, post: true)
-                                rawMixer[4] = max(rawMixer[4], post0.0)
-                                rawMixer[5] = max(rawMixer[5], post0.1)
-                                rawMixer[6] = max(rawMixer[6], post1.0)
-                                rawMixer[7] = max(rawMixer[7], post1.1)
-                            }
-                            self.mixerMeterLevels = self.smoothMeterLevels(
-                                self.mixerMeterLevels, raw: rawMixer)
+                                \.mixerMeterLevels, raw: rawMixer)
                         }
                         // Raw-word diagnostic for empirical mapping confirmation (throttled).
                         if pollCount % 60 == 1 {
@@ -5447,7 +5381,7 @@ final class AppState: @unchecked Sendable {
                                     rawMixer[6] = sources[1].0; rawMixer[7] = sources[1].1
                                 }
                                 self.mixerMeterLevels = self.smoothMeterLevels(
-                                    self.mixerMeterLevels, raw: rawMixer)
+                                    \.mixerMeterLevels, raw: rawMixer)
                             }
                         } else {
                             let silence = [Double](repeating: -60.0, count: self.inputMeterLevels.count)
@@ -5459,7 +5393,7 @@ final class AppState: @unchecked Sendable {
                         self.outputPeakHold = [Double](repeating: -60.0, count: self.outputPeakHold.count)
                         self.digitalInputMeterLevels = [Double](repeating: -60.0, count: self.digitalInputMeterLevels.count)
                         self.digitalOutputMeterLevels = softwareDigitalOut.map {
-                            self.smoothMeterLevels(self.digitalOutputMeterLevels, raw: $0)
+                            self.smoothMeterLevels(\.digitalOutputMeterLevels, raw: $0)
                         } ?? [Double](repeating: -60.0, count: self.digitalOutputMeterLevels.count)
                         self.digitalInputPeakHold = [Double](repeating: -60.0, count: self.digitalInputPeakHold.count)
                         self.digitalOutputPeakHold = [Double](repeating: -60.0, count: self.digitalOutputPeakHold.count)
@@ -5490,8 +5424,8 @@ final class AppState: @unchecked Sendable {
                 // when readings drop. Prevents "flashing" caused by polling faster (~20fps)
                 // than FPGA meter taps update (~25Hz), which returns stale/zero data between
                 // firmware refresh cycles.
-                self.inputMeterLevels = self.smoothMeterLevels(self.inputMeterLevels, raw: newInput)
-                self.outputMeterLevels = self.smoothMeterLevels(self.outputMeterLevels, raw: newOutput)
+                self.inputMeterLevels = self.smoothMeterLevels(\.inputMeterLevels, raw: newInput)
+                self.outputMeterLevels = self.smoothMeterLevels(\.outputMeterLevels, raw: newOutput)
                 self.updateMeterHolds(over: over)
                 // 20 fps while the hardware answers; 1 Hz once it stops.
                 //
@@ -5517,19 +5451,12 @@ final class AppState: @unchecked Sendable {
         }
     }
 
-    /// Smooth meter levels: snap up to new readings, decay at 3 dB/frame on drops.
-    /// At 20fps, 3 dB/frame = 60 dB/s → silence in ~1s after signal stops.
-    /// Prevents "flashing" from stale FPGA reads between firmware meter update cycles.
-    func smoothMeterLevels(_ previous: [Double], raw: [Double]) -> [Double] {
-        var result = previous
-        for i in 0..<min(previous.count, raw.count) {
-            if raw[i] >= previous[i] {
-                result[i] = raw[i]  // snap up immediately
-            } else {
-                result[i] = max(previous[i] - 3.0, raw[i])  // decay 3 dB/frame
-            }
-        }
-        return result
+    func smoothMeterLevels(_ bank: KeyPath<AppState, [Double]>, raw: [Double]) -> [Double] {
+        let now = controlOnlyNow()
+        let previousTime = meterUpdatedAt.updateValue(now, forKey: bank) ?? now
+        let previous = self[keyPath: bank]
+        if isControlOnlyUnit && previous.count != raw.count { return raw }
+        return MeterFall.levels(previous: previous, raw: raw, elapsed: now - previousTime)
     }
 
     static func overChannels(_ readings: [MeterReading]) -> Set<Int> {
@@ -5548,6 +5475,8 @@ final class AppState: @unchecked Sendable {
     /// Stop meter polling.
     @MainActor
     func stopMeterPolling() {
+        meterUpdatedAt.removeAll()
+        usbMeterStatistics = MeterReadStatistics()
         meterPollingTask?.cancel()
         meterPollingTask = nil
         usbHealthTask?.cancel()
@@ -5605,6 +5534,7 @@ final class AppState: @unchecked Sendable {
     /// A USB read failed.
     @MainActor
     func noteUSBReadFailed(_ error: Error) {
+        lastMeterPollWantedOutput = nil
         let now = Date()
         usbLastReadOutcomeAt = now
         let wasFailing = usbLoss.isFailing, wasLost = usbLoss.lost

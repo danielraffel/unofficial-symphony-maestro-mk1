@@ -317,7 +317,6 @@ struct MonitorToolbarView: View {
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
             .disabled(appState.hardwareWritesSuspended)
-            .allowsHitTesting(!appState.controlOnlyBusy)   // no grey flash on every edit
             .onDisappear { controlKnobs.end() }
         } else {
             audioToolbar

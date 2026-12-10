@@ -110,6 +110,20 @@ static inline const char *log_stamp(void) {
     fflush(stderr); \
 } while (0)
 
+/* Lines a report must still hold hours later. os_log_info lines leave the
+   system log within minutes; the default level is stored. The text is built
+   here so that a string argument is not redacted there. */
+#ifndef KEPT_LOG_LINE
+#define KEPT_LOG_LINE(text) os_log(sLog, "%{public}s", text)
+#endif
+#define LOG_KEEP(fmt, ...) do { \
+    char keptLine[512]; \
+    snprintf(keptLine, sizeof keptLine, fmt, ##__VA_ARGS__); \
+    KEPT_LOG_LINE(keptLine); \
+    fprintf(stderr, "%s [proxy] %s\n", log_stamp(), keptLine); \
+    fflush(stderr); \
+} while (0)
+
 /* Verbose gate for recurring/periodic diagnostics (e.g. the per-render heartbeat).
    On when the MAESTRO_PROXY_DEBUG environment variable is set (any value), off
    otherwise. The launch plist (com.danielraffel.Maestro.volumeproxy.plist) sets
@@ -262,8 +276,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    9: signed restore-plan storage. 10–11: earlier replay protocols.
    12: deferred replay after unlock and settle. 13: preserves held routes
    and digital format across app restores and reports replay gate failures.
+   14: signed HD clients can read the clock source in parameter updates.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 13u
+#define MAESTRO_HELPER_VERSION 14u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -358,6 +373,11 @@ static uint64_t gUSBRegistryID;  /* Enumeration opened by gUSBDev; 0 = unknown. 
 static IOUSBDeviceInterface245 **gControlDev;
 static uint64_t gControlRegistryID, gControlRetryAt, gControlMetadataRetryAt;
 static unsigned gControlRetrySeconds;
+static uint64_t gHelperStartNs;  /* 0 until main has logged the start line */
+/* Discovery log state for one control-only enumeration (registry entry). */
+static unsigned gControlOpenFailures, gControlReadAttempts;
+static bool gControlOpenFailureLogged, gControlOpenLogged, gControlOpenRecoveryLogged;
+static unsigned gRegistryLineMinute;  /* last minute after start considered */
 static bool gControlHPVerified, gControlLastReplyWasHP;
 static int gControlLastReplyByte = -1, gControlLastWriteByte = -1;
 static uint8_t gControlCards[2]; /* verified slot reads for this enumeration */
@@ -367,7 +387,8 @@ static uint64_t gControlIdentity, gControlToken;
 static char gControlFirmware[16];
 static uint64_t gRefusalCount;
 static xpc_object_t gRefusals; /* counts by command and opcode since launch */
-static bool reconcile_control_only_usb(void);
+static bool reconcile_control_only_usb(bool periodicTick);
+static void repeat_registry_line_while_absent(void);
 
 static os_log_t sLog;
 
@@ -2135,7 +2156,9 @@ static int ensure_audio_ring(void);
 
 static void reconcile_audio_binding(void)
 {
-    if (reconcile_control_only_usb()) {
+    const bool controlOnly = reconcile_control_only_usb(true);
+    repeat_registry_line_while_absent();
+    if (controlOnly) {
         maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
         return;
     }
@@ -2921,7 +2944,8 @@ static uint64_t usb_registry_entry_id(io_service_t svc)
     return IORegistryEntryGetRegistryEntryID(svc, &id) == kIOReturnSuccess ? id : 0;
 }
 
-static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize)
+/* quiet: the caller has already logged a failed open of this enumeration. */
+static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool quiet)
 {
     /* Create plugin interface → USB device interface */
     IOCFPlugInInterface **plugin = NULL;
@@ -2932,7 +2956,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize)
     IOObjectRelease(svc);
 
     if (kr != kIOReturnSuccess || !plugin) {
-        if (!gUnlockOwed) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
+        if (!gUnlockOwed && !quiet) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
         return NULL;
     }
 
@@ -2944,7 +2968,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize)
     IODestroyPlugInInterface(plugin);
 
     if (hr != S_OK || !dev) {
-        if (!gUnlockOwed) LOG_ERR("QueryInterface for USB device failed");
+        if (!gUnlockOwed && !quiet) LOG_ERR("QueryInterface for USB device failed");
         return NULL;
     }
 
@@ -2955,7 +2979,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize)
         kr = (*dev)->USBDeviceOpenSeize(dev);
     }
     if (kr != kIOReturnSuccess) {
-        if (!gUnlockOwed) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
+        if (!gUnlockOwed && !quiet) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
         (*dev)->Release(dev);
         return NULL;
     }
@@ -2981,7 +3005,7 @@ static int open_usb_device(void)
     }
 
     const uint64_t registryID = usb_registry_entry_id(svc);
-    IOUSBDeviceInterface245 **dev = open_ep0(svc, true);
+    IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false);
     if (!dev) return -1;
     gReplayAudioDevice = find_usb_device();
     gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -3094,9 +3118,91 @@ static void close_control_device(void)
     gControlDev = NULL;
 }
 
+static bool registry_number(io_registry_entry_t entry, CFStringRef key, uint32_t *value)
+{
+    CFTypeRef property = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!property) return false;
+    int64_t number = 0;
+    bool ok = CFGetTypeID(property) == CFNumberGetTypeID() &&
+              CFNumberGetValue((CFNumberRef)property, kCFNumberSInt64Type, &number) &&
+              number >= INT32_MIN && number <= UINT32_MAX;
+    if (ok) *value = (uint32_t)number;
+    CFRelease(property);
+    return ok;
+}
+
+/* One kept line naming every Apogee USB device macOS has enumerated, whatever
+   its product. Reads the local IORegistry only: no device is opened and
+   nothing is sent. The iterator and each
+   entry are released before returning. */
+static void log_apogee_usb_registry(bool onlyWithoutAudioUnit)
+{
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    if (!match) match = IOServiceMatching(kIOUSBDeviceClassName);
+    if (!match) return;
+    CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType, &(int){APOGEE_VID});
+    if (!vid) { CFRelease(match); return; }
+    CFDictionarySetValue(match, CFSTR(kUSBVendorID), vid);
+    CFRelease(vid);
+    io_iterator_t iterator = 0;
+    /* match is consumed by IOServiceGetMatchingServices */
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator);
+    if (kr != kIOReturnSuccess) {
+        LOG_KEEP("Apogee USB registry could not be read: 0x%08X", kr);
+        return;
+    }
+    char *line = NULL;
+    size_t length = 0;
+    FILE *listing = open_memstream(&line, &length);
+    if (!listing) {
+        if (iterator) IOObjectRelease(iterator);
+        LOG_KEEP("Apogee USB registry listing unavailable");
+        return;
+    }
+    unsigned count = 0;
+    bool audio = false;
+    io_object_t entry;
+    /* With nothing matching, macOS reports success and no iterator. */
+    while (iterator && (entry = IOIteratorNext(iterator))) {
+        uint32_t pid = 0, location = 0;
+        bool hasPID = registry_number(entry, CFSTR(kUSBProductID), &pid);
+        bool hasLocation = registry_number(entry, CFSTR("locationID"), &location);
+        IOObjectRelease(entry);
+        if (hasPID && pid >= SYMPH_IO_PID && pid <= 0x12) audio = true;
+        char device[48], where[16] = "unknown";
+        if (hasLocation) snprintf(where, sizeof where, "0x%08X", location);
+        if (hasPID) snprintf(device, sizeof device, "PID 0x%02X location %s", pid, where);
+        else snprintf(device, sizeof device, "PID unknown location %s", where);
+        fprintf(listing, "%s%s", count ? ", " : "Apogee USB devices in the registry: ", device);
+        ++count;
+    }
+    if (iterator) IOObjectRelease(iterator);
+    if (!count) fputs("no Apogee USB device in the registry", listing);
+    if (fclose(listing) == 0 && !(onlyWithoutAudioUnit && audio)) {
+        KEPT_LOG_LINE(line);
+        fprintf(stderr, "%s [proxy] %s\n", log_stamp(), line);
+        fflush(stderr);
+    }
+    free(line);
+}
+
+/* While neither a control-only nor a USB Audio unit is present, repeat the
+   registry line on the first reconcile tick of each of the ten minutes after
+   start, then never again. */
+static void repeat_registry_line_while_absent(void)
+{
+    enum { Minutes = 10 };
+    if (!gHelperStartNs || gRegistryLineMinute >= Minutes) return;
+    const uint64_t minute = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / (60 * NSEC_PER_SEC);
+    if (minute <= gRegistryLineMinute) return;
+    gRegistryLineMinute = minute > Minutes ? Minutes : (unsigned)minute;
+    if (minute > Minutes || gControlPID || gUSBDev) return;
+    log_apogee_usb_registry(true);
+}
+
 /* Only the four non-audio PIDs in ApogeeUSBProductID.h are new matches.
    The existing audio path still matches exactly 0x10. */
-static bool reconcile_control_only_usb(void)
+static bool reconcile_control_only_usb(bool periodicTick)
 {
     const uint16_t pids[] = {0x0f, 0x09, 0x0e, 0x08};
     io_service_t svc = 0;
@@ -3129,15 +3235,21 @@ static bool reconcile_control_only_usb(void)
             refresh_control_metadata();
             return true;
         }
-        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < gControlRetryAt) {
+        if (!(periodicTick && gControlOpenFailures) && clock_gettime_nsec_np(CLOCK_MONOTONIC) < gControlRetryAt) {
             IOObjectRelease(svc);
             return true;
         }
     } else {
         gControlRetrySeconds = 0;
         gControlRetryAt = gControlMetadataRetryAt = 0;
+        gControlOpenFailures = gControlReadAttempts = 0;
+        gControlOpenFailureLogged = gControlOpenLogged = gControlOpenRecoveryLogged = false;
     }
-    if (gControlToken) LOG("Control-only unit: detached PID 0x%02X", (unsigned)gControlPID);
+    if (gControlToken) LOG_KEEP("Control-only unit: detached PID 0x%02X", (unsigned)gControlPID);
+    if (pid && (pid != gControlPID || registry != gControlRegistryID)) {
+        LOG_KEEP("Control-only PID 0x%02X: seen %llu s after helper start", pid,
+                 (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
+    }
     if (gControlPID || pid) {
         pthread_mutex_lock(&gControlStatusLock);
         gControlPID = pid;
@@ -3157,20 +3269,46 @@ static bool reconcile_control_only_usb(void)
     // Restore enrollment belongs to the live peer. Its old unlock was
     // retired above, and a later USB Audio configure consults that peer again.
     if (!registry) { IOObjectRelease(svc); return true; }
-    gControlDev = open_ep0(svc, false);
+    gControlDev = open_ep0(svc, false, gControlOpenFailureLogged);
+    if (!gControlDev) {
+        // IOKit can publish the registry entry before its user client opens.
+        // Registry callbacks may coincide with an open failure. The periodic
+        // 2 s reconcile tick can retry it immediately, regardless of timer jitter.
+        gControlRetryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
+        ++gControlOpenFailures;
+        if (!gControlOpenFailureLogged) {
+            gControlOpenFailureLogged = true;
+            LOG_KEEP("Control-only PID 0x%02X: open failed, nothing sent; "
+                     "trying again every 2 s, not logged again until it opens", pid);
+        }
+        return true;
+    }
+    if (!gControlOpenRecoveryLogged && gControlOpenFailures) {
+        gControlOpenRecoveryLogged = true;
+        LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, gControlOpenFailures);
+    } else if (!gControlOpenLogged) {
+        LOG_KEEP("Control-only PID 0x%02X: opened", pid);
+    }
+    gControlOpenLogged = true;
+    gControlOpenFailures = 0;
     uint8_t card;
+    LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
+             pid, ++gControlReadAttempts);
     const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // Same packet as the audio path's first slot read. DeviceRequest has
     // a platform default no-data deadline; explicitly allow 30 seconds here.
-    if (!gControlDev || !control_transfer(true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
+    if (!control_transfer(true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
         close_control_device();
         if (!gControlRetrySeconds) gControlRetrySeconds = 2;
         else if (gControlRetrySeconds < 8) gControlRetrySeconds *= 2;
         else gControlRetrySeconds = 15;
-        gControlRetryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + gControlRetrySeconds * NSEC_PER_SEC;
+        const uint64_t failed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        gControlRetryAt = failed + gControlRetrySeconds * NSEC_PER_SEC;
+        LOG_KEEP("Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
+                 (failed - started) / NSEC_PER_MSEC, gControlRetrySeconds);
         return true;
     }
-    LOG("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
+    LOG_KEEP("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
         (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
         (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
     refresh_control_metadata();
@@ -4394,7 +4532,7 @@ static int set_hw_mute(uint32_t output, bool muted)
    Called when USB device appears (from CoreAudio device listener). */
 static void init_usb_hardware(void)
 {
-    if (reconcile_control_only_usb()) return;
+    if (reconcile_control_only_usb(false)) return;
     if (open_usb_device() != 0) return;
 
     IOReturn probe = ep0_probe();
@@ -4493,7 +4631,7 @@ static OSStatus devices_changed_callback(
     dispatch_async(gQueue, ^{
         AudioObjectID devID = find_usb_device();
 
-        if (reconcile_control_only_usb()) {
+        if (reconcile_control_only_usb(false)) {
             maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
             return;
         }
@@ -5063,6 +5201,7 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
     if (pid != 0x0f && pid != 0x09 && pid != 0x0e && pid != 0x08) return false;
     size_t expected = 1;
     switch (op) {
+    case 0x28: expected = 12; break;
     case 0x30: expected = 64; break;
     case 0x20: case 0x31: expected = 2; break;
     case 0x51: expected = 5; break;
@@ -5114,6 +5253,7 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
     case 0x27: return global && byte <= 1;
     case 0xe7: case 0xe8: return !value && index <= 2 && byte <= 1;
     case 0xe9: return global && (read || (byte >= 1 && byte <= 7));
+    case 0x28: return hd && read && !value && index == 1;
     case 0x30: return read && board;
     case 0x21: return analog && byte <= 5;
     case 0x22: return channel && byte <= 4;
@@ -5217,6 +5357,13 @@ static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool
                 bool wasHP = gControlLastReplyWasHP;
                 ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS) &&
                      (bytes[0] != previous || wasHP) && bytes[0] != previousWrite;
+            } else if (read && op == 0x28) {
+                // This register clears panel events on read. Prime EP0 with the
+                // firmware version so an echo cannot pass as a clock update.
+                uint8_t firmware[3];
+                ok = control_transfer(true, 0xa0, 0, 0, firmware, sizeof firmware, ControlRequestMS) &&
+                     control_transfer(true, op, value, index, bytes, length, ControlRequestMS) &&
+                     memcmp(bytes, firmware, sizeof firmware) != 0;
             } else if (read && op == 0x30) {
                 // Live samples change between reads. Never run the static-register echo probe here.
                 ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS);
@@ -6252,6 +6399,44 @@ static void handle_peer(xpc_connection_t peer) {
 
 static dispatch_source_t sLogCapTimer;
 
+static off_t gHelperLogStart = -1;
+
+static bool truncate_helper_log(int output, const char *path)
+{
+    // launchd opened stderr write-only. Reopen the same regular file for a
+    // bounded read of our startup lines before truncating the original fd.
+    enum { PrefixLimit = 128 * 1024 };
+    char *prefix = NULL;
+    size_t keep = 0;
+    int input = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat in, out;
+    if (input >= 0 && gHelperLogStart >= 0 && fstat(input, &in) == 0 && fstat(output, &out) == 0 &&
+        S_ISREG(in.st_mode) && in.st_dev == out.st_dev && in.st_ino == out.st_ino &&
+        (prefix = malloc(PrefixLimit))) {
+        ssize_t n = pread(input, prefix, PrefixLimit, gHelperLogStart);
+        unsigned lines = 0;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (prefix[i] == '\n') {
+                keep = (size_t)i + 1;
+                if (++lines == 100) break;
+            }
+        }
+    }
+    if (input >= 0) close(input);
+    bool ok = ftruncate(output, 0) == 0 && lseek(output, 0, SEEK_SET) >= 0;
+    if (ok) {
+        gHelperLogStart = keep ? 0 : -1;
+        for (size_t written = 0; written < keep;) {
+            ssize_t n = write(output, prefix + written, keep - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            written += (size_t)n;
+        }
+    }
+    free(prefix);
+    return ok;
+}
+
 static void start_log_cap_timer(void) {
     sLogCapTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
     if (!sLogCapTimer) {
@@ -6268,15 +6453,13 @@ static void start_log_cap_timer(void) {
         if (!S_ISREG(st.st_mode)) return;          /* piped or to a tty: not ours to trim */
         if ((unsigned long long)st.st_size < LOG_SIZE_CAP_BYTES) return;
         fflush(stderr);
-        if (ftruncate(fileno(stderr), 0) != 0) {
+        if (!truncate_helper_log(fileno(stderr), "/tmp/MaestroVolumeProxy.log")) {
             LOG_ERR("Log hit %llu MB but could not be truncated: %s",
                     (unsigned long long)(st.st_size / (1024 * 1024)), strerror(errno));
             return;
         }
-        lseek(fileno(stderr), 0, SEEK_SET);
-        /* First line of the fresh file says what happened, so a truncated log is
-           never mistaken for a proxy that just started. */
-        LOG("Log reached %llu MB and was truncated (cap %llu MB) — earlier history is gone",
+        /* Mark the gap between the startup excerpt and subsequent events. */
+        LOG("Log reached %llu MB and was truncated (cap %llu MB) — intervening history omitted",
             (unsigned long long)(st.st_size / (1024 * 1024)),
             (unsigned long long)(LOG_SIZE_CAP_BYTES / (1024 * 1024)));
     });
@@ -6393,6 +6576,28 @@ static void register_power_notifications(void)
     LOG("Power: watching sleep, shutdown and restart");
 }
 
+static void log_helper_start(void)
+{
+    gHelperStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    gRegistryLineMinute = 0;
+    struct stat st;
+    gHelperLogStart = fstat(fileno(stderr), &st) == 0 && S_ISREG(st.st_mode) ? st.st_size : -1;
+    time_t now = time(NULL);
+    struct tm local;
+    localtime_r(&now, &local);
+    char stamp[48];
+    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S %z", &local);
+    LOG_KEEP("MaestroVolumeProxy starting (pid %d, helper version %u) at %s", getpid(), MAESTRO_HELPER_VERSION, stamp);
+}
+
+/* The first look at USB after start, on gQueue: say what macOS has
+   enumerated, then run the usual discovery. */
+static void first_usb_pass(void)
+{
+    log_apogee_usb_registry(false);
+    init_usb_hardware();
+}
+
 int main(void) {
     sLog  = os_log_create("com.danielraffel.Maestro.volumeproxy", "main");
     shadow_reset();   /* nothing is known about the unit yet */
@@ -6401,7 +6606,7 @@ int main(void) {
     gQueue = dispatch_queue_create("com.danielraffel.Maestro.volumeproxy.daemon",
                                    DISPATCH_QUEUE_SERIAL);
 
-    LOG("MaestroVolumeProxy starting (pid %d)", getpid());
+    log_helper_start();
 
     do {
         arc4random_buf(&gHelperInstance, sizeof gHelperInstance);
@@ -6430,7 +6635,7 @@ int main(void) {
 
     /* Open USB device directly and configure FPGA routing.
        This bypasses the Apogee daemon which can't detect devices on macOS 26. */
-    dispatch_async(gQueue, ^{ init_usb_hardware(); });
+    dispatch_async(gQueue, ^{ first_usb_pass(); });
 
     /* Also try daemon connection as fallback (may not work on macOS 26) */
     dispatch_async(gQueue, ^{ if (!gControlPID) daemon_connect(&gDaemon); });

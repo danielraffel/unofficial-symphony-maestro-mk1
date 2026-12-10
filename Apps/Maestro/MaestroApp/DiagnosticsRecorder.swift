@@ -45,7 +45,7 @@ final class DiagnosticsRecorder {
     @ObservationIgnored private var lastLink: (irq: UInt64, wraps: UInt32)?
     @ObservationIgnored private var lastSnapshotText = ""
     @ObservationIgnored private var lastFullSnapshot = Date.distantPast
-    @ObservationIgnored private var proxyLogOffset: UInt64 = 0
+    @ObservationIgnored var proxyLogOffset: UInt64 = 0
 
     nonisolated static var workDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -151,6 +151,10 @@ final class DiagnosticsRecorder {
     func saveUnfinished() async {
         guard hasUnfinishedSession, !isRecording else { return }
         append("\n[\(Self.stamp(Date()))] This session did not finish (Maestro quit, froze or crashed). Saved on the next launch.\n")
+        if let appState, !appState.isControlOnlyUnit {
+            append(section("Mixer preferences when saving this unfinished session", appState.savedMixerDiagnostics))
+        }
+        if let appState { append(section("USB activity on this launch", appState.usbLaunchDiagnostics)) }
         await save()
     }
 
@@ -218,11 +222,12 @@ final class DiagnosticsRecorder {
         "\n== \(title) — \(Self.stamp(Date())) ==\n\(body.trimmingCharacters(in: .newlines))\n"
     }
 
-    private func save() async {
+    func save(work: URL = DiagnosticsRecorder.workDir, desktop destination: URL? = nil,
+              helperPath: String = DiagnosticsRecorder.proxyLogPath, helperOwner: uid_t = 0,
+              query: @escaping @Sendable (String, [String], TimeInterval) -> String = DiagnosticsRecorder.kernelQuery) async {
         isSaving = true
         defer { isSaving = false }
-        let work = Self.workDir
-        let started = (try? String(contentsOf: metaFile, encoding: .utf8)).flatMap(Double.init)
+        let started = (try? String(contentsOf: work.appendingPathComponent("started-at.txt"), encoding: .utf8)).flatMap(Double.init)
             .map(Date.init(timeIntervalSince1970:)) ?? Date()
         let proxyOffset = proxyLogOffset
         let url = await Task.detached(priority: .utility) { () -> URL? in
@@ -232,18 +237,18 @@ final class DiagnosticsRecorder {
             }
             var parts: [String] = [read("session.txt")]
             parts.append("\n== Maestro's own output ==\n" + Self.capped(read("maestro-output.txt"), 2 * 1024 * 1024))
-            parts.append("\n== USB helper log (last \(Self.proxyLinesBefore) lines before diagnostics started) ==\n"
-                         + Self.proxyLogBefore(offset: proxyOffset, lines: Self.proxyLinesBefore))
-            parts.append("\n== USB helper log (this session) ==\n" + Self.capped(Self.proxyLog(since: proxyOffset), 3 * 1024 * 1024))
+            let helper = Self.helperExcerpts(path: helperPath, before: proxyOffset, owner: helperOwner)
+            parts.append("\n" + Self.restartEvidence(history: helper.history, query: query))
+            parts.append("\n== USB helper log (this session) ==\n" + helper.session)
             parts.append("\n== Crash, hang and CPU reports (last 7 days) ==\n" + Self.crashReports(since: started))
             let before = read("before-log.txt")
             parts.append("\n== System log, \(Self.beforeMinutes) minutes before diagnostics started (driver, USB helper, Maestro, Core Audio about our devices) ==\n"
                          + (before.isEmpty ? "not read yet (diagnostics was stopped within about 20 seconds of starting)" : Self.capped(before, 4 * 1024 * 1024)))
             parts.append("\n== System log, this session ==\n"
                          + Self.capped(read("system-log.txt"), 12 * 1024 * 1024))
-            parts.append("\n== Not included ==\nAnything inside your DAW, fields macOS marks <private>, card state the driver does not report, and system log lines older than \(Self.beforeMinutes) minutes before diagnostics was turned on.\n")
+            parts.append("\n== Not included ==\nAnything inside your DAW, fields macOS marks <private>, card state the driver does not report, and, apart from kernel USB enumeration, system log lines older than \(Self.beforeMinutes) minutes before diagnostics was turned on.\n")
             let text = Self.redactor().redact(parts.joined())
-            let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask).first
+            let desktop = destination ?? fm.urls(for: .desktopDirectory, in: .userDomainMask).first
                 ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
             var dest = desktop.appendingPathComponent(DiagnosticsRedactor.fileName(for: started))
             var n = 2
@@ -595,6 +600,200 @@ final class DiagnosticsRecorder {
 
     // MARK: - System log, USB helper log, crash reports
 
+    private struct KernelUSBLines {
+        static let location = try! NSRegularExpression(pattern: #"(?i)\b(?:port|location(?:ID)?)[ @:=#-]*(?:0x)?[0-9a-f]*[0-9]|@[0-9a-f]{6,}"#)
+        private var matches: [String] = []
+        private var line = Data()
+        private var oversized = false
+        private var error: String?
+
+        mutating func append(_ bytes: UnsafeRawBufferPointer) {
+            var rest = bytes[...]
+            while !rest.isEmpty {
+                let newline = rest.firstIndex(of: 10)
+                let part = rest[..<(newline ?? rest.endIndex)]
+                if !oversized {
+                    if line.count + part.count <= 8192 { line.append(contentsOf: part) }
+                    else { oversized = true }
+                }
+                guard let newline else { return }
+                finishLine()
+                rest = rest[(newline + 1)...]
+            }
+        }
+
+        mutating func finishLine() {
+            defer { line.removeAll(keepingCapacity: true); oversized = false }
+            guard !oversized, !line.isEmpty else { return }
+            let text = String(decoding: line, as: UTF8.self)
+            if text.hasPrefix("log:") { error = String(text.prefix(300)); return }
+            let lower = text.lowercased()
+            guard lower.contains("0x0c60") || (lower.contains("enumerat") &&
+                (lower.contains("symphony") || Self.location.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil))
+            else { return }
+            if matches.count == 200 { matches.removeFirst() }
+            matches.append(text)
+        }
+
+        mutating func result(stopped: String? = nil) -> String {
+            if stopped == nil { finishLine() }
+            if let stopped { return (matches + [stopped]).joined(separator: "\n") }
+            if let error { return "not available: " + error }
+            return matches.isEmpty ? "no matching lines" : matches.joined(separator: "\n")
+        }
+    }
+
+    nonisolated static func kernelQuery(_ tool: String, _ args: [String], _ timeout: TimeInterval) -> String {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: tool)
+        child.arguments = args
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        defer { try? reader.close() }
+        let fd = reader.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return "not available: could not configure log pipe" }
+        child.standardOutput = pipe
+        child.standardError = pipe
+        let exited = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in exited.signal() }
+        let deadline = DispatchTime.now() + timeout
+        do { try child.run() } catch { return "not available: " + error.localizedDescription }
+        defer {
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            child.waitUntilExit()
+        }
+
+        var lines = KernelUSBLines()
+        var bytesRemaining = 64 * 1024 * 1024
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { break }
+            let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+            let ready = poll(&descriptor, 1, Int32(clamping: remaining + 1))
+            if ready < 0 && errno == EINTR { continue }
+            if ready == 0 { break }
+            guard ready > 0 else { return "not available: could not poll log pipe" }
+            let count = read(fd, &buffer, min(buffer.count, bytesRemaining))
+            if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+            guard count >= 0 else { return "not available: could not read log pipe" }
+            if count == 0 {
+                guard exited.wait(timeout: deadline) == .success else { break }
+                return lines.result()
+            }
+            buffer.withUnsafeBytes { lines.append(UnsafeRawBufferPointer(rebasing: $0[..<count])) }
+            bytesRemaining -= count
+            if bytesRemaining == 0 { return lines.result(stopped: "(log stopped at the 64 MiB read limit)") }
+        }
+        return lines.result(stopped: "not available: timed out (log took longer than \(timeout) s)")
+    }
+
+    nonisolated static func restartEvidence(history: String,
+                                            query: (String, [String], TimeInterval) -> String = kernelQuery) -> String {
+        var boot = timeval()
+        var size = MemoryLayout.size(ofValue: boot)
+        let known = sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0
+        let bootDate = Date(timeIntervalSince1970: TimeInterval(boot.tv_sec))
+        let time = known ? stamp(bootDate) : "not available"
+        let predicate = #"process == "kernel" AND subsystem BEGINSWITH[c] "com.apple.usb" AND (eventMessage CONTAINS[c] "enumerat" OR eventMessage CONTAINS[c] "0x0c60")"#
+        let since = known ? ["--start", String(time.prefix(19))] : ["--last", "boot"]
+        let args = ["show", "--style", "compact", "--info"] + since + ["--predicate", predicate]
+        let usb = query("/usr/bin/log", args, 10)
+        return "Mac boot time (kern.boottime): " + time + "\n" + history
+            + "\n== Kernel USB since boot (Apogee 0x0c60, Symphony, or enumeration with a port/location; last 200 matches) ==\n" + usb
+    }
+
+    /// The startup, pre-recording and session excerpts refer to one inode and size.
+    nonisolated static func helperExcerpts(path: String, before offset: UInt64, owner: uid_t = 0) -> (history: String, session: String) {
+        let unavailable = ("Helper start: unknown (helper log unavailable)", "not readable or not present")
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return unavailable }
+        defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
+              status.st_uid == owner else { return unavailable }
+        let end = Int(status.st_size)
+        let boundary = offset == 0 || offset > end ? end : Int(offset)
+        func read(_ range: Range<Int>) -> Data {
+            var data = Data(count: range.count)
+            var count = 0
+            data.withUnsafeMutableBytes { buffer in
+                while count < range.count {
+                    let n = pread(fd, buffer.baseAddress! + count, range.count - count, off_t(range.lowerBound + count))
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { break }
+                    count += n
+                }
+            }
+            return data.prefix(count)
+        }
+
+        // Search backward up to the helper's 64 MiB rotation size. Overlap
+        // blocks so a startup marker split across a read is still recognized.
+        let marker = Data("[proxy] MaestroVolumeProxy starting (pid ".utf8)
+        var upper = end
+        var startup = 0..<0
+        var first: [String] = []
+        let floor = max(0, end - 64 * 1024 * 1024)
+        while upper > floor {
+            let lower = max(floor, upper - 128 * 1024)
+            let block = read(lower..<upper)
+            if let match = block.range(of: marker, options: .backwards) {
+                let at = lower + match.lowerBound
+                let prefix = read(max(0, at - 1024)..<at)
+                let start = at - prefix.count + (prefix.lastIndex(of: 10).map { $0 + 1 } ?? 0)
+                let bytes = read(start..<(start + min(end - start, 128 * 1024)))
+                var length = 0
+                while length < bytes.count && first.count < 100 {
+                    let next = bytes[length...].firstIndex(of: 10) ?? bytes.count
+                    first.append(String(decoding: bytes[length..<next], as: UTF8.self))
+                    length = min(next + 1, bytes.count)
+                }
+                startup = start..<(start + length)
+                break
+            }
+            if lower == floor { break }
+            upper = lower + marker.count - 1
+        }
+
+        let lower = max(0, boundary - 512 * 1024)
+        // Include the preceding byte to distinguish a complete first line.
+        let base = max(0, lower - 1)
+        let tail = read(base..<boundary)
+        var pos = lower - base
+        if pos > 0 && tail.first != 10 {
+            pos = tail.firstIndex(of: 10).map { $0 + 1 } ?? tail.count
+        }
+        var last: [String] = []
+        if pos < tail.count {
+            let lines = tail[pos...].split(separator: 10, omittingEmptySubsequences: false)
+            let complete = tail.last == 10 ? lines.dropLast() : lines[...]
+            for line in complete.suffix(proxyLinesBefore) {
+                let range = (base + line.startIndex)..<(base + line.endIndex)
+                if !range.overlaps(startup) {
+                    if !line.isEmpty || !startup.contains(range.lowerBound) {
+                        last.append(String(decoding: line, as: UTF8.self))
+                    }
+                } else {
+                    let left = line.prefix(max(0, startup.lowerBound - range.lowerBound))
+                    let right = line.suffix(max(0, range.upperBound - startup.upperBound))
+                    if !left.isEmpty || !right.isEmpty { last.append(String(decoding: left + right, as: UTF8.self)) }
+                }
+            }
+        }
+        let startTime = first.first.map { line in
+            line.range(of: ") at ").map { String(line[$0.upperBound...]) } ?? line.components(separatedBy: " [proxy]")[0]
+        }
+        let history = "Helper start: " + (startTime ?? "unknown")
+            + "\n== USB helper log (first 100 lines since last start) ==\n" + (first.isEmpty ? "not available" : first.joined(separator: "\n"))
+            + "\n== USB helper log (last 300 before diagnostics, overlapping lines above omitted) ==\n"
+            + dropRepeatedMeterDumps(last.joined(separator: "\n"))
+        let start = max(offset <= end ? Int(offset) : 0, end - 2_000_000)
+        let session = dropRepeatedMeterDumps(String(decoding: read(start..<end), as: UTF8.self))
+        return (history, session.isEmpty ? "nothing new during this session" : session)
+    }
+
     nonisolated static let proxyLogPath = "/tmp/MaestroVolumeProxy.log"
 
     /// Our own lines only: Maestro's and the USB helper's log subsystems (not
@@ -629,33 +828,8 @@ final class DiagnosticsRecorder {
         }
     }
 
-    nonisolated private static func proxyLog(since offset: UInt64) -> String {
-        guard let h = FileHandle(forReadingAtPath: proxyLogPath) else { return "not readable or not present" }
-        defer { try? h.close() }
-        let end = (try? h.seekToEnd()) ?? 0
-        // The file can be rotated or truncated; then take its last 2 MB.
-        let start = offset <= end ? offset : (end > 2_000_000 ? end - 2_000_000 : 0)
-        try? h.seek(toOffset: start)
-        let data = (try? h.readToEnd()) ?? Data()
-        let text = Self.dropRepeatedMeterDumps(String(decoding: data, as: UTF8.self))
-        return text.isEmpty ? "nothing new during this session" : text
-    }
-
     nonisolated static let beforeMinutes = 30
     nonisolated static let proxyLinesBefore = 300
-
-    /// The USB helper's last lines before the session (meter repeats left
-    /// out), for a problem that happened just before diagnostics was on.
-    nonisolated private static func proxyLogBefore(offset: UInt64, lines: Int) -> String {
-        guard offset > 0, let h = FileHandle(forReadingAtPath: proxyLogPath) else { return "none" }
-        defer { try? h.close() }
-        let window: UInt64 = 512 * 1024
-        try? h.seek(toOffset: offset > window ? offset - window : 0)
-        guard let data = try? h.read(upToCount: Int(min(offset, window))) else { return "none" }
-        let text = dropRepeatedMeterDumps(String(decoding: data, as: UTF8.self))
-        let kept = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines)
-        return kept.isEmpty ? "none" : kept.joined(separator: "\n")
-    }
 
     /// Our lines from the stored system log for the minutes before `until`
     /// (the same filter as the live recording). Slow: run it off the main actor.
@@ -802,6 +976,8 @@ final class DiagnosticsRecorder {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         do { try p.run() } catch { return "(\(tool) could not run: \(error.localizedDescription))" }
         var data = Data()
         let reader = DispatchQueue.global(qos: .utility)
@@ -810,11 +986,11 @@ final class DiagnosticsRecorder {
             data = pipe.fileHandleForReading.readDataToEndOfFile()
             done.signal()
         }
-        if done.wait(timeout: .now() + timeout) == .timedOut {
-            p.terminate()
+        let deadline = DispatchTime.now() + timeout
+        if done.wait(timeout: deadline) == .timedOut || exited.wait(timeout: deadline) == .timedOut {
+            if p.isRunning { p.terminate() }
             return "(\(URL(fileURLWithPath: tool).lastPathComponent) took longer than \(Int(timeout)) s)"
         }
-        p.waitUntilExit()
         return String(decoding: data, as: UTF8.self)
     }
 

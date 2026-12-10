@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Mixer-wide values share the channel store's physical UID/layout scope.
 /// Original: og_source/maestrolink/Software/SymphonyIOMixer.cpp:1000-1075
@@ -69,5 +70,42 @@ public struct MixerPreferences: @unchecked Sendable {
             values[key] = value
             defaults.set(values, forKey: storageKey)
         } else { defaults.set(value, forKey: key) }
+    }
+
+    // Captured by Diagnostics both while recording and in its pre-session log.
+    private static let log = Logger(subsystem: "com.danielraffel.maestro", category: "mixer-state")
+
+    private static let logLock = NSLock()
+    private nonisolated(unsafe) static var saves: [String] = []
+    private nonisolated(unsafe) static var restores: [String] = []
+    public static var launchLog: [String] { logLock.withLock { (restores + saves).sorted() } }
+
+    private static func record(_ text: String, restore: Bool) {
+        log.notice("\(text, privacy: .public)")
+        let line = "[\(Date().ISO8601Format())] " + text
+        logLock.withLock {
+            if restore {
+                // Preserve the first restore even after several recoveries.
+                if restores.count == 16 { restores.remove(at: 1) }
+                restores.append(line)
+            } else {
+                if saves.count == 64 { saves.removeFirst() }
+                saves.append(line)
+            }
+        }
+    }
+
+    public func logMixerSave(mixer: Int) {
+        let saved = (object(forKey: "mixerSWReturnLeftLevel_\(mixer)") as? NSNumber)?.stringValue ?? "unset"
+        Self.record("Mixer save \(storageKey ?? "legacy global keys") Mix \(mixer + 1) Software Return \(saved) dB", restore: false)
+    }
+
+    func logUSBRestore(_ state: USBMixerSavedState) {
+        let levels = state.mixes.enumerated().map { index, mix in
+            let level = MixerPairLink.usbUnitLevel(left: mix.softwareReturnLeft, right: mix.softwareReturnRight,
+                savedLinked: state.softwareReturnLinked, linkedLevel: mix.softwareReturnLeft)
+            return "Mix \(index + 1) \(level) dB"
+        }.joined(separator: ", ")
+        Self.record("USB mixer restore \(storageKey ?? "legacy global keys") Software Return \(levels)", restore: true)
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MaestroApp
 import MaestroCore
-import MaestroDevice
+@testable import MaestroDevice
 
 /// A fake unit that answers every read with silent meters (or a failure) and
 /// counts the reads per vendor request and meter group.
@@ -12,6 +12,9 @@ private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
     private var writeCount = 0
     /// Status the next reads answer with (0 = a good read).
     var status: Int64 = 0
+    var payload: Data?
+    var peaks: [Float]?
+    func getSoftwareOutputPeaks() async -> [Float]? { peaks }
 
     var meterReads: [UInt16] { lock.withLock { reads.filter { $0.request == 0x30 }.map(\.group) } }
     var writes: Int { lock.withLock { writeCount } }
@@ -22,7 +25,7 @@ private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
         let status = lock.withLock { () -> Int64 in reads.append((bRequest, wValue)); return self.status }
-        return XPCPropertyReply(status: status, data: status == 0 ? Data(count: Int(dataLength)) : Data())
+        return XPCPropertyReply(status: status, data: status == 0 ? (payload ?? Data(count: Int(dataLength))) : Data())
     }
     func getSoftwareMeterLevels() async -> (Float, Float)? { (0, 0) }
     func setSwReturnMute(_ muted: Bool) {}
@@ -148,6 +151,103 @@ struct USBMeterPollingTests {
         state.unitAIdentity = 0x4D45_5445_5201
         state.unitAIdentityState = .known(0x4D45_5445_5201)
         return (state, usb, unit)
+    }
+
+    @Test func cardMixerFallsWithSimultaneousDMAAndSoftware() async throws {
+        let (state, usb, _) = try makeState(visible: true, area: .mixer)
+        let driver = FakeThunderboltDriver()
+        var words = [UInt32](repeating: 0, count: 132)
+        words[129] = 128 << 24
+        driver.meterWords = words
+        state.device = ThunderboltDeviceConnection(identifier: usb.identifier, audioDeviceID: 0, driver: driver)
+        let host = CoreAudioDeviceConnection(identifier: usb.identifier, audioDeviceID: 0)
+        host.testInjectSoftwareMeterData(inputPeaks: [], outputPeaks: [-3, -.infinity])
+        state.meterDevice = host
+        var now = 10.0
+        state.controlOnlyNow = { now }
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        try await Task.sleep(for: .milliseconds(130))
+        let peak = state.mixerMeterLevels
+        try #require(peak[0] > -20 && peak[5] > -20)
+        host.testInjectSoftwareMeterData(inputPeaks: [], outputPeaks: [-.infinity, -.infinity])
+        driver.meterWords = Array(repeating: 0, count: 132)
+        now += 0.125
+        try await Task.sleep(for: .milliseconds(130))
+        for i in [0, 5] { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+    }
+
+    @Test func usbMixerFallsWhenHardwareMasterUnavailable() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .output)
+        var echo = Data(count: 64)
+        echo.replaceSubrange(32..<40, with: [0xc0, 0x30, 0, 0, 1, 0, 64, 0])
+        unit.payload = echo
+        var now = 10.0
+        state.controlOnlyNow = { now }
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + .seconds(2)
+        while !state.tdmOutputMeteringUnavailable && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(state.tdmOutputMeteringUnavailable)
+        state.selectedArea = .mixer
+        state.usbMasterMeterGains = [1, 1]
+        unit.payload = nil
+        unit.peaks = [1, 1]
+        try await Task.sleep(for: .milliseconds(150))
+        let peak = state.mixerMeterLevels
+        try #require(peak.allSatisfy { $0 > -20 })
+        unit.peaks = [0, 0]
+        now += 0.125
+        try await Task.sleep(for: .milliseconds(150))
+        for i in peak.indices { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+    }
+
+    @Test func usbDiscardsFirstReplyAfterFailedSwitch() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .input)
+        unit.status = -1
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + .seconds(3)
+        while !state.usbLoss.isFailing && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(state.usbLoss.isFailing)
+        unit.payload = Data(repeating: 0x3f, count: 64)
+        unit.status = 0
+        while state.usbLoss.isFailing && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!state.usbLoss.isFailing)
+        #expect(state.inputMeterLevels.allSatisfy { $0 == -60 })
+        try await Task.sleep(for: .milliseconds(110))
+        #expect(state.inputMeterLevels.contains { $0 > -20 })
+    }
+
+    @Test func zeroUSBReplyStartsFallingImmediately() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .input)
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while unit.meterReads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!unit.meterReads.isEmpty)
+        state.inputMeterLevels = Array(repeating: -5, count: 8)
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(state.inputMeterLevels[0] < -7 && state.inputMeterLevels[0] > -18)
+    }
+
+    @Test func usbMeterStatsIncludeReadFailures() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .input)
+        var now = 100.0
+        state.controlOnlyNow = { now }
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        try await Task.sleep(for: .milliseconds(160))
+        unit.status = -1
+        now += 5
+        try await Task.sleep(for: .milliseconds(140))
+        unit.status = 0
+        now += 6
+        try await Task.sleep(for: .milliseconds(1050))
+        let line = state.diagnosticsText.components(separatedBy: "\n").last { $0.contains("USB Audio meter reads") }
+        #expect(line?.contains("failed=1") == true && line?.contains("skipped=0") == true)
     }
 
     @Test("with the window hidden the meter loop reads nothing from the unit")

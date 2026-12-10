@@ -1,10 +1,11 @@
 import Foundation
 import MaestroCore
 
-/// USB control in HD and Standalone AIM has no audio device or settings store.
-/// Writes are scoped to user edits and the saved HD headphone crosspoints at attach.
+/// USB control in HD and Standalone AIM has no Core Audio device.
+/// Connect-time writes restore saved meter sources and the HD headphone crosspoints.
 public final class ControlOnlyConnection: DeviceConnection, Sendable {
     public static let minimumHelperVersion: UInt64 = 8
+    public let supportsHDClockStatus: Bool
     public let token: UInt64
     public let supportsHeadphonesAndInserts: Bool
     public let supportsMonitor: Bool
@@ -23,6 +24,7 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
                                            deviceUID: "usb-control-\(info.token)"),
               id.mode.isControlOnly, id.mode == info.controlOnlyMode else { return nil }
         gate = (transport as? MachXPCTransport)?.hardwareWriteGate ?? HardwareWriteGate()
+        supportsHDClockStatus = info.version >= 14 && id.mode == .proToolsHD
         token = info.token
         supportsHeadphonesAndInserts = info.controlOnlyHeadphonesAndInserts
         supportsMonitor = info.controlOnlyMonitor

@@ -37,12 +37,12 @@ extension AppState {
         let channels = port2ConverterMixerChannels
         if !channels.isEmpty {
             port2ConverterMixerMeterLevels = smoothMeterLevels(
-                port2ConverterMixerMeterLevels,
+                \.port2ConverterMixerMeterLevels,
                 raw: channels.map { $0.meterWord.map(level) ?? -60.0 })
         }
         if let section = port2ConverterSection {
             port2ConverterInputMeterLevels = smoothMeterLevels(
-                port2ConverterInputMeterLevels,
+                \.port2ConverterInputMeterLevels,
                 raw: section.inputs.map { level($0.meterWord) })
             let routedOutputWords: [Int?]
             if let layout = converterRoutingLayout {
@@ -52,7 +52,7 @@ extension AppState {
                 routedOutputWords = section.outputs.map { $0.meterWord }
             }
             port2ConverterOutputMeterLevels = smoothMeterLevels(
-                port2ConverterOutputMeterLevels,
+                \.port2ConverterOutputMeterLevels,
                 raw: routedOutputWords.map { $0.map(level) ?? -60.0 })
         }
     }
@@ -67,11 +67,11 @@ extension AppState {
         }
         if let inputPeaks {
             port2ConverterMixerMeterLevels = smoothMeterLevels(
-                port2ConverterMixerMeterLevels,
+                \.port2ConverterMixerMeterLevels,
                 raw: port2ConverterMixerChannels.map { level($0.hostChannel ?? -1, from: inputPeaks) })
             if let section = port2ConverterSection {
                 port2ConverterInputMeterLevels = smoothMeterLevels(
-                    port2ConverterInputMeterLevels,
+                    \.port2ConverterInputMeterLevels,
                     raw: section.inputs.map { level($0.hostChannel - 1, from: inputPeaks) })
             }
         }
@@ -88,7 +88,7 @@ extension AppState {
                 outputIndices = section.outputs.map { $0.hostChannel - 1 }
             }
             port2ConverterOutputMeterLevels = smoothMeterLevels(
-                port2ConverterOutputMeterLevels,
+                \.port2ConverterOutputMeterLevels,
                 raw: outputIndices.map { $0.map { level($0, from: outputPeaks) } ?? -60.0 })
         }
     }

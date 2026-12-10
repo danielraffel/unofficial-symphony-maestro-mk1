@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.9.46 (beta)
+
+Fixes from the first test of Pro Tools HD mode on a real Avid system, meters that move like Apogee's, and fuller Diagnostics reports. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45.
+
+### Changes that may affect your setup
+
+- **Meters fall differently.** In every mode the bars now rise at once and fall at a steady 40 dB per second, as in Apogee's software. Before, how fast they fell depended on how often Maestro read them.
+- **USB: meters no longer hang after a short sound.** After a click or a drum hit into silence, the bars stayed at the last level for about a second before dropping. They now fall straight away.
+- **Pro Tools HD and Standalone modes: meters are read twenty times a second** instead of ten, as Apogee's software showed them.
+- Nothing saved is changed. The update replaces the USB helper; the driver and the audio plug-in are unchanged.
+
+### Fixed
+
+- **Pro Tools HD mode: the status row said Clock Mismatch** while Pro Tools and the Symphony agreed, and the sample rate shown did not follow when a session at another rate was opened. Maestro now shows the rate the Symphony measures and keeps it up to date.
+- **Pro Tools HD and Standalone modes: mic preamp gain and trims were awkward to change.** You had to click before dragging, and the value settled a second after you let go. You can now drag straight away, including while Maestro is reading the unit, and the value follows the drag.
+- **Pro Tools HD and Standalone modes: if the Symphony could not be opened at the first attempt,** Maestro's helper now tries again sooner.
+
+### Changed
+
+- **Diagnostics reports say more,** so that one report shows more of what happened:
+  - the mixer levels Maestro has saved (Software Return and Master for each mixer), and a note each time it saves a mixer or restores one over USB;
+  - in Pro Tools HD and Standalone modes: the clock reading, the front-panel meter bank sources the Symphony reported when it connected and the ones last chosen in Maestro, and how many meter readings a second were made and how long they took;
+  - when the Mac started, when Maestro's helper started and which Apogee USB devices it saw, and what macOS logged about the Symphony's USB connection since the Mac started.
+- **Help, the README and the manual** say more about Pro Tools HD mode, with links to Apogee's set-up articles.
+
+### Known
+
+- **Pro Tools HD mode, after restarting the Mac: Maestro may say Disconnected** although the Symphony is on. In the one report we have, macOS itself did not list the Symphony on USB until it was switched off and on. Switch the Symphony off and on, or unplug and reconnect the USB cable. If you see this, a Diagnostics report saved before you do that would help.
+- **Pro Tools HD and Standalone modes: the Symphony stores the front-panel meter bank sources itself,** a few seconds after you change them; Maestro shows what the Symphony reports and does not put them back, as with Apogee's software. One tester's unit came back with older sources; the report now records what was last chosen in Maestro and what the Symphony reported, to help find out why.
+- USB: on one setup the Software Return level goes back to an older value after Maestro is reopened. Not yet found; see below.
+
+### Please test
+
+- **Pro Tools HD mode:** with Pro Tools playing, leave the Output page open for two minutes. Do the meters follow the music closely, and does playback stay clean? Open a session at another sample rate: does the status row follow?
+- **Pro Tools HD mode, meter banks:** choose Bank 1 Source and Bank 2 Source in Device Settings, wait ten seconds, switch the Symphony off and on. Are your choices still there? Please send the report either way.
+- **If your Software Return or Master level changes by itself after you quit and reopen Maestro:** turn on Diagnostics (App Settings › Diagnostics & Feedback), set the level you want, quit Maestro, open it again, and send the report.
+
 ## 0.9.45 (beta)
 
 Three things: over USB your mix now comes back by itself after the Symphony is switched off and on; Maestro works with a Symphony I/O in Pro Tools HD mode; and Apogee's older converters are found more reliably after re-cabling. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 160) and the USB helper, so macOS may ask you to allow the driver again.

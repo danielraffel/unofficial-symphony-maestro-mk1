@@ -6,7 +6,7 @@ import MaestroCore
 
 /// A fake unit: records every write in order, can fail chosen writes, and can
 /// run a hook when a chosen write arrives (an edit made mid-restore).
-private final class RecordingUnit: XPCTransport, @unchecked Sendable {
+final class RecordingUnit: XPCTransport, @unchecked Sendable {
     struct Write: Equatable {
         let request: UInt8, value: UInt16, index: UInt16, data: [UInt8]
         /// Input strips, Software Return and Master of the unit's mixers.
@@ -37,6 +37,10 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     var version: UInt64? = XPCDeviceConnection.requiredHelperVersion
     func helperVersion() async -> UInt64? { version }
     /// What the helper says the unit holds; nil: an older helper, nothing said.
+    var boardTypes: [IOCardType] = [.optical, .none]
+    var onIdentityRead: (@MainActor @Sendable () -> Void)?
+    /// Reply to strip reads from the last write, or the simulated power-on image.
+    var initialReturnByte: UInt8?
     var reportReturningUnit = false
     var refusesProtection = false
     var pauseProtection: (@Sendable () async -> Void)?
@@ -204,8 +208,27 @@ private final class RecordingUnit: XPCTransport, @unchecked Sendable {
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
         if reportReturningUnit {
-            if bRequest == 0xa1 { return XPCPropertyReply(status: 0, data: Data([wIndex == 0 ? 3 : 0])) }
-            if bRequest == 0xc0 { return XPCPropertyReply(status: 0, data: Data([0,0,0,0,0xf2,0xa0,0,0x55])) }
+            if bRequest == 0xa1, boardTypes.indices.contains(Int(wIndex)) {
+                return XPCPropertyReply(status: 0, data: Data([boardTypes[Int(wIndex)].rawValue]))
+            }
+            if bRequest == 0x23 { return XPCPropertyReply(status: 0, data: Data([40])) }
+            if bRequest == 0xc0 {
+                await onIdentityRead?()
+                return XPCPropertyReply(status: 0, data: Data([0,0,0,0,0xf2,0xa0,0,0x55]))
+            }
+        }
+        if initialReturnByte != nil, bRequest == 0x31, let destination = UInt8(exactly: wIndex) {
+            let route = writes.last { $0.request == 0x31 && $0.data.first == destination }?.data.last
+            return XPCPropertyReply(status: 0, data: Data([route ?? Self.helperDirectTable.routes[destination] ?? 0]))
+        }
+        if let initialReturnByte, (0xb0...0xb3).contains(bRequest) {
+            let initial: UInt8
+            switch bRequest {
+            case 0xb0: initial = wValue == 1 && wIndex == 32 ? initialReturnByte : 48
+            case 0xb1: initial = 64
+            default: initial = 0
+            }
+            return XPCPropertyReply(status: 0, data: Data(last(bRequest, mixer: wValue, strip: wIndex) ?? [initial]))
         }
         // The fixture represents a unit with both headphones unmuted.
         // Answer the reset request as a distinct decoy for those reads.
@@ -314,7 +337,7 @@ extension StandardDefaultsSuites {
 @Suite("USB restore order", .serialized)
 @MainActor
 struct USBRestoreOrderTests {
-    private func restoringDefaults() -> () -> Void {
+    func restoringDefaults() -> () -> Void {
         let defaults = UserDefaults.standard
         let before = defaults.dictionaryRepresentation()
         for key in before.keys where key.hasPrefix("usbRestorePlan") { defaults.removeObject(forKey: key) }
@@ -1426,7 +1449,7 @@ struct USBRestoreOrderTests {
         returning.version = 8
         returning.reportReturningUnit = true
         armHold(returning)
-        state.reconnectUSBConnection = { XPCDeviceConnection(identifier: $0, transport: returning, settingsStore: usb.settingsStore) }
+        state.makeUSBConnection = { XPCDeviceConnection(identifier: $0, transport: returning, settingsStore: usb.settingsStore) }
         state.launchDiscoveryOperation = { [.init(audioDeviceID: 812, identifier: usb.identifier,
                                                  transportType: .usb, name: "Symphony USB Audio")] }
         await state.reconnectHardware()

@@ -344,7 +344,7 @@ extension AppState {
         guard !isControlOnlyUnit else { return }
         guard !recentSetupRecallHandled, connectionMode == .hardware,
               isHardwareInitialized, let connection = device else { return }
-        guard UserDefaults.standard.bool(forKey: "openMostRecentSetupAtLaunch"),
+        guard stateDefaults.bool(forKey: "openMostRecentSetupAtLaunch"),
               let url = existingSetupURL() else {
             recentSetupRecallHandled = true
             return

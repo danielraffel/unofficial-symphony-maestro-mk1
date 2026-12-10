@@ -2532,6 +2532,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         retryDelay: Duration = .milliseconds(150)
     ) async -> Bool {
         var state = USBMixerSavedState.load(preferences: preferences)
+        if !(transport is USBRestoreRecording) { preferences.logUSBRestore(state) }
         var unitOK = true
         var helperSteps: [USBMixerRestorePlan.Step] = []
         // An edit saved while these writes were going out is written again, so

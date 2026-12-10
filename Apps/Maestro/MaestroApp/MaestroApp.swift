@@ -20,7 +20,7 @@ import MaestroDevice
 struct MaestroApp: App {
     @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(MaestroAppDelegate.self) private var appDelegate
-    @StateObject private var updates = UpdateController()
+    @StateObject private var updates = UpdateController(startsUpdater: !ControlOnlySimulation.isRequested)
     @State private var appState = MaestroApp.makeAppState()
     @State private var diagnostics = DiagnosticsRecorder()
     @State private var presetLibrary = PresetLibrary.shared

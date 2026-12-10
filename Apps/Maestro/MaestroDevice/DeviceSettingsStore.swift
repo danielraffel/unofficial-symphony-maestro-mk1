@@ -120,7 +120,10 @@ public final class DeviceSettingsStore: @unchecked Sendable {
     @discardableResult
     public func resolveIdentity(productID: UInt16, unit: DeviceUnit, identity: UInt64, allowLegacyMigration: Bool = true) async -> String? {
         await Task.detached(priority: .utility) { [self] in
-            let resolved = DeviceSettingsStore(defaults: .standard, productID: productID,
+            // Bind to the same defaults suite as the connection. A fresh
+            // in-memory connection binds to the app domain on identification.
+            let domain = lock.withLock { defaults ?? .standard }
+            let resolved = DeviceSettingsStore(defaults: domain, productID: productID,
                                                unit: unit, identity: identity, allowLegacyMigration: allowLegacyMigration)
             lock.withLock {
                 defaults = resolved.defaults

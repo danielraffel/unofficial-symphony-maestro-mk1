@@ -35,6 +35,9 @@ private func insertWrites(_ masks: [UInt8], channel: UInt16 = 0, enabled: UInt8)
 /// Models the reported settings of an 8x8 optical module plus a Mic Pre.
 final class ControlFixture: XPCTransport, @unchecked Sendable {
     var token: UInt64 = 123, version: UInt64 = 8
+    let defaults = ScratchUserDefaults(suiteName: "control-only-\(UUID().uuidString)")!
+    var identity: UInt64? = 0x1234
+    var bankSources: [UInt8] = [1, 2]
     var pid: UInt16 = 15
     var writes: [Transfer] = []
     var events: [ControlEvent] = []
@@ -50,6 +53,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     var format: UInt8 = 2
     var sum: UInt8 = 0, dim: UInt8 = 0, mute: UInt8 = 0, attenuation: UInt8 = 20
     var supportsMonitor = false, supportsMeters = false
+    var beforeGainReply: (@MainActor @Sendable () -> Void)?
+    var didWriteControl: (@Sendable (Transfer) -> Void)?
     var beforeMeterReply: (@Sendable () async -> Void)?
     var meterBytes: Data = {
         var bytes = Data()
@@ -69,6 +74,9 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     var refuse = false, failReads = false
     var loseWriteReply = false, keepPhantomOn = false
     var phantom: UInt8 = 0, inputType: UInt8 = 3, gain: UInt8 = 37
+    var updatesRate: [UInt8]?
+    var clockSource: UInt8 = 2
+    var externalLock: UInt8 = 1
     var clockBytes: [UInt8] = [1, 0, 1, 0x77, 0] // locked at 96 kHz
     var clock: TimeInterval = 0
     var probes = 0, slotFailures = 0
@@ -80,7 +88,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     func helperVersionInfo() async -> XPCHelperVersionReply? {
         XPCHelperVersionReply(version: version, followFrontPanel: false,
             controlOnlyProductID: pid, controlOnlyMode: USBMode(productID: pid),
-            controlOnlyIdentity: 0x1234, controlOnlyHeadphonesAndInserts: supportsHeadphonesAndInserts,
+            controlOnlyIdentity: identity, controlOnlyHeadphonesAndInserts: supportsHeadphonesAndInserts,
             controlOnlyMainOutputFormat: supportsFormat, controlOnlyMainOutputClears: supportsClears,
             controlOnlyMonitor: supportsMonitor, controlOnlyMeters: supportsMeters,
             controlOnlyRefusedRequests: refusalCount, token: token, firmware: "4.5.6", refusals: refusalCount == 0 ? [:] : ["setProperty 0x53": refusalCount])
@@ -95,6 +103,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
                                     dataLength: UInt16) async throws -> XPCPropertyReply {
         let reply = try read(op, value: value, index: index, length: dataLength)
         if op == 0x30 { await beforeMeterReply?() }
+        if op == 0xc3 { await beforeGainReply?() }
         return reply
     }
 
@@ -112,7 +121,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         switch (op, value, index) {
         case (0xa1, 0, 0...1): bytes = [cards[Int(index)]]
         case (0x51, 0, 0): bytes = clockBytes
-        case (0xde, 0, 0): bytes = [1, 2, 2, 1]
+        case (0x28, 0, 1): bytes = (updatesRate ?? Array(clockBytes.suffix(4))) + [externalLock, clockSource, 0, 0, 0, 20, 0, 0]
+        case (0xde, 0, 0): bytes = bankSources + [2, 1]
         case (0x30, 0, 0...1): bytes = Array(meterBytes)
         case (0x23, 0, 0...1): bytes = [hpLevels[Int(index)]]
         case (0x24, 0, 0...1): bytes = [hpMutes[Int(index)]]
@@ -159,6 +169,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
             if wValue == 0x8000 { inputTrims[wIndex] = data[1] }
             else { outputTrims[wIndex] = data[1] }
         }
+        if bRequest == 0x10 { bankSources[Int(wIndex)] = data[0] }
         if bRequest == 0x26 { attenuation = data[0] }
         if bRequest == 0x23 { hpLevels[Int(wIndex)] = data[0] }
         if bRequest == 0x24 { hpMutes[Int(wIndex)] = data[0] }
@@ -175,6 +186,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         if bRequest == 0x53 { star = data[0] }
         if bRequest == 0xc6 && !keepPhantomOn { phantom = data[0] }
         if bRequest == 0x20 && wValue == 0x8000 && wIndex == 0 { inputType = data[0] }
+        didWriteControl?(Transfer(bRequest, wValue, wIndex, Array(data)))
         if loseWriteReply { throw DeviceConnectionError.transportError("timeout") }
     }
 
@@ -207,7 +219,7 @@ extension StandardDefaultsSuites {
 @Suite("Control-only Symphony I/O", .serialized)
 struct ControlOnlyTests {
     private func launch(_ fixture: ControlFixture, transport: (any XPCTransport)? = nil) async -> AppState {
-        let state = AppState()
+        let state = AppState(defaults: fixture.defaults)
         state.launchDiscoveryOperation = { [] }
         state.controlOnlyNow = { fixture.clock }
         state.controlOnlyDiscovery = { true }
@@ -307,8 +319,7 @@ struct ControlOnlyTests {
                     #expect(other.binding(level, page: page).wrappedValue == -Double(attenuation))
                     #expect(!fixture.events.contains(.get(Transfer(levelOp, 0, index, [1]))))
                     await editor.end()?.value
-                    #expect(fixture.events == [.set(Transfer(levelOp, 0, index, [firstSample])),
-                                               .set(Transfer(levelOp, 0, index, [attenuation])),
+                    #expect(fixture.events == [.set(Transfer(levelOp, 0, index, [attenuation])),
                                                .get(Transfer(levelOp, 0, index, [1]))])
                     #expect(ControlOnlyPage(state)?.reading(level) == attenuation)
                 }
@@ -343,7 +354,7 @@ struct ControlOnlyTests {
             func status() -> StatusBarClock {
                 StatusBarClock(state: state, observedRate: 44_100, observedSource: "Internal", observedLock: false)
             }
-            #expect(status().locked == true && status().rateText == "96 kHz")
+            #expect(status().locked == (pid == 15 ? nil : true) && status().rateText == "96 kHz")
             #expect(status().source == (pid == 15 ? "Pro Tools" : nil))
             #expect(state.endpointStatusMessage == "Connected via USB")
             let views = VStack { StatusBarView(); MonitorToolbarView() }.environment(state)
@@ -355,7 +366,7 @@ struct ControlOnlyTests {
             #expect(fixture.readOps.filter { $0 == 0x51 }.count == 1 && !fixture.readOps.contains(0x50))
             fixture.clockBytes = [0, 0, 0, 0xbb, 0x80]
             await state.refreshControlOnlySettings(unit)
-            #expect(status().locked == false && status().rateText == "48 kHz")
+            #expect(status().locked == (pid == 15 ? nil : false) && status().rateText == "48 kHz")
             fixture.failRead = 0x51
             await state.refreshControlOnlySettings(unit)
             #expect(status().locked == nil && status().rateText == "—")
@@ -437,7 +448,155 @@ struct ControlOnlyTests {
         #expect(page.reading(.headphone1Level) != nil && page.reading(.headphone2Level) != nil)
     }
 
-    @Test func levelDragWritesInOrderAndReadsOnceAtRelease() async throws {
+    @Test func busyTrimDragResumesAndCoalesces() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let strip = try #require(page.strips(for: .input).first { $0.id == 2 })
+        let edit = ControlOnlyKnobEdit()
+        let binding = edit.binding(.trim, strip: strip)
+        fixture.events = []
+        state.controlOnlyBusy = true
+        edit.begin(.trim, strip: strip)
+        binding.wrappedValue = -0.8
+        #expect(abs(binding.wrappedValue + 0.8) < 0.001 && fixture.events.isEmpty)
+        state.controlOnlyBusy = false
+        binding.wrappedValue = -0.7
+        try await Task.sleep(for: .milliseconds(30))
+        binding.wrappedValue = -0.6
+        binding.wrappedValue = -0.5
+        await edit.end()?.value
+        #expect(fixture.events == [.get(Transfer(0x60, 0x8000, 2, [1])),
+                                   .set(Transfer(0x20, 0x8000, 2, [1, 249])),
+                                   .set(Transfer(0x20, 0x8000, 2, [1, 251])),
+                                   .get(Transfer(0x20, 0x8001, 2, [2]))])
+    }
+
+    @Test(arguments: [true, false])
+    func releasedTrimSurvivesBusyRefresh(releaseWhileBusy: Bool) async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let strip = try #require(page.strips(for: .input).first { $0.id == 2 })
+        let edit = ControlOnlyKnobEdit()
+        let binding = edit.binding(.trim, strip: strip)
+        fixture.events = []
+        state.controlOnlyBusy = true
+        edit.begin(.trim, strip: strip)
+        binding.wrappedValue = -0.8
+        binding.wrappedValue = -0.5
+        if !releaseWhileBusy { state.controlOnlyBusy = false }
+        let finish = edit.end()
+        #expect(fixture.events.isEmpty)
+        if releaseWhileBusy {
+            await Task.yield()
+            #expect(abs(binding.wrappedValue + 0.5) < 0.001)
+            await state.refreshControlOnlySettings(page.unit, recallAtConnect: false)
+        }
+        state.controlOnlyBusy = false
+        await finish?.value
+        #expect(fixture.events.filter { if case .set = $0 { true } else { false } }.count == 1)
+        #expect(Array(fixture.events.suffix(3)) == [.get(Transfer(0x60, 0x8000, 2, [1])),
+                                   .set(Transfer(0x20, 0x8000, 2, [1, 251])),
+                                   .get(Transfer(0x20, 0x8001, 2, [2]))])
+    }
+
+    enum PendingTrimChange: CaseIterable { case laterEdit, newerDrag, sleep, disconnect, missingRow }
+
+    @Test(arguments: PendingTrimChange.allCases)
+    func laterControlEditSupersedesReleasedTrim(_ change: PendingTrimChange) async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let strip = try #require(page.strips(for: .input).first { $0.id == 2 })
+        let row = try #require(strip[.trim])
+        let edit = ControlOnlyKnobEdit()
+        state.controlOnlyBusy = true
+        edit.begin(.trim, strip: strip)
+        edit.binding(.trim, strip: strip).wrappedValue = -0.5
+        let finish = edit.end()
+        await Task.yield()
+        switch change {
+        case .laterEdit:
+            state.controlOnlyBusy = false
+            await state.editControlOnly(row, to: 248, on: page.unit)
+        case .newerDrag:
+            let next = ControlOnlyKnobEdit()
+            next.begin(.trim, strip: strip)
+            next.binding(.trim, strip: strip).wrappedValue = -0.8
+            let newer = next.end()
+            state.controlOnlyBusy = false
+            await newer?.value
+        case .sleep:
+            state.suspendTwoUnitReplay()
+        case .disconnect:
+            state.device = nil
+        case .missingRow:
+            state.controlOnlyRows.removeAll { $0.key == row.key }
+            state.controlOnlyBusy = false
+        }
+        await finish?.value
+        let latest: UInt8? = (change == .laterEdit || change == .newerDrag) ? 248 : nil
+        #expect(fixture.inputTrims[2] == latest)
+        #expect(!fixture.writes.contains(Transfer(0x20, 0x8000, 2, [1, 251])))
+    }
+
+    @Test func sleepClearsMeasuredRateUntilRevalidated() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 14
+        fixture.updatesRate = [0, 0, 0xbb, 0x80]
+        let state = await launch(fixture)
+        try #require(state.controlOnlyMeasuredRate == 48000)
+        state.suspendTwoUnitReplay()
+        #expect(state.controlOnlyMeasuredRate == nil)
+    }
+
+    @Test func hdMeasuredRateAndClockEvidence() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 14
+        fixture.updatesRate = [0, 0, 0xbb, 0x80]
+        let state = await launch(fixture)
+        #expect(state.controlOnlyMeasuredRate == 48000)
+        let report = state.diagnosticsText
+        for item in ["0x51: 01 00 01 77 00", "0x28: source 2, external lock 1, measured 48000 Hz",
+                     "unit reported at connect:", "last set in Maestro:"] {
+            #expect(report.contains(item))
+        }
+    }
+
+    @Test func hdClockStillShowsParameterUpdatesWhenRateReadFails() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 14
+        fixture.failRead = 0x51
+        fixture.updatesRate = [0, 0, 0xbb, 0x80]
+        let state = await launch(fixture)
+        #expect(state.controlOnlyMeasuredRate == 48000)
+        #expect(state.diagnosticsText.contains("0x51: not read"))
+        #expect(state.diagnosticsText.contains("0x28: source 2, external lock 1, measured 48000 Hz"))
+    }
+
+    @Test func controlMeterFallUsesElapsedTime() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMeters = true
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        let poll = try #require(state.controlOnlyMeterPoll)
+        state.selectedArea = .input
+        state.usbMeterWindowVisible = { true }
+        fixture.clock = 3
+        await poll.tick(state, unit: unit, area: .input)
+        await poll.tick(state, unit: unit, area: .input)
+        let peak = try #require(state.inputMeterLevels.first)
+        fixture.meterBytes = Data(count: 64)
+        for (time, fall) in [(3.05, 2.0), (3.15, 6.0), (4.15, 16.0)] {
+            fixture.clock = time
+            await poll.tick(state, unit: unit, area: .input)
+            #expect(abs(state.inputMeterLevels[0] - (peak - fall)) < 0.001)
+        }
+        #expect(ControlOnlyMeterPoll.interval == .milliseconds(50))
+    }
+
+    @Test func levelDragCoalescesAndReadsOnceAtRelease() async throws {
         let fixture = ControlFixture()
         fixture.supportsMonitor = true
         let state = await launch(fixture)
@@ -446,8 +605,7 @@ struct ControlOnlyTests {
         fixture.events = []
         for sample: UInt8 in [31, 27, 27, 24] { gesture.send(sample) }
         await gesture.finish()
-        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [31])), .set(Transfer(0x23, 0, 1, [27])),
-                                   .set(Transfer(0x23, 0, 1, [24])), .get(Transfer(0x23, 0, 1, [1]))])
+        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [24])), .get(Transfer(0x23, 0, 1, [1]))])
         #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 24)
         let updated = try #require(ControlOnlyPage(state))
         let second = try #require(ControlOnlyLevelGesture(page: updated, selector: .headphone2Level))
@@ -456,7 +614,7 @@ struct ControlOnlyTests {
         second.send(13)
         second.send(12)
         await second.finish()
-        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [13])), .get(Transfer(0x23, 0, 1, [1]))])
+        #expect(fixture.events == [.set(Transfer(0x23, 0, 1, [12])), .get(Transfer(0x23, 0, 1, [1]))])
         #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 24)
         fixture.failWrite = nil
         fixture.loseWriteReply = true
@@ -466,6 +624,57 @@ struct ControlOnlyTests {
         await landed.finish()
         #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 35)
 
+    }
+
+    @Test func stripKnobsSendDuringDragAndKeepDraftUntilReadback() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        for (area, channel, field, samples) in [
+            (NavigationArea.input, 0, ControlOnlyChannelField.gain, [70.0, 75]),
+            (.input, 1, .gain, [60, 65]), (.input, 2, .trim, [-0.5, -0.4]), (.output, 2, .trim, [-0.5, -0.4])
+        ] {
+            let strip = try #require(page.strips(for: area).first { $0.id == channel })
+            let edit = ControlOnlyKnobEdit()
+            let binding = edit.binding(field, strip: strip)
+            fixture.events = []
+            fixture.writes = []
+            let (written, signal) = AsyncStream<Transfer>.makeStream()
+            fixture.didWriteControl = { signal.yield($0) }
+            let deadline = Task {
+                try await Task.sleep(for: .seconds(2))
+                signal.finish()
+            }
+            defer { deadline.cancel(); signal.finish(); fixture.didWriteControl = nil }
+            edit.begin(field, strip: strip)
+            var sent: [Transfer] = []
+            var iterator = written.makeAsyncIterator()
+            for sample in samples {
+                binding.wrappedValue = sample
+                #expect(abs(binding.wrappedValue - sample) < 0.001)
+                // Space these samples across writes. The busy-drag test also sends a burst.
+                if let write = await iterator.next() { sent.append(write) }
+            }
+            let gainOp: UInt8 = channel == 0 ? 0xc3 : 0xc4
+            let address: UInt16 = area == .input ? 0x8000 : 0
+            let expected = samples.map { sample in
+                field == .gain ? Transfer(gainOp, 0, UInt16(channel), [UInt8(sample)]) :
+                    Transfer(0x20, address, UInt16(channel), [1, UInt8(bitPattern: Int8((sample / strip.trimStep).rounded()))])
+            }
+            #expect(sent == expected)
+            // The fake gain register still reads 37, just as when hardware clamps a write.
+            if field == .gain && channel == 0 {
+                fixture.beforeGainReply = { #expect(binding.wrappedValue == 75) }
+            }
+            await edit.end()?.value
+            fixture.beforeGainReply = nil
+            let read = field == .gain ? Transfer(gainOp, 0, UInt16(channel), [1]) :
+                Transfer(0x20, address | 1, UInt16(channel), [2])
+            #expect(fixture.events.filter { $0 == .get(read) }.count == 1)
+            #expect(!fixture.events.contains(.get(Transfer(0xa1, [1]))))
+            let refreshed = try #require(ControlOnlyPage(state)?.strips(for: area).first { $0.id == channel })
+            #expect(field == .gain ? refreshed.input.gain == 37 : abs(refreshed.trim + 0.4) < 0.001)
+        }
     }
 
     @Test func slowPanelSlotRefreshesLevelsAndMutesOnVisibleIOPages() async throws {
@@ -490,7 +699,7 @@ struct ControlOnlyTests {
         state.selectedArea = .output
         state.usbMeterWindowVisible = { false }
         await state.pollControlOnlyPresence()
-        #expect(fixture.events.isEmpty && fixture.writes.isEmpty)
+        #expect(fixture.events == [.get(Transfer(0x51, [5]))] && fixture.writes.isEmpty)
     }
 
     @Test func meterLifecycleMatchesUSBWordsAndRecoversAfterThreeFailures() async throws {
@@ -587,11 +796,17 @@ struct ControlOnlyTests {
         let firstEntered = await entries.next() != nil
         try #require(firstEntered)
         await poll.tick(state, unit: unit, area: .input)
+        fixture.clock += 0.12
         state.selectedArea = .output
         await poll.tick(state, unit: unit, area: .output)
         signalRelease.yield()
         await first.value
         #expect(fixture.events == [.get(Transfer(0x30, 0, 0, [64]))] && state.inputMeterLevels.isEmpty)
+        fixture.beforeMeterReply = nil
+        fixture.clock += 10
+        await poll.tick(state, unit: unit, area: .output)
+        let stats = state.usbMeterEvents.last { $0.contains("Control-only meter reads") }
+        #expect(stats?.contains("skipped=2") == true && stats?.contains("max=120.0 ms") == true)
         fixture.token = 0
         let absent = await launch(fixture)
         #expect(absent.controlOnly == nil && absent.controlOnlyMeterPoll == nil)
@@ -644,11 +859,160 @@ struct ControlOnlyTests {
             let initial = state.inputMeterLevels
             await poll.tick(state, unit: unit, area: .input)
             #expect(!initial.isEmpty && state.inputMeterLevels != initial)
+            var time = state.controlOnlyNow()
+            state.controlOnlyNow = { time }
+            var climbed = false, fell = false
+            for _ in 0..<80 {
+                let before = try #require(state.inputMeterLevels.first)
+                time += 0.05
+                await poll.tick(state, unit: unit, area: .input)
+                let change = state.inputMeterLevels[0] - before
+                climbed = climbed || change > 0.1
+                fell = fell || change < -0.1
+                #expect(change >= -2.001)
+            }
+            #expect(climbed && fell)
             let page = try #require(ControlOnlyPage(state))
             let row = try #require(page.settings[.monitor(.headphone2Dim)])
             await state.editControlOnly(row, to: 1, on: unit)
             #expect(ControlOnlyPage(state)?.reading(.headphone2Dim) == 1)
         }
+    }
+
+    @Test(arguments: [true, false])
+    func savedReportIncludesUSBHistory(connected: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let work = root.appendingPathComponent("session")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = ControlFixture()
+        let state: AppState
+        if connected {
+            state = AppState(arguments: ["--simulate-control-only", "hd"], defaults: fixture.defaults)
+            await state.completeLaunchDiscovery()
+            let unit = try #require(state.controlOnly)
+            let poll = try #require(state.controlOnlyMeterPoll)
+            state.usbMeterWindowVisible = { true }
+            state.selectedArea = .input
+            fixture.clock = ProcessInfo.processInfo.systemUptime + 4
+            state.controlOnlyNow = { fixture.clock }
+            for _ in 0..<205 {
+                await poll.tick(state, unit: unit, area: .input)
+                fixture.clock += 0.05
+            }
+        } else {
+            fixture.token = 0
+            state = await launch(fixture)
+            state.controlOnlyDiscovery = { false }
+            await state.pollControlOnlyPresence()
+            #expect(fixture.events.isEmpty)
+        }
+        let helper = root.appendingPathComponent("helper.log")
+        let startup = "01:02:03.000 [proxy] MaestroVolumeProxy starting (pid 10, helper version 14)"
+        let log = ["old instance", startup] + (1...420).map { "proxy row \($0)" }
+        try log.joined(separator: "\n").write(to: helper, atomically: true, encoding: .utf8)
+        try state.diagnosticsText.write(to: work.appendingPathComponent("session.txt"), atomically: true, encoding: .utf8)
+        let recorder = DiagnosticsRecorder()
+        recorder.appState = state
+        recorder.proxyLogOffset = UInt64(log.joined(separator: "\n").utf8.count)
+        await recorder.save(work: work, desktop: root, helperPath: helper.path, helperOwner: geteuid()) { path, args, timeout in
+            #expect(path == "/usr/bin/log" && timeout > 0 && timeout <= 30)
+            #expect(args.contains("--start") || args.contains("boot"))
+            return DiagnosticsRecorder.kernelQuery("/usr/bin/printf", ["%s", "enumerated unrelated thing\nenumerated at port 3\nenumerated 0x0c60 Symphony"], timeout)
+        }
+        let url = try #require(recorder.lastSaved)
+        let report = try String(contentsOf: url, encoding: .utf8)
+        for item in ["Mac boot time", "Helper start", "01:02:03", "proxy row 99\n", "proxy row 420", "Kernel USB",
+                     "enumerated at port 3", "enumerated 0x0c60 Symphony"] { let found = report.contains(item); #expect(found, "\(item)") }
+        #expect(!report.contains("enumerated unrelated") && !report.contains("proxy row 100\n"))
+        if connected {
+            for item in ["Pro Tools HD", "0x0F", "Helper version: 14", "token: non-zero", "first connect",
+                         "0x51:", "0x28: source", "unit reported at connect:", "last set in Maestro:",
+                         "headphone source re-write: 4 of 4", "Control-only meter reads", "attempted=", "completed=",
+                         "failed=", "mean=", "max=", "skipped="] { let found = report.contains(item); #expect(found, "\(item)") }
+        } else {
+            for item in ["Device: not connected", "registry present, helper token zero",
+                         "registry absent", "first connect: none"] { let found = report.contains(item); #expect(found, "\(item)") }
+        }
+    }
+
+    @Test func helperRestartDuringRecordingKeepsPreRecordingTail() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let before = "01:02:03 [proxy] MaestroVolumeProxy starting (pid 10)\nprior failure\n"
+        let after = "01:04:00 [proxy] MaestroVolumeProxy starting (pid 20, helper version 14) at 2026-12-10 01:04:00 -0800\nnew enumeration\n"
+        try (before + after).write(to: path, atomically: true, encoding: .utf8)
+        let report = DiagnosticsRecorder.restartEvidence(history: DiagnosticsRecorder.helperExcerpts(path: path.path, before: UInt64(before.utf8.count), owner: geteuid()).history) { _,_,_ in "" }
+        #expect(report.contains("Helper start: 2026-12-10 01:04:00 -0800") && report.contains("new enumeration"))
+        #expect(report.contains("prior failure"))
+    }
+
+    @Test func helperExcerptsRequireRegularFileAtPath() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = root.appendingPathComponent("fixture")
+        try "fixture line".write(to: log, atomically: true, encoding: .utf8)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: log)
+        let excerpts = DiagnosticsRecorder.helperExcerpts(path: link.path, before: 0, owner: geteuid())
+        #expect(!excerpts.history.contains("fixture line"))
+        #expect(!excerpts.session.contains("fixture line"))
+        let fifo = root.appendingPathComponent("fifo")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        // A delayed writer releases an accidentally blocking open so the test can fail.
+        let rescue = DispatchWorkItem {
+            let writer = open(fifo.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1, execute: rescue)
+        let start = ContinuousClock.now
+        let refused = DiagnosticsRecorder.helperExcerpts(path: fifo.path, before: 0, owner: geteuid())
+        rescue.cancel()
+        #expect(start.duration(to: .now) < .milliseconds(750))
+        #expect(refused.session == "not readable or not present")
+        let allowed = DiagnosticsRecorder.helperExcerpts(path: log.path, before: 0, owner: geteuid())
+        #expect(allowed.session == "fixture line")
+    }
+
+    @Test func kernelOutputBoundsLongLinesAndKeepsRecentMatches() {
+        let script = #"BEGIN { for(i=0;i<220;i++) print "enumerated at port " i; printf "enumerated 0x0c60 "; for(i=0;i<20000;i++) printf "x"; print ""; print "enumerated at port 999" }"#
+        let output = DiagnosticsRecorder.kernelQuery("/usr/bin/awk", [script], 5)
+        #expect(output.split(separator: "\n").count == 200)
+        #expect(output.utf8.count < 16000)
+        #expect(output.contains("enumerated at port 999") && !output.contains("enumerated at port 0\n"))
+    }
+
+    @Test func kernelDeadlineReapsChild() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let result = DiagnosticsRecorder.kernelQuery("/bin/sh", ["-c", #"trap '' TERM; echo $$ > "$1"; exec /bin/sleep 2"#, "sh", file.path], 0.3)
+        let pid = try #require(Int32(try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(result.contains("took longer"))
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+    }
+
+    @Test func kernelUSBFilterAndDeadline() {
+        let log = (0..<205).map { "enumerated at port \($0)" } +
+            ["unrelated Symphony notification", "device enumerated without location", "airport 7 enumerated"]
+        let report = DiagnosticsRecorder.restartEvidence(history: "") { _,_,_ in
+            DiagnosticsRecorder.kernelQuery("/usr/bin/printf", ["%s", log.joined(separator: "\n")], 5)
+        }
+        #expect(report.contains("enumerated at port 5\n") && report.contains("enumerated at port 204"))
+        #expect(!report.contains("enumerated at port 4\n") && !report.contains("airport") && !report.contains("unrelated Symphony"))
+        let start = ContinuousClock.now
+        let result = DiagnosticsRecorder.run("/bin/sh", ["-c", "exec 1>&- 2>&-; exec /bin/sleep 1"], timeout: 0.1)
+        #expect(start.duration(to: .now) < .milliseconds(750) && result.contains("took longer"))
+    }
+
+    @Test func restartReportHandlesTimeoutAndOverlappingHelperLines() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try "old entry\n01:02:03.000 [proxy] MaestroVolumeProxy starting (pid 11)\nunique entry".write(to: file, atomically: true, encoding: .utf8)
+        let report = DiagnosticsRecorder.restartEvidence(history: DiagnosticsRecorder.helperExcerpts(path: file.path, before: 0, owner: geteuid()).history) { _,_,_ in DiagnosticsRecorder.kernelQuery("/bin/sleep", ["1"], 0.05) }
+        #expect(report.contains("not available: timed out"))
+        #expect(report.components(separatedBy: "unique entry").count == 2)
+        #expect(report.contains("old entry"))
     }
 
     @Test func simulationRequiresExplicitMode() throws {
@@ -741,6 +1105,47 @@ struct ControlOnlyTests {
         try png.write(to: url, options: .atomic)
     }
 
+    @Test func firstMouseDragOnSimulatedHDGainReachesUnitBeforeMouseUp() async throws {
+        let state = AppState(arguments: ["--simulate-control-only", "hd", "--simulate-cards", "6,1"])
+        await state.completeLaunchDiscovery()
+        let transport = try #require(state.controlOnly?.transport as? SimulatedControlOnlyTransport)
+        state.selectedArea = .input
+        let page = try #require(ControlOnlyPage(state))
+        let host = NSHostingView(rootView: ControlOnlyRack(page: page, area: .input)
+            .frame(width: 800, height: 550))
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 550),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        // Centre of the first gain knob in the fixed-size rack.
+        let start = NSPoint(x: 50, y: 550 - 180)
+        func send(_ type: NSEvent.EventType, up: CGFloat) throws {
+            let event = try #require(NSEvent.mouseEvent(with: type, location: NSPoint(x: start.x, y: start.y + up),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            window.sendEvent(event)
+        }
+        try send(.leftMouseDown, up: 0)
+        try send(.leftMouseDragged, up: 30)
+        let sentBy = ContinuousClock.now + .seconds(2)
+        while await transport.lastWrite?.request != 0xc3, ContinuousClock.now < sentBy {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let write = await transport.lastWrite
+        #expect(write?.request == 0xc3 && write?.data == Data([54]))
+        try send(.leftMouseUp, up: 30)
+        let finishedBy = ContinuousClock.now + .seconds(2)
+        while state.controlOnlyLevelGesture != nil, ContinuousClock.now < finishedBy {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(state.controlOnlyLevelGesture == nil)
+        #expect(ControlOnlyPage(state)?.settings[.channel(.input, 0, .gain)]?.value == 54)
+    }
+
     @Test func simulatedPagesRenderOffscreen() async throws {
         let destination = ProcessInfo.processInfo.environment["MAESTRO_CONTROL_ONLY_SNAPSHOTS"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
@@ -763,6 +1168,25 @@ struct ControlOnlyTests {
                     while (area == .input ? state.inputMeterLevels : state.outputMeterLevels).isEmpty,
                           clock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
                     #expect((area == .input ? state.inputMeterLevels : state.outputMeterLevels).contains { $0 > -60 })
+                }
+                if mode == "hd", cards == "3,4", area == .input {
+                    // Sample the mounted rack's normal page timer (no manual ticks).
+                    // Keep a bright and a dim frame when exporting the simulation.
+                    var sawHigh = false, sawFall = false
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while ContinuousClock.now < deadline, !sawFall {
+                        if let level = state.inputMeterLevels.first {
+                            let high = level > -6
+                            let low = sawHigh && level < -23
+                            if (high && !sawHigh) || low, let destination {
+                                try savePreview(host, to: destination.appendingPathComponent(high ? "hd-meter-high.png" : "hd-meter-low.png"))
+                            }
+                            sawHigh = sawHigh || high
+                            sawFall = low
+                        }
+                        try await Task.sleep(for: .milliseconds(35))
+                    }
+                    #expect(sawHigh && sawFall)
                 }
                 try await Task.sleep(for: .milliseconds(100))
                 host.layoutSubtreeIfNeeded()
@@ -795,8 +1219,11 @@ struct ControlOnlyTests {
         }
     }
 
-    @Test func controlOnlyLifecycleReadsWithoutReplay() async throws {
+    @Test(arguments: [nil, UInt8(1), UInt8(3)])
+    func controlOnlyLifecycleWritesOnlyHeadphones(saved: UInt8?) async throws {
         let fixture = ControlFixture()
+        if let saved { fixture.defaults.set(Int(saved), forKey: "controlOnlyMeterSource.v1.1234.proToolsHD.1") }
+        let expected = initialHeadphoneRoutes
         let state = await launch(fixture)
         #expect(state.controlOnlyStatusLine == "Pro Tools HD mode")
         let destinations: [NavigationArea: NavigationArea] = [
@@ -811,7 +1238,7 @@ struct ControlOnlyTests {
         #expect(state.controlOnlyRows.first { $0.id == "Input 1 gain" }?.value == 37)
         #expect(state.controlOnlyRows.first { $0.id == "Use Loop Sync" }?.displayed == "Off")
         #expect(state.controlOnlyMeasuredRate == 96_000)
-        #expect(fixture.writes == initialHeadphoneRoutes)
+        #expect(fixture.writes == expected)
         fixture.star = 0
         await state.reconnectHardware()
         #expect(state.controlOnlyRows.first { $0.id == "Use Loop Sync" }?.displayed == "On")
@@ -835,7 +1262,7 @@ struct ControlOnlyTests {
         fixture.token = 0
         await state.pollControlOnlyPresence()
         #expect(!state.isControlOnlyUnit && state.controlOnlyStatusLine == nil && state.controlOnlyRows.isEmpty)
-        #expect(fixture.writes == initialHeadphoneRoutes && fixture.legacy.isEmpty)
+        #expect(fixture.writes == expected && fixture.legacy.isEmpty)
     }
 
     @Test func openingNormalPagesSetsWindowTitlesWithoutHardwareWrites() async throws {
@@ -1061,6 +1488,216 @@ struct ControlOnlyTests {
         #expect(ControlOnlyPage(state)?.monitorRows.map(\.key) == [.mainFormat, .headphone(1), .headphone(2)])
     }
 
+    @Test func bootPresencePollBindsDuringCoreAudioDiscovery() async {
+        let fixture = ControlFixture()
+        let state = AppState()
+        state.launchPCIIsPresent = { false }
+        var published = false
+        state.controlOnlyDiscovery = { published }
+        state.controlOnlyNow = { fixture.clock }
+        state.controlOnlyTransport = { fixture.probes += 1; return fixture }
+        state.launchDiscoveryOperation = {
+            await state.pollControlOnlyPresence()
+            #expect(fixture.probes == 0)
+            published = true
+            fixture.token = 0
+            fixture.version = 7
+            await state.pollControlOnlyPresence()
+            fixture.version = 13
+            fixture.clock += 2
+            await state.pollControlOnlyPresence()
+            #expect(state.controlOnly == nil && fixture.events.isEmpty)
+            fixture.token = 123
+            fixture.clock += 2
+            await state.pollControlOnlyPresence()
+            #expect(state.controlOnly?.token == 123 && fixture.probes == 1)
+            return []
+        }
+        await state.completeLaunchDiscovery()
+        #expect(state.isControlOnlyUnit && fixture.writes == initialHeadphoneRoutes)
+    }
+
+    @Test func hdClockFollowsVisiblePagesAndValidatedWake() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 14
+        fixture.clockBytes = [0, 0, 0, 0xac, 0x44]
+        fixture.clockSource = 1
+        fixture.externalLock = 0
+        let state = await launch(fixture)
+        state.usbMeterWindowVisible = { true }
+        func status() -> StatusBarClock {
+            StatusBarClock(state: state, observedRate: nil, observedSource: "", observedLock: false)
+        }
+        #expect(status().rateText == "44.1 kHz" && status().locked == true)
+        fixture.clockBytes = [0, 0, 0, 0xbb, 0x80]
+        fixture.writes = []
+        for area in NavigationArea.visible(forControlOnly: true) {
+            state.selectedArea = area
+            fixture.clockSource = 2
+            fixture.externalLock ^= 1
+            fixture.clock += 10
+            fixture.events = []
+            await state.pollControlOnlyPresence()
+            #expect(fixture.events.contains(.get(Transfer(0x51, [5]))))
+            #expect(status().rateText == "48 kHz" && status().locked == (fixture.externalLock == 1))
+        }
+        fixture.failRead = 0x28
+        fixture.clock += 10
+        await state.pollControlOnlyPresence()
+        #expect(status().rateText == "48 kHz" && status().locked == nil)
+        state.suspendTwoUnitReplay()
+        fixture.clockBytes = [1, 0, 1, 0x77, 0]
+        fixture.failRead = nil
+        fixture.clockSource = 1
+        state.wakeTwoUnitReplay()
+        await state.wakeReconnectTask?.value
+        #expect(status().rateText == "96 kHz" && status().locked == true && fixture.writes.isEmpty)
+    }
+
+    @Test func bankEvidenceSurvivesRefreshWithoutConnectWrites() async throws {
+        let f = ControlFixture()
+        f.pid = 14
+        f.token = 0
+        f.defaults.set(0, forKey: "controlOnlyMeterSource.v1.1234.standalone.1")
+        let state = await launch(f)
+        #expect(f.events.isEmpty)
+        f.token = 1
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty && ControlOnlyPage(state)?.settings[.bank(1)]?.value == 1)
+        let page = try #require(ControlOnlyPage(state))
+        await page.edit(try #require(page.settings[.bank(1)]), to: 2).value
+        let report = state.diagnosticsText
+        #expect(report.contains("unit reported at connect: Analog in 1–8 (raw 1)"))
+        #expect(report.contains("last set in Maestro: Digital out 1–8 (raw 2) at "))
+        f.bankSources[0] = 1
+        f.token += 1
+        await state.pollControlOnlyPresence()
+        #expect(f.writes == [Transfer(0x10, [2])] && f.bankSources[0] == 1)
+    }
+
+    @Test func meterBankEditsRememberOnlySuccessfulChoicesPerUnitAndMode() async throws {
+        let f = ControlFixture()
+        let audio = DeviceSettingsStore(defaults: f.defaults, productID: 0x10, identity: 0x1234,
+                                        allowLegacyMigration: false)
+        audio.record(.uint32(0), for: PropertyAddress(selector: .metersShowInput, element: 1))
+        let audioKey = DeviceSettingsStore.defaultsKey(productID: 0x10, unit: .a, identity: 0x1234)
+        let savedAudio = try #require(f.defaults.data(forKey: audioKey))
+        let state = await launch(f)
+        func select(_ value: UInt8) async throws {
+            let page = try #require(ControlOnlyPage(state))
+            let row = try #require(page.settings[.bank(1)])
+            await page.edit(row, to: value).value
+        }
+        #expect(f.writes == initialHeadphoneRoutes && f.bankSources[0] == 1)
+        try await select(2)
+        f.failWrite = 0x10
+        try await select(3)
+        #expect(ControlOnlyPage(state)?.settings[.bank(1)]?.value == 2)
+        f.failWrite = nil
+        f.pid = 14
+        f.token += 1
+        f.writes = []
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty)
+        try await select(0)
+        f.pid = 9 // Older HD PID, same mode and unit.
+        f.token += 1
+        f.writes = []
+        await state.pollControlOnlyPresence()
+        #expect(f.writes == initialHeadphoneRoutes && state.diagnosticsText.contains("(raw 2) at "))
+        f.writes = []
+        f.pid = 8
+        f.token += 1
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty && state.diagnosticsText.contains("(raw 0) at "))
+        f.identity = 0x5678
+        f.token += 1
+        f.writes = []
+        f.bankSources[0] = 1
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty && f.bankSources[0] == 1)
+        #expect(f.defaults.data(forKey: audioKey) == savedAudio)
+    }
+
+    @Test func meterBankEditWithLateIdentityStaysWithItsAttachment() async throws {
+        let f = ControlFixture()
+        f.pid = 14
+        f.identity = nil
+        let key = "controlOnlyMeterSource.v1.1234.standalone.1"
+        f.defaults.set(3, forKey: key)
+        f.defaults.set(0, forKey: "controlOnlyMeterSource.v1.1234.standalone.2")
+        let state = await launch(f)
+        #expect(f.writes.isEmpty)
+        let page = try #require(ControlOnlyPage(state))
+        await page.edit(try #require(page.settings[.bank(1)]), to: 0).value
+        #expect(f.defaults.integer(forKey: key) == 3)
+        f.writes = []
+        f.identity = 0x1234
+        f.clock += 20 // Learning the identity after connect must not overwrite the other bank.
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty && f.defaults.object(forKey: key) as? Int == 0)
+
+        f.token += 1
+        f.identity = nil
+        await state.pollControlOnlyPresence()
+        let anonymous = try #require(ControlOnlyPage(state))
+        await anonymous.edit(try #require(anonymous.settings[.bank(1)]), to: 2).value
+        f.token += 1
+        f.identity = 0x5678
+        f.writes = []
+        await state.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty && f.defaults.object(forKey: "controlOnlyMeterSource.v1.5678.standalone.1") == nil)
+        #expect(f.defaults.object(forKey: key) as? Int == 0)
+    }
+
+    @Test func meterBankPickerLabelsWriteFirmwareSourceBytes() async throws {
+        // eMetersShowValues, og_source/symphonymk1/ext/SymphonyIO/generic/mAEstroTypes.h:19-37.
+        let expected = ["Analog out 1–8": 0, "Analog in 1–8": 1, "Digital out 1–8": 2, "Digital in 1–8": 3,
+                        "Analog out 9–16": 4, "Analog in 9–16": 5, "Digital out 9–16": 6,
+                        "Analog in 17–24": 9, "Digital out 17–24": 10]
+        for (cards, values): ([UInt8], Set<Int>) in [
+            ([6, 1], [0, 1, 4, 5]), ([2, 4], [0, 1, 2, 3, 5, 6, 9, 10]),
+            ([3, 4], [0, 1, 2, 3, 5, 6, 9, 10])
+        ] {
+            let f = ControlFixture()
+            f.cards = cards
+            f.bankSources = [0, 1]
+            let state = await launch(f)
+            for bank in 1...2 {
+                let first = try #require(ControlOnlyPage(state)?.settings[.bank(bank)])
+                let labels = expected.filter { values.contains($0.value) }
+                #expect(Set(first.choices.map(\.1)) == Set(labels.keys))
+                for (label, byte) in labels {
+                    let page = try #require(ControlOnlyPage(state))
+                    let row = try #require(page.settings[.bank(bank)])
+                    let item = try #require(row.choices.first { $0.1 == label })
+                    f.writes = []
+                    await page.edit(row, to: item.0).value
+                    #expect(f.writes == [Transfer(0x10, 0, UInt16(bank - 1), [UInt8(byte)])])
+                    #expect(ControlOnlyPage(state)?.settings[.bank(bank)]?.displayed == label)
+                }
+            }
+        }
+    }
+
+    @Test func failedBankReadDropsBothChoicesAndRejectsOldMenuEdit() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly)
+        let original = try #require(ControlOnlyPage(state)?.settings[.bank(1)])
+        fixture.writes = []
+        fixture.failRead = 0xde
+        await state.refreshControlOnlySettings(unit)
+        #expect(ControlOnlyPage(state)?.settings[.bank(1)] == nil)
+        #expect(ControlOnlyPage(state)?.settings[.bank(2)] == nil)
+        await state.editControlOnly(original, to: 0, on: unit)
+        fixture.failRead = nil
+        fixture.clock += 2
+        await state.pollControlOnlyPresence()
+        #expect(ControlOnlyPage(state)?.settings[.bank(1)]?.value == 1)
+        #expect(fixture.writes.isEmpty)
+    }
+
     @Test func olderHelperAndUnreadableSettings() async {
         let fixture = ControlFixture()
         fixture.version = 7
@@ -1109,11 +1746,12 @@ struct ControlOnlyTests {
         fixture.clock += 10
         let count = fixture.reads
         await state.pollControlOnlyPresence()
-        #expect(fixture.reads == count)
+        #expect(fixture.reads == count + 1)
+        fixture.clock += 10
         state.selectedArea = .input
         await state.pollControlOnlyPresence()
         #expect(state.controlOnlyRows.first { $0.id == "Input 1 gain" }?.value == 41)
-        #expect(Array(fixture.readOps.suffix(fixture.reads - count)) == [0xc3,0xc4])
+        #expect(Array(fixture.readOps.suffix(fixture.reads - count)) == [0x51,0x51,0xc3,0xc4])
         #expect(fixture.writes == initialHeadphoneRoutes)
         fixture.loseWriteReply = true
         let row = try #require(state.controlOnlyRows.first { $0.id == "Use Loop Sync" })
@@ -1271,6 +1909,18 @@ struct ControlOnlyTests {
             await state.editControlOnly(try #require(row(insert.id)), to: 1, on: unit)
             #expect(row(insert.id)?.value == 1 && row("Input 1 Insert return")?.value == 0)
         }
+    }
+
+    @Test func headphoneConnectFailureRemainsInReportAfterUserEdit() async throws {
+        let f = ControlFixture()
+        f.failRouteDestination = 227
+        let state = await launch(f)
+        let page = try #require(ControlOnlyPage(state))
+        f.failRouteDestination = nil
+        let row = try #require(page.settings[.headphone(2)])
+        await page.edit(row, to: 1).value
+        #expect(state.diagnosticsText.contains("headphone source re-write: 3 of 4"))
+        #expect(state.diagnosticsText.contains("failed destination 227"))
     }
 
     @Test func partialHeadphoneRecallRetriesOnlyTheMissingSide() async throws {

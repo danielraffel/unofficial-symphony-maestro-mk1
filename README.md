@@ -80,7 +80,7 @@ Over USB the Mac sees two devices. Use **Symphony I/O : Maestro USB** for the Ma
 - **In Pro Tools:** clock source, sample rate and all routing. Maestro shows no Routing or Mixer pages in this mode.
 - **On the front panel or in Maestro:** adjust speaker and headphone levels or mic preamp gain.
 
-Connect USB to change settings; the Symphony keeps them, so USB can be unplugged afterwards. Maestro sends nothing to the Symphony when it connects in this mode, except that it puts your headphone sources back, because the Symphony forgets them when it restarts.
+Connect USB to change settings; the Symphony keeps them, so USB can be unplugged afterwards. Maestro sends nothing to the Symphony when it connects in this mode, except that it puts back your headphone sources if the Symphony comes back with different ones. The Symphony stores the front-panel meter bank sources itself in this mode, a few seconds after you change them. The status row shows the sample rate the Symphony measures and **Pro Tools** as the clock; it follows when you open a session at another rate.
 
 **Standalone** mode is recognised the same way, with the same settings except headphone source and Loop Sync. In Standalone mode the front panel sets the clock source and sample rate, and the Symphony keeps the routing it has; Maestro cannot change Standalone routing yet.
 
@@ -96,7 +96,9 @@ What you need for Pro Tools HD mode is Apogee's and Avid's to say, not ours: an 
 - [No Loop Sync option in Maestro](https://knowledge.apogeedigital.com/symphony-i/o-no-loop-sync-option-in-maestro)
 - [Using Symphony I/O connected to Pro Tools HD for the audio output of other apps](https://knowledge.apogeedigital.com/how-do-i-use-symphony-i/o-connected-to-protools-hd-for-audio-output-of-other-apps)
 
-This mode has been checked on a Symphony I/O without an Avid card (detection, reading and changing settings, switching modes). It has not yet been verified with Pro Tools playing through an HD card; if you have such a system, a [Diagnostics report](#feedback) would help.
+Verified by a tester with an HD Native card and Pro Tools Ultimate 2023.12 playing: detection, meters, headphone sources, speaker and headphone levels, mute, dim and mono, meter banks, and unplugging USB during playback. Not yet verified: Loop Sync with a second interface, external word clock, digital I/O, HDX cards, and Standalone mode on a real system. A [Diagnostics report](#feedback) from any of those would help.
+
+If Maestro says **Disconnected** with the Symphony in Pro Tools HD mode and USB connected, unplug and reconnect the USB cable (or switch the Symphony off and on) and please send a Diagnostics report. Installing Avid's HD driver on an Apple silicon Mac can require allowing system extensions in Startup Security Utility; that is Avid's and Apple's step and has nothing to do with Maestro.
 
 ### Mic Pre
 

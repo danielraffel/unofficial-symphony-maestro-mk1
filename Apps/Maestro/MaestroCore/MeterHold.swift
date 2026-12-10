@@ -99,3 +99,15 @@ public struct MeterHold: Equatable, Sendable {
         if !isOver { overTime = nil }
     }
 }
+
+/// Displayed bar levels in dBFS. A long pause advances at most a quarter second.
+public enum MeterFall {
+    public static func levels(previous: [Double], raw: [Double], elapsed: TimeInterval) -> [Double] {
+        var levels = previous
+        let drop = 40 * min(0.25, max(0, elapsed))
+        for index in 0..<min(previous.count, raw.count) {
+            levels[index] = max(raw[index], previous[index] - drop)
+        }
+        return levels
+    }
+}

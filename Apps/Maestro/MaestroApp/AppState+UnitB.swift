@@ -143,7 +143,7 @@ extension AppState {
         activeUnit == .b ? unitBChannelStateStore : channelStateStore
     }
     var unitBChannelStateStore: ChannelStateStore {
-        ChannelStateStore(layout: unitBLayout ?? CardLayout(isKnown: false),
+        ChannelStateStore(defaults: stateDefaults, layout: unitBLayout ?? CardLayout(isKnown: false),
                           isSimulatingCards: cardSimulation != nil || simulatedUnitB != nil, unit: .b,
                           identity: unitBIdentity,
                           awaitingIdentity: connectionMode == .hardware && unitBIdentityState == .pending && unitBDevice != nil,
@@ -641,15 +641,15 @@ extension AppState {
             unitBOutputPeakHold = Array(repeating: -60.0, count: outputs)
         }
         unitBInputMeterLevels = smoothMeterLevels(
-            unitBInputMeterLevels, raw: ThunderboltInputMeterMap.stripLevels(host: host, words: words, count: count))
+            \.unitBInputMeterLevels, raw: ThunderboltInputMeterMap.stripLevels(host: host, words: words, count: count))
         unitBDigitalInputMeterLevels = smoothMeterLevels(
-            unitBDigitalInputMeterLevels, raw: ThunderboltInputMeterMap.digitalLevels(host: host, words: words))
+            \.unitBDigitalInputMeterLevels, raw: ThunderboltInputMeterMap.digitalLevels(host: host, words: words))
         if !preferUnitRead {
             refreshUnitBOutputMeterWords(layout: layout, pollCount: pollCount)
             unitBOutputMeterLevels = smoothMeterLevels(
-                unitBOutputMeterLevels, raw: unitBOutputLevels(dB: dB, layout: layout))
+                \.unitBOutputMeterLevels, raw: unitBOutputLevels(dB: dB, layout: layout))
             unitBDigitalOutputMeterLevels = smoothMeterLevels(
-                unitBDigitalOutputMeterLevels, raw: unitBDigitalOutputLevels(dB: dB, layout: layout))
+                \.unitBDigitalOutputMeterLevels, raw: unitBDigitalOutputLevels(dB: dB, layout: layout))
         }
         return Self.cardMixerInputOvers(words, count: count, isOver: isOver)
     }

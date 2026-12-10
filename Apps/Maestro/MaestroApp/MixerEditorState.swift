@@ -77,21 +77,23 @@ struct MixerEditorState {
         }
         guard canEdit(appState) else { return }
         appState.saveMixerStrips(channels, mixer: selectedMixer)
-        MixerStateSnapshot.saveSoftwareReturn(swReturnChannel, mixer: selectedMixer, preferences: appState.mixerPreferences)
-        appState.mixerPreferences.set(masterLevel, forKey: "mixerMasterLevel_\(selectedMixer)")
-        appState.mixerPreferences.set(masterLeftLevel, forKey: "mixerMasterLeftLevel_\(selectedMixer)")
-        appState.mixerPreferences.set(masterRightLevel, forKey: "mixerMasterRightLevel_\(selectedMixer)")
-        appState.mixerPreferences.set(swReturnLeftLevel, forKey: "mixerSWReturnLeftLevel_\(selectedMixer)")
-        appState.mixerPreferences.set(swReturnRightLevel, forKey: "mixerSWReturnRightLevel_\(selectedMixer)")
+        let preferences = appState.mixerPreferences
+        MixerStateSnapshot.saveSoftwareReturn(swReturnChannel, mixer: selectedMixer, preferences: preferences)
+        preferences.set(masterLevel, forKey: "mixerMasterLevel_\(selectedMixer)")
+        preferences.set(masterLeftLevel, forKey: "mixerMasterLeftLevel_\(selectedMixer)")
+        preferences.set(masterRightLevel, forKey: "mixerMasterRightLevel_\(selectedMixer)")
+        preferences.set(swReturnLeftLevel, forKey: "mixerSWReturnLeftLevel_\(selectedMixer)")
+        preferences.set(swReturnRightLevel, forKey: "mixerSWReturnRightLevel_\(selectedMixer)")
         // The pairs can no longer be unlinked. Older versions read these flags.
-        appState.mixerPreferences.set(true, forKey: "mixerSWReturnFadersLinked")
-        appState.mixerPreferences.set(true, forKey: "mixerMasterFadersLinked")
+        preferences.set(true, forKey: "mixerSWReturnFadersLinked")
+        preferences.set(true, forKey: "mixerMasterFadersLinked")
         let sourceKey = "mixerSoftwareReturnSource_\(selectedMixer)"
-        appState.mixerPreferences.set(
+        preferences.set(
             TwoUnitMixer.sourceToSave(shown: softwareReturnSource,
-                                      saved: UInt32(clamping: appState.mixerPreferences.integer(forKey: sourceKey)),
+                                      saved: UInt32(clamping: preferences.integer(forKey: sourceKey)),
                                       pairCount: appState.softwareReturnPairCount),
             forKey: sourceKey)
+        preferences.logMixerSave(mixer: selectedMixer)
         // Keep the Software Return and USB Master meters in step with the faders and mute.
         appState.refreshSoftwareReturnMeterGains()
         appState.markSetupEdited(.mixer)

@@ -1483,25 +1483,16 @@ struct InputChannelStripView: View {
     var controlStrip: ControlOnlyStrip? = nil
     var rackHeight: CGFloat? = nil
     var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
-    @State private var draftLevel: Double?
+    @State private var stripKnob = ControlOnlyKnobEdit()
 
-    // A control-only drag previews locally and commits once at release. A
-    // refresh after every drag sample would drop the final user selection.
-    private func dragChanged(_ dragging: Bool, gain: Bool = false) {
+    private func dragChanged(_ dragging: Bool, field: ControlOnlyChannelField = .trim) {
         guard let controlStrip else { return }
-        let confirmed = gain ? Double(controlStrip[.gain]?.value ?? 0) : controlStrip.trim
-        if dragging {
-            draftLevel = confirmed
-        } else if let value = draftLevel {
-            draftLevel = nil
-            guard value != confirmed else { return }
-            if gain { onGainChange?(value) } else { onTrimChange?(value) }
-        }
+        if dragging { stripKnob.begin(field, strip: controlStrip) } else { stripKnob.end() }
     }
 
     private var trimBinding: Binding<Double> {
-        Binding(get: { draftLevel ?? channel.trim }, set: { trim in
-            if draftLevel != nil { draftLevel = trim; return }
+        if let controlStrip { return stripKnob.binding(.trim, strip: controlStrip) }
+        return Binding(get: { channel.trim }, set: { trim in
             guard channel.trim != trim else { return }
             channel.trim = trim
             onTrimChange?(trim)
@@ -1706,9 +1697,7 @@ struct InputChannelStripView: View {
                     let gainRange = InputChannelLogic.gainRange(for: level) ?? 0...85
                     VStack(spacing: 4) {
                         RotaryKnobView(
-                            value: controlStrip == nil ? $channel.gain : Binding(
-                                get: { draftLevel ?? channel.gain },
-                                set: { if draftLevel != nil { draftLevel = $0 } else { onGainChange?($0) } }),
+                            value: controlStrip.map { stripKnob.binding(.gain, strip: $0) } ?? $channel.gain,
                             range: gainRange,
                             step: 1,
                             label: "Gain",
@@ -1717,7 +1706,7 @@ struct InputChannelStripView: View {
                             defaultValue: 0,
                             externalReadout: true,  // drawn just below, inside this column
                             onUserChange: controlStrip == nil ? onGainChange : nil,
-                            onDragStateChange: { dragChanged($0, gain: true); onGainDragChange?($0) }
+                            onDragStateChange: { dragChanged($0, field: .gain); onGainDragChange?($0) }
                         )
                         // The Level Trim value belongs to the knob, so it sits
                         // directly beneath it inside the knob's own column —
@@ -1726,8 +1715,8 @@ struct InputChannelStripView: View {
                         // unlabelled next to the meter-level number, and nothing
                         // would say which was which.
                         EditableLevelReadout(
-                            value: Binding(
-                                get: { InputChannelLogic.clampGain(draftLevel ?? channel.gain, level: level) },
+                            value: controlStrip.map { stripKnob.binding(.gain, strip: $0) } ?? Binding(
+                                get: { InputChannelLogic.clampGain(channel.gain, level: level) },
                                 set: { onGainChange?(InputChannelLogic.clampGain($0, level: level)) }),
                             range: InputChannelLogic.gainRange(for: level) ?? 0...85,
                             step: 1,
@@ -1736,6 +1725,7 @@ struct InputChannelStripView: View {
                         Spacer(minLength: 0)
                     }
                     .frame(width: 46, height: 200, alignment: .top)
+                    .onDisappear { stripKnob.end() }
                     .maestroHelp("Level Trim — adjusts the gain of the mic pre. "
                           + (level == .instrument ? "0–65 dB at Instrument level." : "0–85 dB at Mic level.")
                           + " When the channel is in a Group, the whole group moves with it and existing offsets between members are preserved.")
@@ -1753,6 +1743,7 @@ struct InputChannelStripView: View {
                         thumbHeight: 20,
                         thumbWidth: 18
                     )
+                    .onDisappear { stripKnob.end() }
                     .maestroHelp("Trim — precisely trims the A/D conversion level once the reference levels have been chosen.")
                     .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
                     .transition(.opacity)

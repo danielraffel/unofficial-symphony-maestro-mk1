@@ -221,8 +221,8 @@ struct ContentView: View {
             appState.refreshOriginalApogeeDrivers()
             // Find the Symphony from a background thread now that the window is
             // up, and connect to it (0.9.8; see AppState.completeLaunchDiscovery).
-            await appState.completeLaunchDiscovery()
             appState.startControlOnlyMonitoring()
+            await appState.completeLaunchDiscovery()
             // Auto-switch to Symphony when it's plugged in (device-list listener).
             appState.installHardwareDeviceListener()
             // Initialize hardware on launch (speaker mode, routing, unmute)

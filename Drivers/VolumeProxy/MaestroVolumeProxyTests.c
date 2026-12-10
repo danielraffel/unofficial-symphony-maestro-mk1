@@ -175,10 +175,74 @@ static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t 
     return kIOReturnSuccess;
 }
 
+/* The Apogee listing: one iterator and one entry per scripted device. Every
+   object handed out must come back through IOObjectRelease. */
+enum { ScriptedIterator = 0x7000, ScriptedEntry = 0x7100, ScriptedEntryLimit = 64 };
+static struct { uint16_t pid; uint32_t location; bool noLocation; } scriptedApogee[ScriptedEntryLimit];
+static unsigned scriptedApogeeCount, scriptedApogeeNext, scriptedApogeeListings;
+static int scriptedIteratorsOpen, scriptedEntriesOpen;
+static bool scriptedListingFails;
+
+static bool scripted_entry(io_object_t object)
+{
+    return object >= ScriptedEntry && object < ScriptedEntry + ScriptedEntryLimit;
+}
+
 static kern_return_t test_release_usb_service(io_object_t service)
 {
+    if (service == ScriptedIterator) { --scriptedIteratorsOpen; return kIOReturnSuccess; }
+    if (scripted_entry(service)) { --scriptedEntriesOpen; return kIOReturnSuccess; }
     return (scriptedAudioDevice || scriptedUSBEnvironment) ? kIOReturnSuccess : IOObjectRelease(service);
 }
+
+static kern_return_t test_matching_services(mach_port_t port, CFDictionaryRef match, io_iterator_t *iterator)
+{
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IOServiceGetMatchingServices(port, match, iterator);
+    const void *vendor = CFDictionaryGetValue(match, CFSTR(kUSBVendorID));
+    int vid = 0;
+    bool apogee = vendor && CFNumberGetValue((CFNumberRef)vendor, kCFNumberIntType, &vid) && vid == 0x0c60 &&
+                  !CFDictionaryContainsKey(match, CFSTR(kUSBProductID));
+    CFRelease(match);
+    ++scriptedApogeeListings;
+    if (!apogee || scriptedListingFails) return kIOReturnError;
+    /* As macOS does when nothing matches: success, and no iterator. */
+    *iterator = 0;
+    if (!scriptedApogeeCount) return kIOReturnSuccess;
+    scriptedApogeeNext = 0;
+    ++scriptedIteratorsOpen;
+    *iterator = ScriptedIterator;
+    return kIOReturnSuccess;
+}
+
+static io_object_t test_iterator_next(io_iterator_t iterator)
+{
+    if (iterator != ScriptedIterator) return IOIteratorNext(iterator);
+    if (scriptedApogeeNext >= scriptedApogeeCount) return 0;
+    ++scriptedEntriesOpen;
+    return ScriptedEntry + scriptedApogeeNext++;
+}
+
+static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef key,
+                                        CFAllocatorRef allocator, IOOptionBits options)
+{
+    if (!scripted_entry(entry)) return IORegistryEntryCreateCFProperty(entry, key, allocator, options);
+    unsigned i = entry - ScriptedEntry;
+    int value;
+    if (CFEqual(key, CFSTR(kUSBProductID))) value = scriptedApogee[i].pid;
+    else if (CFEqual(key, CFSTR("locationID")) && !scriptedApogee[i].noLocation) value = (int)scriptedApogee[i].location;
+    else return NULL;
+    return CFNumberCreate(NULL, kCFNumberIntType, &value);
+}
+
+/* What the helper logs at the level the system log stores. */
+static char keptLog[32768];
+static size_t keptLength;
+static void test_kept_log(const char *line)
+{
+    int n = snprintf(keptLog + keptLength, sizeof keptLog - keptLength, "%s\n", line);
+    if (n > 0 && keptLength + (size_t)n < sizeof keptLog) keptLength += (size_t)n;
+}
+#define KEPT_LOG_LINE(text) test_kept_log(text)
 
 static HRESULT test_query_usb_interface(void *self, REFIID iid, LPVOID *out)
 {
@@ -254,6 +318,9 @@ static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 #define IOServiceGetMatchingService test_find_usb_service
 #define IORegistryEntryGetRegistryEntryID test_usb_registry_id
 #define IOObjectRelease test_release_usb_service
+#define IOServiceGetMatchingServices test_matching_services
+#define IOIteratorNext test_iterator_next
+#define IORegistryEntryCreateCFProperty test_registry_property
 #define IOCreatePlugInInterfaceForService test_create_usb_plugin
 #define IODestroyPlugInInterface test_destroy_usb_plugin
 #include "USBProtectionAuthority.h"
@@ -963,7 +1030,7 @@ typedef struct {
 } RestoreEndpoint;
 typedef enum { EndNormal, EndTimeout, EndUnplug, EndShort } EndpointResult;
 static RestoreEndpoint *endpoint;
-static bool echoControlStar;
+static uint8_t echoControlCommand;
 static uint8_t controlHeadphones, controlInsert[8], controlReturn[8];
 static bool controlFirmwareFixture, controlNeverAnswers, controlWedged, metadataOffline;
 static uint64_t controlBootEnd;
@@ -991,7 +1058,7 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
     if (result == EndTimeout) return trace->status = kIOReturnTimeout;
     if (read) {
         if (r->wLength > sizeof unit->residue) return kIOReturnError;
-        if (!echoControlStar || r->bRequest != 0x53) memset(unit->residue, 0, sizeof unit->residue);
+        if (r->bRequest != echoControlCommand) memset(unit->residue, 0, sizeof unit->residue);
         switch (r->bRequest) {
         case 0xc0:
             for (unsigned i = 0; i < 8; ++i)
@@ -1003,6 +1070,10 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
         case 0x23: if (r->wIndex < 2) unit->residue[0]=unit->hpLevel[r->wIndex]; break;
         case 0x24: if (r->wIndex < 2) unit->residue[0]=unit->hpMute[r->wIndex]; break;
         case 0x26: unit->residue[0] = 20; break;
+        case 0x28:
+            if (r->bRequest != echoControlCommand)
+                memcpy(unit->residue, (uint8_t[]){0,0,0xbb,0x80,0,1,0,0,0,20,0,0}, 12);
+            break;
         case 0xc8: if (r->wIndex < 8) unit->residue[0] = controlInsert[r->wIndex]; break;
         case 0xc9: if (r->wIndex < 8) unit->residue[0] = controlReturn[r->wIndex]; break;
         case 0x54: unit->residue[0] = controlHeadphones; break;
@@ -1090,9 +1161,23 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 
 static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
 {
-    if (gControlDev && !gControlToken && request->bRequest == 0xa1) {
-        CHECK(request->noDataTimeout >= 10000 && request->completionTimeout >= 10000,
+    /* Until the patient slot GET has been answered on this handle, nothing
+       else may reach the unit. After it, the helper reads identity and
+       firmware and only then publishes the token (the order 0.9.45 shipped). */
+    static void *patientHandle;
+    const bool patient = request->bRequest == 0xa1 && request->bmRequestType == 0xc0 &&
+                         !request->wIndex && !request->wValue && request->wLength == 1;
+    if (gControlDev && !gControlToken && (patient || patientHandle != (void *)gControlDev)) {
+        CHECK(patient, "only the patient slot GET may be sent before it is answered");
+        CHECK(request->noDataTimeout == 30000 && request->completionTimeout == 30000,
               "both deadlines allow the unit to boot");
+    } else if (gControlDev && !gControlToken) {
+        CHECK(request->bmRequestType == 0xc0 && !request->wIndex && !request->wValue &&
+              ((request->bRequest == 0xc0 && request->wLength == 8) ||
+               (request->bRequest == 0xa0 && request->wLength == 3)),
+              "only identity and firmware reads lie between the answered GET and the token");
+        CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
+              "metadata reads use the 150 ms bound");
     } else {
         CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
               "headphone and ready control-only transfers use the 150 ms bound");
@@ -1106,10 +1191,21 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
     IOReturn result = scripted_control(self, &untimed);
     transferTimeout = 0;
     request->wLenDone = untimed.wLenDone;
+    if (gControlDev && !gControlToken && patient)
+        patientHandle = result == kIOReturnSuccess && untimed.wLenDone == 1 ? (void *)gControlDev : NULL;
+    if (gControlToken) patientHandle = NULL;
     return result;
 }
 
-static IOReturn scripted_open(void *self) { (void)self; ++scriptedOpens; return kIOReturnSuccess; }
+static bool scriptedOpenUnavailable;
+static uint64_t scriptedOpenNs;
+static IOReturn scripted_open(void *self)
+{
+    (void)self;
+    ++scriptedOpens;
+    if (scriptedNowNs) scriptedNowNs += scriptedOpenNs;
+    return scriptedOpenUnavailable ? kIOReturnNotReady : kIOReturnSuccess;
+}
 static IOReturn scripted_close(void *self) { (void)self; ++scriptedCloses; return kIOReturnSuccess; }
 static IOReturn scriptedResetResult = kIOReturnError;
 static IOReturn scripted_reset(void *self) { (void)self; return scriptedResetResult; }
@@ -2371,49 +2467,399 @@ static void test_control_only_boot_and_matching(void)
     scriptedJAM = true;
     scriptedOpens = 0;
     endpoint = &(RestoreEndpoint){.unit = 42};
-    CHECK(!reconcile_control_only_usb() && !scriptedOpens && !endpoint->transfers && !gControlToken,
+    CHECK(!reconcile_control_only_usb(false) && !scriptedOpens && !endpoint->transfers && !gControlToken,
           "a JAM alone is never opened or addressed");
     scriptedSecondProductID = 14;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     CHECK(gControlPID == 14 && gControlToken, "Standalone is selected alongside JAM");
     scriptedUSBMissing = true;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     scriptedSecondProductID = 0;
     scriptedJAM = scriptedUSBMissing = false;
     scriptedProductID = 15;
+    scriptedUSBMissing = true;
+    init_usb_hardware();
+    CHECK(!gControlToken, "startup before registry publication has no attachment");
+    scriptedUSBMissing = false;
     scriptedNowNs = 100 * NSEC_PER_SEC;
+    scriptedOpenUnavailable = true;
+    unsigned beforeOpen = endpoint->transfers;
+    reconcile_audio_binding();
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    CHECK(!gControlToken && endpoint->transfers == beforeOpen,
+          "published registry entry without a usable handle sends nothing");
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    scriptedOpenUnavailable = false;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
     metadataOffline = true;
-    reconcile_control_only_usb();
+    reconcile_audio_binding();
     CHECK(bootRequests == 1 && !controlWedged && scriptedNowNs == controlBootEnd && gControlToken,
           "publish only after waiting 3.4 seconds for the slot answer");
     uint64_t token = gControlToken;
     metadataOffline = false;
     scriptedNowNs += 2 * NSEC_PER_SEC;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     CHECK(gControlIdentity == 42 && gControlFirmware[0] && gControlToken == token,
           "a later tick fills missing identity and firmware on the same attachment");
     scriptedUSBMissing = true;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     scriptedUSBMissing = false;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
     controlNeverAnswers = true;
     controlWedged = false;
     bootRequests = 0;
-    reconcile_control_only_usb();
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(false);
     CHECK(!gControlToken && !gControlDev && bootRequests == 1, "silent unit closes and backs off");
     scriptedNowNs += 16 * NSEC_PER_SEC;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     CHECK(!gControlToken && !gControlDev && !controlWedged && bootRequests == 2,
           "same enumeration retries patiently without app access");
     controlNeverAnswers = controlWedged = false;
     controlBootEnd = scriptedNowNs = 0;
     scriptedUSBMissing = true;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     scriptedUSBMissing = scriptedUSBEnvironment = false;
     scriptedProductID = 0;
     endpoint = NULL;
+}
+
+static FILE *capturedLog;
+static int capturedStderr;
+static void capture_log(void)
+{
+    capturedLog = tmpfile();
+    capturedStderr = dup(STDERR_FILENO);
+    assert(capturedLog && capturedStderr >= 0 && dup2(fileno(capturedLog), STDERR_FILENO) >= 0);
+}
+static const char *captured_log(void)
+{
+    static char text[65536];
+    fflush(stderr);
+    assert(dup2(capturedStderr, STDERR_FILENO) >= 0);
+    close(capturedStderr);
+    rewind(capturedLog);
+    size_t count = fread(text, 1, sizeof text - 1, capturedLog);
+    text[count] = 0;
+    fclose(capturedLog);
+    /* A check that failed while stderr was captured is still shown. */
+    for (const char *at = text; (at = strstr(at, "FAIL: ")); ++at)
+        if (at == text || at[-1] == '\n') fprintf(stderr, "%.*s\n", (int)strcspn(at, "\n"), at);
+    return text;
+}
+static unsigned occurrences(const char *text, const char *needle)
+{
+    unsigned n = 0;
+    for (const char *at = text; (at = strstr(at, needle)); at += strlen(needle)) ++n;
+    return n;
+}
+
+/* Leaves the fake bus as test_control_only_boot_and_matching leaves it. */
+static void end_control_discovery_test(void)
+{
+    scriptedOpenUnavailable = controlNeverAnswers = controlWedged = false;
+    scriptedOpenNs = 0;
+    controlBootEnd = scriptedNowNs = 0;
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb(false);
+    scriptedUSBMissing = scriptedUSBEnvironment = false;
+    scriptedProductID = 0;
+    scriptedApogeeCount = 0;
+    gHelperStartNs = 0;
+    endpoint = NULL;
+}
+
+/* L1: the 2 s tick that follows a failed open tries again. The open itself
+   takes time, so a retry time of "2 s after the failure" lands after it. */
+static void test_control_open_retry_next_tick(void)
+{
+    scriptedUSBEnvironment = true;
+    scriptedRegistryID = 131;
+    scriptedProductID = 15;
+    endpoint = &(RestoreEndpoint){.unit = 42};
+    uint64_t tick = scriptedNowNs = 1000 * NSEC_PER_SEC;
+    scriptedOpenUnavailable = true;
+    scriptedOpenNs = 1300 * NSEC_PER_MSEC;
+    scriptedOpens = 0;
+    reconcile_audio_binding();
+    CHECK(scriptedOpens == 1 && !gControlDev, "the first tick's open fails");
+    scriptedNowNs = tick + scriptedOpenNs + 100 * NSEC_PER_MSEC;
+    reconcile_control_only_usb(false);
+    CHECK(scriptedOpens == 1, "a Core Audio callback right after a failed open does not open again");
+    for (unsigned n = 2; n <= 4; ++n) {
+        scriptedNowNs = tick += (n % 2 ? 2010 : 1990) * NSEC_PER_MSEC;
+        reconcile_audio_binding();
+        CHECK(scriptedOpens == n, "L1: each 2 s tick after a failed open tries the open again");
+    }
+    CHECK(!endpoint->transfers && !gControlToken && !gControlRetrySeconds,
+          "failed opens send nothing and start no first-read back-off");
+
+    /* The back-off after a failed FIRST READ is unchanged: 2, 4, 8, 15, 15 s. */
+    scriptedOpenUnavailable = false;
+    controlBootEnd = 1;
+    controlNeverAnswers = true;
+    bootRequests = 0;
+    const unsigned backoff[] = {2, 4, 8, 15, 15};
+    scriptedNowNs = tick += 2 * NSEC_PER_SEC;
+    for (unsigned i = 0; i < sizeof backoff / sizeof *backoff; ++i) {
+        reconcile_audio_binding();
+        const uint64_t failedAt = scriptedNowNs;
+        CHECK(bootRequests == i + 1 && gControlRetrySeconds == backoff[i] && !gControlDev,
+              "an unanswered first read closes the handle and backs off 2/4/8/15 s");
+        scriptedNowNs = failedAt + backoff[i] * NSEC_PER_SEC - NSEC_PER_MSEC;
+        reconcile_audio_binding();
+        CHECK(bootRequests == i + 1, "nothing is sent before the back-off ends");
+        scriptedNowNs = failedAt + backoff[i] * NSEC_PER_SEC;
+    }
+    /* An open that fails once the back-off has ended is retried on the next tick too. */
+    scriptedOpenUnavailable = true;
+    unsigned opens = scriptedOpens;
+    reconcile_audio_binding();
+    tick = scriptedNowNs - scriptedOpenNs;
+    scriptedOpenUnavailable = false;
+    scriptedNowNs = tick + 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    CHECK(scriptedOpens == opens + 2 && bootRequests == sizeof backoff / sizeof *backoff + 1 && !controlWedged,
+          "after the back-off, a failed open costs one tick and the first read stays patient");
+    for (unsigned t = 0; t < endpoint->transfers; ++t)
+        CHECK(endpoint->trace[t].read, "only reads");
+    end_control_discovery_test();
+}
+
+/* L2: one "USBDeviceOpen failed" per enumeration, one line when it opens. */
+static void test_control_open_failure_logged_once(void)
+{
+    scriptedUSBEnvironment = true;
+    scriptedRegistryID = 132;
+    scriptedProductID = 15;
+    endpoint = &(RestoreEndpoint){.unit = 42};
+    uint64_t tick = scriptedNowNs = 2000 * NSEC_PER_SEC;
+    scriptedOpenUnavailable = true;
+    scriptedOpens = 0;
+    keptLength = 0;
+    capture_log();
+    for (unsigned n = 0; n < 5; ++n) {
+        scriptedNowNs = tick += 2 * NSEC_PER_SEC;
+        reconcile_audio_binding();
+    }
+    scriptedOpenUnavailable = false;
+    controlBootEnd = (scriptedNowNs = tick += 2 * NSEC_PER_SEC) + 3400 * NSEC_PER_MSEC;
+    reconcile_audio_binding();
+    controlBootEnd = 0;
+    uint64_t token = gControlToken;
+    /* A new enumeration (replug) may log its own failure once. */
+    scriptedUSBMissing = true;
+    scriptedNowNs = tick += 6 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedUSBMissing = false;
+    scriptedRegistryID = 133;
+    scriptedOpenUnavailable = true;
+    for (unsigned n = 0; n < 3; ++n) {
+        scriptedNowNs = tick += 2 * NSEC_PER_SEC;
+        reconcile_audio_binding();
+    }
+    // The first successful open of this enumeration still times out on 0xA1.
+    // Another failed open during that retry must not restart the log sequence.
+    scriptedOpenUnavailable = false;
+    controlNeverAnswers = true;
+    controlBootEnd = 1;
+    scriptedNowNs = tick + 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedOpenUnavailable = true;
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedOpenUnavailable = controlNeverAnswers = false;
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    const char *log = captured_log();
+    CHECK(scriptedOpens == 12 && token && gControlToken, "both enumerations eventually answer");
+    CHECK(occurrences(log, "USBDeviceOpen failed: 0xE00002D8") == 2,
+          "L2: USBDeviceOpen failed is logged once per enumeration, not on every attempt");
+    CHECK(occurrences(log, "Control-only PID 0x0F: open failed, nothing sent") == 2 &&
+          occurrences(keptLog, "Control-only PID 0x0F: open failed, nothing sent; "
+                               "trying again every 2 s, not logged again until it opens") == 2,
+          "the control-only failure line is kept, once per enumeration");
+    CHECK(occurrences(log, "Control-only PID 0x0F: opened after 5 failed attempts") == 1 &&
+          occurrences(keptLog, "Control-only PID 0x0F: opened after 5 failed attempts") == 1 &&
+          occurrences(keptLog, "Control-only PID 0x0F: opened\n") == 0 &&
+          occurrences(keptLog, "Control-only PID 0x0F: opened after") == 2,
+          "L2: one line when the open finally succeeds after failures");
+    end_control_discovery_test();
+}
+
+/* M4: what a report needs to tell "not on the bus" from "seen, not answering". */
+static void test_log_cap_keeps_current_start(void)
+{
+    char path[] = "/tmp/proxy-start-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    dprintf(fd, "previous instance\n");
+    gHelperLogStart = lseek(fd, 0, SEEK_END);
+    for (unsigned i = 0; i < 160; ++i) dprintf(fd, "current %u\n", i);
+    CHECK(truncate_helper_log(fd, path), "log cap trims the same file");
+    char data[2048] = "";
+    ssize_t n = pread(fd, data, sizeof data - 1, 0);
+    CHECK(n > 0 && strstr(data, "current 0\n") == data && strstr(data, "current 99\n") &&
+          !strstr(data, "current 100\n") && !strstr(data, "previous"),
+          "first hundred lines of this helper survive truncation");
+    dprintf(fd, "later\n");
+    CHECK(truncate_helper_log(fd, path) && pread(fd, data, sizeof data - 1, 0) == n,
+          "a second truncation keeps the same startup evidence");
+    close(fd);
+    unlink(path);
+    gHelperLogStart = -1;
+}
+
+static void test_control_discovery_kept_log(void)
+{
+    scriptedUSBEnvironment = true;
+    scriptedUSBMissing = true;
+    scriptedRegistryID = 141;
+    scriptedProductID = 15;
+    endpoint = &(RestoreEndpoint){.unit = 42};
+    const uint64_t start = scriptedNowNs = 5000 * NSEC_PER_SEC;
+    scriptedOpens = 0;
+    keptLength = 0;
+    capture_log();
+
+    /* (a) and (b): start line with the version, then the registry, before any open. */
+    log_helper_start();
+    char startLine[96];
+    snprintf(startLine, sizeof startLine, "MaestroVolumeProxy starting (pid %d, helper version %u) at ",
+             getpid(), MAESTRO_HELPER_VERSION);
+    CHECK(gHelperStartNs == start && occurrences(keptLog, startLine) == 1 &&
+          occurrences(keptLog, "MaestroVolumeProxy starting") == 1,
+          "M4a: the start line carries the helper version, is kept, and appears once");
+    scriptedApogeeCount = 0;
+    scriptedApogeeListings = 0;
+    first_usb_pass();
+    CHECK(scriptedApogeeListings == 1 && occurrences(keptLog, "no Apogee USB device in the registry\n") == 1,
+          "M4b: an empty registry is said at start");
+    scriptedApogee[0].pid = 0x0f; scriptedApogee[0].location = 0x02110000; scriptedApogee[0].noLocation = false;
+    scriptedApogee[1].pid = 0xd1; scriptedApogee[1].location = 0; scriptedApogee[1].noLocation = true;
+    scriptedApogeeCount = 2;
+    first_usb_pass();
+    CHECK(occurrences(keptLog, "Apogee USB devices in the registry: PID 0x0F location 0x02110000, "
+                               "PID 0xD1 location unknown\n") == 1,
+          "M4b: every Apogee device is listed with PID and locationID");
+    for (unsigned i = 0; i < ScriptedEntryLimit; ++i) {
+        scriptedApogee[i].pid = (uint16_t)(0x20 + i);
+        scriptedApogee[i].location = 0x01000000 + i;
+        scriptedApogee[i].noLocation = false;
+    }
+    scriptedApogeeCount = ScriptedEntryLimit;
+    first_usb_pass();
+    CHECK(strstr(keptLog, "PID 0x5F location 0x0100003F\n") != NULL,
+          "the listing includes every device, including the last of 64");
+    scriptedListingFails = true;
+    first_usb_pass();
+    scriptedListingFails = false;
+    CHECK(occurrences(keptLog, "Apogee USB registry could not be read: 0xE00002BC\n") == 1,
+          "a registry failure is said, not reported as an empty bus");
+    CHECK(!scriptedIteratorsOpen && !scriptedEntriesOpen, "every iterator and registry entry is released");
+    CHECK(!scriptedOpens && !endpoint->transfers && !gControlPID,
+          "listing the registry opens nothing and sends nothing");
+
+    /* (c), (d), (e): the unit appears 12 s after start and answers after 3.4 s. */
+    scriptedApogeeCount = 0;
+    scriptedUSBMissing = false;
+    scriptedNowNs = start + 12 * NSEC_PER_SEC;
+    controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
+    reconcile_audio_binding();
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    controlBootEnd = 0;
+    const char *seen = strstr(keptLog, "Control-only PID 0x0F: seen 12 s after helper start\n");
+    const char *opened = strstr(keptLog, "Control-only PID 0x0F: opened\n");
+    const char *sent = strstr(keptLog, "Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s\n");
+    const char *answered = strstr(keptLog, "Control-only unit: Pro Tools HD, PID 0x0F: first read answered after 3400 ms\n");
+    CHECK(seen && opened && sent && answered && seen < opened && opened < sent && sent < answered && gControlToken,
+          "M4c-e: seen, opened, first read sent and its answer are kept, in that order");
+    CHECK(occurrences(keptLog, "seen ") == 1 && occurrences(keptLog, ": opened") == 1 &&
+          occurrences(keptLog, "first read sent") == 1,
+          "an attached unit adds no line on later ticks");
+
+    /* A replug that does not answer: each attempt, its duration and its back-off. */
+    scriptedUSBMissing = true;
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    CHECK(occurrences(keptLog, "Control-only unit: detached PID 0x0F\n") == 1, "the detach is kept");
+    scriptedUSBMissing = false;
+    scriptedRegistryID = 142;
+    keptLength = 0;
+    keptLog[0] = 0;
+    controlBootEnd = 1;
+    controlNeverAnswers = true;
+    scriptedNowNs = start + 40 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedNowNs += 4 * NSEC_PER_SEC;
+    controlNeverAnswers = false;
+    controlBootEnd = scriptedNowNs + 1200 * NSEC_PER_MSEC;
+    reconcile_audio_binding();
+    controlBootEnd = 0;
+    const char *expected[] = {
+        "Control-only PID 0x0F: seen 40 s after helper start\n",
+        "Control-only PID 0x0F: opened\n",
+        "Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s\n",
+        "Control-only PID 0x0F: first read failed after 30000 ms, retry in 2 s\n",
+        "Control-only PID 0x0F: first read sent (attempt 2), waiting up to 30 s\n",
+        "Control-only PID 0x0F: first read failed after 30000 ms, retry in 4 s\n",
+        "Control-only PID 0x0F: first read sent (attempt 3), waiting up to 30 s\n",
+        "Control-only unit: Pro Tools HD, PID 0x0F: first read answered after 1200 ms\n",
+    };
+    const char *at = keptLog;
+    for (unsigned i = 0; i < sizeof expected / sizeof *expected; ++i) {
+        const char *found = at ? strstr(at, expected[i]) : NULL;
+        CHECK(found == at, expected[i]);
+        at = found ? found + strlen(expected[i]) : NULL;
+    }
+    CHECK(at && !*at && gControlToken, "M4e: nothing else is kept for a slow attach, and it ends attached");
+
+    /* (f) no unit: the registry line once a minute for ten minutes, then never. */
+    scriptedUSBMissing = true;
+    scriptedNowNs += 2 * NSEC_PER_SEC;
+    reconcile_audio_binding();
+    scriptedNowNs = 6000 * NSEC_PER_SEC;
+    log_helper_start();
+    keptLength = 0;
+    keptLog[0] = 0;
+    scriptedApogeeListings = 0;
+    unsigned lines = 0, attachedLines = 0, audioLines = 0;
+    for (uint64_t t = 5; t <= 900; t += 2) {
+        scriptedNowNs = 6000 * NSEC_PER_SEC + t * NSEC_PER_SEC + 400 * NSEC_PER_MSEC;
+        /* Minute 3: a control-only unit is attached. Minute 5: a USB Audio unit is listed. */
+        scriptedUSBMissing = !(t >= 170 && t < 190);
+        if (!scriptedUSBMissing) controlBootEnd = scriptedNowNs;
+        scriptedApogee[0].pid = 0x10;
+        scriptedApogeeCount = t >= 290 && t < 310;
+        unsigned before = occurrences(keptLog, " Apogee USB device");
+        reconcile_audio_binding();
+        unsigned added = occurrences(keptLog, " Apogee USB device") - before;
+        if (!scriptedUSBMissing) attachedLines += added;
+        else if (scriptedApogeeCount) audioLines += added;
+        else lines += added;
+        if (added) CHECK(t % 60 < 2 && t / 60 >= 1 && t / 60 <= 10, "only on the first tick of minutes 1-10");
+    }
+    controlBootEnd = 0;
+    CHECK(lines == 8 && occurrences(keptLog, "no Apogee USB device in the registry\n") == 8,
+          "M4f: with no unit, the registry line repeats once a minute for ten minutes, then never");
+    CHECK(!attachedLines && !audioLines,
+          "M4f: not while a control-only unit is attached or a USB Audio unit is on the bus");
+    CHECK(scriptedApogeeListings <= 10 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
+          "at most ten registry listings after start, all released");
+    const char *log = captured_log();
+    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 14)") &&
+          strstr(log, "[proxy] no Apogee USB device in the registry") &&
+          strstr(log, "[proxy] Control-only PID 0x0F: seen 12 s after helper start") &&
+          strstr(log, "[proxy] Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s") &&
+          strstr(log, "[proxy] Control-only PID 0x0F: first read failed after 30000 ms, retry in 2 s"),
+          "the kept lines are in the file log too");
+    for (unsigned t = 0; t < endpoint->transfers; ++t)
+        CHECK(endpoint->trace[t].read, "discovery only reads");
+    end_control_discovery_test();
 }
 
 static void test_control_addresses(void)
@@ -2685,12 +3131,12 @@ static void test_control_logs(void)
     int saved = dup(STDERR_FILENO);
     assert(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
     scriptedUSBMissing = true;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     scriptedUSBMissing = false;
     uint64_t previousTime = scriptedNowNs;
     scriptedNowNs = 100 * NSEC_PER_SEC;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
-    reconcile_control_only_usb();
+    reconcile_control_only_usb(false);
     controlBootEnd = 0;
     report_control_cards();
     long before = ftell(log);
@@ -2795,7 +3241,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     scriptedProductID = 0x0f;
     for (uint16_t other = 0x10; other <= 0x12; ++other) {
         scriptedSecondProductID = other;
-        CHECK(!reconcile_control_only_usb() && !gControlDev && !gUSBDev,
+        CHECK(!reconcile_control_only_usb(false) && !gControlDev && !gUSBDev,
               "an enumerated audio PID wins without opening a control handle");
     }
     scriptedSecondProductID = 0;
@@ -2843,16 +3289,17 @@ static void test_control_only_lifecycle_and_handlers(void)
     endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return r->bRequest == 0xde ? EndTimeout : EndNormal; };
     CHECK(send_control_property(0xa0, true, true, true) == 0, "matching first decoy byte does not discard real firmware");
     endpointFault = NULL;
-    echoControlStar = true;
+    echoControlCommand = 0x53;
     CHECK(send_control_property(0x53, true, true, true) == -1,
           "an unanswered register echo must not become a displayed setting");
-    echoControlStar = false;
+    echoControlCommand = 0;
     scriptedProductID = 0x08;
     reconcile_audio_binding();
     report_control_cards();
     test_control_format();
     test_control_speaker_clears();
     test_control_monitor_and_meters();
+    check_control_transfer(0x28, true, 0, 1, NULL, 12, false);
     test_control_headphones_and_inserts(false);
     unsigned before = endpoint->transfers;
     CHECK(send_control_property(0x53, false, true, true) == -1 && endpoint->transfers == before,
@@ -2881,6 +3328,27 @@ static void test_control_only_lifecycle_and_handlers(void)
     test_hd_headphone_edit_transfers();
     test_control_headphones_and_inserts(true);
     test_control_addresses();
+    endpoint->transfers = 0;
+    CHECK(control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 1) == 0 &&
+          endpoint->transfers == 2 && endpoint->trace[0].read && endpoint->trace[0].request == 0xa0 &&
+          endpoint->trace[1].read && endpoint->trace[1].request == 0x28,
+          "HD reads parameter updates at the original clock status address");
+    size_t clockLength = 0;
+    const uint8_t *clockData = xpc_dictionary_get_data(testVolumeState, "data", &clockLength);
+    CHECK(clockData && clockLength == 12 &&
+          memcmp(clockData, (uint8_t[]){0,0,0xbb,0x80,0,1,0,0,0,20,0,0}, 12) == 0,
+          "clock status returns the unit's 48 kHz internal clock and external lock byte");
+    echoControlCommand = 0x28;
+    CHECK(control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 1) != 0 &&
+          endpoint->transfers == 4, "a clock update that echoes the decoy is rejected without consuming it twice");
+    echoControlCommand = 0;
+    unsigned afterClock = endpoint->transfers;
+    uint8_t packet[12] = {0};
+    CHECK(control_payload_fixture(0x28, false, true, true, gControlToken, 12, 0, 1, packet) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 0) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControlToken, 12, 1, 1) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControlToken, 11, 0, 1) != 0 &&
+          endpoint->transfers == afterClock, "clock updates require exact read shape");
     endpoint->cards[1] = 0;
     report_control_cards();
     unsigned noPreamp = endpoint->transfers;
@@ -2945,6 +3413,10 @@ int main(void)
     check_digital_write_held();
     check_reset_output_once();
     test_control_only_boot_and_matching();
+    test_control_open_retry_next_tick();
+    test_control_open_failure_logged_once();
+    test_control_discovery_kept_log();
+    test_log_cap_keeps_current_start();
     test_control_only_lifecycle_and_handlers();
     test_latency_defaults_scale_with_rate();
     test_power_actions();
