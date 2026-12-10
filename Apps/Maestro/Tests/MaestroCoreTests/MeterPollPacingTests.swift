@@ -14,12 +14,15 @@ struct MeterPollPacingTests {
 
     @Test("next read uses the later timing bound")
     func pacing() {
-        #expect(abs(MeterPollPacing.nextStart(now: 10, previousStart: 9.95, previousEnd: 9.96, backoffUntil: 0) - 10.05) < 0.000001)
+        #expect(abs(MeterPollPacing.nextStart(now: 10, previousStart: 9.95, previousEnd: 9.96, backoffUntil: 0) - 10.00) < 0.000001)
         #expect(abs(MeterPollPacing.nextStart(now: 10, previousStart: 9.95, previousEnd: 10, backoffUntil: 0) - 10.2) < 0.000001)
-        #expect(MeterPollPacing.nextStart(now: 10, previousStart: 9.95, previousEnd: 10.01, backoffUntil: 11) == 11)
-        #expect(MeterPollPacing.backoff(consecutiveFailures: 1) == 0)
+        #expect(abs(MeterPollPacing.nextStart(now: 10, previousStart: 9.95, previousEnd: 10.01, backoffUntil: 11) - 10.25) < 0.000001)
+        // A failed read keeps retrying at the temporary 10 Hz floor. The
+        // backoff window must not suppress every retry until it expires.
+        #expect(abs(MeterPollPacing.nextStart(now: 10.05, previousStart: 10, previousEnd: 10.001, backoffUntil: 12) - 10.1) < 0.000001)
+        #expect(MeterPollPacing.backoff(consecutiveFailures: 1) == 2)
         #expect(MeterPollPacing.backoff(consecutiveFailures: 2) == 2)
-        #expect(MeterPollPacing.backoff(consecutiveFailures: 5) == 16)
-        #expect(MeterPollPacing.backoff(consecutiveFailures: 10) == 30)
+        #expect(MeterPollPacing.backoff(consecutiveFailures: 5) == 2)
+        #expect(MeterPollPacing.backoff(consecutiveFailures: 10) == 2)
     }
 }

@@ -152,9 +152,13 @@ public final class ThunderboltUnitBConnection: DeviceConnection, @unchecked Send
 
     /// Unit B's output meter group, carried by the port-1 vendor read.
     public func readUnitOutputMeters() throws -> Data {
+        try readUnitMeters(group: .output)
+    }
+
+    public func readUnitMeters(group: SymphonyIOMeterGroup) throws -> Data {
         try transport.readVendorCommand(
             command: SymphonyIOCommand.tdmMeterData.rawValue,
-            value: UInt32(SymphonyIOMeterGroup.output.rawValue),
+            value: UInt32(group.rawValue),
             responseLength: UnitOutputMeters.payloadLength,
             port: Self.port)
     }

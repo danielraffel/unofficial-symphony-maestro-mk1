@@ -7,9 +7,16 @@ struct MeterReadStatistics {
     private var attempted = 0
     private var completed = 0, failed = 0
     var skipped = 0
+    private var fallback = 0
+    private var groups: Set<String> = []
     private var totalMS = 0.0, maxMS = 0.0
 
-    mutating func begin() { attempted += 1 }
+    mutating func begin(group: String? = nil) {
+        attempted += 1
+        if let group { groups.insert(group) }
+    }
+
+    mutating func recordFallback() { fallback += 1 }
 
     mutating func finish(success: Bool, elapsed: TimeInterval) {
         if success { completed += 1 } else { failed += 1 }
@@ -22,8 +29,10 @@ struct MeterReadStatistics {
         guard let started else { self.started = now; return nil }
         let interval = now - started
         guard interval >= 10 else { return nil }
-        let line = String(format: "%@ meter reads (%.1f s): attempted=%d completed=%d failed=%d mean=%.1f ms max=%.1f ms skipped=%d",
-                          transport, interval, attempted, completed, failed, totalMS / Double(max(1, completed + failed)), maxMS, skipped)
+        let groupText = groups.isEmpty ? "" : " groups=\(groups.sorted().joined(separator: ","))"
+        let line = String(format: "%@ meter reads (%.1f s): attempted=%d completed=%d failed=%d mean=%.1f ms max=%.1f ms skipped=%d fallback=%d%@",
+                          transport, interval, attempted, completed, failed,
+                          totalMS / Double(max(1, completed + failed)), maxMS, skipped, fallback, groupText)
         self = Self()
         self.started = now
         return line

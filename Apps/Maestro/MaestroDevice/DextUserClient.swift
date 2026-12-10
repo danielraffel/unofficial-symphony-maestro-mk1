@@ -35,6 +35,7 @@ public final class DextUserClient: @unchecked Sendable {
     private var cachedDriverBuild: UInt32?
     private var driverBuildRead = false
     private var connectionGeneration: UInt64 = 0
+    private let requestSerializer = XLinkRequestSerializer()
 
     public let hardwareWriteGate = HardwareWriteGate()
 
@@ -127,6 +128,17 @@ public final class DextUserClient: @unchecked Sendable {
         port: UInt8 = 0
     ) throws {
         try hardwareWriteGate.check()
+        try requestSerializer.withWrite {
+            try sendVendorCommandUnserialized(command: command, value: value, payload: payload, port: port)
+        }
+    }
+
+    private func sendVendorCommandUnserialized(
+        command: UInt8,
+        value: UInt32,
+        payload: Data = Data(),
+        port: UInt8 = 0
+    ) throws {
         guard payload.count <= 64 else {
             throw DextUserClientError.payloadTooLarge(payload.count)
         }
@@ -574,6 +586,12 @@ public final class DextUserClient: @unchecked Sendable {
     static let vendorReadInputSize = 14
 
     public func readVendorCommand(command: UInt8, value: UInt32, responseLength: Int, port: UInt8 = 0) throws -> Data {
+        try requestSerializer.withRead {
+            try readVendorCommandUnserialized(command: command, value: value, responseLength: responseLength, port: port)
+        }
+    }
+
+    private func readVendorCommandUnserialized(command: UInt8, value: UInt32, responseLength: Int, port: UInt8 = 0) throws -> Data {
         guard (1...64).contains(responseLength) else { throw DextUserClientError.payloadTooLarge(responseLength) }
         lock.lock()
         if command == SymphonyIOCommand.tdmMeterData.rawValue {

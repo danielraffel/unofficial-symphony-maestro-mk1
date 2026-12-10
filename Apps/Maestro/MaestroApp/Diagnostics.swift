@@ -260,6 +260,7 @@ extension AppState {
     func noteMeterEvent(_ message: String) {
         let line = "[\(Date().ISO8601Format())] \(message)"
         print("[Maestro] " + line)
+        Self.meterLog.notice("\(message, privacy: .public)")
         usbMeterEvents.append(line)
         if usbMeterEvents.count > 60 { usbMeterEvents.removeFirst() }
     }

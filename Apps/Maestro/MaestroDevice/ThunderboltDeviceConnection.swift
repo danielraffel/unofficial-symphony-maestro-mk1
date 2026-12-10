@@ -1365,9 +1365,14 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// (`SymphonyIO.cpp:6921-6946`). Blocks for the transaction (a few ms; up
     /// to 200 ms if the unit does not answer), so call it off the main thread.
     public func readUnitOutputMeters() throws -> Data {
+        try readUnitMeters(group: .output)
+    }
+
+    /// Read one 64-byte TDM bank from the Symphony I/O over XLink.
+    public func readUnitMeters(group: SymphonyIOMeterGroup) throws -> Data {
         try dextClient.readVendorCommand(
             command: SymphonyIOCommand.tdmMeterData.rawValue,
-            value: UInt32(SymphonyIOMeterGroup.output.rawValue),
+            value: UInt32(group.rawValue),
             responseLength: UnitOutputMeters.payloadLength)
     }
 

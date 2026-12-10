@@ -25,6 +25,20 @@ public enum CardMeterReadRule {
         hardwareResponsive || (extensionSwapGrace && audioRunning)
     }
 
+    /// Whether a unit XLink meter request may run on this poll. Unlike the
+    /// card's DMA snapshot, a unit request must not cross the bounded driver
+    /// extension replacement window because the transport itself is being
+    /// retired and reopened.
+    public static func readsUnit(hardwareResponsive: Bool, extensionSwapGrace: Bool) -> Bool {
+        hardwareResponsive && !extensionSwapGrace
+    }
+
+    /// A reply captured for the Input page cannot be reused after that page
+    /// is hidden. The next visible poll must obtain a fresh group-0 frame.
+    public static func shouldClearPendingUnitInput(pageVisible: Bool) -> Bool {
+        !pageVisible
+    }
+
     /// Polls a missing frame is ridden over (about 1 s at 20 fps).
     public static let heldPolls = 20
 

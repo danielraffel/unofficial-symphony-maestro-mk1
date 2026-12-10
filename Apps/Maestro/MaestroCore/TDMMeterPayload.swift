@@ -27,6 +27,34 @@ import Foundation
 /// exactly the group number, word 18 exactly 0 and word 19 exactly 0x0040).
 public enum TDMMeterPayload {
 
+    public struct StripReadings: Equatable, Sendable {
+        public let analog: [MeterReading]
+        public let digital: [MeterReading]
+
+        public init(analog: [MeterReading], digital: [MeterReading]) {
+            self.analog = analog
+            self.digital = digital
+        }
+    }
+
+    /// Decode the analog and digital strips from one unit reply. USB and
+    /// ThunderBridge both carry the same 32 little-endian words, so the
+    /// transport must not grow a second channel-order implementation.
+    public static func stripReadings(_ data: Data, layout: CardLayout, isInput: Bool) -> StripReadings {
+        let analogChannels = layout.slots.reduce(into: 0) { count, card in
+            count += isInput ? card.analogInputChannels : card.analogOutputChannels
+        }
+        let words = layout.slots.enumerated().flatMap { board, card in
+            let channels = isInput ? card.analogInputChannels : card.analogOutputChannels
+            return (0..<channels).map { board * IOCardType.busChannelsPerBoard + $0 }
+        }
+        let analog = (0..<analogChannels).map { index in
+            guard words.indices.contains(index) else { return MeterReading.silence }
+            return reading(data, word: words[index])
+        }
+        return StripReadings(analog: analog, digital: digitalReadings(data, layout: layout, isInput: isInput))
+    }
+
     /// Byte offset at which the XMOS stack residue carries the setup packet.
     public static let setupPacketOffset = 32
 

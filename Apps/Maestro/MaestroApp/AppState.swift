@@ -21,6 +21,13 @@ private struct ConverterConfigActivation: Equatable {
     }
 }
 
+private struct UnitInputMeterLevels: Sendable {
+    let analog: [MeterReading]
+    let digital: [MeterReading]
+    let overAnalog: Set<Int>
+    let overDigital: Set<Int>
+}
+
 /// Session-scroll preference shared by the three horizontally wide control tabs.
 /// Missing UserDefaults data means the feature is enabled by default.
 enum ControlTabScrollPreferences {
@@ -502,6 +509,7 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var usbDiagnosticEvents: [String] = []
     @ObservationIgnored var usbMeterEvents: [String] = []
     @ObservationIgnored var usbMeterStatistics = MeterReadStatistics()
+    @ObservationIgnored var thunderboltMeterStatistics = MeterReadStatistics()
     @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
     @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
 
@@ -940,6 +948,9 @@ final class AppState: @unchecked Sendable {
     private var thunderboltProbeCount = 0
     /// Persisted lifecycle evidence: `log show --predicate 'subsystem == "com.danielraffel.maestro" AND category == "tb-lifecycle"'`.
     private static let tbLog = Logger(subsystem: "com.danielraffel.maestro", category: "tb-lifecycle")
+    /// Meter statistics are public-default log entries so a hardware check can
+    /// retrieve them with `/usr/bin/log show` without enabling debug logging.
+    static let meterLog = Logger(subsystem: "com.danielraffel.maestro", category: "meter-poll")
     /// Allow the dext/Core Audio service a short startup window after a
     /// reconnect. Device-list appearance can precede a usable FPGA/XLink
     /// response by several polling intervals; removal notifications still
@@ -2665,6 +2676,15 @@ final class AppState: @unchecked Sendable {
     private var unitOutputMeterLevelsByUnit: [DeviceUnit: UnitOutputMeters.Levels] = [:]
     private var unitOutputMeterWindowStart = Date()
     private var unitOutputMeterWindowDurations: [TimeInterval] = []
+    private var unitInputMeterReadInFlight = false
+    private var unitInputMeterFailures: [DeviceUnit: Int] = [.a: 0, .b: 0]
+    private var unitInputMeterRetryAfter: [DeviceUnit: Date] = [.a: .distantPast, .b: .distantPast]
+    private var unitInputMeterLastStart: [DeviceUnit: Date] = [:]
+    private var unitInputMeterLastEnd: [DeviceUnit: Date] = [:]
+    private var unitInputMeterContext: (DeviceUnit, CardLayout, ObjectIdentifier)?
+    private var unitInputMeterLevelsByUnit: [DeviceUnit: UnitInputMeterLevels] = [:]
+    private var unitInputMeterPending = false
+    private var unitInputMeterDiscardFirst = true
     private var thunderboltOutputMeterWordsPollStamp: Int = -1
     private var thunderboltOutputMeterLayout: CardLayout?
     /// Last update of each independently polled meter bank.
@@ -5061,6 +5081,14 @@ final class AppState: @unchecked Sendable {
                         newOutput = self.outputMeterLevels
                     }
                 } else if let tbDev = device as? ThunderboltDeviceConnection {
+                    if selectedArea == .input || selectedArea == .output,
+                       usbMeterWindowVisible() {
+                        if let line = thunderboltMeterStatistics.tick("ThunderBridge", now: controlOnlyNow()) {
+                            noteMeterEvent(line)
+                        }
+                    } else {
+                        thunderboltMeterStatistics = MeterReadStatistics()
+                    }
                     // The card meters with or without an audio client, as it
                     // did under the original driver, so the read does not wait
                     // for Core Audio to start the device (`CardMeterReadRule`).
@@ -5083,6 +5111,7 @@ final class AppState: @unchecked Sendable {
                         hardwareResponsive: self.thunderboltHardwareResponsive,
                         extensionSwapGrace: extensionSwapPending,
                         audioRunning: tbAudioRunning)
+                    pollUnitInputMetersIfNeeded(pollCount: pollCount, device: tbDev)
                     self.pollUnitOutputMetersIfNeeded(pollCount: pollCount, device: tbDev)
                     // Converters: the device's streams size the output bank at
                     // 32, but a chain on both ports plays 64 host outputs
@@ -5148,7 +5177,14 @@ final class AppState: @unchecked Sendable {
                         // (64 + n) or a card mixer (128-131).
                         self.refreshThunderboltOutputMeterWordsIfNeeded(pollCount: pollCount, device: tbDev)
                         let outputWords = self.thunderboltOutputMeterWords
+                        let unitInputs = self.takeUnitInputMeterLevels()
                         let unitOutputs = self.freshUnitOutputMeterLevels()
+                        if selectedArea == .input, unitInputs == nil {
+                            thunderboltMeterStatistics.recordFallback()
+                        }
+                        if selectedArea == .output, unitOutputs == nil {
+                            thunderboltMeterStatistics.recordFallback()
+                        }
                         let overSources = MeterOverSources.available(
                             card: true, build: self.servingDextBuild, unitOutputsFresh: unitOutputs != nil)
                         if overSources.mixer, let section = self.port2ConverterSection {
@@ -5217,11 +5253,20 @@ final class AppState: @unchecked Sendable {
                         }
                         newInput = ThunderboltInputMeterMap.stripLevels(
                             host: hostInputs, words: meterWords, count: self.inputMeterLevels.count)
-                        self.digitalInputMeterLevels = self.smoothMeterLevels(
-                            \.digitalInputMeterLevels,
-                            raw: ThunderboltInputMeterMap.digitalLevels(host: hostInputs, words: meterWords))
+                        if unitInputs == nil {
+                            self.digitalInputMeterLevels = self.smoothMeterLevels(
+                                \.digitalInputMeterLevels,
+                                raw: ThunderboltInputMeterMap.digitalLevels(host: hostInputs, words: meterWords))
+                        }
+                        if let unitInputs {
+                            newInput = unitInputs.analog.map(\.level)
+                            self.digitalInputMeterLevels = self.smoothMeterLevels(
+                                \.digitalInputMeterLevels, raw: unitInputs.digital.map(\.level))
+                            over[.input] = unitInputs.overAnalog
+                            over[.digitalInput] = unitInputs.overDigital
+                        }
                         // Keep the clip flag on the same routed word as the Mixer strip.
-                        if overSources.mixer {
+                        if overSources.mixer, unitInputs == nil {
                             over[.input] = Self.cardMixerInputOvers(
                                 meterWords, count: self.inputMeterLevels.count, isOver: isOver)
                         }
@@ -5483,6 +5528,9 @@ final class AppState: @unchecked Sendable {
     func stopMeterPolling() {
         meterUpdatedAt.removeAll()
         usbMeterStatistics = MeterReadStatistics()
+        thunderboltMeterStatistics = MeterReadStatistics()
+        unitInputMeterPending = false
+        unitInputMeterDiscardFirst = true
         meterPollingTask?.cancel()
         meterPollingTask = nil
         usbHealthTask?.cancel()
@@ -6643,14 +6691,8 @@ final class AppState: @unchecked Sendable {
     func tdmMeterReadings(from data: Data, count: Int, isInput: Bool, layout supplied: CardLayout? = nil) -> [MeterReading] {
         let layout = supplied ?? cardLayout
         if layout.isKnown {
-            let words = layout.slots.enumerated().flatMap { board, card in
-                let channels = isInput ? card.analogInputChannels : card.analogOutputChannels
-                return (0..<channels).map { board * IOCardType.busChannelsPerBoard + $0 }
-            }
-            return (0..<count).map { index in
-                guard words.indices.contains(index) else { return .silence }
-                return TDMMeterPayload.reading(data, word: words[index])
-            }
+            let analog = TDMMeterPayload.stripReadings(data, layout: layout, isInput: isInput).analog
+            return Array(analog.prefix(count)) + Array(repeating: .silence, count: max(0, count - analog.count))
         }
         return (0..<count).map { index in
             let word = MeterSlotMap.analogWordIndex(channel: index, analogOnBoard0: 8,
@@ -6724,19 +6766,131 @@ final class AppState: @unchecked Sendable {
         }
     }
 
+    /// Read the input group from the active Symphony I/O. Card-buffer words
+    /// remain the per-poll fallback while this asynchronous XLink read is
+    /// paced, in flight, unavailable or failed.
+    @MainActor
+    private func pollUnitInputMetersIfNeeded(pollCount: Int, device tb: ThunderboltDeviceConnection) {
+        guard selectedArea == .input, activeUnit == .a, usbMeterWindowVisible(), !hardwareWritesSuspended,
+              CardMeterReadRule.readsUnit(
+                  hardwareResponsive: thunderboltHardwareResponsive,
+                  extensionSwapGrace: thunderboltExtensionSwapGraceActive),
+              UnitOutputMeters.driverSupports(servingDextBuild) else {
+            unitInputMeterDiscardFirst = true
+            if CardMeterReadRule.shouldClearPendingUnitInput(pageVisible: selectedArea == .input) {
+                unitInputMeterPending = false
+            }
+            return
+        }
+        guard !unitInputMeterReadInFlight else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
+        let unit = DeviceUnit.a
+        let layout = cardLayout
+        guard layout.isKnown, layout.converterLayout == nil else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
+        let contextID = ObjectIdentifier(tb)
+        let now = Date()
+        let next = MeterPollPacing.nextStart(
+            now: now.timeIntervalSinceReferenceDate,
+            previousStart: unitInputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
+            previousEnd: unitInputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
+            backoffUntil: (unitInputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
+        guard now.timeIntervalSinceReferenceDate >= next else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
+        unitInputMeterReadInFlight = true
+        unitInputMeterLastStart[unit] = now
+        let context = (unit, layout, contextID)
+        thunderboltMeterStatistics.begin(group: "input")
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let payload = try? tb.readUnitMeters(group: .input)
+            let end = Date()
+            await MainActor.run {
+                guard let self else { return }
+                self.unitInputMeterReadInFlight = false
+                self.unitInputMeterLastEnd[unit] = end
+                let valid = payload.map {
+                    $0.count >= UnitOutputMeters.payloadLength
+                        && !TDMMeterPayload.isSetupPacketEcho($0, group: SymphonyIOMeterGroup.input.rawValue, requestLength: 64)
+                } ?? false
+                self.thunderboltMeterStatistics.finish(success: valid, elapsed: end.timeIntervalSince(now))
+                guard valid, let payload else {
+                    self.unitInputMeterFailures[unit, default: 0] += 1
+                    self.unitInputMeterRetryAfter[unit] = end.addingTimeInterval(
+                        MeterPollPacing.backoff(consecutiveFailures: self.unitInputMeterFailures[unit] ?? 0))
+                    self.unitInputMeterPending = false
+                    return
+                }
+                self.unitInputMeterFailures[unit] = 0
+                let activeLayout = context.0 == .b ? self.unitBLayout : self.cardLayout
+                let activeConnection = (context.0 == .b ? self.unitBDevice : self.device).map { ObjectIdentifier($0) }
+                guard self.selectedArea == .input, !self.hardwareWritesSuspended,
+                      UnitOutputMeters.replyBelongs(unit: context.0, layout: context.1,
+                                                    connection: context.2, activeUnit: self.activeUnit,
+                                                    activeLayout: activeLayout, activeConnection: activeConnection) else { return }
+                if self.unitInputMeterDiscardFirst {
+                    self.unitInputMeterDiscardFirst = false
+                    self.unitInputMeterPending = false
+                    return
+                }
+                let readings = TDMMeterPayload.stripReadings(payload, layout: layout, isInput: true)
+                self.unitInputMeterLevelsByUnit[unit] = UnitInputMeterLevels(
+                    analog: readings.analog, digital: readings.digital,
+                    overAnalog: Self.overChannels(readings.analog),
+                    overDigital: Self.overChannels(readings.digital))
+                self.unitInputMeterContext = context
+                self.unitInputMeterPending = true
+            }
+        }
+    }
+
+    @MainActor
+    private func takeUnitInputMeterLevels() -> UnitInputMeterLevels? {
+        guard selectedArea == .input, unitInputMeterPending,
+              let context = unitInputMeterContext else { return nil }
+        let currentID = activeUnit == .b
+            ? unitBDevice.map { ObjectIdentifier($0) }
+            : device.map { ObjectIdentifier($0) }
+        guard UnitOutputMeters.replyBelongs(unit: context.0, layout: context.1,
+                                            connection: context.2, activeUnit: activeUnit,
+                                            activeLayout: activeUnit == .b ? unitBLayout : cardLayout,
+                                            activeConnection: currentID) else {
+            unitInputMeterPending = false
+            return nil
+        }
+        unitInputMeterPending = false
+        return unitInputMeterLevelsByUnit[activeUnit]
+    }
+
     /// Read only the unit shown on the Output page. The context captured before
     /// the worker starts is required again before its reply can be displayed.
     @MainActor
     private func pollUnitOutputMetersIfNeeded(pollCount: Int, device tb: ThunderboltDeviceConnection) {
         guard selectedArea == .output, !hardwareWritesSuspended,
-              thunderboltHardwareResponsive, UnitOutputMeters.driverSupports(servingDextBuild),
-              !unitOutputMeterReadInFlight else { return }
+              CardMeterReadRule.readsUnit(
+                  hardwareResponsive: thunderboltHardwareResponsive,
+                  extensionSwapGrace: thunderboltExtensionSwapGraceActive),
+              UnitOutputMeters.driverSupports(servingDextBuild),
+              !unitOutputMeterReadInFlight else {
+            if selectedArea == .output { thunderboltMeterStatistics.skipped += 1 }
+            return
+        }
         let unit = activeUnit
         let layout = unit == .b ? unitBLayout : cardLayout
-        guard let layout, layout.isKnown, layout.converterLayout == nil,
-              Date() >= (unitOutputMeterRetryAfter[unit] ?? .distantPast) else { return }
+        guard let layout, layout.isKnown, layout.converterLayout == nil else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
         let bConnection = unit == .b ? unitBDevice as? ThunderboltUnitBConnection : nil
-        guard unit == .a || bConnection != nil else { return }
+        guard unit == .a || bConnection != nil else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
         let contextID: ObjectIdentifier = unit == .a ? ObjectIdentifier(tb) : ObjectIdentifier(bConnection!)
         let now = Date()
         let next = MeterPollPacing.nextStart(
@@ -6744,10 +6898,14 @@ final class AppState: @unchecked Sendable {
             previousStart: unitOutputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
             previousEnd: unitOutputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
             backoffUntil: (unitOutputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
-        guard now.timeIntervalSinceReferenceDate >= next else { return }
+        guard now.timeIntervalSinceReferenceDate >= next else {
+            thunderboltMeterStatistics.skipped += 1
+            return
+        }
         unitOutputMeterReadInFlight = true
         unitOutputMeterLastStart[unit] = now
         let context = (unit, layout, contextID)
+        thunderboltMeterStatistics.begin(group: "output")
         Task.detached(priority: .userInitiated) { [weak self] in
             let payload: Data?
             if unit == .a {
@@ -6760,6 +6918,7 @@ final class AppState: @unchecked Sendable {
                 guard let self else { return }
                 self.unitOutputMeterReadInFlight = false
                 self.unitOutputMeterLastEnd[unit] = end
+                self.thunderboltMeterStatistics.finish(success: payload != nil, elapsed: end.timeIntervalSince(now))
                 if self.unitOutputMeterWindowDurations.isEmpty { self.unitOutputMeterWindowStart = now }
                 self.unitOutputMeterWindowDurations.append(end.timeIntervalSince(now))
                 if end.timeIntervalSince(self.unitOutputMeterWindowStart) >= 30 {

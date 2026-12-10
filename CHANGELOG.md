@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.48 (beta)
+
+Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software. Only the Maestro app changes in this beta. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.47.
+
+### Changes that may affect your setup
+
+- **ThunderBridge and PCIe: the Input and Output page meters are read up to twenty times a second instead of ten,** and the Input page now reads the levels from the Symphony I/O itself, as Apogee's software did. Before, the Input page showed the card's own meter values, which change only ten times a second, so the bars ran visibly behind drum hits and other short sounds.
+  - Maestro slows the readings down by itself if the Symphony takes long to answer, and goes back to ten a second for two seconds after a reading fails. Anything you change in Maestro is always sent before the next meter reading.
+  - The Mixer page, Apogee converters, and the inputs of a second Symphony I/O are read as before.
+- Nothing saved is changed. The audio path, the driver and the USB helper are not touched.
+
+### Changed
+
+- **Diagnostics reports include how many meter readings a second were made on ThunderBridge and PCIe and how long they took.**
+
+### Please test
+
+- **ThunderBridge or PCIe:** with audio playing, open the Input page and then the Output page. Do the meters now move in time with the sound? Do you hear any click or dropout while a meter page is open, or when you change a level or routing while it is open?
+
 ## 0.9.47 (beta)
 
 A small update on top of 0.9.46 with fixes found in review. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45 and 0.9.46.
