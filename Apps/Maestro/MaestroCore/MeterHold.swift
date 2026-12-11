@@ -5,6 +5,11 @@ public struct MeterReading: Equatable, Sendable {
     public let level: Double
     public let isOver: Bool
 
+    public init(level: Double, isOver: Bool) {
+        self.level = level
+        self.isOver = isOver
+    }
+
     public static let silence = MeterReading(level: -60, isOver: false)
 
     public static func unit(word: UInt16) -> Self {

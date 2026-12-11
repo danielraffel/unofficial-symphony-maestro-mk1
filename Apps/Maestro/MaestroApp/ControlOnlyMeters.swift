@@ -2,21 +2,36 @@ import Foundation
 import MaestroCore
 import MaestroDevice
 
+enum MeterReadSource: String {
+    case unit, card
+}
+
 struct MeterReadStatistics {
+    private let defaultSource: MeterReadSource
     private var started: TimeInterval?
     private var attempted = 0
     private var completed = 0, failed = 0
     var skipped = 0
     private var fallback = 0
+    private var sources: Set<MeterReadSource> = []
     private var groups: Set<String> = []
     private var totalMS = 0.0, maxMS = 0.0
+
+    init(defaultSource: MeterReadSource = .card) {
+        self.defaultSource = defaultSource
+    }
 
     mutating func begin(group: String? = nil) {
         attempted += 1
         if let group { groups.insert(group) }
     }
 
-    mutating func recordFallback() { fallback += 1 }
+    mutating func recordSource(_ source: MeterReadSource) {
+        sources.insert(source)
+        if source == .card { fallback += 1 }
+    }
+
+    mutating func recordFallback() { recordSource(.card) }
 
     mutating func finish(success: Bool, elapsed: TimeInterval) {
         if success { completed += 1 } else { failed += 1 }
@@ -30,10 +45,17 @@ struct MeterReadStatistics {
         let interval = now - started
         guard interval >= 10 else { return nil }
         let groupText = groups.isEmpty ? "" : " groups=\(groups.sorted().joined(separator: ","))"
-        let line = String(format: "%@ meter reads (%.1f s): attempted=%d completed=%d failed=%d mean=%.1f ms max=%.1f ms skipped=%d fallback=%d%@",
+        let source: String
+        switch sources.count {
+        case 1: source = sources.first?.rawValue ?? MeterReadSource.card.rawValue
+        case 0: source = defaultSource.rawValue
+        default: source = "mixed"
+        }
+        let rate = Double(completed) / max(interval, 0.001)
+        let line = String(format: "%@ meter reads (%.1f s): attempted=%d completed=%d failed=%d mean=%.1f ms max=%.1f ms skipped=%d fallback=%d rate=%.1f/s source=%@%@",
                           transport, interval, attempted, completed, failed,
-                          totalMS / Double(max(1, completed + failed)), maxMS, skipped, fallback, groupText)
-        self = Self()
+                          totalMS / Double(max(1, completed + failed)), maxMS, skipped, fallback, rate, source, groupText)
+        self = Self(defaultSource: defaultSource)
         self.started = now
         return line
     }
@@ -47,7 +69,7 @@ final class ControlOnlyMeterPoll {
     private var discardFirst = true
     private var failures = 0
     private var failedBursts = 0
-    private var statistics = MeterReadStatistics()
+    private var statistics = MeterReadStatistics(defaultSource: .unit)
     private var inFlight = false
     private var generation = 0
 
@@ -103,6 +125,7 @@ final class ControlOnlyMeterPoll {
         let duration = max(0, state.controlOnlyNow() - start)
         let valid = data.map { !TDMMeterPayload.isSetupPacketEcho($0, group: wanted.rawValue, requestLength: 64) } ?? false
         statistics.finish(success: valid, elapsed: duration)
+        if valid { statistics.recordSource(.unit) }
         guard visible(), epoch == generation, wake == state.wakeValidationGeneration else { return }
         guard let data, valid else {
             failures += 1
@@ -148,6 +171,7 @@ extension AppState {
             let group: UInt8 = scope == .output ? 1 : scope == .input ? 0 : 2
             valid = !TDMMeterPayload.isSetupPacketEcho(bytes, group: group, requestLength: 64)
         }
+        usbMeterStatistics.recordSource(valid ? .unit : .card)
         return value
     }
 

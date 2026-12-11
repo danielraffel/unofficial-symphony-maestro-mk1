@@ -29,13 +29,14 @@ public enum CardMeterReadRule {
     /// card's DMA snapshot, a unit request must not cross the bounded driver
     /// extension replacement window because the transport itself is being
     /// retired and reopened.
-    public static func readsUnit(hardwareResponsive: Bool, extensionSwapGrace: Bool) -> Bool {
-        hardwareResponsive && !extensionSwapGrace
+    public static func readsUnit(hardwareResponsive: Bool, extensionSwapGrace: Bool,
+                                 pageVisible: Bool = true) -> Bool {
+        hardwareResponsive && !extensionSwapGrace && pageVisible
     }
 
-    /// A reply captured for the Input page cannot be reused after that page
-    /// is hidden. The next visible poll must obtain a fresh group-0 frame.
-    public static func shouldClearPendingUnitInput(pageVisible: Bool) -> Bool {
+    /// A reply captured for a meter page cannot be reused after that page is
+    /// hidden. The next visible poll must obtain a fresh unit frame.
+    public static func shouldClearPendingUnitReply(pageVisible: Bool) -> Bool {
         !pageVisible
     }
 

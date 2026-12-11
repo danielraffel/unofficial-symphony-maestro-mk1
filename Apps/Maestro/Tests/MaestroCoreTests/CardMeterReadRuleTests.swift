@@ -23,11 +23,13 @@ import Testing
         #expect(CardMeterReadRule.readsUnit(hardwareResponsive: true, extensionSwapGrace: false))
         #expect(!CardMeterReadRule.readsUnit(hardwareResponsive: true, extensionSwapGrace: true))
         #expect(!CardMeterReadRule.readsUnit(hardwareResponsive: false, extensionSwapGrace: false))
+        #expect(!CardMeterReadRule.readsUnit(hardwareResponsive: true, extensionSwapGrace: false,
+                                             pageVisible: false))
     }
 
     @Test func hiddenInputPageClearsPendingUnitReply() {
-        #expect(CardMeterReadRule.shouldClearPendingUnitInput(pageVisible: false))
-        #expect(!CardMeterReadRule.shouldClearPendingUnitInput(pageVisible: true))
+        #expect(CardMeterReadRule.shouldClearPendingUnitReply(pageVisible: false))
+        #expect(!CardMeterReadRule.shouldClearPendingUnitReply(pageVisible: true))
     }
 
     @Test func aMissedFrameIsHeldBrieflyOnlyWithNoAudioClient() {

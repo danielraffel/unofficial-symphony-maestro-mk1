@@ -510,6 +510,8 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var usbMeterEvents: [String] = []
     @ObservationIgnored var usbMeterStatistics = MeterReadStatistics()
     @ObservationIgnored var thunderboltMeterStatistics = MeterReadStatistics()
+    /// Set when a unit meter reply arrives so the display pass runs at once.
+    @ObservationIgnored var unitMeterReplyArrived = false
     @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
     @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
 
@@ -2683,6 +2685,7 @@ final class AppState: @unchecked Sendable {
     private var unitInputMeterLastEnd: [DeviceUnit: Date] = [:]
     private var unitInputMeterContext: (DeviceUnit, CardLayout, ObjectIdentifier)?
     private var unitInputMeterLevelsByUnit: [DeviceUnit: UnitInputMeterLevels] = [:]
+    private var unitInputMeterStamp = Date.distantPast
     private var unitInputMeterPending = false
     private var unitInputMeterDiscardFirst = true
     private var thunderboltOutputMeterWordsPollStamp: Int = -1
@@ -5177,13 +5180,13 @@ final class AppState: @unchecked Sendable {
                         // (64 + n) or a card mixer (128-131).
                         self.refreshThunderboltOutputMeterWordsIfNeeded(pollCount: pollCount, device: tbDev)
                         let outputWords = self.thunderboltOutputMeterWords
-                        let unitInputs = self.takeUnitInputMeterLevels()
+                        let unitInputs = self.freshUnitInputMeterLevels()
                         let unitOutputs = self.freshUnitOutputMeterLevels()
-                        if selectedArea == .input, unitInputs == nil {
-                            thunderboltMeterStatistics.recordFallback()
+                        if selectedArea == .input {
+                            thunderboltMeterStatistics.recordSource(unitInputs == nil ? .card : .unit)
                         }
-                        if selectedArea == .output, unitOutputs == nil {
-                            thunderboltMeterStatistics.recordFallback()
+                        if selectedArea == .output {
+                            thunderboltMeterStatistics.recordSource(unitOutputs == nil ? .card : .unit)
                         }
                         let overSources = MeterOverSources.available(
                             card: true, build: self.servingDextBuild, unitOutputsFresh: unitOutputs != nil)
@@ -5496,7 +5499,19 @@ final class AppState: @unchecked Sendable {
                 if let usbPlan, !idle {
                     try? await Task.sleep(for: usbPlan.interval)
                 } else {
-                    try? await Task.sleep(for: .milliseconds(idle ? 1000 : 50))
+                    if idle {
+                        try? await Task.sleep(for: .milliseconds(1000))
+                    } else {
+                        // A unit reply is shown when it arrives, not at the
+                        // end of this 50 ms wait: the wait was up to a whole
+                        // pass of extra delay behind the front panel.
+                        self.unitMeterReplyArrived = false
+                        var waited = 0
+                        while waited < 50, !self.unitMeterReplyArrived, !Task.isCancelled {
+                            try? await Task.sleep(for: .milliseconds(5))
+                            waited += 5
+                        }
+                    }
                 }
             }
         }
@@ -5530,7 +5545,10 @@ final class AppState: @unchecked Sendable {
         usbMeterStatistics = MeterReadStatistics()
         thunderboltMeterStatistics = MeterReadStatistics()
         unitInputMeterPending = false
+        unitInputMeterStamp = .distantPast
         unitInputMeterDiscardFirst = true
+        unitOutputMeterStamp = .distantPast
+        unitOutputMeterContext = nil
         meterPollingTask?.cancel()
         meterPollingTask = nil
         usbHealthTask?.cancel()
@@ -6774,11 +6792,14 @@ final class AppState: @unchecked Sendable {
         guard selectedArea == .input, activeUnit == .a, usbMeterWindowVisible(), !hardwareWritesSuspended,
               CardMeterReadRule.readsUnit(
                   hardwareResponsive: thunderboltHardwareResponsive,
-                  extensionSwapGrace: thunderboltExtensionSwapGraceActive),
+                  extensionSwapGrace: thunderboltExtensionSwapGraceActive,
+                  pageVisible: usbMeterWindowVisible()),
               UnitOutputMeters.driverSupports(servingDextBuild) else {
             unitInputMeterDiscardFirst = true
-            if CardMeterReadRule.shouldClearPendingUnitInput(pageVisible: selectedArea == .input) {
+            if CardMeterReadRule.shouldClearPendingUnitReply(
+                pageVisible: selectedArea == .input && usbMeterWindowVisible()) {
                 unitInputMeterPending = false
+                unitInputMeterStamp = .distantPast
             }
             return
         }
@@ -6829,7 +6850,12 @@ final class AppState: @unchecked Sendable {
                 self.unitInputMeterFailures[unit] = 0
                 let activeLayout = context.0 == .b ? self.unitBLayout : self.cardLayout
                 let activeConnection = (context.0 == .b ? self.unitBDevice : self.device).map { ObjectIdentifier($0) }
-                guard self.selectedArea == .input, !self.hardwareWritesSuspended,
+                guard self.selectedArea == .input, self.usbMeterWindowVisible(),
+                      !self.hardwareWritesSuspended,
+                      CardMeterReadRule.readsUnit(
+                          hardwareResponsive: self.thunderboltHardwareResponsive,
+                          extensionSwapGrace: self.thunderboltExtensionSwapGraceActive,
+                          pageVisible: true),
                       UnitOutputMeters.replyBelongs(unit: context.0, layout: context.1,
                                                     connection: context.2, activeUnit: self.activeUnit,
                                                     activeLayout: activeLayout, activeConnection: activeConnection) else { return }
@@ -6844,14 +6870,48 @@ final class AppState: @unchecked Sendable {
                     overAnalog: Self.overChannels(readings.analog),
                     overDigital: Self.overChannels(readings.digital))
                 self.unitInputMeterContext = context
+                self.unitInputMeterStamp = end
                 self.unitInputMeterPending = true
+                self.unitMeterReplyArrived = true
             }
+            await self?.continueUnitMeterReads(input: true, unit: unit, device: tb)
+        }
+    }
+
+    /// Start the next unit read from the completion of the previous one, as
+    /// the original's worker did (one pass after another with a 1 ms sleep).
+    /// The display loop's own period would otherwise be added to every read.
+    /// The poll functions apply every gate and the pacing rule again.
+    @MainActor
+    private func continueUnitMeterReads(input: Bool, unit: DeviceUnit, device tb: ThunderboltDeviceConnection) async {
+        guard let polling = meterPollingTask, !polling.isCancelled else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let delay = input
+            ? MeterPollPacing.delayAfterCompletion(
+                now: now,
+                previousStart: unitInputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
+                previousEnd: unitInputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
+                backoffUntil: (unitInputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
+            : MeterPollPacing.delayAfterCompletion(
+                now: now,
+                previousStart: unitOutputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
+                previousEnd: unitOutputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
+                backoffUntil: (unitOutputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
+        if delay > 0 { try? await Task.sleep(for: .microseconds(Int(delay * 1_000_000) + 100)) }
+        guard let current = meterPollingTask, current == polling, !current.isCancelled,
+              (device as? ThunderboltDeviceConnection) === tb else { return }
+        if input {
+            pollUnitInputMetersIfNeeded(pollCount: 0, device: tb)
+        } else {
+            pollUnitOutputMetersIfNeeded(pollCount: 0, device: tb)
         }
     }
 
     @MainActor
-    private func takeUnitInputMeterLevels() -> UnitInputMeterLevels? {
-        guard selectedArea == .input, unitInputMeterPending,
+    private func freshUnitInputMeterLevels() -> UnitInputMeterLevels? {
+        guard selectedArea == .input, usbMeterWindowVisible(),
+              thunderboltHardwareResponsive, !thunderboltExtensionSwapGraceActive,
+              Date().timeIntervalSince(unitInputMeterStamp) < 0.5,
               let context = unitInputMeterContext else { return nil }
         let currentID = activeUnit == .b
             ? unitBDevice.map { ObjectIdentifier($0) }
@@ -6860,11 +6920,17 @@ final class AppState: @unchecked Sendable {
                                             connection: context.2, activeUnit: activeUnit,
                                             activeLayout: activeUnit == .b ? unitBLayout : cardLayout,
                                             activeConnection: currentID) else {
-            unitInputMeterPending = false
             return nil
         }
-        unitInputMeterPending = false
-        return unitInputMeterLevelsByUnit[activeUnit]
+        guard let levels = unitInputMeterLevelsByUnit[activeUnit] else { return nil }
+        let age = max(0, Date().timeIntervalSince(unitInputMeterStamp))
+        let drop = 40 * age
+        func decay(_ readings: [MeterReading]) -> [MeterReading] {
+            readings.map { MeterReading(level: max(-60.0, $0.level - drop), isOver: $0.isOver) }
+        }
+        return UnitInputMeterLevels(
+            analog: decay(levels.analog), digital: decay(levels.digital),
+            overAnalog: levels.overAnalog, overDigital: levels.overDigital)
     }
 
     /// Read only the unit shown on the Output page. The context captured before
@@ -6874,10 +6940,16 @@ final class AppState: @unchecked Sendable {
         guard selectedArea == .output, !hardwareWritesSuspended,
               CardMeterReadRule.readsUnit(
                   hardwareResponsive: thunderboltHardwareResponsive,
-                  extensionSwapGrace: thunderboltExtensionSwapGraceActive),
+                  extensionSwapGrace: thunderboltExtensionSwapGraceActive,
+                  pageVisible: usbMeterWindowVisible()),
               UnitOutputMeters.driverSupports(servingDextBuild),
               !unitOutputMeterReadInFlight else {
             if selectedArea == .output { thunderboltMeterStatistics.skipped += 1 }
+            if CardMeterReadRule.shouldClearPendingUnitReply(
+                pageVisible: selectedArea == .output && usbMeterWindowVisible()) {
+                unitOutputMeterStamp = .distantPast
+                unitOutputMeterContext = nil
+            }
             return
         }
         let unit = activeUnit
@@ -6940,7 +7012,12 @@ final class AppState: @unchecked Sendable {
                 self.unitOutputMeterFailures[unit] = 0
                 let activeLayout = context.0 == .b ? self.unitBLayout : self.cardLayout
                 let activeConnection = (context.0 == .b ? self.unitBDevice : self.device).map { ObjectIdentifier($0) }
-                guard self.selectedArea == .output, !self.hardwareWritesSuspended,
+                guard self.selectedArea == .output, self.usbMeterWindowVisible(),
+                      !self.hardwareWritesSuspended,
+                      CardMeterReadRule.readsUnit(
+                          hardwareResponsive: self.thunderboltHardwareResponsive,
+                          extensionSwapGrace: self.thunderboltExtensionSwapGraceActive,
+                          pageVisible: true),
                       UnitOutputMeters.replyBelongs(unit: context.0, layout: context.1,
                                                     connection: context.2, activeUnit: self.activeUnit,
                                                     activeLayout: activeLayout, activeConnection: activeConnection) else { return }
@@ -6949,8 +7026,10 @@ final class AppState: @unchecked Sendable {
                     self.symphonyOutputMeterLevels = levels
                     self.unitOutputMeterStamp = Date()
                     self.unitOutputMeterContext = context
+                    self.unitMeterReplyArrived = true
                 }
             }
+            await self?.continueUnitMeterReads(input: false, unit: unit, device: tb)
         }
     }
 
@@ -6958,7 +7037,9 @@ final class AppState: @unchecked Sendable {
     /// is Maestro's rule. Apogee cleared a stream's meters after that interval.
     @MainActor
     private func freshUnitOutputMeterLevels() -> UnitOutputMeters.Levels? {
-        guard selectedArea == .output, Date().timeIntervalSince(unitOutputMeterStamp) < 0.5,
+        guard selectedArea == .output, usbMeterWindowVisible(),
+              thunderboltHardwareResponsive, !thunderboltExtensionSwapGraceActive,
+              Date().timeIntervalSince(unitOutputMeterStamp) < 0.5,
               let context = unitOutputMeterContext else { return nil }
         let currentID = activeUnit == .b
             ? unitBDevice.map { ObjectIdentifier($0) }
@@ -6967,7 +7048,14 @@ final class AppState: @unchecked Sendable {
                                             connection: context.2, activeUnit: activeUnit,
                                             activeLayout: activeUnit == .b ? unitBLayout : cardLayout,
                                             activeConnection: currentID) else { return nil }
-        return unitOutputMeterLevelsByUnit[activeUnit]
+        guard let levels = unitOutputMeterLevelsByUnit[activeUnit] else { return nil }
+        let age = max(0, Date().timeIntervalSince(unitOutputMeterStamp))
+        let drop = 40 * age
+        func decay(_ readings: [MeterReading]) -> [MeterReading] {
+            readings.map { MeterReading(level: max(-60.0, $0.level - drop), isOver: $0.isOver) }
+        }
+        return UnitOutputMeters.Levels(
+            analogReadings: decay(levels.analogReadings), digitalReadings: decay(levels.digitalReadings))
     }
 
     private func refreshThunderboltInputMeterWordsIfNeeded(pollCount: Int, device tb: ThunderboltDeviceConnection) {
