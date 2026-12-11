@@ -510,6 +510,8 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var usbMeterEvents: [String] = []
     @ObservationIgnored var usbMeterStatistics = MeterReadStatistics()
     @ObservationIgnored var thunderboltMeterStatistics = MeterReadStatistics()
+    /// Set when a unit meter reply arrives so the display pass runs at once.
+    @ObservationIgnored var unitMeterReplyArrived = false
     @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
     @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
 
@@ -5497,7 +5499,19 @@ final class AppState: @unchecked Sendable {
                 if let usbPlan, !idle {
                     try? await Task.sleep(for: usbPlan.interval)
                 } else {
-                    try? await Task.sleep(for: .milliseconds(idle ? 1000 : 50))
+                    if idle {
+                        try? await Task.sleep(for: .milliseconds(1000))
+                    } else {
+                        // A unit reply is shown when it arrives, not at the
+                        // end of this 50 ms wait: the wait was up to a whole
+                        // pass of extra delay behind the front panel.
+                        self.unitMeterReplyArrived = false
+                        var waited = 0
+                        while waited < 50, !self.unitMeterReplyArrived, !Task.isCancelled {
+                            try? await Task.sleep(for: .milliseconds(5))
+                            waited += 5
+                        }
+                    }
                 }
             }
         }
@@ -6858,6 +6872,7 @@ final class AppState: @unchecked Sendable {
                 self.unitInputMeterContext = context
                 self.unitInputMeterStamp = end
                 self.unitInputMeterPending = true
+                self.unitMeterReplyArrived = true
             }
             await self?.continueUnitMeterReads(input: true, unit: unit, device: tb)
         }
@@ -7011,6 +7026,7 @@ final class AppState: @unchecked Sendable {
                     self.symphonyOutputMeterLevels = levels
                     self.unitOutputMeterStamp = Date()
                     self.unitOutputMeterContext = context
+                    self.unitMeterReplyArrived = true
                 }
             }
             await self?.continueUnitMeterReads(input: false, unit: unit, device: tb)
