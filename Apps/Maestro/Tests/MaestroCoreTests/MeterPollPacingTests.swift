@@ -93,7 +93,7 @@ struct MeterPollPacingTests {
         }
         let rate = Double(starts.count - 1) / (starts.last! - starts.first!)
         #expect(rate > 10.9)
-        #expect(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.91, previousEnd: 1.0, backoffUntil: 0) == 0.001)
+        #expect(abs(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.91, previousEnd: 1.0, backoffUntil: 0) - 0.001) < 1e-9)
         #expect(abs(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.99, previousEnd: 1.0, backoffUntil: 0) - 0.04) < 1e-9)
         #expect(abs(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.99, previousEnd: 1.0, backoffUntil: 2) - 0.09) < 1e-9)
     }
