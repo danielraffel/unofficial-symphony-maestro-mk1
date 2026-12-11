@@ -37,6 +37,11 @@ public enum UnitOutputMeters {
         public let analogReadings: [MeterReading]
         public let digitalReadings: [MeterReading]
 
+        public init(analogReadings: [MeterReading], digitalReadings: [MeterReading]) {
+            self.analogReadings = analogReadings
+            self.digitalReadings = digitalReadings
+        }
+
         public var analog: [Double] { analogReadings.map(\.level) }
         public var digital: [Double] { digitalReadings.map(\.level) }
     }

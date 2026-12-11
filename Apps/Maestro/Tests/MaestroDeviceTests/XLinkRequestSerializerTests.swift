@@ -46,4 +46,35 @@ struct XLinkRequestSerializerTests {
         #expect(secondReadFinished.wait(timeout: .now() + 1) == .success)
         #expect(recorder.events == ["read-start", "read-end", "write", "read-2"])
     }
+
+    @Test("queued reads retain FIFO order when no write is pending")
+    func readsAreFair() {
+        let serializer = XLinkRequestSerializer()
+        let firstEntered = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let thirdFinished = DispatchSemaphore(value: 0)
+        let recorder = EventRecorder()
+
+        DispatchQueue.global().async {
+            serializer.withRead {
+                recorder.record("health-start")
+                firstEntered.signal()
+                releaseFirst.wait()
+                recorder.record("health-end")
+            }
+        }
+        #expect(firstEntered.wait(timeout: .now() + 1) == .success)
+        DispatchQueue.global().async {
+            serializer.withRead { recorder.record("meter-1") }
+        }
+        DispatchQueue.global().async {
+            serializer.withRead {
+                recorder.record("meter-2")
+                thirdFinished.signal()
+            }
+        }
+        releaseFirst.signal()
+        #expect(thirdFinished.wait(timeout: .now() + 1) == .success)
+        #expect(recorder.events == ["health-start", "health-end", "meter-1", "meter-2"])
+    }
 }
