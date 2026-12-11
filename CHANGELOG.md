@@ -8,6 +8,7 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
 
 - **ThunderBridge and PCIe: the Input and Output page meters now take a new reading from the Symphony I/O as soon as the previous one has arrived,** as Apogee's software did, and the Input page reads the levels from the Symphony I/O itself. Before, the Input page showed the card's own meter values, which change only ten times a second, and the Output page took about two readings a second, so the bars ran behind drum hits and other short sounds.
   - How many readings a second you get depends on how fast the Symphony answers over the card; Maestro never takes more than twenty a second. After a reading fails, it takes at most ten a second for two seconds. Anything you change in Maestro is always sent before the next meter reading.
+  - On the unit we tested, one reading takes about 90 ms, so the pages get about nine or ten readings a second (before: about two), and a peak shows roughly a tenth of a second after it shows on the Symphony's front panel. The front panel draws its own meters and will always be first.
   - Between readings a bar falls at the usual speed. If the Symphony stops answering for half a second, the page shows the card's meter values until it answers again.
   - The Mixer page, Apogee converters, and the inputs of a second Symphony I/O are read as before.
 - Nothing saved is changed. The audio path, the driver and the USB helper are not touched.
