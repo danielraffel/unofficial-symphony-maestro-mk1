@@ -83,6 +83,7 @@ USE_REF=true
 RECORD_P1=false
 RECORD_P2=false
 RECORD_P2_32=false
+XLINK_TIMING_ONLY=false
 VERBOSE=()
 
 while [[ $# -gt 0 ]]; do
@@ -94,6 +95,7 @@ while [[ $# -gt 0 ]]; do
         --record-p2-32) RECORD_P2_32=true ;;
         --verbose)   VERBOSE=(--verbose) ;;
         --traces-only) RUN_HOST_TESTS=false ;;
+        --xlink-timing-only) XLINK_TIMING_ONLY=true; RUN_HOST_TESTS=false; USE_REF=false ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -109,6 +111,7 @@ HOST_TESTS=(
     test-thunderbolt-lifecycle.sh
     test-channel-names.sh
     test-converters.sh
+    test-xlink-timing.sh
     test-driver-build.sh
     test-retire-for-upgrade.sh
     test-thunderbolt-meter-map.sh
@@ -177,6 +180,9 @@ build_and_run() {
     if grep -q 'ReadUnitBState' "$src/SymphonyThunderbridge.cpp"; then
         defs+=(-DTRACE_HAVE_UNITB)
     fi
+    if $XLINK_TIMING_ONLY && [[ "$label" == working* ]]; then
+        defs+=(-DTRACE_XLINK_TIMING_TEST)
+    fi
     # The MicPre DAW controls' own sources, where the ref has them, so their
     # HandleChange paths run in the harness rather than as stubs.
     local controls=()
@@ -203,7 +209,11 @@ build_and_run() {
     # The base ref's driver is run through this harness only for its traces:
     # checks added for newer behaviour are expected to fail there.
     if [[ "$label" == working* ]]; then
-        "$out/register-trace" --out "$out" ${VERBOSE[@]+"${VERBOSE[@]}"} || status=1
+        if $XLINK_TIMING_ONLY; then
+            "$out/register-trace" --xlink-timing-only || status=1
+        else
+            "$out/register-trace" --out "$out" ${VERBOSE[@]+"${VERBOSE[@]}"} || status=1
+        fi
     else
         "$out/register-trace" --out "$out" ${VERBOSE[@]+"${VERBOSE[@]}"} > "$out/checks.txt" 2>&1 || true
         echo "[trace] base ref harness checks: $(grep -c '^FAIL' "$out/checks.txt" || true) failing (expected for newer checks; traces compared below)"
@@ -258,6 +268,10 @@ if grep -q 'SymphonyPortCount' "$TB_DIR/Info.plist"; then
 fi
 
 status=0
+if $XLINK_TIMING_ONLY; then
+    build_and_run "$TB_DIR/Source" "$TMP/work" "working tree"
+    exit "$status"
+fi
 build_and_run "$TB_DIR/Source" "$TMP/work" "working tree"
 
 if $RECORD_P1; then

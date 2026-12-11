@@ -1243,14 +1243,30 @@ static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRe
                                uint8_t addr, uint8_t cmd, uint8_t data,
                                SymphonyThunderbridge_IVars *ivars = nullptr)
 {
-    // Wait for TX busy bit to clear (max 100ms)
-    for (int i = 0; i < 100; i++) {
+    // XLink::SendMessageBytes in the original driver polls MSG_BYTE frames with
+    // IODelay(100) (XLink.cpp:1552-1605). This driver looks as often, but keeps
+    // its own 100 ms bound (the original gave up after eleven observations):
+    // a write that succeeded with the 1 ms polling must not start failing.
+    // The other command path retains the 1 ms bounded polling and cable checks.
+    static constexpr int kMsgByteBusyPolls = 1000;
+    static constexpr uint32_t kMsgByteBusyDelayUs = 100;
+    const bool msgByte = cmd == kXLinkCmdMsgByte;
+    const int busyPolls = msgByte ? kMsgByteBusyPolls : 100;
+    for (int i = 0; i < busyPolls; i++) {
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t txReg = 0;
         dev->MemoryRead32(memIndex, txRegister, &txReg);
         if (!(txReg & kXLinkCmdBusyBit))
             goto send;
-        if (!SleepDuringEnumeration(ivars, 1, i % 10 == 9)) return false;
+        if (msgByte) {
+            // Converter recovery still checks the endpoint and cable every
+            // 10 ms, but the wait itself matches the original's 100 us cadence.
+            IODelay(kMsgByteBusyDelayUs);
+            if (ivars && ivars->recoveringConverterPort && i % 100 == 99 &&
+                !SleepDuringEnumeration(ivars, 0, true)) return false;
+        } else if (!SleepDuringEnumeration(ivars, 1, i % 10 == 9)) {
+            return false;
+        }
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
     return false;  // Timeout
@@ -1278,6 +1294,17 @@ send:
     }
     return true;
 }
+
+#ifdef TRACE_XLINK_TIMING_TEST
+// Host-only entry point for the fake-busy timing test. This is not compiled
+// into the shipping dext.
+extern "C" bool SymphonyTestSendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex,
+                                                 uint64_t txRegister, uint8_t addr,
+                                                 uint8_t cmd, uint8_t data)
+{
+    return SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, data, nullptr);
+}
+#endif
 
 // Port 1. Everything the driver did before the two-port experiment goes
 // through here.

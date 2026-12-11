@@ -33,6 +33,7 @@ struct HostBackend {
     virtual void     MemRead32(uint8_t mi, uint64_t off, uint32_t *v) = 0;
     virtual void     MemWrite32(uint8_t mi, uint64_t off, uint32_t v) = 0;
     virtual void     Sleep(uint64_t ms) = 0;
+    virtual void     DelayMicroseconds(uint64_t us) = 0;
     // Host-side resource events that are not register accesses but that the
     // port-2 work must not change either (DMA allocations, stream formats…).
     virtual void     HostEvent(const std::string &what) = 0;
@@ -54,6 +55,9 @@ void HostLog(const char *fmt, ...);
 #define os_log(log, fmt, ...) HostLog(fmt, ##__VA_ARGS__)
 
 static inline void IOSleep(uint64_t ms) { gHostBackend->Sleep(ms); }
+// The host trace records millisecond sleeps. Microsecond polling is deliberate
+// timing parity with the original driver and must not add trace events.
+static inline void IODelay(uint64_t us) { gHostBackend->DelayMicroseconds(us); }
 
 // The MicPre HAL Mic arm delay reads this clock; a test steps it forward
 // instead of sleeping (see SYMPHONY_MICPRE_NOW_NS in the driver).

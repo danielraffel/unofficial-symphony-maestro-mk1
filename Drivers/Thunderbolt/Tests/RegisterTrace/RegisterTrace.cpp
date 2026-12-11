@@ -37,6 +37,12 @@
 #include <thread>
 #include <chrono>
 
+#ifdef TRACE_XLINK_TIMING_TEST
+extern "C" bool SymphonyTestSendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex,
+                                                 uint64_t txRegister, uint8_t addr,
+                                                 uint8_t cmd, uint8_t data);
+#endif
+
 // The app-facing layouts: the existing link-state reply must keep its size, and
 // the new port-2 reply is a separate 16-word struct.
 static_assert(sizeof(SymphonyLinkStateOutput) == 64, "ReadLinkState layout changed");
@@ -372,7 +378,7 @@ struct Port {
         frame.push_back(b);
         if (failWriteCmd && frame.size() == 5 && frame[3] == 0x40 && frame[4] == failWriteCmd) {
             if (failWriteSkip) failWriteSkip--;
-            else { failWriteCmd = 0; frame.clear(); busyPolls = 100; return; }   // SendXLinkCommandOn waits 100 polls
+            else { failWriteCmd = 0; frame.clear(); busyPolls = 1000; return; }  // MSG_BYTE waits 1000 polls of 100 us
         }
         if (frame.size() < 2) return;
         const size_t want = 3 + frame[1] + 1;
@@ -586,6 +592,8 @@ struct FakeCard : HostBackend {
     }
     uint64_t nextDMA = 0x10000000;
     std::vector<std::string> lines;
+    uint32_t microDelayCalls = 0;
+    uint64_t microDelayTotalUs = 0;
     std::function<void(unsigned, uint8_t)> onVendorWrite;
 
     void line(const char *fmt, ...) {
@@ -692,6 +700,13 @@ struct FakeCard : HostBackend {
         elapsedMs += ms;
         if (gHostTimedSearch) gHostPortSearchNs += ms * 1000000ull;
         line("S %llu", (unsigned long long)ms);
+        if (onSleep) { auto f = onSleep; f(); }
+    }
+    void DelayMicroseconds(uint64_t us) override {
+        // IODelay is intentionally absent from the register trace, but it is
+        // still a scheduling point for recovery fault injection.
+        microDelayCalls++;
+        microDelayTotalUs += us;
         if (onSleep) { auto f = onSleep; f(); }
     }
     void HostEvent(const std::string &what) override { line("H %s", what.c_str()); }
@@ -7695,14 +7710,54 @@ static void RunChannelOrderChecks()
 }
 #endif
 
+#ifdef TRACE_XLINK_TIMING_TEST
+static void RunXLinkTiming()
+{
+    FakeCard card;
+    Attach(card.port[0], Port::Symphony);
+    IOPCIDevice pci;
+    gHostBackend = &card;
+
+    // A busy register that clears after N observations must produce exactly N
+    // 100-us delay calls and then one MSG_BYTE write.
+    card.port[0].busyPolls = 3;
+    CHECK(SymphonyTestSendXLinkCommandOn(&pci, 0, kRegXLink1TX, 1, 0x10, 0x42),
+          "MSG_BYTE succeeds after a finite busy interval");
+    CHECK(card.microDelayCalls == 3 && card.microDelayTotalUs == 300,
+          "MSG_BYTE delays exactly once per busy observation (calls=%u us=%llu)",
+          card.microDelayCalls, (unsigned long long)card.microDelayTotalUs);
+
+    // A permanently busy register must fail after 100 ms, the bound the
+    // driver had with 1 ms polling.
+    card.microDelayCalls = 0;
+    card.microDelayTotalUs = 0;
+    card.port[0].txBusy = true;
+    CHECK(!SymphonyTestSendXLinkCommandOn(&pci, 0, kRegXLink1TX, 1, 0x10, 0x43),
+          "MSG_BYTE fails after the bounded busy interval");
+    CHECK(card.microDelayCalls == 1000 && card.microDelayTotalUs == 100000,
+          "MSG_BYTE failure bound is 100 ms of 100-us observations (calls=%u us=%llu)",
+          card.microDelayCalls, (unsigned long long)card.microDelayTotalUs);
+    gHostBackend = nullptr;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     std::string outDir;
+    bool xlinkTimingOnly = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) outDir = argv[++i];
         else if (!strcmp(argv[i], "--verbose")) gVerbose = true;
+        else if (!strcmp(argv[i], "--xlink-timing-only")) xlinkTimingOnly = true;
         else { fprintf(stderr, "usage: %s --out <dir> [--verbose]\n", argv[0]); return 2; }
     }
+#ifdef TRACE_XLINK_TIMING_TEST
+    if (xlinkTimingOnly) {
+        RunXLinkTiming();
+        return gFailures ? 1 : 0;
+    }
+#endif
+    if (xlinkTimingOnly) { fprintf(stderr, "xlink timing test is not enabled\n"); return 2; }
     if (outDir.empty()) { fprintf(stderr, "--out <dir> is required\n"); return 2; }
 
     RunReplyMatching();
