@@ -23,6 +23,13 @@ public enum MeterPollPacing {
         return result
     }
 
+    /// How long a completed read waits before the next one starts. The read
+    /// loop continues from the completion itself, as the original's worker
+    /// did, so its rate does not depend on the display loop's own period.
+    public static func delayAfterCompletion(now: TimeInterval, previousStart: TimeInterval?, previousEnd: TimeInterval?, backoffUntil: TimeInterval) -> TimeInterval {
+        max(0, nextStart(now: now, previousStart: previousStart, previousEnd: previousEnd, backoffUntil: backoffUntil) - now)
+    }
+
     /// Every failed transaction gets the temporary 10 Hz floor. The duration
     /// is independent of the number of consecutive failures because a failure
     /// already means the unit link needs time to settle.

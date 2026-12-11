@@ -74,4 +74,27 @@ struct MeterPollPacingTests {
         let elapsed = starts.last! - starts.first!
         #expect(abs(Double(starts.count - 1) / elapsed - 20.0) < 0.001)
     }
+
+    @Test("the read rate does not depend on the display loop's period")
+    func completionDrivenRate() {
+        // A display loop that only looks every 71 ms (measured 2026-12-10)
+        // must not stretch a 90 ms read cycle to 142 ms.
+        var previousStart: TimeInterval?
+        var previousEnd: TimeInterval?
+        var now = 0.0
+        var starts: [TimeInterval] = []
+        for _ in 0..<12 {
+            now += MeterPollPacing.delayAfterCompletion(
+                now: now, previousStart: previousStart, previousEnd: previousEnd, backoffUntil: 0)
+            starts.append(now)
+            previousStart = now
+            now += 0.09
+            previousEnd = now
+        }
+        let rate = Double(starts.count - 1) / (starts.last! - starts.first!)
+        #expect(rate > 10.9)
+        #expect(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.91, previousEnd: 1.0, backoffUntil: 0) == 0.001)
+        #expect(abs(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.99, previousEnd: 1.0, backoffUntil: 0) - 0.04) < 1e-9)
+        #expect(abs(MeterPollPacing.delayAfterCompletion(now: 1.0, previousStart: 0.99, previousEnd: 1.0, backoffUntil: 2) - 0.09) < 1e-9)
+    }
 }

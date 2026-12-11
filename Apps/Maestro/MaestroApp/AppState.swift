@@ -6859,6 +6859,36 @@ final class AppState: @unchecked Sendable {
                 self.unitInputMeterStamp = end
                 self.unitInputMeterPending = true
             }
+            await self?.continueUnitMeterReads(input: true, unit: unit, device: tb)
+        }
+    }
+
+    /// Start the next unit read from the completion of the previous one, as
+    /// the original's worker did (one pass after another with a 1 ms sleep).
+    /// The display loop's own period would otherwise be added to every read.
+    /// The poll functions apply every gate and the pacing rule again.
+    @MainActor
+    private func continueUnitMeterReads(input: Bool, unit: DeviceUnit, device tb: ThunderboltDeviceConnection) async {
+        guard let polling = meterPollingTask, !polling.isCancelled else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let delay = input
+            ? MeterPollPacing.delayAfterCompletion(
+                now: now,
+                previousStart: unitInputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
+                previousEnd: unitInputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
+                backoffUntil: (unitInputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
+            : MeterPollPacing.delayAfterCompletion(
+                now: now,
+                previousStart: unitOutputMeterLastStart[unit]?.timeIntervalSinceReferenceDate,
+                previousEnd: unitOutputMeterLastEnd[unit]?.timeIntervalSinceReferenceDate,
+                backoffUntil: (unitOutputMeterRetryAfter[unit] ?? .distantPast).timeIntervalSinceReferenceDate)
+        if delay > 0 { try? await Task.sleep(for: .microseconds(Int(delay * 1_000_000) + 100)) }
+        guard let current = meterPollingTask, current == polling, !current.isCancelled,
+              (device as? ThunderboltDeviceConnection) === tb else { return }
+        if input {
+            pollUnitInputMetersIfNeeded(pollCount: 0, device: tb)
+        } else {
+            pollUnitOutputMetersIfNeeded(pollCount: 0, device: tb)
         }
     }
 
@@ -6983,6 +7013,7 @@ final class AppState: @unchecked Sendable {
                     self.unitOutputMeterContext = context
                 }
             }
+            await self?.continueUnitMeterReads(input: false, unit: unit, device: tb)
         }
     }
 
