@@ -11,7 +11,7 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
   - The driver now asks the card whether it is ready for the next byte ten times as often as before, as Apogee's driver did. On the unit we tested, one reading takes about 13 ms (before: about 90 ms), so the pages get about nineteen or twenty readings a second (before: about two). The front panel draws its own meters and will still be slightly ahead.
   - Between readings a bar falls at the usual speed. If the Symphony stops answering for half a second, the page shows the card's meter values until it answers again.
   - The Mixer page, Apogee converters, and the inputs of a second Symphony I/O are read as before.
-- Nothing saved is changed. The audio path, the driver and the USB helper are not touched.
+- Nothing saved is changed. The driver change is only in how often it asks the card whether it can take the next control byte; the part of the driver that carries audio and the USB helper are not touched.
 
 ### Changed
 
