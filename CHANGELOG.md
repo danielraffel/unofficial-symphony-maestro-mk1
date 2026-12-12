@@ -17,6 +17,10 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
 
 - **Diagnostics reports include how many meter readings a second were made on ThunderBridge and PCIe and how long they took.**
 
+### Fixed
+
+- **Maestro no longer freezes when the Device Settings page is open while a ThunderBridge or PCIe unit connects or changes sample rate.** If the page was the last one you had open, Maestro could freeze each time it started. Sound was not affected.
+
 ### Please test
 
 - **ThunderBridge or PCIe:** with audio playing, open the Input page and then the Output page. Do the meters now move in time with the sound? Do you hear any click or dropout while a meter page is open, or when you change a level or routing while it is open?
