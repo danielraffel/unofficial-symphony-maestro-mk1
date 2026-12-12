@@ -185,6 +185,12 @@ The script keeps your Maestro settings in `~/Library/Preferences/com.danielraffe
 defaults delete com.danielraffel.maestro
 ```
 
+## Firmware updates
+
+Maestro does not update the firmware of the Symphony I/O or its modules. Apogee's own firmware updater comes with their [Symphony I/O Release 5.4c installer](https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg); use it if you have a Mac that can run it.
+
+If you don't, there is a separate, unofficial [Symphony I/O Firmware Updater](https://github.com/Generous-Corp/symphony-firmware-updater) for current Macs. We used it to update one of our own modules and it worked well, but it has been tested on that one unit only, a firmware update cannot always be undone, and you use it entirely at your own risk. Read its terms before you try it.
+
 ## Help and feedback
 
 Report issues through [the project repository](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/issues). Include app/driver versions, macOS version, connected modules, transport and steps to reproduce. Review diagnostics before sharing them. Apogee does not maintain or provide support for this unofficial project.
