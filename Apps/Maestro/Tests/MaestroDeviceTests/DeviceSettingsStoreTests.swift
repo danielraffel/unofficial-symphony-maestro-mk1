@@ -349,4 +349,40 @@ struct DeviceSettingsStoreTests {
         #expect(await conn.reapplyStoredSettings(force: true) == DeviceSettingsReplay())
         #expect(transport.setPropertyCalls.isEmpty)
     }
+
+    /// 0.9.48 froze with Settings open: a save posts the defaults-changed
+    /// notification on the writing thread, SwiftUI's observer there waits for
+    /// the view update in progress, and that update was reading a value from
+    /// this store. A read must therefore never wait for a save.
+    @Test("a read does not wait for a save in progress")
+    func readDoesNotWaitForSave() async {
+        await Self.withDefaults { defaults in
+            let store = DeviceSettingsStore(defaults: defaults, productID: 0x12)
+            let readFinished = LockedFlag()
+            let token = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: defaults, queue: nil
+            ) { _ in
+                // Stands in for the view update: another thread reads while
+                // the writing thread is held inside the notification.
+                let done = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
+                    _ = store.value(for: Self.peak)
+                    done.signal()
+                }
+                if done.wait(timeout: .now() + 2) == .success { readFinished.set() }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+            store.record(.uint32(1), for: Self.peak)
+            #expect(readFinished.value)
+            store.remove(Self.peak)
+            #expect(store.value(for: Self.peak) == nil)
+        }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool { lock.withLock { flag } }
+    func set() { lock.withLock { flag = true } }
 }

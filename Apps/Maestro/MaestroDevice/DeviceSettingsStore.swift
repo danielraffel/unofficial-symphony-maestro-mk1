@@ -22,6 +22,13 @@ import MaestroCore
 /// was never written through the app is absent, and its read still fails.
 public final class DeviceSettingsStore: @unchecked Sendable {
     private let lock = NSLock()
+    /// Orders writes to the preferences file. Held across the change and its
+    /// save, and never taken by a read: UserDefaults posts its change
+    /// notification on the writing thread, where SwiftUI's observer waits for
+    /// the view update in progress, and that update may be reading a value
+    /// here. Saving under `lock` froze the app (0.9.48, Settings open while
+    /// ThunderBridge settings were written).
+    private let saveLock = NSLock()
     private var values: [PropertyAddress: PropertyValue] = [:]
     private var defaults: UserDefaults?
     private var key: String?
@@ -88,13 +95,15 @@ public final class DeviceSettingsStore: @unchecked Sendable {
     }
 
     public func recordUSBHeadphoneConfiguration(_ configuration: USBHeadphoneConfiguration) {
-        lock.withLock {
-            guard headphoneConfiguration != configuration else { return }
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        let save: (UserDefaults, String, Data)? = lock.withLock {
+            guard headphoneConfiguration != configuration else { return nil }
             headphoneConfiguration = configuration
-            if let defaults, let key, let data = try? JSONEncoder().encode(configuration) {
-                defaults.set(data, forKey: key + Self.headphoneConfigurationSuffix)
-            }
+            guard let defaults, let key, let data = try? JSONEncoder().encode(configuration) else { return nil }
+            return (defaults, key + Self.headphoneConfigurationSuffix, data)
         }
+        if let (defaults, key, data) = save { defaults.set(data, forKey: key) }
     }
 
     /// The store the app uses for a real device.
@@ -153,23 +162,30 @@ public final class DeviceSettingsStore: @unchecked Sendable {
     /// Record a value the write path has accepted. Values of a kind that cannot
     /// be saved (ranges, raw data) are ignored rather than stored half-way.
     ///
-    /// Saved under the lock: two settings changed at the same moment must not
-    /// reach the preferences file out of order and leave it one change behind.
+    /// Saved in order (`saveLock`): two settings changed at the same moment
+    /// must not reach the preferences file out of order and leave it one change
+    /// behind. The file is written outside `lock`, so a read never waits on it.
     public func record(_ value: PropertyValue, for address: PropertyAddress) {
         guard Entry(address: address, value: value) != nil else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        values[address] = value
-        guard let defaults, let key else { return }
-        defaults.set(Self.encode(values), forKey: key)
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        let save: (UserDefaults, String, Data)? = lock.withLock {
+            values[address] = value
+            guard let defaults, let key else { return nil }
+            return (defaults, key, Self.encode(values))
+        }
+        if let (defaults, key, data) = save { defaults.set(data, forKey: key) }
     }
 
     /// Forget a setting (it is then never replayed, as on a new install).
     public func remove(_ address: PropertyAddress) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard values.removeValue(forKey: address) != nil, let defaults, let key else { return }
-        defaults.set(Self.encode(values), forKey: key)
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        let save: (UserDefaults, String, Data)? = lock.withLock {
+            guard values.removeValue(forKey: address) != nil, let defaults, let key else { return nil }
+            return (defaults, key, Self.encode(values))
+        }
+        if let (defaults, key, data) = save { defaults.set(data, forKey: key) }
     }
 
     /// The settings the Mac owns, in the order they are written to the unit on
