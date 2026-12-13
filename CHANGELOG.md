@@ -2,7 +2,7 @@
 
 ## 0.9.48 (beta)
 
-Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software. The Maestro app and the ThunderBridge and PCIe driver change in this beta. The USB helper is the same as in 0.9.47.
+Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software, and your ThunderBridge and PCIe routing and mixers come back after a restart without opening Maestro. The Maestro app and the ThunderBridge and PCIe driver change in this beta. The USB helper is the same as in 0.9.47.
 
 ### Changes that may affect your setup
 
@@ -11,6 +11,11 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
   - The driver now asks the card whether it is ready for the next byte ten times as often as before, as Apogee's driver did. On the unit we tested, one reading takes about 13 ms (before: about 90 ms), so the pages get about nineteen or twenty readings a second (before: about two). The front panel draws its own meters and will still be slightly ahead.
   - Between readings a bar falls at the usual speed. If the Symphony stops answering for half a second, the page shows the card's meter values until it answers again.
   - The Mixer page, Apogee converters, and the inputs of a second Symphony I/O are read as before.
+- **ThunderBridge and PCIe: your routing and mixers now come back after you restart your Mac, even if you don't open Maestro,** as with Apogee's software. Before, until you opened Maestro, every output played its own channel from the Mac, the mixers were at their starting levels, and Input Routing was at its default.
+  - When you log in, and when the ThunderBridge or PCIe card is connected, a small part of Maestro starts without a window, puts your saved Input Routing, Output Routing, both mixers and the Symphony settings Maestro keeps on this Mac back on the Symphony I/O, and quits. It takes a few seconds. If the Symphony is switched off, it waits until you switch it on.
+  - It does this only when the driver has just started (after a restart, a cable reconnect or a driver update). If Maestro has already set up the Symphony since then, nothing is changed. Speaker and headphone levels are only ever turned down to the level you saved, never up, and nothing is unmuted, as when Maestro opens. Opening Maestro while it works stops it, and Maestro then puts everything back itself.
+  - macOS may tell you that Maestro added an item that can run in the background. It is listed under **System Settings › General › Login Items & Extensions**, where you can switch it off; your routing then comes back when you open Maestro, as before.
+  - Not yet covered: if you switch the Symphony off and on while Maestro is closed, Input Routing goes back to the default until you open Maestro. Two Symphony I/Os at 64 channels have not been tested this way yet.
 - Nothing saved is changed. The driver change is only in how often it asks the card whether it can take the next control byte; the part of the driver that carries audio and the USB helper are not touched.
 
 ### Changed
