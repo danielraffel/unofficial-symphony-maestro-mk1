@@ -181,6 +181,18 @@ EOF
     return 0
 }
 
+# Issue 70: the login agent that restores the saved ThunderBridge/PCIe routing
+# with Maestro closed. Unloaded from the invoking user's session, then removed
+# from /Library/LaunchAgents (it would otherwise load for every user at login
+# and start a deleted binary). $1 = uid ("" when unknown).
+RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
+remove_restore_agent() {
+    if [ -n "${1:-}" ]; then
+        "$(test_override LAUNCHCTL /bin/launchctl)" bootout "gui/$1/$RESTORE_AGENT_LABEL" 2>/dev/null || true
+    fi
+    rm -f "$(test_override RESTORE_AGENT_PLIST "/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist")"
+}
+
 # Sourced by Tools/test-installer-tools.sh for the functions above; run otherwise.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
@@ -205,6 +217,7 @@ echo "  - The Symphony ThunderBridge driver extension (if activated)"
 echo "  - /Library/Audio/Plug-Ins/HAL/ApogeeSymIO.driver"
 echo "  - /usr/local/bin/MaestroVolumeProxy"
 echo "  - /Library/LaunchDaemons/com.danielraffel.Maestro.volumeproxy.plist"
+echo "  - /Library/LaunchAgents/com.danielraffel.Maestro.restore.plist"
 echo "  - /Library/Application Support/Maestro (the USB helper's saved level and digital settings)"
 echo ""
 echo "And restore the original Apogee HAL plugin (if it was disabled)."
@@ -223,14 +236,16 @@ echo ""
 
 # ── 1. Kill running app + remove its per-user auto-launch agent ──────────────
 echo "[1/8] Stopping Maestro app and removing its auto-launch agent..."
+REAL_USER="${SUDO_USER:-$(whoami)}"
+REAL_UID="$(id -u "$REAL_USER" 2>/dev/null || echo "")"
+# The restore agent first, so launchd does not start it again meanwhile.
+remove_restore_agent "$REAL_UID"
 pkill -x MaestroApp 2>/dev/null || true
 sleep 1
 # The app installs a per-user LaunchAgent that relaunches Maestro whenever a Symphony USB device
 # is plugged in. If we don't remove it, after uninstall launchd keeps trying to spawn a deleted
 # binary on every plug (throttled failures + an orphaned Login Items entry). We run as root, so
 # target the INVOKING user's session, not root's.
-REAL_USER="${SUDO_USER:-$(whoami)}"
-REAL_UID="$(id -u "$REAL_USER" 2>/dev/null || echo "")"
 AGENT_LABEL="com.danielraffel.Maestro.autolaunch"
 if [ -n "$REAL_UID" ]; then
     launchctl bootout "gui/$REAL_UID/$AGENT_LABEL" 2>/dev/null || true

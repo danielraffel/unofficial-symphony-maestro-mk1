@@ -22,6 +22,11 @@ LAUNCHCTL=/bin/launchctl
 SUDO=/usr/bin/sudo
 OPEN=/usr/bin/open
 SLEEP=/bin/sleep
+# Issue 70: the login agent that restores the saved ThunderBridge/PCIe routing
+# and card mixers with Maestro closed (Installer/LaunchAgents). launchd loads it
+# by itself at every later login; this loads it for the person at the console now.
+RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
+RESTORE_AGENT_PLIST="/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist"
 
 log() { echo "[postinstall/core] $(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
@@ -70,6 +75,30 @@ start_reopen() {
     log "waiting to reopen Maestro for $user"
 }
 
+# Loads the restore agent into the console user's session, replacing a copy
+# loaded from an earlier install. Never fails the install: at worst the agent
+# loads at the next login. Its first run starts now (RunAtLoad); it writes
+# nothing to a driver Maestro has already set up, and stops when Maestro opens.
+bootstrap_restore_agent() {
+    local target uid
+    if [ ! -f "$RESTORE_AGENT_PLIST" ]; then
+        log "restore agent $RESTORE_AGENT_PLIST is missing; not loaded"
+        return 0
+    fi
+    if ! target="$(reopen_target)"; then
+        log "no user logged in at the console; the restore agent loads at the next login"
+        return 0
+    fi
+    uid="${target#* }"
+    "$LAUNCHCTL" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 || true
+    if "$LAUNCHCTL" bootstrap "gui/$uid" "$RESTORE_AGENT_PLIST" >/dev/null 2>&1; then
+        log "restore agent loaded for uid $uid"
+    else
+        log "could not load the restore agent for uid $uid; it loads at the next login"
+    fi
+    return 0
+}
+
 main() {
     log "start"
 
@@ -91,6 +120,9 @@ main() {
     log "Verified embedded ThunderBridge dext"
     log "Installed $APP"
 
+    chown root:wheel "$RESTORE_AGENT_PLIST" 2>/dev/null || true
+    chmod 644 "$RESTORE_AGENT_PLIST" 2>/dev/null || true
+    bootstrap_restore_agent
     start_reopen
     exit 0
 }

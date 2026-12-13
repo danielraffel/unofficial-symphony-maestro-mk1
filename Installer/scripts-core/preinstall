@@ -475,6 +475,21 @@ original_apogee_gate() {
     return 1
 }
 
+# Issue 70: the restore agent (Installer/LaunchAgents) runs Maestro's binary.
+# Unloaded from the console user's session before the app is replaced, so
+# launchd does not start it from a half-copied app when the card appears;
+# postinstall loads it again.
+RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
+stop_restore_agent() {
+    local user uid
+    user="$(console_user)"
+    [ -n "$user" ] || return 0
+    uid="$(id -u "$user" 2>/dev/null || true)"
+    [ -n "$uid" ] || return 0
+    "$(test_override LAUNCHCTL launchctl)" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 || true
+    return 0
+}
+
 main() {
 LOG="/tmp/maestro-installer.log"
 echo "[preinstall] Starting at $(date)" >> "$LOG"
@@ -504,6 +519,9 @@ echo "[preinstall] macOS version: $OS_VERSION (OK)" >> "$LOG"
 original_apogee_gate || exit 1
 
 # ── 4. Kill running Maestro app ─────────────────────────────────────────────
+# The restore agent first (a headless MaestroApp; the kill below stops a run
+# in progress, for every user).
+stop_restore_agent
 if pgrep -x MaestroApp > /dev/null 2>&1; then
     echo "[preinstall] Killing running Maestro app..." >> "$LOG"
     # SIGTERM runs Maestro's normal quit (it turns Identify lights off, at most

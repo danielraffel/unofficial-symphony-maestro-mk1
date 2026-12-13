@@ -136,6 +136,23 @@ final class AutoLaunchManager {
     static let shared = AutoLaunchManager()
 
     private let agentLabel = "com.danielraffel.Maestro.autolaunch"
+
+    /// The ThunderBridge PCI function and the older Symphony 64 PCIe card
+    /// (pci19c2,2100, which the driver matches as of dext build 120). The
+    /// headless restore's agent matches the same two
+    /// (Installer/LaunchAgents/com.danielraffel.Maestro.restore.plist).
+    nonisolated static func pciMatches() -> [String: [String: Any]] {
+        [
+            "com.apogee.symphonyio.thunderbridge": [
+                "IOProviderClass": "IOPCIDevice",
+                "IOPCIMatch": "0x220019c2"
+            ],
+            "com.apogee.symphonyio.pcie2100": [
+                "IOProviderClass": "IOPCIDevice",
+                "IOPCIMatch": "0x210019c2"
+            ]
+        ]
+    }
     private var agentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents")
@@ -203,17 +220,7 @@ final class AutoLaunchManager {
                         "idVendor": 0x0C60,
                         "idProduct": 0x0012
                     ] as [String: Any],
-                    "com.apogee.symphonyio.thunderbridge": [
-                        "IOProviderClass": "IOPCIDevice",
-                        "IOPCIMatch": "0x220019c2"
-                    ] as [String: Any],
-                    // The older Symphony 64 PCIe card (pci19c2,2100), which the
-                    // driver matches as of dext build 120.
-                    "com.apogee.symphonyio.pcie2100": [
-                        "IOProviderClass": "IOPCIDevice",
-                        "IOPCIMatch": "0x210019c2"
-                    ] as [String: Any]
-                ] as [String: Any]
+                ].merging(Self.pciMatches()) { current, _ in current } as [String: Any]
             ]
         ]
 

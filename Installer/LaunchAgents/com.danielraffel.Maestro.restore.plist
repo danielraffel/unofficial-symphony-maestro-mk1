@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Issue 70: with Maestro closed, put the saved ThunderBridge/PCIe routing and
+  card mixers on a driver that has just started (a restart, a replug, a
+  driver update), as Apogee's resident symphonyDaemon did. Runs the Maestro
+  binary headless (MaestroApp/HeadlessRestore.swift) at login and when the
+  ThunderBridge or Symphony 64 PCIe card appears; it writes only to a driver
+  that holds no state from Maestro and exits when done or when the app opens.
+  The PCI matches are AutoLaunchManager's (MaestroApp/Misc.swift), with
+  IOMatchLaunchStream, which xpc_events(3) requires for launch events.
+  No KeepAlive: a run that ends is not restarted.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.danielraffel.Maestro.restore</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Maestro.app/Contents/MacOS/MaestroApp</string>
+		<string>--restore-saved-state</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>LaunchEvents</key>
+	<dict>
+		<key>com.apple.iokit.matching</key>
+		<dict>
+			<key>com.apogee.symphonyio.thunderbridge</key>
+			<dict>
+				<key>IOProviderClass</key>
+				<string>IOPCIDevice</string>
+				<key>IOPCIMatch</key>
+				<string>0x220019c2</string>
+				<key>IOMatchLaunchStream</key>
+				<true/>
+			</dict>
+			<key>com.apogee.symphonyio.pcie2100</key>
+			<dict>
+				<key>IOProviderClass</key>
+				<string>IOPCIDevice</string>
+				<key>IOPCIMatch</key>
+				<string>0x210019c2</string>
+				<key>IOMatchLaunchStream</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+</dict>
+</plist>

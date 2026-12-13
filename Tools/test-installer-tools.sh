@@ -964,4 +964,133 @@ if OUT="$(run_driver_launch at-login root)" || [[ "$OUT" == *"launchctl:"* ]]; t
 fi
 ok "uninstall: launches as the console user and skips the launch with an older app or no GUI user"
 
+# ── Restore agent (issue 70) ────────────────────────────────────────────────
+AGENT_LABEL_RESTORE="com.danielraffel.Maestro.restore"
+AGENT_SRC="$REPO_ROOT/Installer/LaunchAgents/$AGENT_LABEL_RESTORE.plist"
+plutil -lint "$AGENT_SRC" >/dev/null || fail "restore agent plist does not lint"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_SRC")" = "$AGENT_LABEL_RESTORE" ] \
+    || fail "restore agent label differs from its file name"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_SRC")" = "/Applications/Maestro.app/Contents/MacOS/MaestroApp" ] \
+    || fail "restore agent does not run the installed Maestro"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$AGENT_SRC")" = "--restore-saved-state" ] \
+    || fail "restore agent does not ask for the headless restore"
+if /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$AGENT_SRC" >/dev/null 2>&1; then
+    fail "restore agent is KeepAlive"
+fi
+grep -q 'install -m 644 "$SCRIPT_DIR/LaunchAgents/$RESTORE_AGENT" "$CORE_ROOT/Library/LaunchAgents/$RESTORE_AGENT"' \
+    "$REPO_ROOT/Installer/build-installer.sh" || fail "the core payload does not carry the restore agent"
+grep -q "^RESTORE_AGENT_PLIST=\"/Library/LaunchAgents/\$RESTORE_AGENT_LABEL.plist\"$" "$CORE" \
+    || fail "postinstall loads the restore agent from somewhere else"
+ok "restore agent: lints, runs the installed Maestro headless, no KeepAlive, in the core payload"
+
+# postinstall: bootstrap_restore_agent with stubs. $1 = console user, $2 = uid,
+# $3 = case dir, $4 = "missing" to leave the plist out, $5 = launchctl exit status.
+run_agent_bootstrap() {
+    local user="$1" uid="$2" dir="$3"
+    mkdir -p "$dir"
+    mkstub "$dir/stat" "echo '$user'"
+    mkstub "$dir/id" "echo '$uid'"
+    mkstub "$dir/launchctl" "echo \"\$*\" >> '$dir/launchctl.log'; exit ${5:-0}"
+    [ "${4:-}" = missing ] || cp "$AGENT_SRC" "$dir/agent.plist"
+    (
+        set +e
+        # shellcheck source=/dev/null
+        . "$CORE"
+        LOG="$dir/log"; STAT="$dir/stat"; ID="$dir/id"; LAUNCHCTL="$dir/launchctl"
+        RESTORE_AGENT_PLIST="$dir/agent.plist"
+        bootstrap_restore_agent
+        echo "status=$?" >> "$dir/log"
+    )
+}
+C="$WORK/agent-load"
+run_agent_bootstrap tester 501 "$C"
+[ "$(cat "$C/launchctl.log")" = "bootout gui/501/$AGENT_LABEL_RESTORE
+bootstrap gui/501 $C/agent.plist" ] || fail "restore agent load: $(cat "$C/launchctl.log")"
+grep -q "restore agent loaded for uid 501" "$C/log" || fail "restore agent load not logged"
+C="$WORK/agent-load-fails"
+run_agent_bootstrap tester 501 "$C" "" 5
+grep -q "could not load the restore agent" "$C/log" && grep -q "status=0" "$C/log" \
+    || fail "a failed restore agent load fails the install"
+for case in "root 0" "loginwindow 0" " 0"; do
+    set -- $case
+    C="$WORK/agent-none-${1:-empty}"
+    run_agent_bootstrap "${1:-}" "${2:-0}" "$C"
+    [ ! -e "$C/launchctl.log" ] || fail "restore agent loaded with console user '${1:-}'"
+    grep -q "loads at the next login" "$C/log" || fail "no-user restore agent case not logged"
+done
+C="$WORK/agent-missing"
+run_agent_bootstrap tester 501 "$C" missing
+[ ! -e "$C/launchctl.log" ] || fail "restore agent loaded without its plist"
+grep -q "is missing; not loaded" "$C/log" || fail "missing restore agent not logged"
+BOOT_LINE="$(grep -n '^    bootstrap_restore_agent$' "$CORE" | cut -d: -f1)"
+REOPEN_LINE="$(grep -n '^    start_reopen$' "$CORE" | cut -d: -f1)"
+[ -n "$BOOT_LINE" ] && [ -n "$REOPEN_LINE" ] && [ "$BOOT_LINE" -lt "$REOPEN_LINE" ] \
+    || fail "postinstall does not load the restore agent before reopening Maestro"
+ok "postinstall: loads the restore agent for the console user, never fails the install, skips with no one at the console"
+
+# preinstall: stop_restore_agent unloads it from the console user's session
+# before the running app is stopped and the old app removed.
+C="$WORK/agent-stop"
+mkdir -p "$C"
+mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
+ME="$(id -un)"; MY_UID="$(id -u)"
+(
+    # shellcheck source=/dev/null
+    . "$PRE"
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER="$ME" LAUNCHCTL="$C/launchctl" stop_restore_agent
+)
+if [ "$MY_UID" -ge 501 ]; then
+    [ "$(cat "$C/launchctl.log")" = "bootout gui/$MY_UID/$AGENT_LABEL_RESTORE" ] \
+        || fail "preinstall restore agent bootout: $(cat "$C/launchctl.log" 2>/dev/null)"
+fi
+C="$WORK/agent-stop-nobody"
+mkdir -p "$C"
+mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
+(
+    # shellcheck source=/dev/null
+    . "$PRE"
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$C/launchctl" stop_restore_agent
+)
+[ ! -e "$C/launchctl.log" ] || fail "preinstall unloaded the restore agent for root"
+STOP_LINE="$(grep -n '^stop_restore_agent$' "$PRE" | cut -d: -f1)"
+PKILL_LINE="$(grep -n '^    pkill -x MaestroApp' "$PRE" | head -1 | cut -d: -f1)"
+RMAPP_LINE="$(grep -n 'rm -rf "\$OLD_APP"' "$PRE" | cut -d: -f1)"
+GATE_LINE="$(grep -n '^original_apogee_gate || exit 1$' "$PRE" | cut -d: -f1)"
+[ -n "$STOP_LINE" ] && [ "$GATE_LINE" -lt "$STOP_LINE" ] && [ "$STOP_LINE" -lt "$PKILL_LINE" ] && [ "$PKILL_LINE" -lt "$RMAPP_LINE" ] \
+    || fail "preinstall: restore agent unload is not after the Apogee gate and before the app is stopped and removed"
+ok "preinstall: unloads the restore agent for the console user after the Apogee gate, before the app is replaced"
+
+# uninstall: remove_restore_agent unloads it and removes the plist.
+C="$WORK/agent-uninstall"
+mkdir -p "$C"
+mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
+cp "$AGENT_SRC" "$C/agent.plist"
+(
+    # shellcheck source=/dev/null
+    . "$UNINSTALL"
+    MAESTRO_PREINSTALL_TEST=1 LAUNCHCTL="$C/launchctl" RESTORE_AGENT_PLIST="$C/agent.plist" remove_restore_agent 502
+)
+[ "$(cat "$C/launchctl.log")" = "bootout gui/502/$AGENT_LABEL_RESTORE" ] || fail "uninstall restore agent bootout: $(cat "$C/launchctl.log")"
+[ ! -e "$C/agent.plist" ] || fail "uninstall left the restore agent plist"
+C="$WORK/agent-uninstall-nouid"
+mkdir -p "$C"
+mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
+cp "$AGENT_SRC" "$C/agent.plist"
+(
+    # shellcheck source=/dev/null
+    . "$UNINSTALL"
+    MAESTRO_PREINSTALL_TEST=1 LAUNCHCTL="$C/launchctl" RESTORE_AGENT_PLIST="$C/agent.plist" remove_restore_agent ""
+)
+[ ! -e "$C/launchctl.log" ] && [ ! -e "$C/agent.plist" ] || fail "uninstall without a uid: unload skipped and plist removed expected"
+# Without the test switch the overrides are ignored: the real path is used.
+grep -q '"$(test_override RESTORE_AGENT_PLIST "/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist")"' "$UNINSTALL" \
+    || fail "uninstall removes the restore agent from somewhere else"
+REMOVE_LINE="$(grep -n '^remove_restore_agent "\$REAL_UID"$' "$UNINSTALL" | cut -d: -f1)"
+UPKILL_LINE="$(grep -n '^pkill -x MaestroApp' "$UNINSTALL" | head -1 | cut -d: -f1)"
+[ -n "$REMOVE_LINE" ] && [ "$CHECK_LINE" -lt "$REMOVE_LINE" ] && [ "$REMOVE_LINE" -lt "$UPKILL_LINE" ] \
+    || fail "uninstall: restore agent removal is not after the Apogee check and before the app is stopped"
+grep -q '/Library/LaunchAgents/com.danielraffel.Maestro.restore.plist' "$UNINSTALL" \
+    || fail "uninstall does not list the restore agent"
+ok "uninstall: unloads and removes the restore agent after the Apogee check, before stopping Maestro"
+
 echo "Installer tool tests passed ($PASS)"

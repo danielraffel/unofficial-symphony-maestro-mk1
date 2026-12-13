@@ -422,12 +422,18 @@ python3 "$REPO_ROOT/Tools/clean-build-dir.py" "$SCRIPT_DIR" "$USB_ROOT"
 mkdir -p "$CORE_ROOT/Applications" "$USB_ROOT"
 
 ditto "$PAYLOAD_DIR/Applications/Maestro.app" "$CORE_ROOT/Applications/Maestro.app"
+# Issue 70: the login agent that restores the saved ThunderBridge/PCIe routing
+# and card mixers with Maestro closed (postinstall loads it for the console user).
+RESTORE_AGENT="com.danielraffel.Maestro.restore.plist"
+plutil -lint "$SCRIPT_DIR/LaunchAgents/$RESTORE_AGENT" >/dev/null
+mkdir -p "$CORE_ROOT/Library/LaunchAgents"
+install -m 644 "$SCRIPT_DIR/LaunchAgents/$RESTORE_AGENT" "$CORE_ROOT/Library/LaunchAgents/$RESTORE_AGENT"
 for p in Library/Audio/Plug-Ins/HAL/ApogeeSymIO.driver usr/local/bin/MaestroVolumeProxy \
          Library/LaunchDaemons/com.danielraffel.Maestro.volumeproxy.plist; do
     mkdir -p "$USB_ROOT/$(dirname "$p")"
     ditto "$PAYLOAD_DIR/$p" "$USB_ROOT/$p"
 done
-echo "  core payload: Maestro.app (dext embedded)"
+echo "  core payload: Maestro.app (dext embedded), restore LaunchAgent"
 echo "  usb  payload: ApogeeSymIO.driver, MaestroVolumeProxy, LaunchDaemon"
 
 # make_component_plist (Tools/lib/package-checks.sh) marks every top-level bundle
