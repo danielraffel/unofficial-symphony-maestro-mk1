@@ -250,8 +250,8 @@ struct RestoreAgentTests {
         #expect(agentDriver.loopSyncWrites == windowDriver.loopSyncWrites)
     }
 
-    @Test("the agent never writes the Mac's mute, never raises a level and never unmutes")
-    func noMacMuteNoLouderNoUnmute() async throws {
+    @Test("the agent may mute, never unmutes (unit or Mac), never raises a level and never writes the Mac volume")
+    func neverLouderNeverUnmuteNoMacVolume() async throws {
         let restore = restoringDefaults()
         defer { restore() }
         let url = try scratchLock()
@@ -284,8 +284,11 @@ struct RestoreAgentTests {
         let mutes = driver.sent.filter { $0.command == 0x27 || $0.command == 0x24 }
         #expect(mutes.allSatisfy { $0.payload.first == 1 }, "never unmuted: \(mutes)")
         #expect(mutes.contains { $0.command == 0x27 }, "the speakers were muted, as saved")
-        #expect(counter.states.allSatisfy { $0.macMuteWritesAttempted == 0 })
-        #expect(counter.states.contains { $0.macMuteWritesRefused > 0 })
+        // The Mac's mute: muted only, as the window writes it (macOS then
+        // keeps "muted" across a replug); the Mac volume never.
+        #expect(counter.states.allSatisfy { $0.macMuteWrites.allSatisfy { $0 } })
+        #expect(counter.states.contains { $0.macMuteWrites.contains(true) }, "the saved mute reached the driver's mute")
+        #expect(counter.states.allSatisfy { $0.macVolumeWrites == 0 })
         await stop(run)
     }
 

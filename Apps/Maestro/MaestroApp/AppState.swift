@@ -3274,9 +3274,10 @@ final class AppState: @unchecked Sendable {
     /// Set once, before any AppState exists, when this process is the
     /// restore agent (`HeadlessRestore.run`).
     nonisolated(unsafe) static var restoreAgentProcess = false
-    /// The driver's Core Audio mute writes made and refused (the agent).
-    @ObservationIgnored var macMuteWritesAttempted = 0
-    @ObservationIgnored var macMuteWritesRefused = 0
+    /// Values asked of the Mac's mute over ThunderBridge, and the number of
+    /// Mac volume writes, in order (tests: the agent behaves as the window).
+    @ObservationIgnored var macMuteWrites: [Bool] = []
+    @ObservationIgnored var macVolumeWrites = 0
     /// The app's hold on the machine-wide hardware owner lock
     /// (`RestoreOwnershipLock`); nil when it went on without it.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
@@ -6469,6 +6470,7 @@ final class AppState: @unchecked Sendable {
     }
 
     private func writeMacVolume(_ dB: Double) {
+        macVolumeWrites += 1
         guard !hardwareWritesSuspended else { return }
         guard aspDeviceID != kAudioObjectUnknown, transportType != .thunderbolt else { return }
         aspWriteTimestamp = Date()
@@ -6567,10 +6569,7 @@ final class AppState: @unchecked Sendable {
     }
 
     private func writeThunderboltMacMute(_ muted: Bool) {
-        // The restore agent never writes Core Audio: the Mac's mute is the
-        // user's (and the app's while it is open).
-        guard !headlessRestore else { macMuteWritesRefused += 1; return }
-        macMuteWritesAttempted += 1
+        macMuteWrites.append(muted)
         guard !hardwareWritesSuspended, let targetID = activeAudioDeviceID,
               targetID != kAudioObjectUnknown else { return }
         var addr = AudioObjectPropertyAddress(
