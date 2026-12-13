@@ -112,8 +112,6 @@ final class RestoreAgent {
     private var connection: ThunderboltDeviceConnection?
     /// The driver instance and recovery count last seen while owner.
     private(set) var lastDriver: (nonce: UInt64?, recoveryCount: UInt32)?
-    /// Nonces this process restored (fresh) already.
-    private var restoredNonces: Set<UInt64> = []
     /// The next evaluation adopts: the agent is taking over after the app.
     private(set) var adoptNext = false
     private var yielding = false
@@ -507,20 +505,18 @@ final class RestoreAgent {
     private func evaluate(_ state: AppState, _ tb: ThunderboltDeviceConnection,
                           _ reading: AppState.HeadlessDriverReading) async -> Bool {
         func remember() { lastDriver = (reading.nonce, reading.recoveryCount) }
-        if adoptNext {
-            adoptNext = false
-            remember()
-            enter(.adopt, "taking over after the app; nothing written")
-            await recordAfterAdopt(state, tb)
-            return true
-        }
+        // Taking over (after the app, or a restart of this agent while
+        // another process held the lock): what this process remembers of
+        // the driver says nothing about what happened meanwhile.
+        let takingOver = adoptNext
+        adoptNext = false
         guard let nonce = reading.nonce, let flags = reading.holdsAppState else {
             remember()
             enter(.adopt, "the driver does not report its mixer state; nothing written")
             await recordAfterAdopt(state, tb)
             return true
         }
-        if let last = lastDriver, last.nonce == nonce {
+        if !takingOver, let last = lastDriver, last.nonce == nonce {
             if last.recoveryCount != reading.recoveryCount {
                 await recover(state, tb, reading)
             } else {
@@ -529,10 +525,24 @@ final class RestoreAgent {
             }
             return true
         }
-        if flags.contains(true) || restoredNonces.contains(nonce) {
+        // A driver this process has not watched: one rule with the window's
+        // launch (`HardwareOwnerStamp`). ADOPT only when the last owner
+        // stamped this very driver state (same instance, no recovery or
+        // re-init since: the unit was not power-cycled meanwhile). Otherwise
+        // RECOVERY when the driver holds both mixers (it keeps them across a
+        // power cycle; the unit's settings and input routing are put back),
+        // FRESH when it does not.
+        let refusal = state.ownerStampRefusal(ownership?.readStamp(), link: tb.linkState())
+        if refusal == nil {
             remember()
-            enter(.adopt, "the driver already holds Maestro's mixers \(flags); nothing written")
+            enter(.adopt, (takingOver ? "taking over after the app" : "the driver holds the stamped state")
+                + "; nothing written")
             await recordAfterAdopt(state, tb)
+            return true
+        }
+        AppState.restoreNote("not adopted: \(refusal ?? "")")
+        if flags.count >= 2, flags.prefix(2).allSatisfy({ $0 }) {
+            await recover(state, tb, reading)
             return true
         }
         guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return false }
@@ -553,7 +563,6 @@ final class RestoreAgent {
         // leaves none (`HardwareOwnerStamp`).
         ownership?.writeStamp(nil)
         enter(.fresh, "fresh driver; restoring the saved state")
-        restoredNonces.insert(nonce)
         let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
         let owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
                                               stop: { [unowned self] in self.yielding })

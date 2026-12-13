@@ -106,6 +106,9 @@ struct RestoreAgentTests {
             state.primaryBoardSource = .cached
             state.secondaryBoardSource = .cached
             _ = identity
+            // The same user and build as the test windows (`openWindow`).
+            state.ownerStampBuild = "1185"
+            state.ownerStampUID = 501
             configure(state)
             return (state, tb)
         }
@@ -347,7 +350,7 @@ struct RestoreAgentTests {
 
     // MARK: ADOPT
 
-    @Test("both mixers held: adopt, nothing written")
+    @Test("both mixers held, stamped by the last owner for this driver state: adopt, nothing written")
     func heldAdopts() async throws {
         let restore = restoringDefaults()
         defer { restore() }
@@ -356,6 +359,7 @@ struct RestoreAgentTests {
         saveState(AppState())
         let driver = FakeThunderboltDriver()
         driver.claimAppState()
+        try stampAsLastOwner(url, driver)
         let agent = makeAgent(driver, lock: url)
         let run = Task { await agent.run() }
         #expect(await until { agent.phase == .ownerIdle })
@@ -366,7 +370,26 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
-    @Test("one mixer held is enough to adopt")
+    @Test("both mixers held, no stamp: RECOVERY (input side and settings), never outputs or mixers")
+    func heldWithoutStampRecovers() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        driver.claimAppState()
+        let logMark = driver.log.count
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.recovery) })
+        #expect(!agent.history.contains(.adopt) && !agent.history.contains(.fresh))
+        #expect(driver.sent.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue })
+        #expect(cardWrites(driver.log[logMark...]) == 0)
+        await stop(run)
+    }
+
+    @Test("one mixer held, no stamp: FRESH")
     func oneHeldAdopts() async throws {
         let restore = restoringDefaults()
         defer { restore() }
@@ -375,12 +398,10 @@ struct RestoreAgentTests {
         saveState(AppState())
         let driver = FakeThunderboltDriver()
         try driver.sendVendorCommand(command: 0xB3, value: 2 << 16, payload: Data([0]), port: 0)
-        let before = driver.sent.count
         let agent = makeAgent(driver, lock: url)
         let run = Task { await agent.run() }
         #expect(await until { agent.phase == .ownerIdle })
-        #expect(agent.history.contains(.adopt))
-        #expect(driver.sent.count == before)
+        #expect(agent.history.contains(.fresh) && !agent.history.contains(.adopt))
         await stop(run)
     }
 
@@ -440,6 +461,7 @@ struct RestoreAgentTests {
         saveState(AppState())
         let driver = FakeThunderboltDriver()
         driver.claimAppState()
+        try stampAsLastOwner(url, driver)
         let agent = makeAgent(driver, lock: url)
         let run = Task { await agent.run() }
         #expect(await until { agent.phase == .ownerIdle })
@@ -615,11 +637,12 @@ struct RestoreAgentTests {
         #expect(agent.phase == .waitingForLock)
         #expect(counter.connects == 0)
         #expect(driver.sent.isEmpty)
-        // The app quits: the agent takes over and adopts what it left.
+        // The app quits without a stamp, the driver's mixers never written:
+        // nothing says the unit has the saved state, so FRESH.
         app = nil
         #expect(await until { agent.phase == .ownerIdle })
-        #expect(agent.history.contains(.adopt))
-        #expect(!agent.history.contains(.fresh))
+        #expect(agent.history.contains(.fresh))
+        #expect(!agent.history.contains(.adopt))
         #expect(app == nil)
         await stop(run)
     }
@@ -628,7 +651,7 @@ struct RestoreAgentTests {
     /// SIGKILL), so the yield's adopt marker died with it, and launchd started
     /// a new agent while the app held the unit. When the app quits, the new
     /// agent finds a driver whose flags are clear and must still adopt.
-    @Test("an agent started while the app holds the unit adopts when it gets the lock, even with flags clear")
+    @Test("an agent started while the app holds the unit adopts what the app stamped when it gets the lock")
     func restartedAgentAdopts() async throws {
         let restore = restoringDefaults()
         defer { restore() }
@@ -639,8 +662,9 @@ struct RestoreAgentTests {
         try #require(app != nil)
         let driver = FakeThunderboltDriver()
         driver.connect(audioDeviceID: 0)
-        let linkState = try #require(driver.readLinkState())
-        #expect(linkState.mixerInstance?.holdsAppState == [false, false], "a driver the app left with flags clear")
+        // The app wrote its mixers and quit cleanly (stamped).
+        driver.claimAppState()
+        try stampAsLastOwner(url, driver)
         let counter = Counter()
         let agent = makeAgent(driver, lock: url, counter: counter)
         let run = Task { await agent.run() }
@@ -712,7 +736,7 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
-    @Test("after the app quits the agent adopts even a driver whose flags are clear")
+    @Test("after the app restarted the driver (no stamp for the new one), the agent restores it: FRESH")
     func takeOverAfterAppAdoptsClearFlags() async throws {
         let restore = restoringDefaults()
         defer { restore() }
@@ -721,6 +745,7 @@ struct RestoreAgentTests {
         saveState(AppState())
         let driver = FakeThunderboltDriver()
         driver.claimAppState()
+        try stampAsLastOwner(url, driver)
         let agent = makeAgent(driver, lock: url)
         let run = Task { await agent.run() }
         #expect(await until { agent.phase == .ownerIdle })
@@ -731,9 +756,9 @@ struct RestoreAgentTests {
         driver.simulateNewClientProcess()
         driver.connect(audioDeviceID: 0)
         let mark = driver.sent.count
-        #expect(await until { agent.phase == .ownerIdle && count(agent, .adopt) == 2 })
-        #expect(driver.sent.count == mark)
-        #expect(!agent.history.contains(.fresh))
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(driver.sent.count > mark)
+        #expect(count(agent, .adopt) == 1, "only the first look, on the stamped driver")
         await stop(run)
     }
 
@@ -852,6 +877,9 @@ struct RestoreAgentTests {
         driver.connect(audioDeviceID: 0)
         driver.claimAppState()
         seedUnitLevels(driver, 20)
+        // The window settled the levels on this driver state and quit cleanly.
+        store.recordLevelsSettled(.init(nonce: 0x1000, recoveryCount: 0))
+        try stampAsLastOwner(url, driver)
         let counter = Counter()
         let agent = makeAgent(driver, lock: url, counter: counter, store: store)
         let run = Task { await agent.run() }
@@ -1091,6 +1119,7 @@ struct RestoreAgentTests {
         _ = await windowLaunch(driver, store: store)
         driver.claimAppState()
         var app = RestoreOwnershipLock.tryAcquire(at: url)
+        try stampAsLastOwner(url, driver)
         let counter = Counter()
         let agent = makeAgent(driver, lock: url, counter: counter, store: store)
         let run = Task { await agent.run() }
@@ -1416,6 +1445,18 @@ struct RestoreAgentTests {
         var lock: RestoreOwnershipLock?
         _ = await until(timeout) { lock = RestoreOwnershipLock.tryAcquire(at: url); return lock != nil }
         return lock
+    }
+
+    /// The stamp a window that quit cleanly leaves for the driver as it is
+    /// now (written in place: the lock file is never replaced).
+    private func stampAsLastOwner(_ url: URL, _ driver: FakeThunderboltDriver) throws {
+        let link = try #require(driver.readLinkState())
+        let stamp = HardwareOwnerStamp(nonce: try #require(link.mixerInstance?.nonce), recoveryCount: link.recoveryCount,
+                                       cardReinitCount: link.cardReinitCount, uid: stampUID, build: stampBuild)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data(stamp.line.utf8))
+        try handle.close()
     }
 
     /// A window that restores in full and quits cleanly: the stamp it leaves.
@@ -1764,6 +1805,127 @@ struct RestoreAgentTests {
         #expect(await healthPasses(next, 3))
         await quit(next)
         #expect(lock?.readStamp().stamp != nil)
+    }
+
+    // MARK: A power cycle across a hand-over (2026-12-13, build 1184)
+
+    /// The window owns with -12 saved; the unit is switched off; the window
+    /// is quit while it is off; the unit comes back at its -20 default.
+    @Test("unit switched off while the window owns, window quit while off, unit back at -20: RECOVERY, the boot level is never saved")
+    func powerCycleAcrossHandOver() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        for output in MonitorLevelsAtConnect.Output.allCases { seed.recordSavedMonitorLevel(output, attenuation: 12) }
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, 12, headphones: 12)
+        // The window owns and settles at (nonce, 0).
+        var lock: RestoreOwnershipLock? = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(await healthPasses(window, 3))
+        #expect(store.levelsSettledAt == .init(nonce: 0x1000, recoveryCount: 0))
+        // An agent waits for the lock meanwhile.
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(agent.phase == .waitingForLock)
+        // Switched off; the window is quit while the unit is off.
+        driver.linkUp = false
+        try await Task.sleep(for: .milliseconds(50))
+        await quit(window)
+        #expect(lock?.readStamp() == HardwareOwnerStampRead.none, "no stamp while the unit is off")
+        lock = nil
+        #expect(await until { agent.phase == .unitOff })
+        let sentMark = driver.sent.count, logMark = driver.log.count
+        // Back at its start-up level, after a link recovery; the driver
+        // shows the boot level on its control at once.
+        seedUnitLevels(driver, 20, headphones: 20)
+        driver.simulateLinkRecovery()
+        driver.linkUp = true
+        if let state = counter.states.last { state.adoptObservedThunderboltMacVolume(-20) }
+        #expect(seed.savedMonitorLevel(.speakers) == 12, "nothing saved before the settle")
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.recovery) })
+        #expect(!agent.history.contains(.adopt), "\(agent.history)")
+        #expect(!agent.history.contains(.fresh))
+        let state = try #require(counter.states.last)
+        // The settle (RECOVERY's levels step) keeps the quieter of saved
+        // and unit, never louder, as the window's connect does: the unit
+        // stays at -20 and that is the level from here on. Nothing was
+        // saved from the control before it.
+        #expect(seed.savedMonitorLevel(.speakers) == 20)
+        let sent = driver.sent[sentMark...]
+        #expect(sent.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue }, "input routing rewritten")
+        #expect(sent.contains { $0.command == SymphonyIOCommand.peakHold.rawValue }, "device settings re-applied")
+        #expect(cardWrites(driver.log[logMark...]) == 0, "the driver keeps the outputs and mixers")
+        #expect(store.levelsSettledAt == .init(nonce: 0x1000, recoveryCount: 1), "settled at the new count")
+        #expect(await until { state.headlessRecordsMonitorChanges }, "recording opens after the settle")
+        await stop(run)
+    }
+
+    @Test("ADOPT after a hand-over opens level recording only where the levels were settled at this driver state")
+    func adoptWithoutSettleDoesNotRecord() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 12)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        driver.claimAppState()
+        seedUnitLevels(driver, 20)
+        // Stamped for this driver state, but the levels were never settled on it.
+        try stampAsLastOwner(url, driver)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .adopt) == 1 })
+        let state = try #require(counter.states.last)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!state.headlessRecordsMonitorChanges)
+        state.adoptObservedThunderboltMacVolume(-20)
+        #expect(seed.savedMonitorLevel(.speakers) == 12)
+        await stop(run)
+    }
+
+    @Test("the window launches while the unit is off, then it comes back: full restore, never adopt")
+    func windowLaunchWhileOffRestores() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        _ = try await restoredAndQuit(driver, store: store, url: url)
+        // Off, with the stamp still naming this driver state.
+        driver.linkUp = false
+        let lock = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        guard case .fullRestore(let reason) = window.lastLaunchDecision else {
+            Issue.record("adopted while the unit was off")
+            return
+        }
+        #expect(reason.contains("off or its link is recovering"), "\(reason)")
+        // Back after a power cycle: the window's recovery restores it all.
+        let logMark = driver.log.count, sentMark = driver.sent.count
+        driver.simulateLinkRecovery()
+        driver.linkUp = true
+        #expect(await until { cardWrites(driver.log[logMark...]) > 0 })
+        #expect(await healthPasses(window, 3))
+        #expect(driver.sent[sentMark...].contains { $0.command == SymphonyIOCommand.audioRouting.rawValue })
+        #expect(violations(window, driver).isEmpty)
+        await quit(window)
+        #expect(lock.readStamp().stamp?.recoveryCount == 1, "stamped again once it was all back")
     }
 
     @Test("window restore, quit, the agent adopts in between, reopen: adopted")

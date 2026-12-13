@@ -285,18 +285,18 @@ extension AppState {
         // the unit's levels and mutes are kept and saved (changes made while
         // nobody watched, the knob included), nothing written; recording then
         // opens from the step's settled values.
-        if let nonce = link.mixerInstance?.nonce,
-           tb.settingsStore.levelsSettledAt == .init(nonce: nonce, recoveryCount: link.recoveryCount) {
-            await applyMonitorLevelsAtConnect(tb, onlyKeepingUnitLevels: true)
-            if device === tb, monitorLevelsSettled?.connection === tb { return true }
+        // Otherwise (the unit power-cycled or the driver restarted since,
+        // or a driver without a nonce) the unit may be at its start-up
+        // levels: nothing is saved until a restore settles them at this
+        // driver state (2026-12-13: a boot level of -20 was saved as the
+        // user's after a hand-over).
+        guard let nonce = link.mixerInstance?.nonce,
+              tb.settingsStore.levelsSettledAt == .init(nonce: nonce, recoveryCount: link.recoveryCount) else {
+            Self.levelsLog.info("restore agent: adopted; the levels were not settled at this driver state, so changes are not saved")
+            return false
         }
-        guard device === tb else { return false }
-        monitorLevelsSettled = MonitorLevelsSettled(connection: tb, recoveryCount: link.recoveryCount,
-                                                    outputs: Set(MonitorLevelsAtConnect.Output.allCases))
-        monitorMutesSettled = MonitorMutesSettled(connection: tb, generation: unitAGeneration,
-                                                  recoveryCount: link.recoveryCount,
-                                                  outputs: Set(MonitorMutesAtConnect.Output.allCases))
-        return true
+        await applyMonitorLevelsAtConnect(tb, onlyKeepingUnitLevels: true)
+        return device === tb && monitorLevelsSettled?.connection === tb
     }
 
     /// Start saving observed level and mute changes (the agent owns the unit

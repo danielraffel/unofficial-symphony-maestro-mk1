@@ -59,6 +59,11 @@ extension AppState {
         if let veto = ownerStampVeto(tb) { return (nil, veto) }
         guard let build = ownerStampBuild else { return (nil, "this app's build is unknown") }
         guard let link, let instance = link.mixerInstance else { return (nil, "the driver does not report its mixer state") }
+        // Off or recovering: the unit will come back at its own start-up
+        // state, which is not what was saved.
+        guard ThunderboltEndpointHealth.evaluate(linkState: link).isLive else {
+            return (nil, "the unit is off or its link is recovering")
+        }
         guard instance.holdsAppState.count >= 2, instance.holdsAppState.prefix(2).allSatisfy({ $0 }) else {
             return (nil, "the driver does not hold both mixers")
         }
@@ -72,6 +77,20 @@ extension AppState {
         if deviceSettingsOwed === tb { return (nil, "a saved device setting was refused by the unit") }
         return (HardwareOwnerStamp(nonce: instance.nonce, recoveryCount: link.recoveryCount,
                                    cardReinitCount: link.cardReinitCount, uid: ownerStampUID, build: build), "")
+    }
+
+    /// Why the state on the driver now is not the one the last owner
+    /// stamped, nil when it is: a valid stamp for this driver instance at
+    /// its counts, both mixers held, this user and build, the unit live.
+    @MainActor
+    func ownerStampRefusal(_ read: HardwareOwnerStampRead?, link: LinkState?) -> String? {
+        guard let read else { return "this process does not hold the hardware owner lock" }
+        guard let stamp = read.stamp else { return read.reason }
+        guard let link else { return "the driver's link state could not be read" }
+        guard ThunderboltEndpointHealth.evaluate(linkState: link).isLive else {
+            return "the unit is off or its link is recovering"
+        }
+        return stamp.adoptRefusal(link: link, uid: ownerStampUID, build: ownerStampBuild)
     }
 
     // MARK: The window's launch
@@ -130,10 +149,8 @@ extension AppState {
         guard let stamp = read.stamp else { return .restore(read.reason) }
         let link = await Task.detached(priority: .utility) { tb.linkState() }.value
         guard device === tb else { return .restore("the connection changed") }
+        if let refusal = ownerStampRefusal(read, link: link) { return .restore(refusal) }
         guard let link else { return .restore("the driver's link state could not be read") }
-        if let refusal = stamp.adoptRefusal(link: link, uid: ownerStampUID, build: ownerStampBuild) {
-            return .restore(refusal)
-        }
         if let veto = ownerStampVeto(tb) { return .restore(veto) }
         return .adopted(stamp, link)
     }
