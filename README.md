@@ -60,6 +60,7 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 - A native **ThunderBridge DriverKit driver** (32 channels in and out, 44.1–192 kHz where the installed converter FPGA supports it, ADAT and optical output; channel names in Maestro, Audio MIDI Setup and DAWs follow each card's optical format and sample rate)
 - A modern **USB** implementation using Apple's USB audio stack, with hardware volume-key support
 - Automatic recovery when the Symphony is powered off and on or a cable is replugged, on either connection
+- On ThunderBridge and PCIe, your saved routing, mixers and monitor settings come back after a Mac restart or when the Symphony is switched off and on, even with Maestro closed: a second **Maestro** process runs in the background while you are logged in (it shows in Activity Monitor), turns levels only down, never up, and leaves the Symphony alone while the app is open. Not with two units at 64 channels or with Apogee converters, where your setup comes back when you open Maestro
 - Appearance controls with **Auto**, **Light**, and **Dark** modes
 - Support for Apogee Converters with up to four units on each port, in cable order with the nearest first: [AD-16X](https://www.apogeedigital.com/pdf/ad16x_usersguide.pdf), [DA-16X](https://apogeedigital.com/pdf/da16x_usersguide.pdf) and [Rosetta 800](https://apogeedigital.com/pdf/rosetta800_usersguide.pdf) converters.
 - Support for up two Symphony I/O units (64 channels), over [ThunderBridge or the Symphony 64 PCIe card](https://knowledge.apogeedigital.com/symphony64-pcie-thundebridge-users-guide-documentation-and-downloads).
@@ -225,7 +226,7 @@ To uninstall Maestro, run this command in Terminal (in Applications › Utilitie
 sudo /Applications/Maestro.app/Contents/Resources/uninstall.sh
 ```
 
-The script removes the app, audio plug-in and background service, and restores Apogee's original audio plug-in if our installer had set it aside. Audio stops briefly. Confirm the removal if macOS asks, and the script removes the ThunderBridge driver. If automatic removal fails, the script tells you how to remove the driver in System Settings.
+The script removes the app, audio plug-in, background service and background restore process, and restores Apogee's original audio plug-in if our installer had set it aside. Audio stops briefly. Confirm the removal if macOS asks, and the script removes the ThunderBridge driver. If automatic removal fails, the script tells you how to remove the driver in System Settings.
 
 If Apogee's original ThunderBridge or PCIe driver is loaded and Maestro's driver is active, stopping Maestro's driver can crash your Mac. The script stops before making any changes. Shut down your Mac, disconnect the ThunderBridge or PCIe chassis, start up again, and rerun the script.
 

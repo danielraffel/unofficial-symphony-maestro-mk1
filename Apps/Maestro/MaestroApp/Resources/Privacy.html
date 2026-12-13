@@ -25,7 +25,7 @@
 <p>Maestro connects to the internet only to check for and download updates from the project's GitHub repository (you can turn automatic checks off in App Settings › Updates), and to send diagnostics when you press Agree and Send. Everything else stays between the app and your audio hardware.</p>
 
 <h2>Local Storage</h2>
-<p>Maestro stores your preferences (presets, window state, update channel, and the email address you last entered for diagnostics, if any) on your Mac using standard macOS mechanisms (UserDefaults, ~/Library/Application Support). While diagnostics is on, it keeps its recording in ~/Library/Logs/Maestro until the file is saved. None of this leaves your Mac unless you send diagnostics.</p>
+<p>Maestro stores your preferences (presets, window state, update channel, and the email address you last entered for diagnostics, if any) on your Mac using standard macOS mechanisms (UserDefaults, ~/Library/Application Support). While diagnostics is on, it keeps its recording in ~/Library/Logs/Maestro until the file is saved. On ThunderBridge and PCIe, the background process that keeps your setup on the Symphony I/O writes a short log of what it did to ~/Library/Logs/Maestro/restore-agent.log. None of this leaves your Mac unless you send diagnostics.</p>
 
 <h2>Contact</h2>
 <p>For privacy questions, write to <a href="mailto:thegenerouscorp@gmail.com">thegenerouscorp@gmail.com</a> or open an issue in the <a href="https://github.com/danielraffel/unofficial-symphony-maestro-mk1">project repository</a>.</p>
