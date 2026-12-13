@@ -6,7 +6,7 @@ import MaestroDevice
 /// Issue 70: the resident background restore agent (`MaestroApp
 /// --restore-saved-state`, started by launchd for the login session). With
 /// the Maestro app closed it keeps the saved ThunderBridge/PCIe routing,
-/// card mixers and approved settings on the unit, as Apogee's daemon did on
+/// card mixers and device settings on the unit, as Apogee's daemon did on
 /// every arrival: after a Mac restart, a driver restart or update, and a
 /// Symphony power cycle, sleep/wake or replug.
 ///

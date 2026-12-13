@@ -250,8 +250,8 @@ struct RestoreAgentTests {
         #expect(agentDriver.loopSyncWrites == windowDriver.loopSyncWrites)
     }
 
-    @Test("the agent never makes a Core Audio write, never raises a level and never unmutes")
-    func noCoreAudioNoLouderNoUnmute() async throws {
+    @Test("the agent never writes the Mac's mute, never raises a level and never unmutes")
+    func noMacMuteNoLouderNoUnmute() async throws {
         let restore = restoringDefaults()
         defer { restore() }
         let url = try scratchLock()
