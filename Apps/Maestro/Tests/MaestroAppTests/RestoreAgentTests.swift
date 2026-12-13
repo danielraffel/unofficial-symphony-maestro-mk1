@@ -975,6 +975,158 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
+    // MARK: Launch keeps a level changed while nobody watched (same driver, no power cycle)
+
+    /// A window launch on `driver` (its link state as it is now) with the
+    /// saved values in `store`; the level writes it made.
+    private func windowLaunch(_ driver: FakeThunderboltDriver, store: DeviceSettingsStore) async -> [FakeThunderboltDriver.Command] {
+        let mark = driver.sent.count
+        let (window, tb) = windowState(driver, store: store)
+        await window.applyMonitorLevelsAtConnect(tb)
+        return driver.sent[mark...].filter { $0.command == 0x26 || $0.command == 0x23 || $0.command == 0x27 || $0.command == 0x24 }
+    }
+
+    @Test("same driver, no power cycle: a level changed while nobody owned the unit is kept and saved, nothing written")
+    func gapChangeKeptOnSameDriver() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 32)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, 32, headphones: 30)
+        // A window settles the levels and quits.
+        _ = await windowLaunch(driver, store: store)
+        #expect(store.levelsSettledAt != nil)
+        // Nobody owns the unit: the knob turns the speakers up to -16 and
+        // mutes them; nobody sees it.
+        seedUnitLevels(driver, 16, headphones: 30)
+        driver.seedRead(command: 0x27, reply: [1])
+        let writes = await windowLaunch(driver, store: store)
+        #expect(writes.isEmpty, "nothing written: \(writes)")
+        #expect(seed.savedMonitorLevel(.speakers) == 16)
+        #expect(seed.savedMonitorMute(.speakers) == true)
+        // Unmuted again in the next gap: kept as well (a save, not a write).
+        driver.seedRead(command: 0x27, reply: [0])
+        #expect(await windowLaunch(driver, store: store).isEmpty)
+        #expect(seed.savedMonitorMute(.speakers) == false)
+    }
+
+    @Test("the unit power-cycled since (recovery count changed): it boots at -20, the saved -32 is written")
+    func powerCycledSinceUsesQuieterOf() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 32)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, 32, headphones: 30)
+        _ = await windowLaunch(driver, store: store)
+        driver.simulateLinkRecovery()
+        seedUnitLevels(driver, 20, headphones: 30)
+        let writes = await windowLaunch(driver, store: store)
+        #expect(writes.contains { $0.command == 0x26 && $0.payload == [32] }, "\(writes)")
+        #expect(seed.savedMonitorLevel(.speakers) == 32)
+    }
+
+    @Test("a new driver instance (new nonce): quieter of saved and unit, as before")
+    func newDriverUsesQuieterOf() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 32)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, 32, headphones: 30)
+        _ = await windowLaunch(driver, store: store)
+        driver.simulateDriverRestart()
+        seedUnitLevels(driver, 16, headphones: 30)
+        let writes = await windowLaunch(driver, store: store)
+        #expect(writes.contains { $0.command == 0x26 && $0.payload == [32] }, "\(writes)")
+        #expect(seed.savedMonitorLevel(.speakers) == 32)
+        // A driver that gives no nonce: never kept, quieter-of each time.
+        let old = FakeThunderboltDriver()
+        old.reportsMixerInstance = false
+        old.connect(audioDeviceID: 0)
+        seedUnitLevels(old, 32, headphones: 30)
+        _ = await windowLaunch(old, store: store)
+        #expect(store.levelsSettledAt == nil)
+        seedUnitLevels(old, 16, headphones: 30)
+        let oldWrites = await windowLaunch(old, store: store)
+        #expect(oldWrites.contains { $0.command == 0x26 && $0.payload == [32] })
+    }
+
+    @Test("agent ADOPT on the same driver: a level changed in the gap is kept and saved, nothing written; then the window moves nothing")
+    func adoptKeepsGapChange() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 32)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, 32, headphones: 30)
+        // The window settled and quit; the agent waited for the lock (so it adopts).
+        _ = await windowLaunch(driver, store: store)
+        driver.claimAppState()
+        var app = RestoreOwnershipLock.tryAcquire(at: url)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        try await Task.sleep(for: .milliseconds(50))
+        // Turned up while nobody watched.
+        seedUnitLevels(driver, 16, headphones: 30)
+        let mark = driver.sent.count
+        app = nil
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .adopt) == 1 })
+        let state = try #require(counter.states.last)
+        #expect(await until { state.headlessRecordsMonitorChanges })
+        #expect(driver.sent.count == mark, "adopt wrote nothing")
+        #expect(seed.savedMonitorLevel(.speakers) == 16)
+        await stop(run)
+        #expect(await windowLaunch(driver, store: store).isEmpty)
+        #expect(app == nil)
+    }
+
+    @Test("after a yield the agent is owner again soon after the app lets go, and never before the app took it")
+    func quickTakeoverAfterYield() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        agent.requestYield()
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        // The app takes it within its hand-over window (here after 100 ms).
+        try await Task.sleep(for: .milliseconds(100))
+        var app = RestoreOwnershipLock.tryAcquire(at: url)
+        #expect(app != nil, "the agent did not take it back first")
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(agent.phase == .waitingForLock)
+        let clock = ContinuousClock()
+        let quit = clock.now
+        app = nil
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(clock.now - quit < .seconds(1), "owner again at once, not after a fixed hold-off")
+        #expect(count(agent, .adopt) == 1)
+        await stop(run)
+    }
+
+    @Test("the production timings: a 2 s bound to see the app take the lock, then a 0.5 s look")
+    func productionTakeoverTimings() {
+        #expect(RestoreAgent.Environment().yieldHoldOff == .seconds(2))
+    }
+
     // MARK: Two users (decision F)
 
     @Test("a session not at the screen never takes the lock or connects; it does once it is")

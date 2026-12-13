@@ -255,8 +255,15 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// (`.speakerOutputMode` reads answer from the store on this transport).
     /// The writes go through the driver's vendor path, which keeps its
     /// per-output levels and the Mac's volume control in step with them.
-    public func applySavedMonitorLevels() async -> MonitorLevelsResult? {
-        await Task.detached { self.applySavedMonitorLevelsNow() }.value
+    ///
+    /// `adoptUnit`: the driver instance and recovery count are the ones the
+    /// levels were last settled at (`DeviceSettingsStore.levelsSettledAt`):
+    /// the unit has not power-cycled and its driver has not restarted since,
+    /// so whatever it is at now was set by the user (the keys, Sound
+    /// settings, the front-panel knob, with or without Maestro watching).
+    /// Its levels and mutes are saved as they are and nothing is written.
+    public func applySavedMonitorLevels(adoptUnit: Bool = false) async -> MonitorLevelsResult? {
+        await Task.detached { self.applySavedMonitorLevelsNow(adoptUnit: adoptUnit) }.value
     }
 
     private func readUnitByte(_ address: PropertyAddress) -> UInt32? {
@@ -272,7 +279,7 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// agent): `log show --predicate 'subsystem == "com.danielraffel.maestro" && category == "levels"'`.
     static let levelsLog = Logger(subsystem: "com.danielraffel.maestro", category: "levels")
 
-    private func applySavedMonitorLevelsNow() -> MonitorLevelsResult? {
+    private func applySavedMonitorLevelsNow(adoptUnit: Bool) -> MonitorLevelsResult? {
         presetLock.lock()
         defer { presetLock.unlock() }
         guard isConnected,
@@ -292,6 +299,14 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             let saved = savedMonitorLevel(output)
             let unit = readUnitByte(address)
             if output == .speakers { speakerAtMinimum = unit == UInt32(MonitorLevelsAtConnect.maximumAttenuation) }
+            if adoptUnit {
+                Self.levelsLog.info("levels at connect: \(String(describing: output), privacy: .public) saved=\(saved.map { "-\($0) dB" } ?? "none", privacy: .public) unit=\(unit.map { "-\($0) dB" } ?? "unread", privacy: .public) wrote=nothing (same driver, no power cycle since last settled: the unit's level is kept and saved)")
+                if let unit, unit <= UInt32(MonitorLevelsAtConnect.maximumAttenuation) {
+                    result.settled[output] = unit
+                    recordSavedMonitorLevel(output, attenuation: unit)
+                }
+                continue
+            }
             var written = false
             if let level = MonitorLevelsAtConnect.write(output: output, saved: saved, unit: unit,
                                                         speakersInLine: inLine) {
@@ -323,6 +338,17 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             let unit: Bool? = (speakerMuteReadAmbiguous ? nil : readUnitByte(address)).flatMap { raw in
                 if output == .speakers { return raw <= 1 ? raw != 0 : nil }
                 return SymphonyIOPropertyMapper.headphoneUserMute(UInt8(raw))
+            }
+            if adoptUnit {
+                // Kept as it is, muted or not; never written.
+                Self.levelsLog.info("mutes at connect: \(String(describing: output), privacy: .public) saved=\(saved.map { $0 ? "muted" : "unmuted" } ?? "none", privacy: .public) unit=\(speakerMuteReadAmbiguous ? "ambiguous (at minimum)" : (unit.map { $0 ? "muted" : "unmuted" } ?? "unread"), privacy: .public) wrote=nothing (same driver, no power cycle)")
+                if speakerMuteReadAmbiguous {
+                    result.mutesSettled[output] = saved ?? false
+                } else if let unit {
+                    result.mutesSettled[output] = unit
+                    recordSavedMonitorMute(output, muted: unit)
+                }
+                continue
             }
             var written = false
             let wanted = speakerMuteReadAmbiguous ? saved == true

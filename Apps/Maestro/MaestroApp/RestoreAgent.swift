@@ -45,7 +45,8 @@ final class RestoreAgent {
         /// The lock, after `holdOff`, and whether another process held it
         /// meanwhile; nil only when cancelled.
         var acquireLock: (_ holdOff: Duration) async -> (lock: RestoreOwnershipLock, foundHeld: Bool)? = { holdOff in
-            await RestoreOwnershipLock.waitForLockNotingHolder(holdOff: holdOff, note: AppState.restoreNote)
+            await RestoreOwnershipLock.waitForLockNotingHolder(holdOff: holdOff, poll: .milliseconds(500),
+                                                               note: AppState.restoreNote)
         }
         /// Find and attach the ThunderBridge/PCIe device, with a new state
         /// (`headlessRestore` set); nil when there is none.
@@ -62,9 +63,12 @@ final class RestoreAgent {
         /// once a connection is evaluated.
         var backoff: Duration = .seconds(2)
         var backoffCap: Duration = .seconds(60)
-        /// Longer than the app's whole hand-over window, so a yielded agent
-        /// never takes the lock back first (flock is not fair).
-        var yieldHoldOff: Duration = .seconds(15)
+        /// After a yield: the longest the agent waits to see the app take the
+        /// lock before it contends again (flock is not fair; it must not take
+        /// it back first). Then it waits for the lock at a 0.5 s interval, so
+        /// it is owner again within about half a second of the app quitting
+        /// (it was a fixed 15 s, and changes made then were seen by no one).
+        var yieldHoldOff: Duration = .seconds(2)
         var settlePasses = 30
         var settlePause: Duration = .seconds(2)
         var identityWait: Duration = .seconds(10)
@@ -235,6 +239,9 @@ final class RestoreAgent {
                 foundHeld = acquired.foundHeld
             }
             guard ownership != nil else { return }
+            // Read what the app saved while it owned the unit afresh: every
+            // store the agent uses is made after this, per connection.
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
             // Someone held the unit before us: the app, or this user's agent
             // before launchd restarted it (ended during a hand-over, so its
             // `adoptNext` was lost). What is on the driver now is theirs:

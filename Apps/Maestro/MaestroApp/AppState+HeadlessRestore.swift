@@ -281,6 +281,16 @@ extension AppState {
         await serviceKeyboardVolumeOutput()
         guard device === tb, let link = tb.linkState(),
               ThunderboltEndpointHealth.evaluate(linkState: link).isLive else { return false }
+        // Same driver and no power cycle since the levels were last settled:
+        // the unit's levels and mutes are kept and saved (changes made while
+        // nobody watched, the knob included), nothing written; recording then
+        // opens from the step's settled values.
+        if let nonce = link.mixerInstance?.nonce,
+           tb.settingsStore.levelsSettledAt == .init(nonce: nonce, recoveryCount: link.recoveryCount) {
+            await applyMonitorLevelsAtConnect(tb, onlyKeepingUnitLevels: true)
+            if device === tb, monitorLevelsSettled?.connection === tb { return true }
+        }
+        guard device === tb else { return false }
         monitorLevelsSettled = MonitorLevelsSettled(connection: tb, recoveryCount: link.recoveryCount,
                                                     outputs: Set(MonitorLevelsAtConnect.Output.allCases))
         monitorMutesSettled = MonitorMutesSettled(connection: tb, generation: unitAGeneration,

@@ -217,6 +217,9 @@ struct ContentView: View {
             if appState.restoreOwnership == nil, !TestEnvironment.isRunningTests {
                 appState.restoreOwnership = await RestoreOwnershipLock.acquireForApp().lock
                 if appState.restoreOwnership == nil { appState.keepTryingForRestoreOwnership() }
+                // What the agent saved while it owned the unit, read afresh
+                // (it synchronised before it let go).
+                CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
             }
             // Keep the driver-update banner current after an activation
             // (DriverHandover.swift). Maestro never retires the old driver.

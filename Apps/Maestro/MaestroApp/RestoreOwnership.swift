@@ -148,11 +148,9 @@ final class RestoreOwnershipLock: @unchecked Sendable {
 
     // MARK: Agent side
 
-    /// The agent's wait: the lock, polled every `poll` (the agent's idle
-    /// rate) after `holdOff`. Never returns without it unless cancelled
-    /// (nil). `holdOff` is longer than the app's whole hand-over window, so an
-    /// agent that has just yielded never takes the lock back before the app
-    /// (flock is not fair).
+    /// The agent's wait: the lock, polled every `poll`. Never returns
+    /// without it unless cancelled (nil). See `waitForLockNotingHolder` for
+    /// `holdOff`.
     static func waitForLock(at url: URL = defaultURL, holdOff: Duration = .zero,
                             poll: Duration = .seconds(2),
                             note: (String) -> Void = { _ in }) async -> RestoreOwnershipLock? {
@@ -161,13 +159,30 @@ final class RestoreOwnershipLock: @unchecked Sendable {
 
     /// As `waitForLock`, and whether another process held the lock at any
     /// attempt (the app, or this user's agent before a restart).
+    ///
+    /// `holdOff` (after a yield): first wait, at most this long, until the
+    /// app that asked has taken the lock, so the agent never takes it back
+    /// first (flock is not fair). Each look takes the lock and lets it go at
+    /// once when it is free; the app, polling every 50 ms, then finds it
+    /// free on its next look. Once the app holds it, or the bound passed
+    /// (the app never took it), the agent waits for it as usual.
     static func waitForLockNotingHolder(at url: URL = defaultURL, holdOff: Duration = .zero,
                                         poll: Duration = .seconds(2),
                                         note: (String) -> Void = { _ in })
         async -> (lock: RestoreOwnershipLock, foundHeld: Bool)? {
-        if holdOff > .zero { try? await Task.sleep(for: holdOff) }
         var lastReason: String?
         var foundHeld = false
+        if holdOff > .zero {
+            let clock = ContinuousClock()
+            let deadline = clock.now + holdOff
+            while !Task.isCancelled, clock.now < deadline {
+                if case .held = attempt(at: url) {
+                    foundHeld = true
+                    break
+                }
+                try? await Task.sleep(for: min(poll, .milliseconds(50)))
+            }
+        }
         while !Task.isCancelled {
             switch attempt(at: url) {
             case .acquired(let lock): return (lock, foundHeld)
@@ -267,6 +282,7 @@ extension AppState {
             while let self, self.restoreOwnership == nil {
                 if let lock = RestoreOwnershipLock.tryAcquire(at: url) {
                     self.restoreOwnership = lock
+                    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
                     RestoreOwnershipLock.log.notice("hardware owner lock taken after start")
                     return
                 }
@@ -290,6 +306,9 @@ extension AppState {
         stopThunderboltHealthCheck()
         cardMixerRestoreRun?.task.cancel()
         for gate in gates { gate.retire() }
+        // Everything saved reaches the preferences daemon before the lock is
+        // released at exit and the agent reads it.
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         return gates.filter { $0.inFlightWrites > 0 }
     }
 

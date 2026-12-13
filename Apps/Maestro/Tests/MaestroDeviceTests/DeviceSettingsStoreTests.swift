@@ -27,6 +27,56 @@ struct DeviceSettingsStoreTests {
 
     // MARK: - Store
 
+    /// 2026-12-12 20:31: the window and the restore agent each hold a copy.
+    /// A save by one must never put back what the other saved since its
+    /// copy was read.
+    @Test("two processes' stores on one domain: the other's later changes survive a save from an older copy")
+    func saveDoesNotRevertTheOtherProcess() async {
+        await Self.withDefaults { defaults in
+            let identity: UInt64 = 0xF2C0_7001
+            // The agent's copy, read before the window's changes.
+            let agent = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: identity)
+            agent.record(.uint32(20), for: PropertyAddress(selector: .outputLevel))
+            // The window changes several settings.
+            let window = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: identity)
+            window.record(.uint32(32), for: PropertyAddress(selector: .outputLevel))
+            window.record(.uint32(1), for: Self.peak)
+            window.record(.bool(true), for: PropertyAddress(selector: .outputDim))
+            window.record(.uint32(1), for: Self.bank2)
+            // The agent then saves one headphone level from its old copy.
+            agent.record(.uint32(24), for: PropertyAddress(selector: .headphone1Level))
+            let after = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: identity)
+            #expect(after.value(for: PropertyAddress(selector: .outputLevel))?.asUInt32 == 32)
+            #expect(after.value(for: Self.peak)?.asUInt32 == 1)
+            #expect(after.value(for: PropertyAddress(selector: .outputDim))?.asBool == true)
+            #expect(after.value(for: Self.bank2)?.asUInt32 == 1)
+            #expect(after.value(for: PropertyAddress(selector: .headphone1Level))?.asUInt32 == 24)
+            // And the agent's own copy now has the window's changes.
+            #expect(agent.value(for: PropertyAddress(selector: .outputLevel))?.asUInt32 == 32)
+            // A removal from an old copy keeps the others too.
+            agent.remove(PropertyAddress(selector: .outputDim))
+            let removed = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: identity)
+            #expect(removed.value(for: PropertyAddress(selector: .outputDim)) == nil)
+            #expect(removed.value(for: Self.peak)?.asUInt32 == 1)
+        }
+    }
+
+    @Test("where the levels were last settled is shared by both processes and can be cleared")
+    func levelsSettledAtIsShared() async {
+        await Self.withDefaults { defaults in
+            let a = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: 7)
+            let b = DeviceSettingsStore(defaults: defaults, productID: 0x0012, identity: 7)
+            #expect(b.levelsSettledAt == nil)
+            a.recordLevelsSettled(.init(nonce: 0xABC, recoveryCount: 3))
+            #expect(b.levelsSettledAt == .init(nonce: 0xABC, recoveryCount: 3))
+            b.recordLevelsSettled(nil)
+            #expect(a.levelsSettledAt == nil)
+            let memory = DeviceSettingsStore()
+            memory.recordLevelsSettled(.init(nonce: 1, recoveryCount: 0))
+            #expect(memory.levelsSettledAt == .init(nonce: 1, recoveryCount: 0))
+        }
+    }
+
     @Test("values survive a new store on the same defaults")
     func persistsAcrossInstances() async {
         await Self.withDefaults { defaults in

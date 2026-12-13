@@ -150,6 +150,49 @@ public final class DeviceSettingsStore: @unchecked Sendable {
         return values[address]
     }
 
+    // MARK: Where the monitor levels were last settled
+
+    /// The driver instance (start nonce) and link recovery count at which
+    /// unit A's speaker and headphone levels and mutes were last settled
+    /// on this Mac (the levels-at-connect step, by the window or the
+    /// restore agent). While the driver still reports both, the unit has
+    /// neither power-cycled nor had its driver restarted since, so its
+    /// current levels are the user's: a new process adopts them instead of
+    /// turning them down to a saved level that may be older.
+    public struct LevelsSettledAt: Codable, Equatable, Sendable {
+        public let nonce: UInt64
+        public let recoveryCount: UInt32
+        public init(nonce: UInt64, recoveryCount: UInt32) {
+            self.nonce = nonce
+            self.recoveryCount = recoveryCount
+        }
+    }
+    private static let levelsSettledSuffix = ".levelsSettledAt"
+    private var levelsSettledMemory: LevelsSettledAt?
+
+    /// Read from the preferences each time (the other process may have
+    /// settled since).
+    public var levelsSettledAt: LevelsSettledAt? {
+        lock.withLock {
+            guard let defaults, let key else { return levelsSettledMemory }
+            return defaults.data(forKey: key + Self.levelsSettledSuffix)
+                .flatMap { try? JSONDecoder().decode(LevelsSettledAt.self, from: $0) }
+        }
+    }
+
+    public func recordLevelsSettled(_ stamp: LevelsSettledAt?) {
+        saveLock.lock()
+        defer { saveLock.unlock() }
+        let save: (UserDefaults, String, Data?)? = lock.withLock {
+            levelsSettledMemory = stamp
+            guard let defaults, let key else { return nil }
+            return (defaults, key + Self.levelsSettledSuffix, stamp.flatMap { try? JSONEncoder().encode($0) })
+        }
+        if let (defaults, key, data) = save {
+            if let data { defaults.set(data, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+    }
+
     /// Another Maestro process can publish while this one is recording.
     /// On a stale revision, read the persisted settings for the next pass.
     public func refreshSavedValues() {
@@ -165,13 +208,25 @@ public final class DeviceSettingsStore: @unchecked Sendable {
     /// Saved in order (`saveLock`): two settings changed at the same moment
     /// must not reach the preferences file out of order and leave it one change
     /// behind. The file is written outside `lock`, so a read never waits on it.
+    ///
+    /// Two processes save here (the window and the restore agent, one at a
+    /// time by the hardware owner lock). Each change is applied to what is
+    /// in the preferences now, never to this process's older copy: writing
+    /// the whole copy put back settings the other process had changed since
+    /// this one read them (2026-12-12 20:31, a saved level went back from
+    /// -32 to -20).
     public func record(_ value: PropertyValue, for address: PropertyAddress) {
         guard Entry(address: address, value: value) != nil else { return }
         saveLock.lock()
         defer { saveLock.unlock() }
         let save: (UserDefaults, String, Data)? = lock.withLock {
-            values[address] = value
-            guard let defaults, let key else { return nil }
+            guard let defaults, let key else {
+                values[address] = value
+                return nil
+            }
+            var current = defaults.data(forKey: key).map(Self.decode) ?? values
+            current[address] = value
+            values = current
             return (defaults, key, Self.encode(values))
         }
         if let (defaults, key, data) = save { defaults.set(data, forKey: key) }
@@ -182,7 +237,13 @@ public final class DeviceSettingsStore: @unchecked Sendable {
         saveLock.lock()
         defer { saveLock.unlock() }
         let save: (UserDefaults, String, Data)? = lock.withLock {
-            guard values.removeValue(forKey: address) != nil, let defaults, let key else { return nil }
+            guard let defaults, let key else {
+                values.removeValue(forKey: address)
+                return nil
+            }
+            var current = defaults.data(forKey: key).map(Self.decode) ?? values
+            guard current.removeValue(forKey: address) != nil else { values = current; return nil }
+            values = current
             return (defaults, key, Self.encode(values))
         }
         if let (defaults, key, data) = save { defaults.set(data, forKey: key) }

@@ -60,7 +60,10 @@ extension AppState {
     /// at connect (`syncDeviceSettingsToHardware`) and after a link recovery
     /// in place (the unit power-cycled under a running driver).
     @MainActor
-    func applyMonitorLevelsAtConnect(_ tb: ThunderboltDeviceConnection) async {
+    /// `onlyKeepingUnitLevels`: the agent's ADOPT, which never writes: run
+    /// only when the unit's levels are to be kept (same driver, no power
+    /// cycle since last settled), and do nothing otherwise.
+    func applyMonitorLevelsAtConnect(_ tb: ThunderboltDeviceConnection, onlyKeepingUnitLevels: Bool = false) async {
         // Nothing is saved while the unit's levels are being found out, and
         // the step is owed until it has run on this connection.
         monitorLevelsSettled = nil
@@ -72,11 +75,23 @@ extension AppState {
                 && connectedUnit == nil && converterSystem == nil && unitAIdentity != nil
         }
         guard admitted() else { return }
-        let recovery = await Task.detached(priority: .utility) { tb.linkState()?.recoveryCount }.value
-        guard admitted(), let recovery else { return }
+        let link = await Task.detached(priority: .utility) { tb.linkState() }.value
+        guard admitted(), let recovery = link?.recoveryCount else { return }
+        // Same driver instance and no power cycle since the levels were last
+        // settled (by this process or the other one): the unit's levels are
+        // the user's, kept and saved, nothing written. Otherwise the unit may
+        // be at its start-up levels: the quieter of those and the saved ones.
+        let nonce = link?.mixerInstance?.nonce
+        let stamp = nonce.map { DeviceSettingsStore.LevelsSettledAt(nonce: $0, recoveryCount: recovery) }
+        let adoptUnit = stamp != nil && tb.settingsStore.levelsSettledAt == stamp
+        if onlyKeepingUnitLevels, !adoptUnit {
+            Self.levelsLog.info("restore agent: adopted; the unit may have power-cycled or its driver restarted since the levels were last settled, so they are left for the next restore")
+            return
+        }
+        Self.levelsLog.info("levels at connect: driver \(nonce.map { String($0, radix: 16) } ?? "without a nonce", privacy: .public), recovery \(recovery, privacy: .public); last settled at \(tb.settingsStore.levelsSettledAt.map { "\(String($0.nonce, radix: 16)) / \($0.recoveryCount)" } ?? "never", privacy: .public): \(adoptUnit ? "keep the unit's levels" : "quieter of saved and unit", privacy: .public)")
         // The driver's echo of a level written below is not a Mac volume change.
         suppressMacVolumeOverlay()
-        let applied = await tb.applySavedMonitorLevels()
+        let applied = await tb.applySavedMonitorLevels(adoptUnit: adoptUnit)
         guard admitted() else { return }
         // Ran: converters (nil) have nothing to do either. A mute that could
         // not be read or written is tried again by the health loop, after a
@@ -84,6 +99,9 @@ extension AppState {
         if monitorLevelsOwed === tb, applied?.mutesOwed != true { monitorLevelsOwed = nil }
         if applied?.mutesOwed == true { monitorMutesRetryAfter = Date().addingTimeInterval(5) }
         guard let result = applied else { return }
+        // Settled on this driver instance at this recovery count. Without a
+        // nonce (an older driver) nothing is stamped: quieter-of every time.
+        tb.settingsStore.recordLevelsSettled(stamp)
         if let mode = result.speakerMode, mode != speakerOutputMode { speakerOutputMode = mode }
         // Recording starts with the levels the unit has now, so the shown
         // levels below are saved as they are adopted (`noteMonitorLevel`).
