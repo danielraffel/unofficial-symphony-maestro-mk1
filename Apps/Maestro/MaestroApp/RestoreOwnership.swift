@@ -29,30 +29,50 @@ final class RestoreOwnershipLock: @unchecked Sendable {
             .appendingPathComponent("restore-owner.lock")
     }
 
-    /// The lock now, without waiting; nil while another process (or another
-    /// open of the file in this one) holds it, or when the file cannot be
-    /// opened.
-    static func tryAcquire(at url: URL = defaultURL) -> RestoreOwnershipLock? {
+    enum Attempt {
+        case acquired(RestoreOwnershipLock)
+        /// Another process (or another open of the file in this one) has it.
+        case held
+        /// The file could not be opened or locked for another reason.
+        case unavailable
+    }
+
+    static func attempt(at url: URL = defaultURL) -> Attempt {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return .unavailable }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let busy = errno == EWOULDBLOCK
             close(fd)
-            return nil
+            return busy ? .held : .unavailable
         }
-        return RestoreOwnershipLock(fd: fd)
+        return .acquired(RestoreOwnershipLock(fd: fd))
+    }
+
+    /// The lock now, without waiting; nil while someone else holds it or
+    /// when it cannot be taken at all.
+    static func tryAcquire(at url: URL = defaultURL) -> RestoreOwnershipLock? {
+        if case .acquired(let lock) = attempt(at: url) { return lock }
+        return nil
     }
 
     /// The app's side: the lock, asking a running headless restore to stop
     /// first when it has it. Gives up after `timeout` (a headless run that
-    /// does not answer must not keep the app from starting) and returns nil;
-    /// the app then goes on without it, as before this lock existed.
+    /// does not answer must not keep the app from starting), or at once when
+    /// the lock file cannot be used, and returns nil; the app then goes on
+    /// without it, as before this lock existed.
     @MainActor
     static func acquireForApp(at url: URL = defaultURL, timeout: Duration = .seconds(4),
                               poll: Duration = .milliseconds(50),
                               requestYield: () -> Void = { RestoreOwnershipLock.postYield() }) async -> RestoreOwnershipLock? {
-        if let lock = tryAcquire(at: url) { return lock }
+        switch attempt(at: url) {
+        case .acquired(let lock): return lock
+        // Nothing to wait for: a lock that cannot be taken at all never
+        // delays the app's start.
+        case .unavailable: return nil
+        case .held: break
+        }
         requestYield()
         let clock = ContinuousClock()
         let deadline = clock.now + timeout

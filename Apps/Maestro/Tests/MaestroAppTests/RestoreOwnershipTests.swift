@@ -65,6 +65,22 @@ struct RestoreOwnershipTests {
         withExtendedLifetime(headless) {}
     }
 
+    @Test("a lock file that cannot be opened never delays the app")
+    func unusableLockDoesNotWait() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("maestro-restore-owner-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // A file where the folder should be: nothing under it can be opened.
+        try Data().write(to: folder)
+        let url = folder.appendingPathComponent("restore-owner.lock")
+        var asked = 0
+        let started = ContinuousClock.now
+        let lock = await RestoreOwnershipLock.acquireForApp(at: url, timeout: .seconds(2), requestYield: { asked += 1 })
+        #expect(lock == nil)
+        #expect(asked == 0)
+        #expect(ContinuousClock.now - started < .milliseconds(500))
+    }
+
     @Test("the stop request is scoped to this user")
     func yieldNameIsPerUser() {
         #expect(RestoreOwnershipLock.yieldNotificationName(uid: 501) == "com.danielraffel.maestro.restore.yield.501")
