@@ -243,8 +243,9 @@ struct ContentView: View {
                 // This overwrites proxy boot defaults with any user-customized routes.
                 // The input routing and the settings this Mac owns (peak hold,
                 // monitor mode, ...) go with it, in the order each transport
-                // needs (`syncSavedStateToHardware`).
-                await appState.syncSavedStateToHardware()
+                // needs, after the optical formats, Replaces and Mirrors
+                // (`restoreSavedStateAtLaunch`).
+                await appState.restoreSavedStateAtLaunch()
                 // And the names that follow them (prefix, optical format, Replaces).
                 await appState.refreshChannelNaming()
             }

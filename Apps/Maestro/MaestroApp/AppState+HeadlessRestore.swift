@@ -4,41 +4,38 @@ import MaestroDevice
 import os
 
 /// Issue 70: what the background restore agent (`RestoreAgent`) writes, in
-/// order, in one place. Lists from planning p148 "Write order": (a) a fresh
-/// driver, (b) a unit power cycle (link recovery) the agent saw while it
-/// owned the unit.
+/// order, in one place. Apogee's daemon re-applied every saved setting when
+/// the device arrived and when a unit came back; the agent does the same,
+/// with the window's own code (planning p148, owner decision 2026-12-12:
+/// "we want to behave like them").
 ///
-/// Never written unattended, by either list: the speaker set and a saved
-/// Line mode (both can make other outputs play, or play at full level), the
-/// prefix (no hardware), the saved card-input clock (can unlock the unit),
-/// the analog input/output reference levels, soft limit and every Mic Pre
-/// setting (gain and 48 V with nobody at the Mac), sample rate, port mode,
-/// the Mac's default output and volume sync. Two units, 64 channels and
-/// port-2 converters are left alone entirely (`headlessFailSafeReason`).
+/// - Fresh driver: exactly the window's launch restore
+///   (`restoreSavedStateAtLaunch`: optical, Replaces and Mirrors, then the
+///   device settings with the saved card-input clock, monitor mode, speaker
+///   set, dim, mono, meter sources, holds, levels at connect, Loop Sync,
+///   analog and Mic Pre settings and headphone sources, then input routing,
+///   card outputs and both mixers, then a saved Line mode), then the Volume
+///   Keys output and VBus, as the window's health loop does.
+/// - Link recovery: the same device settings
+///   (`reapplyDeviceSettingsAfterRecovery`, which the window runs at a
+///   recovery too) and the saved input routing without marking the mixers
+///   owed. The driver replays outputs and mixers itself, so neither is
+///   rewritten, and the window's `restoreAfterLinkRecovery` is never called.
+///
+/// In both, speaker and headphone levels and mutes go only through the
+/// quieter-only, never-unmute step (`applyMonitorLevelsAtConnect`). The
+/// agent makes no Core Audio write (the Mac's mute, volume, default output or
+/// sample rate); two units, 64 channels and port-2 converters are left alone
+/// (`headlessFailSafeReason`).
 struct HeadlessRestorePlan: Equatable, Sendable {
     enum Step: String, CaseIterable, Sendable {
-        /// Optical format, S/PDIF Replaces and Mirrors (`reapplyDigitalSettings`).
-        case digitalSettings
-        /// `ownedSettings`, filtered as described there.
-        case ownedSettings
-        /// Levels and mutes at connect: quieter only, towards muted (M1).
-        case levelsAtConnect
-        /// One unit's Loop Sync output.
-        case loopSync
-        /// The saved capture table, the routing restore that follows owing
-        /// the mixers (`syncInputRoutingToHardware(restoreFollows:)`), and
-        /// the card host inputs.
-        case inputRouting
-        /// The saved capture table and the card host inputs only. The
-        /// driver replays outputs and mixers itself on a recovery, so the
-        /// mixers are not marked owed and nothing else is rewritten.
+        /// The window's launch restore (`restoreSavedStateAtLaunch`).
+        case launchRestore
+        /// The device settings after a recovery
+        /// (`reapplyDeviceSettingsAfterRecovery`), Line included.
+        case deviceSettings
+        /// The saved capture table and the card host inputs only.
         case inputRoutingOnly
-        /// Card outputs and both card mixers, in the app's order: direct
-        /// routes and disabled mixer-fed outputs, then each mixer in full
-        /// before its routes.
-        case outputTable
-        /// The saved headphone sources and their crosspoints.
-        case headphoneSources
         /// Which output the Mac's volume keys move (a driver mapping).
         case volumeKeysOutput
         /// The VBus size the driver serves.
@@ -47,42 +44,11 @@ struct HeadlessRestorePlan: Equatable, Sendable {
 
     let steps: [Step]
 
-    /// (a) Both card mixer flags clear on this driver instance.
-    static let fresh = HeadlessRestorePlan(steps: [
-        .digitalSettings, .ownedSettings, .levelsAtConnect, .loopSync,
-        .inputRouting, .outputTable, .headphoneSources, .volumeKeysOutput, .vbus,
-    ])
+    /// Both card mixer flags clear on this driver instance.
+    static let fresh = HeadlessRestorePlan(steps: [.launchRestore, .volumeKeysOutput, .vbus])
 
-    /// (b) A link recovery seen while owner. Outputs, mixer-fed routes,
-    /// mixers, optical, Replaces, Mirrors, clock and Loop Sync are the
-    /// driver's replay.
-    static let recovery = HeadlessRestorePlan(steps: [
-        .levelsAtConnect, .inputRoutingOnly, .ownedSettings, .headphoneSources,
-    ])
-
-    /// The owned settings written unattended: a saved monitor mode other
-    /// than Line, dim only where saved on (on is quieter, and dim cannot be
-    /// read back), mono, the front-panel meter sources, peak and over hold.
-    static let ownedSettings: Set<AudioPropertySelector> = [
-        .speakerOutputMode,
-        .outputDim, .outputSumToMono,
-        .headphone1Dim, .headphone1SumToMono,
-        .headphone2Dim, .headphone2SumToMono,
-        .frontPanelMeterBank, .metersShowInput,
-        .peakHoldMode, .oversHoldMode,
-    ]
-
-    /// Written only when the saved value is on.
-    static let onlyWhenOn: Set<AudioPropertySelector> = [.outputDim, .headphone1Dim, .headphone2Dim]
-
-    static func isOn(_ value: PropertyValue) -> Bool {
-        switch value {
-        case .uint32(let v): v != 0
-        case .int32(let v): v != 0
-        case .bool(let v): v
-        default: false
-        }
-    }
+    /// A link recovery seen while owner.
+    static let recovery = HeadlessRestorePlan(steps: [.deviceSettings, .inputRoutingOnly])
 }
 
 extension AppState {
@@ -155,8 +121,8 @@ extension AppState {
         while device === tb, unitAIdentityState == .pending, clock.now < deadline {
             try? await Task.sleep(for: poll)
         }
-        guard device === tb else { return false }
-        await refreshThunderboltChannelOrder(tb)
+        // `readCardTypes` has read the driver's channel order too, as in
+        // the window's launch.
         return device === tb
     }
 
@@ -179,22 +145,12 @@ extension AppState {
     @MainActor
     private func runHeadlessStep(_ step: HeadlessRestorePlan.Step, on tb: ThunderboltDeviceConnection) async {
         switch step {
-        case .digitalSettings:
-            await reapplyDigitalSettings()
-        case .ownedSettings:
-            await headlessWriteOwnedSettings(tb)
-        case .levelsAtConnect:
-            await applyMonitorLevelsAtConnect(tb)
-        case .loopSync:
-            if loopSyncOneUnit { await refreshLoopSync() }
-        case .inputRouting:
-            await syncInputRoutingToHardware(restoreFollows: true)
+        case .launchRestore:
+            await restoreSavedStateAtLaunch()
+        case .deviceSettings:
+            await reapplyDeviceSettingsAfterRecovery(tb, deferLine: false)
         case .inputRoutingOnly:
             await headlessReplayInputRouting(tb)
-        case .outputTable:
-            await syncOutputRoutingToHardware()
-        case .headphoneSources:
-            await headlessWriteHeadphoneSources(tb)
         case .volumeKeysOutput:
             await serviceKeyboardVolumeOutput()
         case .vbus:
@@ -202,43 +158,7 @@ extension AppState {
         }
     }
 
-    @MainActor
-    func headlessWriteOwnedSettings(_ tb: ThunderboltDeviceConnection) async {
-        var written = 0, refused = 0
-        for entry in tb.settingsStore.entries() {
-            let selector = entry.address.selector
-            guard HeadlessRestorePlan.ownedSettings.contains(selector) else { continue }
-            if selector == .speakerOutputMode, entry.value.asUInt32 == SpeakerOutputLogic.line { continue }
-            if HeadlessRestorePlan.onlyWhenOn.contains(selector), !HeadlessRestorePlan.isOn(entry.value) { continue }
-            guard device === tb else { return }
-            do {
-                try await tb.setProperty(entry.address, value: entry.value)
-                written += 1
-            } catch {
-                refused += 1
-            }
-        }
-        Self.restoreNote("owned settings: \(written) written" + (refused == 0 ? "" : ", \(refused) refused"))
-    }
-
-    /// The saved headphone sources: the unit's record of the choice, then
-    /// the audible crosspoint from the saved output routing.
-    @MainActor
-    func headlessWriteHeadphoneSources(_ tb: ThunderboltDeviceConnection) async {
-        let saved: [(SymphonyIOHeadphoneRouting.Headphone, AudioPropertySelector)] =
-            [(.headphone1, .headphone1RoutingID), (.headphone2, .headphone2RoutingID)]
-        for (headphone, selector) in saved {
-            let address = PropertyAddress(selector: selector)
-            guard device === tb, let value = tb.settingsStore.value(for: address),
-                  let id = value.asUInt32 else { continue }
-            try? await tb.setProperty(address, value: value)
-            await HeadphoneCrosspoint.apply(headphone, sourceID: id, device: tb,
-                                            cachedRoutes: cachedOutputRouteMap(),
-                                            transport: .thunderbolt, state: self)
-        }
-    }
-
-    /// (b) The saved capture table and the card host inputs, without
+    /// Recovery: the saved capture table and the card host inputs, without
     /// marking the mixers owed: the driver kept or replayed them, and their
     /// inputs are the XLink slots this table puts back.
     @MainActor
@@ -269,7 +189,7 @@ extension AppState {
         await replaySymphonyCardInputs()
     }
 
-    /// What is still owed after (a), empty when nothing is: the card output
+    /// What is still owed after a fresh restore, empty when nothing is: the card output
     /// table and both card mixers (and the D5 restore), the input routing,
     /// the levels at connect and the Volume Keys output.
     @MainActor
@@ -285,7 +205,7 @@ extension AppState {
         return owed
     }
 
-    /// After (a): the passes the app's health loop would make (channel
+    /// After a fresh restore: the passes the app's health loop would make (channel
     /// order, card output table and D5 mixer restore, Volume Keys output,
     /// input routing retry) until nothing is owed, at most `passes` times.
     /// Returns what is still owed.

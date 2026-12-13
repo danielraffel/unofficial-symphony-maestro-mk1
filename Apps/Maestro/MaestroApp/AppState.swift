@@ -3274,6 +3274,9 @@ final class AppState: @unchecked Sendable {
     /// Set once, before any AppState exists, when this process is the
     /// restore agent (`HeadlessRestore.run`).
     nonisolated(unsafe) static var restoreAgentProcess = false
+    /// The driver's Core Audio mute writes made and refused (the agent).
+    @ObservationIgnored var macMuteWritesAttempted = 0
+    @ObservationIgnored var macMuteWritesRefused = 0
     /// The app's hold on the machine-wide hardware owner lock
     /// (`RestoreOwnershipLock`); nil when it went on without it.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
@@ -3825,13 +3828,13 @@ final class AppState: @unchecked Sendable {
         // mixers, the routes they feed, then the input
         // routing.
         invalidateCardOutputTable(tb)
-        // A4: the unit may have come back at its own
-        // start-up levels (a power cycle): the quieter of
-        // those and the saved ones, before the routing and
-        // mixer restore below, which takes seconds. The
-        // device settings are not replayed on a recovery,
-        // so this is the only place it runs then.
-        if device === tb { await applyMonitorLevelsAtConnect(tb) }
+        // The device settings again, as Apogee's daemon did when a unit
+        // came back. They include A4: the unit may have come back at its own
+        // start-up levels, so the quieter of those and the saved ones, before
+        // the routing and mixer restore below, which takes seconds. A saved
+        // Line mode waits for that restore, as at connect.
+        var lineDeferred = false
+        if device === tb { lineDeferred = await reapplyDeviceSettingsAfterRecovery(tb, deferLine: true) }
         if recallInFlight {
             replayDeferral.request()
         } else if usesTwoUnitReplay {
@@ -3840,6 +3843,7 @@ final class AppState: @unchecked Sendable {
             await syncInputRoutingToHardware(restoreFollows: true)
             await syncOutputRoutingToHardware(serviceMixedRouting: !healthPass)
         }
+        if lineDeferred { await writeDeferredLineMode() }
     }
 
     /// Sync persisted output routing to hardware on connect/reconnect.
@@ -6563,6 +6567,10 @@ final class AppState: @unchecked Sendable {
     }
 
     private func writeThunderboltMacMute(_ muted: Bool) {
+        // The restore agent never writes Core Audio: the Mac's mute is the
+        // user's (and the app's while it is open).
+        guard !headlessRestore else { macMuteWritesRefused += 1; return }
+        macMuteWritesAttempted += 1
         guard !hardwareWritesSuspended, let targetID = activeAudioDeviceID,
               targetID != kAudioObjectUnknown else { return }
         var addr = AudioObjectPropertyAddress(

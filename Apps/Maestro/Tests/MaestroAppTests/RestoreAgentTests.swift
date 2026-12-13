@@ -64,7 +64,9 @@ struct RestoreAgentTests {
 
     private func makeAgent(_ driver: FakeThunderboltDriver, lock url: URL, counter: Counter = Counter(),
                            present: @escaping () -> Bool = { true },
-                           knownIdentity: @escaping () -> UInt64? = { 0xF2C0_7001 }) -> RestoreAgent {
+                           knownIdentity: @escaping () -> UInt64? = { 0xF2C0_7001 },
+                           onConsole: @escaping () -> Bool = { true },
+                           store: DeviceSettingsStore = DeviceSettingsStore()) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
             await RestoreOwnershipLock.waitForLock(at: url, holdOff: holdOff, poll: .milliseconds(5))
@@ -81,7 +83,7 @@ struct RestoreAgentTests {
             // is per connection).
             if !driver.hardwareWriteGate.allowsWrites { driver.simulateNewClientProcess() }
             let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
-                                                 audioDeviceID: 0, driver: driver)
+                                                 audioDeviceID: 0, settingsStore: store, driver: driver)
             state.device = tb
             state.connectionMode = .hardware
             state.transportType = .thunderbolt
@@ -106,6 +108,7 @@ struct RestoreAgentTests {
         env.settlePause = .zero
         env.identityWait = .milliseconds(50)
         env.appRemoved = { false }
+        env.onConsole = onConsole
         let agent = RestoreAgent(environment: env)
         agent.onAppRemoved = {}
         return agent
@@ -176,53 +179,150 @@ struct RestoreAgentTests {
         #expect(driver.timingHealthReadCount == 0)
         #expect(agent.phase == .ownerIdle)
         #expect(count(agent, .fresh) == 1)
-        // Nothing the agent must never send went over the wire.
-        let forbidden = driver.sent.filter { Self.forbiddenOpcodes.contains($0.command) }
-        #expect(forbidden.isEmpty, "\(forbidden)")
         await stop(run)
     }
 
-    /// Sample rate, clock, analog and digital reference levels, soft limit,
-    /// input type, the HD board clocks, and every Mic Pre command.
-    static let forbiddenOpcodes: Set<UInt8> = Set([0x03, 0x04, 0x20, 0x21, 0x22, 0x50, 0x60]
-        + Array(0x81...0x84) + Array(0x91...0x94) + Array(0xC0...0xCF))
-
-    @Test("the fresh list leaves out what can play louder or play elsewhere")
-    func freshListExclusions() {
-        let owned = HeadlessRestorePlan.ownedSettings
-        #expect(!owned.contains(.activeSpeakerSet))
-        #expect(!owned.contains(.prefix))
-        #expect(!owned.contains(.headphone1RoutingID) && !owned.contains(.headphone2RoutingID))
-        #expect(HeadlessRestorePlan.onlyWhenOn == [.outputDim, .headphone1Dim, .headphone2Dim])
-        #expect(HeadlessRestorePlan.fresh.steps.first == .digitalSettings)
-        #expect(HeadlessRestorePlan.fresh.steps.firstIndex(of: .inputRouting)!
-                < HeadlessRestorePlan.fresh.steps.firstIndex(of: .outputTable)!)
-        #expect(!HeadlessRestorePlan.recovery.steps.contains(.outputTable))
-        #expect(!HeadlessRestorePlan.recovery.steps.contains(.inputRouting))
-        #expect(!HeadlessRestorePlan.recovery.steps.contains(.digitalSettings))
-        #expect(HeadlessRestorePlan.recovery.steps.first == .levelsAtConnect)
+    @Test("the plan: fresh is the window's launch restore; recovery is device settings and input routing only")
+    func planSteps() {
+        #expect(HeadlessRestorePlan.fresh.steps == [.launchRestore, .volumeKeysOutput, .vbus])
+        #expect(HeadlessRestorePlan.recovery.steps == [.deviceSettings, .inputRoutingOnly])
     }
 
-    @Test("owned settings: a saved Line mode, dim off and the speaker set are not written; dim on is")
-    func ownedSettingsFiltered() async throws {
-        let restore = restoringDefaults()
-        defer { restore() }
-        let driver = FakeThunderboltDriver()
-        let store = DeviceSettingsStore(defaults: UserDefaults(suiteName: "agent-owned-\(UUID().uuidString)")!,
-                                        productID: SimulatedDevice.symphonyIO32ch().identifier.productID)
+    /// A state and connection on `driver` as the window's launch leaves them
+    /// after the attach (not headless).
+    private func windowState(_ driver: FakeThunderboltDriver,
+                             store: DeviceSettingsStore = DeviceSettingsStore()) -> (AppState, ThunderboltDeviceConnection) {
+        let state = AppState()
+        state.cardMixerCommandGap = .zero
+        state.cardMixerEditQuietWindow = .zero
         let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
                                              audioDeviceID: 0, settingsStore: store, driver: driver)
-        let state = AppState()
         state.device = tb
         state.connectionMode = .hardware
-        store.record(.uint32(SpeakerOutputLogic.line), for: PropertyAddress(selector: .speakerOutputMode))
-        store.record(.bool(false), for: PropertyAddress(selector: .outputDim))
-        store.record(.uint32(1), for: PropertyAddress(selector: .activeSpeakerSet))
-        await state.headlessWriteOwnedSettings(tb)
-        #expect(driver.sent.isEmpty)
-        store.record(.bool(true), for: PropertyAddress(selector: .outputDim))
-        await state.headlessWriteOwnedSettings(tb)
-        #expect(!driver.sent.isEmpty)
+        state.transportType = .thunderbolt
+        state.isHardwareInitialized = true
+        state.unitAIdentity = identity
+        state.unitAIdentityState = .known(identity)
+        state.primaryBoardType = layout.slot1
+        state.secondaryBoardType = layout.slot2
+        state.primaryBoardSource = .cached
+        state.secondaryBoardSource = .cached
+        return (state, tb)
+    }
+
+    @Test("fresh: the agent sends exactly what the window's launch sends, in the same order, Loop Sync included")
+    func freshEqualsWindowLaunch() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveState(AppState())
+        // Saved device settings the window replays: peak hold, a monitor
+        // mode, dim off.
+        func savedSettings() -> DeviceSettingsStore {
+            let store = DeviceSettingsStore()
+            store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+            store.record(.bool(false), for: PropertyAddress(selector: .outputDim))
+            return store
+        }
+
+        let windowDriver = FakeThunderboltDriver()
+        windowDriver.loopSyncSettings = LoopSyncSettings(enabled: false)
+        let (window, windowTB) = windowState(windowDriver, store: savedSettings())
+        await window.initializeHardwareIfNeeded()
+        await window.readCardTypes()
+        await window.restoreSavedStateAtLaunch()
+        _ = await window.headlessSettle(windowTB, passes: 12, pause: .zero)
+
+        let agentDriver = FakeThunderboltDriver()
+        agentDriver.loopSyncSettings = LoopSyncSettings(enabled: false)
+        let (agent, agentTB) = windowState(agentDriver, store: savedSettings())
+        agent.headlessRestore = true
+        #expect(await agent.headlessReadUnit(agentTB, identityWait: .milliseconds(50)))
+        await agent.runHeadlessPlan(HeadlessRestorePlan(steps: [.launchRestore]), on: agentTB)
+        _ = await agent.headlessSettle(agentTB, passes: 12, pause: .zero)
+
+        #expect(!agentDriver.sent.isEmpty)
+        #expect(agentDriver.sent == windowDriver.sent)
+        #expect(agentDriver.log == windowDriver.log)
+        #expect(agentDriver.sent.contains { $0.command == SymphonyIOCommand.peakHold.rawValue })
+        // Loop Sync (one unit): the window's rule, applied the same way.
+        #expect(agent.loopSyncVisible == window.loopSyncVisible)
+        #expect(windowDriver.loopSyncWrites == [LoopSyncSettings()])
+        #expect(agentDriver.loopSyncWrites == windowDriver.loopSyncWrites)
+    }
+
+    @Test("the agent never makes a Core Audio write, never raises a level and never unmutes")
+    func noCoreAudioNoLouderNoUnmute() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        // The unit: speakers at -40 dB and unmuted, headphones at -40 and muted.
+        driver.seedRead(command: 0x25, reply: [2])
+        driver.seedRead(command: 0x26, reply: [40])
+        driver.seedRead(command: 0x23, value: 0, reply: [40])
+        driver.seedRead(command: 0x23, value: 1, reply: [40])
+        driver.seedRead(command: 0x27, reply: [0])
+        driver.seedRead(command: 0x24, value: 0, reply: [1])
+        driver.seedRead(command: 0x24, value: 1, reply: [1])
+        // Saved: everything louder, speakers muted, headphones unmuted.
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        for output in MonitorLevelsAtConnect.Output.allCases { seed.recordSavedMonitorLevel(output, attenuation: 10) }
+        seed.recordSavedMonitorMute(.speakers, muted: true)
+        seed.recordSavedMonitorMute(.headphone1, muted: false)
+        seed.recordSavedMonitorMute(.headphone2, muted: false)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        driver.simulateLinkRecovery()
+        #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
+        let levels = driver.sent.filter { $0.command == 0x26 || $0.command == 0x23 }
+        #expect(levels.allSatisfy { ($0.payload.first ?? 0) >= 40 }, "\(levels)")
+        let mutes = driver.sent.filter { $0.command == 0x27 || $0.command == 0x24 }
+        #expect(mutes.allSatisfy { $0.payload.first == 1 }, "never unmuted: \(mutes)")
+        #expect(mutes.contains { $0.command == 0x27 }, "the speakers were muted, as saved")
+        #expect(counter.states.allSatisfy { $0.macMuteWritesAttempted == 0 })
+        #expect(counter.states.contains { $0.macMuteWritesRefused > 0 })
+        await stop(run)
+    }
+
+    // MARK: Window gaps
+
+    /// Over ThunderBridge the optical format is the driver's Core Audio
+    /// DataSource control, which the fake driver cannot take, so the launch
+    /// runs on a simulated device that records the property.
+    @Test("window launch: the remembered optical format is written, as at a reconnect")
+    func windowLaunchWritesDigitalSettings() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, _) = windowState(FakeThunderboltDriver())
+        let device = SimulatedDevice.symphonyIO32ch()
+        state.device = device
+        state.primaryBoardType = .optical
+        let card = state.cardLayout.card(atSlot: 0)
+        try #require(card.hasOpticalPorts)
+        let selector: AudioPropertySelector = card.opticalFormatUsesInput ? .opticalInFormat : .opticalOutFormat
+        let address = PropertyAddress(selector: selector, element: 0)
+        device.setPropertyDirect(address, value: .uint32(0))
+        state.rememberDigitalSetting(selector, slot: 0, value: 1)
+        try #require(state.rememberedDigitalSettings.writes(layout: state.cardLayout).count == 1)
+        await state.restoreSavedStateAtLaunch()
+        #expect(try await device.getProperty(address).asUInt32 == 1)
+    }
+
+    @Test("window link recovery: the saved device settings are written again")
+    func windowRecoveryRewritesDeviceSettings() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let (state, tb) = windowState(driver)
+        tb.settingsStore.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        await state.restoreAfterLinkRecovery(tb)
+        #expect(driver.sent.contains { $0.command == SymphonyIOCommand.peakHold.rawValue })
     }
 
     // MARK: ADOPT
@@ -569,6 +669,66 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
+    // MARK: Two users (decision F)
+
+    @Test("a session not at the screen never takes the lock or connects; it does once it is")
+    func offConsoleWaits() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let counter = Counter()
+        let onConsole = AgentTestFlag()
+        let agent = makeAgent(driver, lock: url, counter: counter, onConsole: { onConsole.value })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .offConsole })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(counter.connects == 0)
+        #expect(driver.sent.isEmpty)
+        var other = RestoreOwnershipLock.tryAcquire(at: url)
+        #expect(other != nil, "the lock is free for the session at the screen")
+        other = nil
+        onConsole.set()
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.fresh) })
+        #expect(other == nil)
+        await stop(run)
+    }
+
+    @Test("the owner's session leaves the screen: writes drained, unit released; back at the screen it adopts")
+    func leavingConsoleReleases() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let counter = Counter()
+        let atScreen = AgentConsoleFlag(true)
+        let agent = makeAgent(driver, lock: url, counter: counter, onConsole: { atScreen.value })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        atScreen.value = false
+        #expect(await until { agent.phase == .offConsole })
+        #expect(agent.lastDrain?.drained == true)
+        #expect(!driver.isConnected)
+        var other = RestoreOwnershipLock.tryAcquire(at: url)
+        #expect(other != nil, "the other user's session can take the unit")
+        // The other user's app writes; then that user leaves and this one returns.
+        driver.simulateNewClientProcess()
+        driver.connect(audioDeviceID: 0)
+        try driver.sendVendorCommand(command: 0xB3, value: 0, payload: Data([0]), port: 0)
+        let mark = driver.sent.count
+        other = nil
+        atScreen.value = true
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .adopt) == 1 })
+        #expect(driver.sent.count == mark, "nothing written when taking the unit back")
+        #expect(count(agent, .fresh) == 1)
+        #expect(other == nil)
+        await stop(run)
+    }
+
     // MARK: Left out
 
     @Test("the app's side effects stay off in the agent: no meters, no reconnect of its own")
@@ -604,3 +764,14 @@ final class AgentTestFlag: @unchecked Sendable {
 
 /// Blocking wait off the test's actor (not callable from async code directly).
 func agentTestWait(_ semaphore: DispatchSemaphore) -> Bool { semaphore.wait(timeout: .now() + 10) == .success }
+
+/// A settable thread-safe Bool for the console tests.
+final class AgentConsoleFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag: Bool
+    init(_ value: Bool) { flag = value }
+    var value: Bool {
+        get { lock.withLock { flag } }
+        set { lock.withLock { flag = newValue } }
+    }
+}

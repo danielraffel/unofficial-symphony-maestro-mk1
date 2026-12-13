@@ -157,13 +157,44 @@ extension AppState {
         let lineDeferred = await syncDeviceSettingsToHardware(deferLineSpeakerMode: true)
         await syncInputRoutingToHardware(restoreFollows: true)
         await syncOutputRoutingToHardware()
-        if lineDeferred, let tb = device as? ThunderboltDeviceConnection, !hardwareWritesSuspended,
-           tb.storedSpeakerModeIsLine {
-            let replay = await tb.reapplyStoredSettings(only: [.speakerOutputMode])
-            if !replay.failed.isEmpty {
-                print("[Maestro] syncSavedState: the saved Line mode was refused after the routing restore")
-            }
+        if lineDeferred { await writeDeferredLineMode() }
+    }
+
+    /// A saved Line mode held back until the routing restore had run.
+    @MainActor
+    func writeDeferredLineMode() async {
+        guard let tb = device as? ThunderboltDeviceConnection, !hardwareWritesSuspended,
+              tb.storedSpeakerModeIsLine else { return }
+        let replay = await tb.reapplyStoredSettings(only: [.speakerOutputMode])
+        if !replay.failed.isEmpty {
+            print("[Maestro] syncSavedState: the saved Line mode was refused after the routing restore")
         }
+    }
+
+    /// The launch restore, in the window and in the background restore
+    /// agent: the remembered optical formats, Replaces and Mirrors first, as
+    /// the reconnect path does (Apogee's daemon wrote them at every
+    /// arrival), then the saved state.
+    @MainActor
+    func restoreSavedStateAtLaunch() async {
+        await reapplyDigitalSettings()
+        await syncSavedStateToHardware()
+    }
+
+    /// After a link recovery in place (the unit power-cycled, or the Mac
+    /// woke): the device settings again, as Apogee's daemon re-applied every
+    /// unit setting when a unit came back, in the connect order (digital
+    /// settings, then monitor mode, levels at connect, Loop Sync, analog and
+    /// Mic Pre settings, headphone sources). The window and the restore agent
+    /// both run this. Returns whether a saved Line mode was held back for
+    /// the routing restore that follows (`deferLine`).
+    @MainActor
+    @discardableResult
+    func reapplyDeviceSettingsAfterRecovery(_ tb: ThunderboltDeviceConnection, deferLine: Bool) async -> Bool {
+        guard device === tb else { return false }
+        await reapplyDigitalSettings()
+        guard device === tb else { return false }
+        return await syncDeviceSettingsToHardware(deferLineSpeakerMode: deferLine)
     }
 
     /// Keep an enrolled peer alive across enumeration, but also enroll each

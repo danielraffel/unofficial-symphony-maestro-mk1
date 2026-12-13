@@ -453,8 +453,25 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
             }, configured: b?.present == true))
     }
     public func publishObservedMicGain(port: UInt8, channel: Int, lane: UInt32, gain: Double) -> Bool { false }
+    /// Selector 13: unsupported (throws) unless a test sets a state; then
+    /// a set is recorded in `loopSyncWrites` and becomes the state.
+    public var loopSyncSettings: LoopSyncSettings?
+    public private(set) var loopSyncWrites: [LoopSyncSettings] = []
     public func loopSync(_ settings: LoopSyncSettings?) throws -> LoopSyncState {
-        throw DeviceConnectionError.notConnected
+        try lock.withLock {
+            guard connected, var current = loopSyncSettings else { throw DeviceConnectionError.notConnected }
+            if let settings {
+                try hardwareWriteGate.check()
+                loopSyncWrites.append(settings)
+                current = settings
+                loopSyncSettings = settings
+            }
+            let word = UInt32(current.enabled ? 0 : 1) | UInt32(current.master == .a ? 0 : 2)
+            guard let state = LoopSyncState.decode([word, 1, 1, 0, 1, 0]) else {
+                throw DeviceConnectionError.transportError("fake Loop Sync state")
+            }
+            return state
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import MaestroCore
 import MaestroDevice
@@ -10,6 +11,9 @@ import MaestroDevice
 /// Symphony power cycle, sleep/wake or replug.
 ///
 /// States (planning p146, amendment 4):
+/// - `offConsole`: this login session is not the one at the screen (fast
+///   user switching): no lock, no connection, no writes. Leaving the console
+///   while owner releases the unit as a yield does (drain first).
 /// - `waitingForLock`: no connection, no writes, until it holds the
 ///   machine-wide hardware owner lock (`RestoreOwnershipLock`).
 /// - `noDriver`: no ThunderBridge/PCIe Core Audio device. Woken by an IOKit
@@ -31,7 +35,7 @@ import MaestroDevice
 @MainActor
 final class RestoreAgent {
     enum Phase: String, Equatable, Sendable {
-        case waitingForLock, noDriver, unitOff, fresh, adopt, ownerIdle, recovery, failSafe, guiOwned, errorBackoff
+        case offConsole, waitingForLock, noDriver, unitOff, fresh, adopt, ownerIdle, recovery, failSafe, guiOwned, errorBackoff
     }
 
     /// Everything the agent asks of the system, so tests run it against a
@@ -60,6 +64,8 @@ final class RestoreAgent {
         var identityWait: Duration = .seconds(10)
         /// Missed link-state reads before the connection counts as lost.
         var lostAfter = 3
+        /// Whether this login session is the one at the screen.
+        var onConsole: () -> Bool = RestoreAgent.sessionOnConsole
         /// The app was removed: end for good (exit 0, launchd does not restart).
         var appRemoved: () -> Bool = {
             guard let path = Bundle.main.executablePath else { return false }
@@ -115,15 +121,32 @@ final class RestoreAgent {
     /// No new write is admitted from this call on; the in-flight ones are
     /// awaited, then the connection is closed and the lock released.
     func requestYield() {
+        release(reason: "the app asked for the unit", then: .guiOwned)
+    }
+
+    private var releasedForConsole = false
+
+    private func release(reason: String, then next: Phase) {
         guard ownership != nil, !yielding else { return }
         yielding = true
+        releasedForConsole = next == .offConsole
         state?.headlessStopWriting()
-        AppState.restoreNote("the app asked for the unit; draining writes")
-        yieldTask = Task { @MainActor in await self.completeYield() }
+        AppState.restoreNote("\(reason); draining writes")
+        yieldTask = Task { @MainActor in await self.completeYield(then: next) }
         wake()
     }
 
-    private func completeYield() async {
+    /// False, after starting the release, when this session has left the
+    /// console while owner.
+    private func stillOnConsole() -> Bool {
+        guard environment.onConsole() else {
+            release(reason: "this login session left the console", then: .offConsole)
+            return false
+        }
+        return true
+    }
+
+    private func completeYield(then next: Phase) async {
         if let gate = connection?.hardwareWriteGate {
             // Never release with a write of ours still in the driver: wait
             // for it however long it takes. The app ends this process if it
@@ -138,7 +161,7 @@ final class RestoreAgent {
         closeConnection()
         ownership = nil   // releases the lock
         adoptNext = true
-        enter(.guiOwned, "writes drained, connection closed, lock released")
+        enter(next, "writes drained, connection closed, lock released")
         // `yielding` stays set until the next session starts (`run`), so the
         // session that was interrupted unwinds without another write.
         wake()
@@ -173,6 +196,12 @@ final class RestoreAgent {
     func run() async {
         var holdOff: Duration = .zero
         while !Task.isCancelled {
+            // Decision F: only the login session at the screen contends.
+            while !environment.onConsole() {
+                enter(.offConsole)
+                try? await Task.sleep(for: environment.idle)
+                if Task.isCancelled { return }
+            }
             enter(.waitingForLock)
             // Held only through `ownership`: a local reference would keep the
             // lock after a yield released it.
@@ -185,7 +214,7 @@ final class RestoreAgent {
             if let task = yieldTask { await task.value; yieldTask = nil }
             closeConnection()
             ownership = nil
-            holdOff = adoptNext ? environment.yieldHoldOff : .zero
+            holdOff = adoptNext && !releasedForConsole ? environment.yieldHoldOff : .zero
         }
     }
 
@@ -193,6 +222,7 @@ final class RestoreAgent {
     /// adopt, then watch. Returns when the app asked for the unit.
     private func ownSession() async {
         while !Task.isCancelled, !yielding, ownership != nil {
+            guard stillOnConsole() else { return }
             if environment.appRemoved() {
                 AppState.restoreNote("Maestro was removed; ending")
                 closeConnection()
@@ -242,6 +272,7 @@ final class RestoreAgent {
         var misses = 0
         var liveReads = 0
         while !Task.isCancelled, !yielding {
+            guard stillOnConsole() else { return }
             guard let reading = await state.headlessReadDriver(tb) else {
                 misses += 1
                 if misses >= environment.lostAfter {
@@ -362,6 +393,13 @@ final class RestoreAgent {
         guard !yielding else { return }
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
         enter(.ownerIdle)
+    }
+
+    /// The console user's session (kCGSessionOnConsoleKey); true when it
+    /// cannot be read, so a single-user Mac is never left without restores.
+    nonisolated static func sessionOnConsole() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        return session[kCGSessionOnConsoleKey] as? Bool ?? true
     }
 
     // MARK: Production connect
