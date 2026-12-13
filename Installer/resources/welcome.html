@@ -27,13 +27,14 @@ hr { border: none; border-top: 1px solid #d2d2d7; margin: 10px 0; }
 <h1>Unofficial Symphony Maestro</h1>
 <h2>Community-developed control software for the Apogee <a href="https://knowledge.apogeedigital.com/an-introduction-to-symphony-i/o">Symphony I/O MK I</a></h2>
 
-<p class="warn">&#9888;&#65039; Experimental software with very limited testing. Use entirely at your own risk.</p>
+<p class="warn">&#9888;&#65039; Unofficial software with very limited testing. Use entirely at your own risk.</p>
 
 <p>This will install:</p>
 <ul>
-<li><strong>Maestro.app</strong> &mdash; control app (volume, routing, metering), including the <strong>Symphony ThunderBridge driver</strong> (activates only when a ThunderBridge or Symphony 64 PCIe card is connected &mdash; up to 32 channels over Thunderbolt; PCIe is experimental)</li>
+<li><strong>Maestro.app</strong> &mdash; control app (volume, routing, metering), including the <strong>Symphony ThunderBridge driver</strong> (activates only when a ThunderBridge or Symphony 64 PCIe card is connected &mdash; up to 32 channels over Thunderbolt)</li>
 <li><strong>Audio Server Plugin</strong> &mdash; 16-channel virtual audio device (USB)</li>
 <li><strong>Volume Proxy</strong> &mdash; background service for USB hardware control</li>
+<li><strong>Background restore</strong> &mdash; a second Maestro process, without a window, that keeps your saved ThunderBridge/PCIe routing, mixers and monitor settings on the Symphony I/O while the app is closed (after a restart, and when the Symphony is switched off and on). It only turns levels down, never up, and leaves the Symphony alone while the app is open. You can switch it off in System Settings &rsaquo; General &rsaquo; Login Items &amp; Extensions.</li>
 </ul>
 
 <p>Requires <strong>Apple Silicon</strong> and <strong>macOS 26 (Tahoe) or later</strong>. Intel is not supported.</p>
