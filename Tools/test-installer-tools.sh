@@ -1131,99 +1131,167 @@ run_owner_lock "$C" fail
 grep -q "ERROR: could not create the hardware owner lock" "$C/log" && grep -q "status=0" "$C/log" || fail "lock failure fails the install or is not logged"
 ok "postinstall: hardware-owner.lock is root:wheel in a 755 directory, mode 666, empty, kept when present, never fails the install"
 
-# preinstall (update): stop_restore_agent unloads the agent in every GUI session
-# where it is loaded, waits for the process, and only then lets the app be
-# replaced. $1 = case dir, $2 = uids with the job loaded (space separated),
-# $3 = ps output, $4 = number of pgrep answers "still running" ("always" = never gone).
-run_agent_stop() {
-    local dir="$1" loaded="$2"
+# Fake processes for the end-the-agent tests. $1 = case dir, $2 = ps output for
+# `ps -axo uid=,comm=` (the GUI sessions), $3 = how the agent process (pid 4242)
+# behaves: "" = not running, "exits:N" = gone by itself after N listings,
+# "term" = ends on TERM, "kill" = ends only on KILL, "never" = cannot be ended.
+# Always listed as well, and never to be signalled: the Maestro window (4300), the
+# same binary with other arguments (4301, 4303) and another path (4302).
+AGENT_EXE="/Applications/Maestro.app/Contents/MacOS/MaestroApp"
+mk_agent_stubs() {
+    local dir="$1"
     mkdir -p "$dir"
-    mkstub "$dir/launchctl" "echo \"launchctl \$*\" >> '$dir/order.log'
-case \"\$1\" in print) for u in $loaded; do [ \"\$2\" = \"gui/\$u/$AGENT_LABEL_RESTORE\" ] && exit 0; done; exit 113 ;; esac"
-    mkstub "$dir/ps" "printf '%s\n' '${3:-}'"
-    mkstub "$dir/pgrep" "echo pgrep >> '$dir/order.log'
-n=\$(cat '$dir/pgrep.count' 2>/dev/null || echo 0); echo \$((n + 1)) > '$dir/pgrep.count'
-[ '${4:-0}' = always ] && exit 0
-[ \"\$n\" -lt '${4:-0}' ]"
+    printf '%s\n' "$2" > "$dir/uidout"
+    printf '%s\n' "${3:-}" > "$dir/mode"
+    case "${3:-}" in "") : ;; *) : > "$dir/alive" ;; esac
+    : > "$dir/order.log"; : > "$dir/kill.log"
+    cat > "$dir/ps" <<'STUB'
+#!/bin/bash
+D="$(cd "$(dirname "$0")" && pwd)"
+EXE="/Applications/Maestro.app/Contents/MacOS/MaestroApp"
+case "$*" in
+*pid=*)
+    n=$(cat "$D/count" 2>/dev/null || echo 0); echo $((n + 1)) > "$D/count"
+    echo psp >> "$D/order.log"
+    printf '%s\n' "  4300 $EXE" "  4301 $EXE --other" "  4302 /tmp/x/MaestroApp --restore-saved-state" \
+        "  4303 $EXE --restore-saved-state --extra"
+    mode="$(cat "$D/mode")"
+    case "$mode" in exits:*) [ "$n" -ge "${mode#exits:}" ] && rm -f "$D/alive" ;; esac
+    [ -e "$D/alive" ] && echo "  4242 $EXE --restore-saved-state"
+    exit 0 ;;
+*) cat "$D/uidout" ;;
+esac
+STUB
+    cat > "$dir/kill" <<'STUB'
+#!/bin/bash
+D="$(cd "$(dirname "$0")" && pwd)"
+echo "$*" >> "$D/kill.log"; echo "kill $*" >> "$D/order.log"
+mode="$(cat "$D/mode")"
+case "$mode:$1" in
+    term:-TERM|term:-KILL|kill:-KILL) [ "$2" = 4242 ] && rm -f "$D/alive" ;;
+esac
+exit 0
+STUB
+    cat > "$dir/launchctl" <<'STUB'
+#!/bin/bash
+D="$(cd "$(dirname "$0")" && pwd)"
+echo "launchctl $*" >> "$D/order.log"
+echo "$*" >> "$D/launchctl.log"
+if [ "$1" = print ]; then
+    for u in $(cat "$D/loaded" 2>/dev/null); do [ "$2" = "gui/$u/com.danielraffel.Maestro.restore" ] && exit 0; done
+    exit 113
+fi
+exit 0
+STUB
+    chmod +x "$dir/ps" "$dir/kill" "$dir/launchctl"
+}
+
+# preinstall (update): stop_restore_agent unloads the agent in every GUI session
+# where it is loaded, ends a lingering process (verified by path and argument),
+# and only then lets the app be replaced. $1 = case dir, $2 = uids with the job
+# loaded, $3 = ps (sessions) output, $4 = agent behaviour (see mk_agent_stubs).
+run_agent_stop() {
+    local dir="$1"
+    mk_agent_stubs "$dir" "$3" "${4:-}"
+    echo "$2" > "$dir/loaded"
     (
-        set +e
         # shellcheck source=/dev/null
         . "$PRE"
+        set +e
         LOG="$dir/log"
-        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" PGREP="$dir/pgrep" RESTORE_STOP_TICKS=3 \
-            stop_restore_agent
+        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" KILL="$dir/kill" RESTORE_STOP_TICKS=3 \
+            stop_restore_agent 2>>"$dir/stderr"
         echo "status=$?" >> "$dir/log"
     )
 }
 C="$WORK/agent-stop-two"
 run_agent_stop "$C" "501 502" "  501 $LW
   502 $LW
-  502 $LW" 2
+  502 $LW" exits:2
 [ "$(grep -c '^launchctl bootout' "$C/order.log")" = 2 ] \
     && grep -q "^launchctl bootout gui/501/$AGENT_LABEL_RESTORE$" "$C/order.log" \
     && grep -q "^launchctl bootout gui/502/$AGENT_LABEL_RESTORE$" "$C/order.log" \
     || fail "preinstall: both users' agents are not unloaded: $(cat "$C/order.log")"
-# the process wait comes after every bootout, and it waited until the process was gone
+# the process wait comes after every bootout, and it waited until the process went by itself
 LAST_BOOTOUT="$(grep -n '^launchctl bootout' "$C/order.log" | tail -1 | cut -d: -f1)"
-FIRST_WAIT="$(grep -n '^pgrep' "$C/order.log" | head -1 | cut -d: -f1)"
+FIRST_WAIT="$(grep -n '^psp' "$C/order.log" | head -1 | cut -d: -f1)"
 [ "$LAST_BOOTOUT" -lt "$FIRST_WAIT" ] || fail "preinstall: waited for the process before unloading: $(cat "$C/order.log")"
-[ "$(cat "$C/pgrep.count")" -ge 3 ] || fail "preinstall did not wait for the process to exit"
-! grep -q "still running" "$C/log" && grep -q "status=0" "$C/log" || fail "preinstall: gone process reported as running"
+[ "$(cat "$C/count")" -ge 3 ] || fail "preinstall did not wait for the process to exit"
+[ ! -s "$C/kill.log" ] && grep -q "status=0" "$C/log" || fail "preinstall: a process that exited by itself was signalled or failed: $(cat "$C/kill.log")"
 # only the sessions where it is loaded are touched
 C="$WORK/agent-stop-one-loaded"
 run_agent_stop "$C" "502" "  501 $LW
   502 $LW"
 [ "$(grep '^launchctl bootout' "$C/order.log")" = "launchctl bootout gui/502/$AGENT_LABEL_RESTORE" ] \
     || fail "preinstall booted out a session where the agent is not loaded: $(cat "$C/order.log")"
-# nothing logged in, nothing loaded: nothing booted out
+# nothing logged in, nothing loaded: nothing booted out, nothing signalled
 C="$WORK/agent-stop-nobody"
 run_agent_stop "$C" "" "    0 $LW"
-! grep -q '^launchctl bootout' "$C/order.log" && grep -q "status=0" "$C/log" || fail "preinstall unloaded an agent that is not loaded"
-# the wait is bounded and never fails the install
+! grep -q '^launchctl bootout' "$C/order.log" && [ ! -s "$C/kill.log" ] && grep -q "status=0" "$C/log" \
+    || fail "preinstall unloaded or signalled an agent that is not there"
+# a lingering agent is ended with TERM, and nothing else is signalled
+C="$WORK/agent-stop-term"
+run_agent_stop "$C" "501" "  501 $LW" term
+[ "$(cat "$C/kill.log")" = "-TERM 4242" ] && grep -q "status=0" "$C/log" \
+    || fail "preinstall: a lingering agent was not ended with TERM only: $(cat "$C/kill.log")"
+LAST_BOOTOUT="$(grep -n '^launchctl bootout' "$C/order.log" | tail -1 | cut -d: -f1)"
+FIRST_KILL="$(grep -n '^kill' "$C/order.log" | head -1 | cut -d: -f1)"
+[ "$LAST_BOOTOUT" -lt "$FIRST_KILL" ] || fail "preinstall: signalled the agent before unloading it"
+# one that ignores TERM is killed
+C="$WORK/agent-stop-kill"
+run_agent_stop "$C" "501" "  501 $LW" kill
+[ "$(cat "$C/kill.log")" = "-TERM 4242
+-KILL 4242" ] && grep -q "status=0" "$C/log" || fail "preinstall: an agent that ignores TERM was not killed: $(cat "$C/kill.log")"
+# the window, the same binary with other arguments and another path are never signalled
+# (checked in every case above: only pid 4242 ever appears in a kill log)
+for f in "$WORK"/agent-stop-*/kill.log; do
+    ! grep -v ' 4242$' "$f" | grep -q . || fail "preinstall signalled a process that is not the restore agent: $f"
+done
+# one that cannot be ended: the step fails, bounded, with the reason in the log
 C="$WORK/agent-stop-stuck"
 START=$SECONDS
-run_agent_stop "$C" "501" "  501 $LW" always
-[ $((SECONDS - START)) -le 5 ] || fail "preinstall wait for the agent is not bounded"
-grep -q "still running after the wait; continuing" "$C/log" && grep -q "status=0" "$C/log" \
-    || fail "preinstall: a stuck agent process fails the install or is not logged"
+run_agent_stop "$C" "501" "  501 $LW" never
+[ $((SECONDS - START)) -le 8 ] || fail "preinstall wait for the agent is not bounded"
+grep -q "status=1" "$C/log" && grep -q "could not be ended" "$C/log" \
+    || fail "preinstall: a stuck agent process does not stop the install or is not logged: $(cat "$C/log")"
+# main stops the install, with a message, when the agent cannot be ended
+grep -q '^stop_restore_agent || {$' "$PRE" || fail "preinstall does not stop the install when the agent cannot be ended"
 # the console user counts even without a loginwindow row
 C="$WORK/agent-stop-console"
-mkdir -p "$C"
-mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
-mkstub "$C/ps" ":"
-mkstub "$C/pgrep" "exit 1"
+mk_agent_stubs "$C" "" ""
 ME="$(id -un)"; MY_UID="$(id -u)"
+echo "$MY_UID" > "$C/loaded"
 (
     # shellcheck source=/dev/null
     . "$PRE"
-    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER="$ME" LAUNCHCTL="$C/launchctl" PS="$C/ps" PGREP="$C/pgrep" stop_restore_agent
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER="$ME" LAUNCHCTL="$C/launchctl" PS="$C/ps" KILL="$C/kill" stop_restore_agent
 )
 if [ "$MY_UID" -ge 501 ]; then
     grep -q "^bootout gui/$MY_UID/$AGENT_LABEL_RESTORE$" "$C/launchctl.log" || fail "preinstall: console user's agent not unloaded"
 fi
-STOP_LINE="$(grep -n '^stop_restore_agent$' "$PRE" | cut -d: -f1)"
+STOP_LINE="$(grep -n '^stop_restore_agent || {$' "$PRE" | cut -d: -f1)"
 PKILL_LINE="$(grep -n '^    pkill -x MaestroApp' "$PRE" | head -1 | cut -d: -f1)"
 RMAPP_LINE="$(grep -n 'rm -rf "\$OLD_APP"' "$PRE" | cut -d: -f1)"
 GATE_LINE="$(grep -n '^original_apogee_gate || exit 1$' "$PRE" | cut -d: -f1)"
 [ -n "$STOP_LINE" ] && [ "$GATE_LINE" -lt "$STOP_LINE" ] && [ "$STOP_LINE" -lt "$PKILL_LINE" ] && [ "$PKILL_LINE" -lt "$RMAPP_LINE" ] \
     || fail "preinstall: restore agent unload is not after the Apogee gate and before the app is stopped and removed"
-ok "preinstall: unloads the agent in every session where it is loaded, waits (bounded) for the process, and does so before the app is stopped and replaced"
+ok "preinstall: unloads the agent where loaded, ends a lingering agent (TERM, then KILL) verified by path and argument, never signals the window, fails the install when it cannot, all before the app is replaced"
 
-# uninstall: remove_restore_agent unloads it everywhere, removes the plist and
-# the lock. $1 = case dir, $2 = uid of the invoking user, $3 = ps output.
+# uninstall: remove_restore_agent unloads it everywhere, ends a lingering
+# process, then removes the plist and the lock. $1 = case dir, $2 = uid of the
+# invoking user, $3 = ps (sessions) output, $4 = agent behaviour.
 run_agent_uninstall() {
     local dir="$1"
-    mkdir -p "$dir"
-    mkstub "$dir/launchctl" "echo \"\$*\" >> '$dir/launchctl.log'"
-    mkstub "$dir/ps" "printf '%s\n' '${3:-}'"
-    mkstub "$dir/pgrep" "exit 1"
+    mk_agent_stubs "$dir" "${3:-}" "${4:-}"
     cp "$AGENT_SRC" "$dir/agent.plist"
     : > "$dir/hardware-owner.lock"
     (
         # shellcheck source=/dev/null
         . "$UNINSTALL"
-        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" PGREP="$dir/pgrep" \
-            RESTORE_AGENT_PLIST="$dir/agent.plist" RESTORE_OWNER_LOCK="$dir/hardware-owner.lock" remove_restore_agent "${2:-}"
+        set +e
+        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" KILL="$dir/kill" RESTORE_STOP_TICKS=3 \
+            RESTORE_AGENT_PLIST="$dir/agent.plist" RESTORE_OWNER_LOCK="$dir/hardware-owner.lock" remove_restore_agent "${2:-}" 2>"$dir/stderr"
+        echo "status=$?" > "$dir/status"
     )
 }
 C="$WORK/agent-uninstall"
@@ -1234,6 +1302,7 @@ run_agent_uninstall "$C" 502 "  502 $LW
 bootout gui/503/$AGENT_LABEL_RESTORE" ] || fail "uninstall restore agent bootout: $(cat "$C/launchctl.log")"
 [ ! -e "$C/agent.plist" ] || fail "uninstall left the restore agent plist"
 [ ! -e "$C/hardware-owner.lock" ] || fail "uninstall left the hardware-owner lock"
+[ ! -s "$C/kill.log" ] && grep -q status=0 "$C/status" || fail "uninstall signalled something with no agent running"
 C="$WORK/agent-uninstall-nouid"
 run_agent_uninstall "$C" ""
 [ ! -e "$C/launchctl.log" ] && [ ! -e "$C/agent.plist" ] && [ ! -e "$C/hardware-owner.lock" ] \
@@ -1242,21 +1311,43 @@ run_agent_uninstall "$C" ""
 (
     # shellcheck source=/dev/null
     . "$UNINSTALL"
-    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$C/launchctl" PS="$C/ps" PGREP="$C/pgrep" \
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$C/launchctl" PS="$C/ps" KILL="$C/kill" \
         RESTORE_AGENT_PLIST="$C/agent.plist" RESTORE_OWNER_LOCK="$C/hardware-owner.lock" remove_restore_agent ""
 ) || fail "uninstall fails when the agent files are already gone"
+# a lingering agent is ended (TERM, or KILL when it ignores TERM) before anything is removed
+C="$WORK/agent-uninstall-term"
+run_agent_uninstall "$C" 502 "  502 $LW" term
+[ "$(cat "$C/kill.log")" = "-TERM 4242" ] && grep -q status=0 "$C/status" && [ ! -e "$C/agent.plist" ] && [ ! -e "$C/hardware-owner.lock" ] \
+    || fail "uninstall: a lingering agent was not ended with TERM before removal: $(cat "$C/kill.log")"
+C="$WORK/agent-uninstall-kill"
+run_agent_uninstall "$C" 502 "  502 $LW" kill
+[ "$(cat "$C/kill.log")" = "-TERM 4242
+-KILL 4242" ] && grep -q status=0 "$C/status" && [ ! -e "$C/agent.plist" ] \
+    || fail "uninstall: an agent that ignores TERM was not killed: $(cat "$C/kill.log")"
+# the window and look-alikes are never signalled
+for f in "$WORK"/agent-uninstall-*/kill.log; do
+    ! grep -v ' 4242$' "$f" | grep -q . || fail "uninstall signalled a process that is not the restore agent: $f"
+done
+# an agent that cannot be ended: clear message, status 1, plist and lock stay
+C="$WORK/agent-uninstall-stuck"
+run_agent_uninstall "$C" 502 "  502 $LW" never
+grep -q status=1 "$C/status" && [ -e "$C/agent.plist" ] && [ -e "$C/hardware-owner.lock" ] \
+    || fail "uninstall: an agent that cannot be ended must leave the plist and the lock in place"
+grep -q 'could not be stopped' "$C/stderr" && grep -q '4242' "$C/stderr" || fail "uninstall: no clear message for an agent that cannot be ended: $(cat "$C/stderr")"
+# the uninstaller stops, before removing anything, when removal fails
+grep -q '^remove_restore_agent "\$REAL_UID" || {$' "$UNINSTALL" || fail "uninstall does not stop when the agent cannot be ended"
 # Without the test switch the overrides are ignored: the real paths are used.
 grep -q '"$(test_override RESTORE_AGENT_PLIST "/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist")"' "$UNINSTALL" \
     || fail "uninstall removes the restore agent from somewhere else"
 grep -q '^RESTORE_OWNER_LOCK_DEFAULT="/Library/Application Support/Maestro/hardware-owner.lock"$' "$UNINSTALL" \
     || fail "uninstall removes the lock from somewhere else"
-REMOVE_LINE="$(grep -n '^remove_restore_agent "\$REAL_UID"$' "$UNINSTALL" | cut -d: -f1)"
+REMOVE_LINE="$(grep -n '^remove_restore_agent "\$REAL_UID" || {$' "$UNINSTALL" | cut -d: -f1)"
 UPKILL_LINE="$(grep -n '^pkill -x MaestroApp' "$UNINSTALL" | head -1 | cut -d: -f1)"
 [ -n "$REMOVE_LINE" ] && [ "$CHECK_LINE" -lt "$REMOVE_LINE" ] && [ "$REMOVE_LINE" -lt "$UPKILL_LINE" ] \
     || fail "uninstall: restore agent removal is not after the Apogee check and before the app is stopped"
 grep -q '/Library/LaunchAgents/com.danielraffel.Maestro.restore.plist' "$UNINSTALL" \
     && grep -q '/Library/Application Support/Maestro/hardware-owner.lock' "$UNINSTALL" \
     || fail "uninstall does not list the restore agent and the lock"
-ok "uninstall: unloads the agent for every logged-in user, removes its plist and the hardware-owner lock, after the Apogee check and before stopping Maestro"
+ok "uninstall: unloads the agent for every logged-in user, ends a lingering agent (verified), removes the plist and lock only after it is gone, and removes nothing when it cannot be ended"
 
 echo "Installer tool tests passed ($PASS)"

@@ -501,13 +501,55 @@ restore_agent_uids() {
     } | sort -un || true
 }
 
-# True while a headless restore process (any user) is running.
+# The pids of the headless restore processes (any user), verified by the whole
+# command line: the installed executable's exact path followed by exactly
+# --restore-saved-state. The Maestro window (the same path with no argument),
+# other arguments and look-alike paths are never matched.
+RESTORE_AGENT_EXE="/Applications/Maestro.app/Contents/MacOS/MaestroApp"
+restore_agent_pids() {
+    "$(test_override PS /bin/ps)" -axo pid=,args= 2>/dev/null | while read -r pid args; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        if [ "$args" = "$RESTORE_AGENT_EXE --restore-saved-state" ]; then echo "$pid"; fi
+    done || true
+}
+
 restore_agent_running() {
-    "$(test_override PGREP /usr/bin/pgrep)" -f -- 'MaestroApp --restore-saved-state' >/dev/null 2>&1
+    [ -n "$(restore_agent_pids)" ]
+}
+
+# Waits, bounded (about 10 s), until no restore process is left. True when gone.
+wait_restore_agent_gone() {
+    local ticks=0 max
+    max="$(test_override RESTORE_STOP_TICKS 20)"
+    while restore_agent_running && [ "$ticks" -lt "$max" ]; do
+        sleep 0.5
+        ticks=$((ticks + 1))
+    done
+    ! restore_agent_running
+}
+
+# Ends any restore process still alive after its job was unloaded: TERM, wait,
+# KILL, wait. Fails (1) when one cannot be ended.
+end_restore_agent() {
+    local pid kill
+    kill="$(test_override KILL /bin/kill)"
+    wait_restore_agent_gone && return 0
+    for pid in $(restore_agent_pids); do
+        restore_log "restore agent process $pid is still running; sending TERM"
+        "$kill" -TERM "$pid" 2>/dev/null || true
+    done
+    wait_restore_agent_gone && return 0
+    for pid in $(restore_agent_pids); do
+        restore_log "restore agent process $pid ignored TERM; sending KILL"
+        "$kill" -KILL "$pid" 2>/dev/null || true
+    done
+    wait_restore_agent_gone && return 0
+    restore_log "restore agent process $(restore_agent_pids | tr '\n' ' ')could not be ended"
+    return 1
 }
 
 stop_restore_agent() {
-    local uid launchctl ticks max
+    local uid launchctl
     launchctl="$(test_override LAUNCHCTL /bin/launchctl)"
     for uid in $(restore_agent_uids); do
         if "$launchctl" print "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1; then
@@ -516,18 +558,9 @@ stop_restore_agent() {
                 || restore_log "could not unload the restore agent for uid $uid"
         fi
     done
-    # bootout stops the job; make sure the process is gone before the app is
-    # replaced. Bounded (about 10 s); the kill of any MaestroApp below follows.
-    max="$(test_override RESTORE_STOP_TICKS 20)"
-    ticks=0
-    while restore_agent_running && [ "$ticks" -lt "$max" ]; do
-        sleep 0.5
-        ticks=$((ticks + 1))
-    done
-    if restore_agent_running; then
-        restore_log "the restore agent process is still running after the wait; continuing"
-    fi
-    return 0
+    # bootout stops the job; the process must be gone before the app is
+    # replaced (a live one would keep the old lock and the old binary).
+    end_restore_agent
 }
 
 main() {
@@ -561,7 +594,11 @@ original_apogee_gate || exit 1
 # ── 4. Kill running Maestro app ─────────────────────────────────────────────
 # The restore agent first (a headless MaestroApp; the kill below stops a run
 # in progress, for every user).
-stop_restore_agent
+stop_restore_agent || {
+    echo "[preinstall] ERROR: the Maestro background restore process could not be ended; nothing was replaced." >> "$LOG"
+    echo "Symphony Maestro was not installed: its background restore process could not be stopped. Restart your Mac, then run this installer again." >&2
+    exit 1
+}
 if pgrep -x MaestroApp > /dev/null 2>&1; then
     echo "[preinstall] Killing running Maestro app..." >> "$LOG"
     # SIGTERM runs Maestro's normal quit (it turns Identify lights off, at most
