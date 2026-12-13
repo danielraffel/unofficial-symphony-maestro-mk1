@@ -222,6 +222,12 @@ struct ContentView: View {
             // Find the Symphony from a background thread now that the window is
             // up, and connect to it (0.9.8; see AppState.completeLaunchDiscovery).
             appState.startControlOnlyMonitoring()
+            // One Maestro writes to the unit: a headless restore the login
+            // agent started with the app closed stops first (bounded wait;
+            // RestoreOwnership.swift). Held until Maestro quits.
+            if appState.restoreOwnership == nil {
+                appState.restoreOwnership = await RestoreOwnershipLock.acquireForApp()
+            }
             await appState.completeLaunchDiscovery()
             // Auto-switch to Symphony when it's plugged in (device-list listener).
             appState.installHardwareDeviceListener()

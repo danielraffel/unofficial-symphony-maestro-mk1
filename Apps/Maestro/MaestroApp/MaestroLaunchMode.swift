@@ -5,9 +5,15 @@ import SystemExtensions
 enum MaestroLaunchMode {
     case app
     case deactivateDriver
+    /// The login agent's headless restore (`HeadlessRestore`).
+    case restoreSavedState
 
     init(arguments: [String]) {
-        self = arguments == ["--deactivate-driver"] ? .deactivateDriver : .app
+        switch arguments {
+        case ["--deactivate-driver"]: self = .deactivateDriver
+        case [HeadlessRestore.argument]: self = .restoreSavedState
+        default: self = .app
+        }
     }
 }
 
@@ -18,6 +24,8 @@ enum MaestroEntryPoint {
         switch MaestroLaunchMode(arguments: Array(CommandLine.arguments.dropFirst())) {
         case .deactivateDriver:
             DriverDeactivation.run()
+        case .restoreSavedState:
+            HeadlessRestore.run()
         case .app:
             MaestroApp.main()
         }

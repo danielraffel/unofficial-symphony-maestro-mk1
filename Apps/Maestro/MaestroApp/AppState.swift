@@ -1097,6 +1097,11 @@ final class AppState: @unchecked Sendable {
                     await self.serviceConverterRoutingAfterHealth(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
+                    // Headless: done once nothing is owed on this connection.
+                    if self.headlessRestore, self.headlessRestoreSettled(tb) {
+                        self.finishHeadless(.restored)
+                        break
+                    }
                     if failures > 0 {
                         print("[Maestro] ThunderBridge health probe recovered")
                         Self.tbLog.notice("probe recovered after \(failures) failures")
@@ -2997,6 +3002,8 @@ final class AppState: @unchecked Sendable {
     private func applyPendingAutoSwitch() {
         guard pendingAutoSwitchAfterReconnect else { return }
         pendingAutoSwitchAfterReconnect = false
+        // The headless restore never changes the Mac's default output.
+        guard !headlessRestore else { return }
         guard UserDefaults.standard.object(forKey: "autoSwitchToSymphony") as? Bool ?? true else { return }
         guard connectionMode == .hardware else { return }
         switch transportType {
@@ -3259,6 +3266,18 @@ final class AppState: @unchecked Sendable {
 
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
+    /// The headless restore the login agent runs with the app closed
+    /// (`HeadlessRestore`, `runHeadlessRestore`): ThunderBridge/PCIe only, no
+    /// window, no meters, no Mac volume sync, no default-device switch.
+    /// False in the app.
+    @ObservationIgnored var headlessRestore = false
+    /// Why the headless restore ended; nil while it runs (and in the app).
+    @ObservationIgnored var headlessOutcome: HeadlessRestoreOutcome?
+    /// Called once with that outcome. The entry point exits the process.
+    @ObservationIgnored var headlessFinish: (@MainActor (HeadlessRestoreOutcome) -> Void)?
+    /// The app's hold on the unit against the headless restore
+    /// (`RestoreOwnershipLock`); nil when a headless run did not let go in time.
+    @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
     private var launchDiscoveryInProgress = false
     /// What the launch discovery found, reused by the device-list listener and the
     /// ThunderBridge watch so they do not ask Core Audio again straight away.
@@ -3468,7 +3487,7 @@ final class AppState: @unchecked Sendable {
     /// Connect to the preferred device the launch discovery found: the code that
     /// was the second half of init, unchanged. Returns whether a Symphony was found.
     @MainActor
-    private func connectAtLaunch(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) -> Bool {
+    func connectAtLaunch(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) -> Bool {
         if let pref = Self.preferredDevice(in: discovered) {
             // A control-only poll can finish while Core Audio is still
             // enumerating. Retire its gate before the discovered audio device
@@ -3534,7 +3553,7 @@ final class AppState: @unchecked Sendable {
             // Both transports draw their meters from hardware (FPGA meter DMA on
             // ThunderBridge, TDM 0x30 on USB), so the tap is off unless a user opts in.
             let meterCA = CoreAudioDeviceConnection(identifier: identifier, audioDeviceID: audioDeviceID)
-            if Self.softwareMeteringOptedIn {
+            if Self.softwareMeteringOptedIn && !headlessRestore {
                 meterCA.startSoftwareMetering()
                 print("[Maestro] AppState.init: Software metering started (\(best.transportType.displayName))")
             }
@@ -4689,6 +4708,17 @@ final class AppState: @unchecked Sendable {
                     self.aspDeviceID = audioDeviceID
                     print("[Maestro] reconnect TB timing health: rate=\(health.sampleRate) frame=\(health.frameReadback)/\(health.expectedFrame) latency=\(health.inputLatency)/\(health.outputLatency) safety=\(health.inputSafety)/\(health.outputSafety) int=0x\(String(health.intStatus, radix: 16)) xlink=0x\(String(health.xlinkStatus, radix: 16))")
                     self.applyPendingAutoSwitch()
+                    // Headless: the Symphony came on after the restore started
+                    // waiting for it. Still only on a driver that holds no
+                    // app state (`headlessDriverVerdict`).
+                    if headlessRestore, let verdict = await headlessDriverVerdict(tbDevice) {
+                        finishHeadless(verdict)
+                        return
+                    }
+                } else if headlessRestore {
+                    // Headless is ThunderBridge/PCIe only.
+                    finishHeadless(.notThunderBridge)
+                    return
                 } else {
                     // Nothing is sent to a unit that is still starting up.
                     await waitForUSBUnitToSettle()
@@ -4721,7 +4751,7 @@ final class AppState: @unchecked Sendable {
 
                 guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
                 let meterCA = CoreAudioDeviceConnection(identifier: identifier, audioDeviceID: audioDeviceID)
-                if Self.softwareMeteringOptedIn { meterCA.startSoftwareMetering() }
+                if Self.softwareMeteringOptedIn && !headlessRestore { meterCA.startSoftwareMetering() }
                 self.meterDevice = meterCA
 
                 suppressMacVolumeOverlay()
@@ -4749,7 +4779,7 @@ final class AppState: @unchecked Sendable {
                 return
             }
 
-            if discovered.isEmpty, await connectControlOnlyIfPresent() {
+            if discovered.isEmpty, !headlessRestore, await connectControlOnlyIfPresent() {
                 guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
                 viewReloadToken = UUID()
                 return
@@ -4797,6 +4827,8 @@ final class AppState: @unchecked Sendable {
     func startMeterPolling() {
         guard !hardwareWritesSuspended else { return }
         guard !isControlOnlyUnit else { return }
+        // No window to show meters in.
+        guard !headlessRestore else { return }
         meterPollingTask?.cancel()
         syncPort2ConverterMeterLevels()
         startUSBHealthTick()
@@ -6082,8 +6114,9 @@ final class AppState: @unchecked Sendable {
     /// from before (it read -28 dB with the unit at -52, 2026-11-25), so it is
     /// given Maestro's level rather than the other way round.
     func startASPVolumeSync(adoptMacLevel: Bool = true) {
-        // Tests never listen to or set a real device's volume.
-        guard !TestEnvironment.isRunningTests, !isControlOnlyUnit else { return }
+        // Tests never listen to or set a real device's volume, nor does the
+        // headless restore (it exits once the saved state is on the unit).
+        guard !TestEnvironment.isRunningTests, !isControlOnlyUnit, !headlessRestore else { return }
         if transportType == .thunderbolt {
             // Thunderbolt: aspDeviceID was set to the ThunderBridge device in init().
             // Media keys change this device's volume directly — listen to VolumeDecibels.

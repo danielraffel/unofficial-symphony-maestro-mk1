@@ -60,7 +60,9 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     private var held = [false, false]
     private var connected = true
 
-    public let hardwareWriteGate = HardwareWriteGate()
+    /// The client's gate; per process in the real driver client, so a new
+    /// one comes with `simulateNewClientProcess`.
+    public private(set) var hardwareWriteGate = HardwareWriteGate()
     /// Return true to make this write fail (it does not land and is not logged).
     public var shouldFail: (@Sendable (Command) -> Bool)?
     /// Called after each write that landed, outside the driver's lock.
@@ -179,6 +181,12 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
             events.append(.driverState(feeds: feeds))
         }
     }
+    /// Another process opens its own client on the same running driver
+    /// (the app after the headless restore let go): a new, open write gate.
+    public func simulateNewClientProcess() {
+        lock.withLock { hardwareWriteGate = HardwareWriteGate() }
+    }
+
     /// A new driver instance.
     public func simulateDriverRestart() {
         lock.withLock {
