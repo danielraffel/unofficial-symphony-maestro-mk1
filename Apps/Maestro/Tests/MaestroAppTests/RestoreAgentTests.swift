@@ -67,7 +67,8 @@ struct RestoreAgentTests {
                            knownIdentity: @escaping () -> UInt64? = { 0xF2C0_7001 },
                            onConsole: @escaping () -> Bool = { true },
                            store: DeviceSettingsStore = DeviceSettingsStore(),
-                           backoffCap: Duration = .seconds(1)) -> RestoreAgent {
+                           backoffCap: Duration = .seconds(1),
+                           audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true }) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
             await RestoreOwnershipLock.waitForLockNotingHolder(at: url, holdOff: holdOff, poll: .milliseconds(5))
@@ -111,6 +112,7 @@ struct RestoreAgentTests {
         env.identityWait = .milliseconds(50)
         env.appRemoved = { false }
         env.onConsole = onConsole
+        env.audioDeviceCurrent = audioDeviceCurrent
         let agent = RestoreAgent(environment: env)
         agent.onAppRemoved = {}
         return agent
@@ -930,6 +932,49 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
+    /// 2026-12-12 19:53: `killall coreaudiod` while the agent was owner; the
+    /// device came back with a new AudioDeviceID and the agent kept the old one.
+    @Test("Core Audio restarts while owner: the connection is made again, adopted with nothing written, and key changes are saved on the new one")
+    func coreAudioRestartReadopts() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 30)
+        let driver = FakeThunderboltDriver()
+        seedUnitLevels(driver, 30, headphones: 30)
+        let counter = Counter()
+        let stale = AgentStaleStates()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store,
+                              audioDeviceCurrent: { !stale.contains($0) })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let before = try #require(counter.states.last)
+        #expect(await until { before.headlessRecordsMonitorChanges })
+        let connects = counter.connects
+        let mark = driver.sent.count
+        // coreaudiod restarts: the connection's device ID names nothing now.
+        stale.add(before)
+        #expect(await until { counter.connects > connects && agent.phase == .ownerIdle && count(agent, .adopt) == 1 })
+        #expect(!before.headlessRecordsMonitorChanges, "tracking on the old ID stopped")
+        let after = try #require(counter.states.last)
+        #expect(after !== before)
+        #expect(await until { after.headlessRecordsMonitorChanges }, "tracking resumed on the new connection")
+        #expect(count(agent, .fresh) == 1, "the same driver instance is never restored again")
+        #expect(driver.sent.count == mark, "nothing sent to the unit: \(driver.sent[mark...])")
+        // A later key change is saved through the new connection; one seen
+        // on the old state is not.
+        before.adoptObservedThunderboltMacVolume(-10)
+        #expect(seed.savedMonitorLevel(.speakers) == 30)
+        seedUnitLevels(driver, 18, headphones: 30)
+        after.adoptObservedThunderboltMacVolume(-18)
+        #expect(seed.savedMonitorLevel(.speakers) == 18)
+        await stop(run)
+    }
+
     // MARK: Two users (decision F)
 
     @Test("a session not at the screen never takes the lock or connects; it does once it is")
@@ -1035,4 +1080,12 @@ final class AgentConsoleFlag: @unchecked Sendable {
         get { lock.withLock { flag } }
         set { lock.withLock { flag = newValue } }
     }
+}
+
+/// States whose Core Audio device ID has gone stale (a coreaudiod restart).
+@MainActor
+final class AgentStaleStates {
+    private var ids: Set<ObjectIdentifier> = []
+    func add(_ state: AppState) { ids.insert(ObjectIdentifier(state)) }
+    func contains(_ state: AppState) -> Bool { ids.contains(ObjectIdentifier(state)) }
 }

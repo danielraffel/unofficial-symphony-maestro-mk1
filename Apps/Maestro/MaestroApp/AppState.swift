@@ -2752,7 +2752,7 @@ final class AppState: @unchecked Sendable {
     private var knownSymphonyDeviceIDs: Set<AudioDeviceID> = []
     /// The CoreAudio device ID currently backing the app's active hardware connection.
     /// Used to invalidate the UI immediately when that device disappears.
-    private var activeAudioDeviceID: AudioDeviceID?
+    private(set) var activeAudioDeviceID: AudioDeviceID?
     /// Last default-output ID observed by the device-list listener. Capturing
     /// this before CoreAudio finishes its removal fallback lets us distinguish
     /// "Symphony was the default and vanished" from an unrelated device event.

@@ -1,5 +1,6 @@
 import Darwin
 import notify
+import CoreAudio
 import Foundation
 import IOKit
 
@@ -33,6 +34,14 @@ enum HeadlessRestore {
         // The card or its driver came or went: look again now.
         watcher = DriverArrivalWatcher(matches: Array(AutoLaunchManager.pciMatches().values)) {
             MainActor.assumeIsolated { Self.agent?.noteDriverEvent() }
+        }
+        // Core Audio's device list: the signal the window uses for "audio
+        // device removed" and a coreaudiod restart (new device IDs).
+        var devices = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devices, DispatchQueue.main) { _, _ in
+            MainActor.assumeIsolated { Self.agent?.noteAudioDevicesChanged() }
         }
         Task { @MainActor in await agent.run() }
         dispatchMain()

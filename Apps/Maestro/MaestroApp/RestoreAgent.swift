@@ -1,3 +1,4 @@
+import CoreAudio
 import CoreGraphics
 import Foundation
 import MaestroCore
@@ -71,6 +72,10 @@ final class RestoreAgent {
         var lostAfter = 3
         /// Whether this login session is the one at the screen.
         var onConsole: () -> Bool = RestoreAgent.sessionOnConsole
+        /// Whether the connection's Core Audio device is still the one it
+        /// was made with. A coreaudiod restart gives the device a new
+        /// AudioDeviceID; the old one names nothing, or another device.
+        var audioDeviceCurrent: @MainActor (AppState) -> Bool = RestoreAgent.audioDeviceStillPresent
         /// The app was removed: end for good (exit 0, launchd does not restart).
         var appRemoved: () -> Bool = {
             guard let path = Bundle.main.executablePath else { return false }
@@ -118,6 +123,14 @@ final class RestoreAgent {
     }
 
     // MARK: Events
+
+    /// Core Audio's device list changed (a device came or went, or
+    /// coreaudiod restarted and every device has a new ID): check the
+    /// connection's device now rather than at the next idle look.
+    func noteAudioDevicesChanged() {
+        AppState.restoreNote("Core Audio's device list changed")
+        wake()
+    }
 
     /// An IOKit match or termination for the card: look again now.
     func noteDriverEvent() {
@@ -311,6 +324,18 @@ final class RestoreAgent {
         var liveReads = 0
         while !Task.isCancelled, !yielding {
             guard stillOnConsole() else { return }
+            // As the window does on "audio device removed while hardware":
+            // drop the connection and make it again with the device's new
+            // ID. The driver instance is the same, so `evaluate` adopts
+            // (same nonce: nothing written) and level tracking resumes on
+            // the new ID.
+            guard environment.audioDeviceCurrent(state) else {
+                enter(.unitOff, "the ThunderBridge audio device \(state.activeAudioDeviceID.map(String.init) ?? "?") went away or Core Audio restarted; connecting again")
+                closeConnection()
+                // Look for it again at the fast rate while Core Audio comes back.
+                burstLeft = environment.burstLength
+                return
+            }
             guard let reading = await state.headlessReadDriver(tb) else {
                 misses += 1
                 if misses >= environment.lostAfter {
@@ -457,6 +482,21 @@ final class RestoreAgent {
         // Restored first (the quieter of the saved and the unit's boot
         // level), then changes are saved again.
         state.headlessStartRecordingMonitorChanges(tb)
+    }
+
+    /// The connection's AudioDeviceID still names a device with the UID it
+    /// was found with (one HAL property read, no bus traffic).
+    static func audioDeviceStillPresent(_ state: AppState) -> Bool {
+        guard let tb = state.device as? ThunderboltDeviceConnection,
+              let id = state.activeAudioDeviceID, id != kAudioObjectUnknown else { return true }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &uid) == noErr,
+              let value = uid?.takeRetainedValue() else { return false }
+        return (value as String) == tb.identifier.deviceUID
     }
 
     /// The console user's session (kCGSessionOnConsoleKey); true when it
