@@ -27,27 +27,27 @@ struct RestoreAgentPlistTests {
         #expect((plist["ThrottleInterval"] as? Int ?? 0) >= 5)
     }
 
-    @Test("no KeepAlive: a run that ends is not restarted")
-    func noKeepAlive() throws {
+    @Test("resident: launchd restarts it after a crash or a non-zero exit, never after exit 0")
+    func keepAliveOnFailureOnly() throws {
         let plist = try agent()
-        #expect(plist["KeepAlive"] == nil)
+        let keepAlive = try #require(plist["KeepAlive"] as? [String: Any])
+        #expect(keepAlive.count == 1)
+        #expect(keepAlive["SuccessfulExit"] as? Bool == false)
+        #expect(plist["ThrottleInterval"] as? Int == 30)
+        #expect(plist["ProcessType"] as? String == "Background")
+        #expect(plist["AssociatedBundleIdentifiers"] as? String == "com.danielraffel.maestro")
     }
 
-    @Test("the PCI matches are the auto-launch agent's, each marked for XPC launch events")
-    func pciMatchesEqualAutoLaunch() throws {
+    @Test("no LaunchEvents: the process watches for the driver itself")
+    func noLaunchEvents() throws {
         let plist = try agent()
-        let events = try #require(plist["LaunchEvents"] as? [String: Any])
-        #expect(Set(events.keys) == [HeadlessRestore.iokitStream])
-        let matches = try #require(events[HeadlessRestore.iokitStream] as? [String: [String: Any]])
-        let expected = AutoLaunchManager.pciMatches()
-        #expect(Set(matches.keys) == Set(expected.keys))
-        for (name, match) in matches {
-            // xpc_events(3): required, and filtered out before IOKit matches.
-            #expect(match["IOMatchLaunchStream"] as? Bool == true, "\(name)")
-            var rest = match
-            rest["IOMatchLaunchStream"] = nil
-            let wanted = try #require(expected[name])
-            #expect(NSDictionary(dictionary: rest).isEqual(to: wanted), "\(name)")
-        }
+        #expect(plist["LaunchEvents"] == nil)
+    }
+
+    @Test("launchd output goes nowhere; the process keeps its own log")
+    func outputDiscarded() throws {
+        let plist = try agent()
+        #expect(plist["StandardOutPath"] as? String == "/dev/null")
+        #expect(plist["StandardErrorPath"] as? String == "/dev/null")
     }
 }

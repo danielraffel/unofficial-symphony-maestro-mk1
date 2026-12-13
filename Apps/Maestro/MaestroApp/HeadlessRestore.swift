@@ -1,72 +1,45 @@
 import Darwin
 import notify
 import Foundation
-import XPC
+import IOKit
 
-/// `MaestroApp --restore-saved-state`: what the login agent
-/// (Installer/LaunchAgents/com.danielraffel.Maestro.restore.plist) runs at
-/// login and when the ThunderBridge or PCIe card appears. With the app
-/// closed, it puts the saved routing and card mixers on a driver that has
-/// just started (`AppState.runHeadlessRestore`) and exits. No window, no
-/// Dock icon, no update check.
+/// `MaestroApp --restore-saved-state`: the resident background restore
+/// agent that launchd runs for the login session
+/// (Installer/LaunchAgents/com.danielraffel.Maestro.restore.plist). No
+/// window, no Dock icon, no update check. The work is `RestoreAgent`.
+///
+/// Exit status: 0 only when the app has been removed (launchd does not
+/// restart it). SIGTERM keeps its default action (the process ends by the
+/// signal), so when the app ends a stuck agent, launchd starts it again and
+/// it waits for the lock the app holds.
 @MainActor
 enum HeadlessRestore {
     static let argument = "--restore-saved-state"
     static let agentLabel = "com.danielraffel.Maestro.restore"
-    /// The stream the agent's LaunchEvents name (man xpc_events). Events
-    /// that arrive while the run is alive are consumed by the same handler.
-    static let iokitStream = "com.apple.iokit.matching"
 
-    /// Kept for the life of the process; the kernel releases it at exit.
-    private static var ownership: RestoreOwnershipLock?
-    private static var state: AppState?
+    private static var agent: RestoreAgent?
     private static var yieldToken: Int32 = 0
+    private static var watcher: DriverArrivalWatcher?
 
     static func run() -> Never {
-        // launchd started this job for an IOKit match (or at load): check in
-        // for the stream before anything else, as launchd.plist(5) and
-        // xpc_events(3) require of a job with LaunchEvents. The event is
-        // consumed by being delivered here; the restore looks for the
-        // device itself.
-        xpc_set_event_stream_handler(iokitStream, DispatchQueue.main) { event in
-            let name = xpc_dictionary_get_string(event, XPC_EVENT_KEY_NAME).map { String(cString: $0) } ?? "?"
-            AppState.restoreLog.notice("headless restore: IOKit event \(name, privacy: .public)")
-            // A card that came back while this run waits for the Symphony.
-            MainActor.assumeIsolated { Self.state?.headlessNoteDeviceEvent() }
-        }
         sendOutputToLogFile()
-        guard let lock = RestoreOwnershipLock.tryAcquire() else {
-            exit(with: .appOwnsUnit)
+        let agent = RestoreAgent()
+        Self.agent = agent
+        // The app (any user's) wants the unit.
+        notify_register_dispatch(RestoreOwnershipLock.yieldNotificationName, &yieldToken, DispatchQueue.main) { _ in
+            MainActor.assumeIsolated { Self.agent?.requestYield() }
         }
-        ownership = lock
-        // Cheap first: a Mac without a ThunderBridge or PCIe card exits
-        // before Core Audio is asked anything.
-        guard SystemExtensionInstaller.shared.isThunderBridgePresent() else {
-            exit(with: .notThunderBridge)
+        // The card or its driver came or went: look again now.
+        watcher = DriverArrivalWatcher(matches: Array(AutoLaunchManager.pciMatches().values)) {
+            MainActor.assumeIsolated { Self.agent?.noteDriverEvent() }
         }
-        let state = AppState()
-        state.headlessRestore = true
-        state.headlessFinish = { exit(with: $0) }
-        Self.state = state
-        // The app wants the unit: stop before the next command.
-        notify_register_dispatch(RestoreOwnershipLock.yieldNotificationName(), &yieldToken, DispatchQueue.main) { _ in
-            MainActor.assumeIsolated { Self.state?.yieldHeadlessRestore() }
-        }
-        Task { @MainActor in await state.runHeadlessRestore() }
+        Task { @MainActor in await agent.run() }
         dispatchMain()
     }
 
-    /// Every outcome is a normal end (launchd does not relaunch the job for
-    /// it); the reason is in the log.
-    private static func exit(with outcome: HeadlessRestoreOutcome) -> Never {
-        AppState.restoreLog.notice("headless restore: exit (\(outcome.rawValue, privacy: .public))")
-        print("[Maestro] Headless restore: exit (\(outcome.rawValue))")
-        fflush(stdout)
-        Darwin.exit(EXIT_SUCCESS)
-    }
-
     /// ~/Library/Logs/Maestro/restore-agent.log, started afresh when it has
-    /// grown past 1 MB. The app's own `[Maestro]` lines land there.
+    /// grown past 1 MB. launchd sends the job's output to /dev/null; the
+    /// app's own `[Maestro]` lines land here instead.
     private static func sendOutputToLogFile() {
         let folder = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Maestro", isDirectory: true)
@@ -80,6 +53,50 @@ enum HeadlessRestore {
         dup2(fd, STDERR_FILENO)
         close(fd)
         setvbuf(stdout, nil, _IOLBF, 0)
-        print("[Maestro] Headless restore: started \(Date()) pid \(getpid())")
+        print("[Maestro] restore agent: started \(Date()) pid \(getpid())")
+    }
+}
+
+/// IOKit first-match and terminate notifications for the ThunderBridge/PCIe
+/// card's PCI function, in process (no launchd LaunchEvents). Only wakes the
+/// agent; it reads nothing from the card.
+final class DriverArrivalWatcher {
+    private let port: IONotificationPortRef?
+    private var iterators: [io_iterator_t] = []
+    private let onEvent: () -> Void
+
+    init(matches: [[String: Any]], onEvent: @escaping () -> Void) {
+        self.onEvent = onEvent
+        port = IONotificationPortCreate(kIOMainPortDefault)
+        guard let port else { return }
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { context, iterator in
+            guard let context else { return }
+            let watcher = Unmanaged<DriverArrivalWatcher>.fromOpaque(context).takeUnretainedValue()
+            DriverArrivalWatcher.drain(iterator)
+            watcher.onEvent()
+        }
+        for match in matches {
+            for type in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+                var iterator: io_iterator_t = 0
+                // IOServiceAddMatchingNotification consumes one reference.
+                let dictionary = match as NSDictionary as CFDictionary
+                guard IOServiceAddMatchingNotification(port, type, dictionary, callback, context,
+                                                       &iterator) == KERN_SUCCESS else { continue }
+                // Arm the notification; what is already there is not an event.
+                Self.drain(iterator)
+                iterators.append(iterator)
+            }
+        }
+    }
+
+    deinit {
+        for iterator in iterators { IOObjectRelease(iterator) }
+        if let port { IONotificationPortDestroy(port) }
+    }
+
+    private static func drain(_ iterator: io_iterator_t) {
+        while case let object = IOIteratorNext(iterator), object != 0 { IOObjectRelease(object) }
     }
 }

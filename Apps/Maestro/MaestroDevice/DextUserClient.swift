@@ -127,9 +127,10 @@ public final class DextUserClient: @unchecked Sendable {
         payload: Data = Data(),
         port: UInt8 = 0
     ) throws {
-        try hardwareWriteGate.check()
-        try requestSerializer.withWrite {
-            try sendVendorCommandUnserialized(command: command, value: value, payload: payload, port: port)
+        try hardwareWriteGate.admitted {
+            try requestSerializer.withWrite {
+                try sendVendorCommandUnserialized(command: command, value: value, payload: payload, port: port)
+            }
         }
     }
 
@@ -189,7 +190,8 @@ public final class DextUserClient: @unchecked Sendable {
     /// channels; older/unknown dexts never receive this selector.
     @discardableResult
     public func setMonitorDevice(_ unit: DeviceUnit) -> Bool {
-        guard hardwareWriteGate.allowsWrites else { return false }
+        guard hardwareWriteGate.beginWrite() else { return false }
+        defer { hardwareWriteGate.endWrite() }
         lock.lock()
         let conn = extendedSelectorConnectionLocked()
         lock.unlock()
@@ -219,7 +221,8 @@ public final class DextUserClient: @unchecked Sendable {
     /// 142 on is asked; an older or unknown one never receives the selector.
     @discardableResult
     public func setMonitorOutput(_ output: KeyboardVolumeOutput, unit: DeviceUnit) -> Bool {
-        guard hardwareWriteGate.allowsWrites else { return false }
+        guard hardwareWriteGate.beginWrite() else { return false }
+        defer { hardwareWriteGate.endWrite() }
         lock.lock()
         let supported = KeyboardVolumeOutput.driverSupports(cachedDriverBuild.map { ServingDextBuild.build($0) })
         let conn = supported ? connection : IO_OBJECT_NULL
@@ -249,7 +252,9 @@ public final class DextUserClient: @unchecked Sendable {
     /// unknown one never receives the selector. Setting touches no hardware,
     /// but is still held back while hardware writes are suspended.
     public func vbus(_ channels: VBusChannels?) -> VBusState? {
-        if channels != nil, !hardwareWriteGate.allowsWrites { return nil }
+        let writing = channels != nil
+        if writing, !hardwareWriteGate.beginWrite() { return nil }
+        defer { if writing { hardwareWriteGate.endWrite() } }
         lock.lock()
         let supported = VBusChannels.driverSupports(cachedDriverBuild.map { ServingDextBuild.build($0) })
         let conn = supported ? connection : IO_OBJECT_NULL
@@ -481,7 +486,8 @@ public final class DextUserClient: @unchecked Sendable {
     /// driver has no such selector.
     @discardableResult
     public func setConverterConfig(_ config: UInt32) -> Bool {
-        guard hardwareWriteGate.allowsWrites else { return false }
+        guard hardwareWriteGate.beginWrite() else { return false }
+        defer { hardwareWriteGate.endWrite() }
         lock.lock()
         let conn = connection
         lock.unlock()
@@ -668,7 +674,8 @@ public final class DextUserClient: @unchecked Sendable {
     /// Selector 14 v1 updates host controls only. Unsupported drivers fail closed:
     /// never substitute a vendor write or AudioObjectSetPropertyData gain write.
     public func publishObservedMicGain(port: UInt8, channel: Int, lane: UInt32, gain: Double) -> Bool {
-        guard hardwareWriteGate.allowsWrites else { return false }
+        guard hardwareWriteGate.beginWrite() else { return false }
+        defer { hardwareWriteGate.endWrite() }
         guard port < 2, (0..<8).contains(channel), lane < 2, gain.isFinite,
               gain >= 0, gain <= (lane == 1 ? 65 : 85) else { return false }
         lock.lock(); let conn = extendedSelectorConnectionLocked(); lock.unlock()
@@ -682,7 +689,9 @@ public final class DextUserClient: @unchecked Sendable {
 
     /// Versioned selector 13; old drivers return unsupported (never emulate writes).
     public func loopSync(_ settings: LoopSyncSettings? = nil) throws -> LoopSyncState {
-        if settings != nil { try hardwareWriteGate.check() }
+        let writing = settings != nil
+        if writing, !hardwareWriteGate.beginWrite() { throw DeviceConnectionError.notConnected }
+        defer { if writing { hardwareWriteGate.endWrite() } }
         lock.lock(); let conn = extendedSelectorConnectionLocked(); lock.unlock()
         guard conn != IO_OBJECT_NULL else { throw DextUserClientError.notConnected }
         let input: [UInt32] = [Self.magic, 1, settings == nil ? 0 : 1, settings?.word ?? 0]

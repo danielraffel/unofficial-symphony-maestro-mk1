@@ -1537,8 +1537,9 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
 
     /// Ask the device for a port selection, as Audio MIDI Setup does.
     public func setPortSelection(_ selection: PortSelection) throws {
-        try dextClient.hardwareWriteGate.check()
-        try dextClient.writePortSelection(selection, deviceID: audioDeviceID)
+        try dextClient.hardwareWriteGate.admitted {
+            try dextClient.writePortSelection(selection, deviceID: audioDeviceID)
+        }
     }
 
     /// Follow the port selector, whoever changes it.

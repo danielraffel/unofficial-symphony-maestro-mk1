@@ -209,6 +209,15 @@ struct ContentView: View {
                 appState.initialSetupRestoreFinished = true
                 return
             }
+            // One process writes to the Symphony: before anything here can
+            // open a driver connection, the background restore agent hands
+            // the unit over (it drains its writes and lets go of the
+            // machine-wide lock, or is ended; bounded wait, never blocks the
+            // app for good: RestoreOwnership.swift). Held until Maestro quits.
+            if appState.restoreOwnership == nil, !TestEnvironment.isRunningTests {
+                appState.restoreOwnership = await RestoreOwnershipLock.acquireForApp().lock
+                if appState.restoreOwnership == nil { appState.keepTryingForRestoreOwnership() }
+            }
             // Keep the driver-update banner current after an activation
             // (DriverHandover.swift). Maestro never retires the old driver.
             appState.installDriverHandoverObserver()
@@ -222,12 +231,6 @@ struct ContentView: View {
             // Find the Symphony from a background thread now that the window is
             // up, and connect to it (0.9.8; see AppState.completeLaunchDiscovery).
             appState.startControlOnlyMonitoring()
-            // One Maestro writes to the unit: a headless restore the login
-            // agent started with the app closed stops first (bounded wait;
-            // RestoreOwnership.swift). Held until Maestro quits.
-            if appState.restoreOwnership == nil {
-                appState.restoreOwnership = await RestoreOwnershipLock.acquireForApp()
-            }
             await appState.completeLaunchDiscovery()
             // Auto-switch to Symphony when it's plugged in (device-list listener).
             appState.installHardwareDeviceListener()

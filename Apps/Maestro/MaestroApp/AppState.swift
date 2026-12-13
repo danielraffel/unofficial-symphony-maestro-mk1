@@ -1097,9 +1097,6 @@ final class AppState: @unchecked Sendable {
                     await self.serviceConverterRoutingAfterHealth(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
-                    // Headless: done once nothing is owed on this connection,
-                    // or given up after a bounded time.
-                    if self.headlessRestore, self.headlessCheckSettled(tb) { break }
                     if failures > 0 {
                         print("[Maestro] ThunderBridge health probe recovered")
                         Self.tbLog.notice("probe recovered after \(failures) failures")
@@ -3264,24 +3261,13 @@ final class AppState: @unchecked Sendable {
 
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
-    /// The headless restore the login agent runs with the app closed
-    /// (`HeadlessRestore`, `runHeadlessRestore`): ThunderBridge/PCIe only, no
-    /// window, no meters, no Mac volume sync, no default-device switch.
-    /// False in the app.
+    /// The background restore agent's state (`RestoreAgent`, issue 70):
+    /// ThunderBridge/PCIe only, no window, no meters, no Mac volume sync, no
+    /// default-device switch, no reconnect of its own (the agent connects and
+    /// writes only through `RestoreAgent`). False in the app.
     @ObservationIgnored var headlessRestore = false
-    /// Why the headless restore ended; nil while it runs (and in the app).
-    @ObservationIgnored var headlessOutcome: HeadlessRestoreOutcome?
-    /// Called once with that outcome. The entry point exits the process.
-    @ObservationIgnored var headlessFinish: (@MainActor (HeadlessRestoreOutcome) -> Void)?
-    /// When the headless restore began writing on a live endpoint, and how
-    /// long it may then take before it gives up (`headlessCheckSettled`).
-    @ObservationIgnored var headlessLiveSince: Date?
-    @ObservationIgnored var headlessSettleLimit: TimeInterval = 180
-    /// The headless restore's first discovery has finished: an IOKit event
-    /// from then on is a device that came back (`headlessNoteDeviceEvent`).
-    @ObservationIgnored var headlessDiscoveryDone = false
-    /// The app's hold on the unit against the headless restore
-    /// (`RestoreOwnershipLock`); nil when a headless run did not let go in time.
+    /// The app's hold on the machine-wide hardware owner lock
+    /// (`RestoreOwnershipLock`); nil when it went on without it.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
     private var launchDiscoveryInProgress = false
     /// What the launch discovery found, reused by the device-list listener and the
@@ -4539,6 +4525,8 @@ final class AppState: @unchecked Sendable {
     /// (`handleHardwareDeviceListChanged`); nil for any other reason.
     @MainActor
     func reconnectHardware(appeared: Set<AudioObjectID>? = nil) async {
+        // The restore agent connects only through `RestoreAgent`.
+        guard !headlessRestore else { return }
         if controlOnlySimulation != nil {
             if let unit = controlOnly, !controlOnlyBusy { await refreshControlOnlySettings(unit) }
             return
@@ -4713,20 +4701,6 @@ final class AppState: @unchecked Sendable {
                     self.aspDeviceID = audioDeviceID
                     print("[Maestro] reconnect TB timing health: rate=\(health.sampleRate) frame=\(health.frameReadback)/\(health.expectedFrame) latency=\(health.inputLatency)/\(health.outputLatency) safety=\(health.inputSafety)/\(health.outputSafety) int=0x\(String(health.intStatus, radix: 16)) xlink=0x\(String(health.xlinkStatus, radix: 16))")
                     self.applyPendingAutoSwitch()
-                    // Headless: the Symphony came on after the restore started
-                    // waiting for it. Still only on a driver that holds no
-                    // app state (`headlessDriverVerdict`).
-                    if headlessRestore {
-                        if let verdict = await headlessDriverVerdict(tbDevice) {
-                            finishHeadless(verdict)
-                            return
-                        }
-                        headlessLiveSince = Date()
-                    }
-                } else if headlessRestore {
-                    // Headless is ThunderBridge/PCIe only.
-                    finishHeadless(.notThunderBridge)
-                    return
                 } else {
                     // Nothing is sent to a unit that is still starting up.
                     await waitForUSBUnitToSettle()
@@ -4759,7 +4733,7 @@ final class AppState: @unchecked Sendable {
 
                 guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
                 let meterCA = CoreAudioDeviceConnection(identifier: identifier, audioDeviceID: audioDeviceID)
-                if Self.softwareMeteringOptedIn && !headlessRestore { meterCA.startSoftwareMetering() }
+                if Self.softwareMeteringOptedIn { meterCA.startSoftwareMetering() }
                 self.meterDevice = meterCA
 
                 suppressMacVolumeOverlay()
@@ -4787,7 +4761,7 @@ final class AppState: @unchecked Sendable {
                 return
             }
 
-            if discovered.isEmpty, !headlessRestore, await connectControlOnlyIfPresent() {
+            if discovered.isEmpty, await connectControlOnlyIfPresent() {
                 guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
                 viewReloadToken = UUID()
                 return
@@ -6123,7 +6097,7 @@ final class AppState: @unchecked Sendable {
     /// given Maestro's level rather than the other way round.
     func startASPVolumeSync(adoptMacLevel: Bool = true) {
         // Tests never listen to or set a real device's volume, nor does the
-        // headless restore (it exits once the saved state is on the unit).
+        // background restore agent.
         guard !TestEnvironment.isRunningTests, !isControlOnlyUnit, !headlessRestore else { return }
         if transportType == .thunderbolt {
             // Thunderbolt: aspDeviceID was set to the ThunderBridge device in init().

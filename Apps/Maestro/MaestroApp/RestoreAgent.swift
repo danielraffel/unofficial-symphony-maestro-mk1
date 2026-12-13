@@ -1,0 +1,355 @@
+import Foundation
+import MaestroCore
+import MaestroDevice
+
+/// Issue 70: the resident background restore agent (`MaestroApp
+/// --restore-saved-state`, started by launchd for the login session). With
+/// the Maestro app closed it keeps the saved ThunderBridge/PCIe routing,
+/// card mixers and approved settings on the unit, as Apogee's daemon did on
+/// every arrival: after a Mac restart, a driver restart or update, and a
+/// Symphony power cycle, sleep/wake or replug.
+///
+/// States (planning p146, amendment 4):
+/// - `waitingForLock`: no connection, no writes, until it holds the
+///   machine-wide hardware owner lock (`RestoreOwnershipLock`).
+/// - `noDriver`: no ThunderBridge/PCIe Core Audio device. Woken by an IOKit
+///   match (`noteDriverEvent`) or a slow poll.
+/// - `unitOff`: connected, the link is not up. Reads link state only.
+/// - `fresh`: a driver instance whose card mixer flags are both clear: the
+///   whole of `HeadlessRestorePlan.fresh`, once per instance.
+/// - `adopt`: flags set, flags unknown (older driver), or taking over after
+///   the app: nothing written; later recoveries are owned.
+/// - `ownerIdle`: link state read at the idle rate; no writes, no meters.
+/// - `recovery`: the recovery count moved while owner:
+///   `HeadlessRestorePlan.recovery` (never the app's
+///   `restoreAfterLinkRecovery`, which rewrites every output and mixer).
+/// - `failSafe`: two units, 64 channels, converters or unread cards: the
+///   driver's state is left alone; link state only.
+/// - `guiOwned`: the app asked; writes drained, connection closed, lock
+///   released.
+/// - `errorBackoff`: the connection failed; closed, retried after a pause.
+@MainActor
+final class RestoreAgent {
+    enum Phase: String, Equatable, Sendable {
+        case waitingForLock, noDriver, unitOff, fresh, adopt, ownerIdle, recovery, failSafe, guiOwned, errorBackoff
+    }
+
+    /// Everything the agent asks of the system, so tests run it against a
+    /// fake driver and a scratch lock file.
+    struct Environment {
+        /// The lock, after `holdOff`; nil only when cancelled.
+        var acquireLock: (_ holdOff: Duration) async -> RestoreOwnershipLock? = { holdOff in
+            await RestoreOwnershipLock.waitForLock(holdOff: holdOff, note: AppState.restoreNote)
+        }
+        var makeState: @MainActor () -> AppState = { AppState() }
+        /// Find and attach the ThunderBridge/PCIe device; nil when there is none.
+        var connect: @MainActor (AppState) async -> ThunderboltDeviceConnection? = RestoreAgent.connectViaCoreAudio
+        /// Link state is read this often while owner, and the device looked
+        /// for this often while there is none.
+        var idle: Duration = .seconds(5)
+        var noDriverPoll: Duration = .seconds(30)
+        /// Faster looks for the device for a while after an IOKit match.
+        var burst: Duration = .seconds(2)
+        var burstLength = 15
+        var backoff: Duration = .seconds(10)
+        /// Longer than the app's whole hand-over window, so a yielded agent
+        /// never takes the lock back first (flock is not fair).
+        var yieldHoldOff: Duration = .seconds(15)
+        var settlePasses = 30
+        var settlePause: Duration = .seconds(2)
+        var identityWait: Duration = .seconds(10)
+        /// Missed link-state reads before the connection counts as lost.
+        var lostAfter = 3
+        /// The app was removed: end for good (exit 0, launchd does not restart).
+        var appRemoved: () -> Bool = {
+            guard let path = Bundle.main.executablePath else { return false }
+            return !FileManager.default.fileExists(atPath: path)
+        }
+    }
+
+    let environment: Environment
+    private(set) var phase: Phase = .waitingForLock
+    /// Every phase entered, in order (tests and the log).
+    private(set) var history: [Phase] = [.waitingForLock]
+    private(set) var ownership: RestoreOwnershipLock?
+    private(set) var state: AppState?
+    private var connection: ThunderboltDeviceConnection?
+    /// The driver instance and recovery count last seen while owner.
+    private(set) var lastDriver: (nonce: UInt64?, recoveryCount: UInt32)?
+    /// Nonces this process restored (fresh) already.
+    private var restoredNonces: Set<UInt64> = []
+    /// The next evaluation adopts: the agent is taking over after the app.
+    private(set) var adoptNext = false
+    private var yielding = false
+    private var yieldTask: Task<Void, Never>?
+    private var wakeContinuation: CheckedContinuation<Void, Never>?
+    private var burstLeft = 0
+    /// Last result of a drain, for the log and tests.
+    private(set) var lastDrain: (drained: Bool, inFlight: Int)?
+    /// Called when the app has been removed.
+    var onAppRemoved: () -> Void = { exit(EXIT_SUCCESS) }
+
+    init(environment: Environment = Environment()) {
+        self.environment = environment
+    }
+
+    private func enter(_ next: Phase, _ detail: String = "") {
+        guard next != phase || !detail.isEmpty else { return }
+        phase = next
+        history.append(next)
+        AppState.restoreNote("state \(next.rawValue)" + (detail.isEmpty ? "" : ": \(detail)"))
+    }
+
+    // MARK: Events
+
+    /// An IOKit match or termination for the card: look again now.
+    func noteDriverEvent() {
+        burstLeft = environment.burstLength
+        wake()
+    }
+
+    /// The app asked for the unit (`RestoreOwnershipLock.yieldNotificationName`).
+    /// No new write is admitted from this call on; the in-flight ones are
+    /// awaited, then the connection is closed and the lock released.
+    func requestYield() {
+        guard ownership != nil, !yielding else { return }
+        yielding = true
+        state?.headlessStopWriting()
+        AppState.restoreNote("the app asked for the unit; draining writes")
+        yieldTask = Task { @MainActor in await self.completeYield() }
+        wake()
+    }
+
+    private func completeYield() async {
+        if let gate = connection?.hardwareWriteGate {
+            // Never release with a write of ours still in the driver: wait
+            // for it however long it takes. The app ends this process if it
+            // does not let go in its window.
+            while true {
+                let drained = await gate.retireAndDrain(timeout: .seconds(5))
+                lastDrain = (drained, gate.inFlightWrites)
+                if drained { break }
+                AppState.restoreNote("still \(gate.inFlightWrites) write(s) in the driver; waiting")
+            }
+        }
+        closeConnection()
+        ownership = nil   // releases the lock
+        adoptNext = true
+        enter(.guiOwned, "writes drained, connection closed, lock released")
+        // `yielding` stays set until the next session starts (`run`), so the
+        // session that was interrupted unwinds without another write.
+        wake()
+    }
+
+    private func wake() {
+        wakeContinuation?.resume()
+        wakeContinuation = nil
+    }
+
+    private var pauseToken = 0
+
+    /// Sleep `span`, or less when woken by an event or a yield.
+    private func pause(_ span: Duration) async {
+        guard !yielding, !Task.isCancelled else { return }
+        pauseToken += 1
+        let token = pauseToken
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            wakeContinuation?.resume()
+            wakeContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: span)
+                guard let self, self.pauseToken == token else { return }
+                self.wake()
+            }
+        }
+    }
+
+    // MARK: Run
+
+    /// For the life of the process: own the unit whenever the lock is free.
+    func run() async {
+        var holdOff: Duration = .zero
+        while !Task.isCancelled {
+            enter(.waitingForLock)
+            // Held only through `ownership`: a local reference would keep the
+            // lock after a yield released it.
+            ownership = await environment.acquireLock(holdOff)
+            guard ownership != nil else { return }
+            if let task = yieldTask { await task.value; yieldTask = nil }
+            yielding = false
+            AppState.restoreNote("hardware owner lock acquired")
+            await ownSession()
+            if let task = yieldTask { await task.value; yieldTask = nil }
+            closeConnection()
+            ownership = nil
+            holdOff = adoptNext ? environment.yieldHoldOff : .zero
+        }
+    }
+
+    /// While holding the lock: find the device, evaluate it, restore or
+    /// adopt, then watch. Returns when the app asked for the unit.
+    private func ownSession() async {
+        while !Task.isCancelled, !yielding, ownership != nil {
+            if environment.appRemoved() {
+                AppState.restoreNote("Maestro was removed; ending")
+                closeConnection()
+                ownership = nil
+                onAppRemoved()
+                return
+            }
+            guard let tb = await attach() else {
+                if yielding { return }
+                enter(.noDriver)
+                if burstLeft > 0 {
+                    burstLeft -= 1
+                    await pause(environment.burst)
+                } else {
+                    await pause(environment.noDriverPoll)
+                }
+                continue
+            }
+            await watch(tb)
+            if yielding { return }
+        }
+    }
+
+    private func attach() async -> ThunderboltDeviceConnection? {
+        let state = environment.makeState()
+        state.headlessRestore = true
+        state.launchDiscoveryPending = false
+        guard let tb = await environment.connect(state), !yielding else { return nil }
+        self.state = state
+        self.connection = tb
+        return tb
+    }
+
+    private func closeConnection() {
+        state?.headlessStopWriting()
+        connection?.closeDextClient()
+        connection = nil
+        state = nil
+    }
+
+    /// Connected: evaluate once the link is up, then watch the link state.
+    /// Returns when the connection was lost (closed here) or on a yield.
+    private func watch(_ tb: ThunderboltDeviceConnection) async {
+        guard let state else { return }
+        var evaluated = false
+        var misses = 0
+        var liveReads = 0
+        while !Task.isCancelled, !yielding {
+            guard let reading = await state.headlessReadDriver(tb) else {
+                misses += 1
+                if misses >= environment.lostAfter {
+                    enter(.errorBackoff, "the driver stopped answering")
+                    closeConnection()
+                    await pause(environment.backoff)
+                    return
+                }
+                await pause(environment.idle)
+                continue
+            }
+            misses = 0
+            if yielding { return }
+            guard reading.live else {
+                liveReads = 0
+                enter(.unitOff)
+                await pause(environment.idle)
+                continue
+            }
+            liveReads += 1
+            state.headlessMarkLive(tb)
+            // A unit that has just come on is left alone for one idle
+            // period, as the app waits after a Symphony returns.
+            if liveReads < 2, phase == .unitOff {
+                await pause(environment.idle)
+                continue
+            }
+            if !evaluated || reading.nonce != lastDriver?.nonce {
+                await evaluate(state, tb, reading)
+                evaluated = true
+            } else if reading.recoveryCount != lastDriver?.recoveryCount {
+                await recover(state, tb, reading)
+            } else if phase != .failSafe {
+                enter(.ownerIdle)
+            }
+            if yielding { return }
+            await pause(environment.idle)
+        }
+    }
+
+    /// Decide FRESH, ADOPT or RECOVERY for a connection just made (or a new
+    /// driver instance) and act on it.
+    private func evaluate(_ state: AppState, _ tb: ThunderboltDeviceConnection,
+                          _ reading: AppState.HeadlessDriverReading) async {
+        defer { lastDriver = (reading.nonce, reading.recoveryCount) }
+        if adoptNext {
+            adoptNext = false
+            enter(.adopt, "taking over after the app; nothing written")
+            return
+        }
+        guard let nonce = reading.nonce, let flags = reading.holdsAppState else {
+            enter(.adopt, "the driver does not report its mixer state; nothing written")
+            return
+        }
+        if let last = lastDriver, last.nonce == nonce {
+            if last.recoveryCount != reading.recoveryCount {
+                await recover(state, tb, reading)
+            } else {
+                enter(.adopt, "same driver instance as before; nothing written")
+            }
+            return
+        }
+        if flags.contains(true) || restoredNonces.contains(nonce) {
+            enter(.adopt, "the driver already holds Maestro's mixers \(flags); nothing written")
+            return
+        }
+        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
+        if let reason = state.headlessFailSafeReason(tb) {
+            enter(.failSafe, "\(reason); the driver's state is left alone")
+            return
+        }
+        enter(.fresh, "fresh driver; restoring the saved state")
+        restoredNonces.insert(nonce)
+        let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
+        let owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
+                                              stop: { [unowned self] in self.yielding })
+        guard !yielding else { return }
+        AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
+            + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
+        enter(.ownerIdle)
+    }
+
+    private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
+                         _ reading: AppState.HeadlessDriverReading) async {
+        defer { lastDriver = (reading.nonce, reading.recoveryCount) }
+        let before = state.cardLayout
+        let seen = lastDriver?.recoveryCount
+        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
+        if let reason = state.headlessFailSafeReason(tb) {
+            enter(.failSafe, "\(reason); the driver's state is left alone")
+            return
+        }
+        if before.slot1 != nil, before != state.cardLayout {
+            enter(.failSafe, "the cards changed while the unit was off; left for the app")
+            return
+        }
+        enter(.recovery, "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)")
+        let ran = await state.runHeadlessPlan(.recovery, on: tb, stop: { [unowned self] in self.yielding })
+        guard !yielding else { return }
+        AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
+        enter(.ownerIdle)
+    }
+
+    // MARK: Production connect
+
+    /// Core Audio discovery, ThunderBridge/PCIe only, then the app's attach.
+    static func connectViaCoreAudio(_ state: AppState) async -> ThunderboltDeviceConnection? {
+        let discovered = await Task.detached(priority: .utility) {
+            CoreAudioDeviceConnection.discoverAllSymphonyIO()
+        }.value
+        let bridges = discovered.filter { $0.transportType == .thunderbolt }
+        guard !bridges.isEmpty, state.connectAtLaunch(bridges) else { return nil }
+        return state.device as? ThunderboltDeviceConnection
+    }
+}

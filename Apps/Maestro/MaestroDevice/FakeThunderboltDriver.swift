@@ -81,6 +81,13 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public var port2: SecondPortState?
     public var portSelectionOverride: UInt32? = PortSelection.port1.rawValue
     public var linkReported = true
+    /// False: the link reads as down (the Symphony is off), the driver
+    /// still answers.
+    public var linkUp = true
+    /// False: the link state has no card mixer instance (an older driver).
+    public var reportsMixerInstance = true
+    /// How many times the meter buffer was read.
+    public private(set) var meterReadCount = 0
     /// The Volume Keys output choices that reached the driver (selector 15).
     public struct MonitorOutputCall: Equatable, Sendable {
         public let unit: DeviceUnit
@@ -202,8 +209,16 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public func connect(audioDeviceID: AudioDeviceID) { lock.withLock { connected = true } }
     public func disconnect() { lock.withLock { connected = false } }
 
+    /// A counted, admitted write as in `DextUserClient`: `beforeCommand` runs
+    /// inside it, so a test that blocks there holds a write "in the transport".
     public func sendVendorCommand(command: UInt8, value: UInt32, payload: Data, port: UInt8) throws {
-        try hardwareWriteGate.check()
+        let gate = lock.withLock { hardwareWriteGate }
+        try gate.admitted {
+            try sendAdmittedVendorCommand(command: command, value: value, payload: payload, port: port)
+        }
+    }
+
+    private func sendAdmittedVendorCommand(command: UInt8, value: UInt32, payload: Data, port: UInt8) throws {
         let sent = Command(command: command, value: value, payload: Array(payload), port: port)
         beforeCommand?(sent)
         if let shouldFail, shouldFail(sent) {
@@ -330,10 +345,10 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public func readLinkState() -> LinkState? {
         lock.withLock {
             guard connected, linkReported else { return nil }
-            return LinkState(state: .up, clockPresent: true, ioRunning: true, irqCount: 1,
+            return LinkState(state: linkUp ? .up : .down, clockPresent: linkUp, ioRunning: linkUp, irqCount: 1,
                              recoveryCount: recoveryCount, hwSuspended: false, linkConfigured: true,
                              lastClockReg: 0, watchTicks: 0, audioWraps: 0, cardReinitCount: cardReinitCount,
-                             mixerInstance: DriverMixerInstance(nonce: nonce, holdsAppState: held))
+                             mixerInstance: reportsMixerInstance ? DriverMixerInstance(nonce: nonce, holdsAppState: held) : nil)
         }
     }
 
@@ -368,7 +383,7 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
         }
     }
     public var meterWords: [UInt32]?
-    public func readMeters() -> [UInt32]? { meterWords }
+    public func readMeters() -> [UInt32]? { lock.withLock { meterReadCount += 1 }; return meterWords }
     public func probeHardwareResponse() -> Bool { isConnected }
     public func readDriverBuild() -> UInt32? { driverBuild }
     public func readPort2State() -> SecondPortState? { port2 }
