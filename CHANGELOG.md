@@ -17,7 +17,7 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
   - Speaker and headphone levels are only ever turned down to the level you saved, never up. It may mute an output you saved muted, it never unmutes, and it never changes the Mac's volume, output device or sample rate, as when Maestro opens.
   - While the Maestro app is open, the background process leaves the Symphony alone. When you quit Maestro it takes over again without changing anything.
   - With two Symphony I/Os at 64 channels or with Apogee converters it changes nothing, and your setup comes back when you open Maestro, as before. USB is not affected.
-  - macOS may tell you that Maestro added an item that can run in the background. It is listed under **System Settings › General › Login Items & Extensions**, where you can switch it off; your setup then comes back when you open Maestro, as before. The uninstaller removes it.
+  - macOS may tell you that Maestro added an item that can run in the background. The background process and the USB helper are now listed together as **Maestro**, with Maestro's icon, under **System Settings › General › Login Items & Extensions** (the USB helper used to appear under the developer's name). Switching **Maestro** off there stops both; your setup then comes back when you open Maestro, as before. The uninstaller removes them.
 - Nothing saved is changed. The driver change is only in how often it asks the card whether it can take the next control byte; the part of the driver that carries audio and the USB helper are not touched.
 
 ### Changed

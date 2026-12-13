@@ -11,6 +11,14 @@
     <string>/usr/local/bin/MaestroVolumeProxy</string>
 
     <!--
+        Ties this helper to the Maestro app, so System Settings > General >
+        Login Items & Extensions lists it as "Maestro" with the app's icon
+        instead of under the developer's name.
+    -->
+    <key>AssociatedBundleIdentifiers</key>
+    <string>com.danielraffel.maestro</string>
+
+    <!--
         MachServices tells launchd to register the Mach port under this name,
         making it visible to xpc_connection_create_mach_service() callers.
         The AudioServerPlugin sandbox allows mach-lookup broadly, so the
