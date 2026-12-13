@@ -1,6 +1,7 @@
 import Darwin
 import notify
 import Foundation
+import MaestroDevice
 import os
 
 /// Issue 70: one process on the Mac writes to the Symphony at a time: the
@@ -155,12 +156,23 @@ final class RestoreOwnershipLock: @unchecked Sendable {
     static func waitForLock(at url: URL = defaultURL, holdOff: Duration = .zero,
                             poll: Duration = .seconds(2),
                             note: (String) -> Void = { _ in }) async -> RestoreOwnershipLock? {
+        await waitForLockNotingHolder(at: url, holdOff: holdOff, poll: poll, note: note)?.lock
+    }
+
+    /// As `waitForLock`, and whether another process held the lock at any
+    /// attempt (the app, or this user's agent before a restart).
+    static func waitForLockNotingHolder(at url: URL = defaultURL, holdOff: Duration = .zero,
+                                        poll: Duration = .seconds(2),
+                                        note: (String) -> Void = { _ in })
+        async -> (lock: RestoreOwnershipLock, foundHeld: Bool)? {
         if holdOff > .zero { try? await Task.sleep(for: holdOff) }
         var lastReason: String?
+        var foundHeld = false
         while !Task.isCancelled {
             switch attempt(at: url) {
-            case .acquired(let lock): return lock
+            case .acquired(let lock): return (lock, foundHeld)
             case .held:
+                foundHeld = true
                 if lastReason != "held" { note("hardware owner lock held by another process; waiting") }
                 lastReason = "held"
             case .unavailable(let why):
@@ -261,5 +273,47 @@ extension AppState {
                 try? await Task.sleep(for: interval)
             }
         }
+    }
+}
+
+extension AppState {
+    /// Admit no new hardware write on either unit's connection; the gates
+    /// that still have a write in the driver (empty: nothing to wait for).
+    @MainActor
+    @discardableResult
+    func retireHardwareWritesForQuit() -> [HardwareWriteGate] {
+        var gates: [HardwareWriteGate] = []
+        for gate in [device?.hardwareWriteGate, unitBDevice?.hardwareWriteGate].compactMap({ $0 })
+            where !gates.contains(where: { $0 === gate }) {
+            gates.append(gate)
+        }
+        stopThunderboltHealthCheck()
+        cardMixerRestoreRun?.task.cancel()
+        for gate in gates { gate.retire() }
+        return gates.filter { $0.inFlightWrites > 0 }
+    }
+
+    /// The longest a quit waits for the app's own hardware writes.
+    static let quitDrainTimeout: Duration = .seconds(2)
+
+    /// On quit, before the process ends and the kernel releases the
+    /// hardware owner lock: admit no new write on either unit's connection
+    /// and wait, at most `timeout`, for the ones already in the driver, so
+    /// the restore agent that takes the lock next never writes alongside
+    /// one of ours. True when every write returned in time. Never waits
+    /// longer than `timeout`: quitting is never held up by a stuck device.
+    @MainActor
+    func retireAndDrainHardwareWritesForQuit(timeout: Duration = AppState.quitDrainTimeout) async -> Bool {
+        let gates = retireHardwareWritesForQuit()
+        guard !gates.isEmpty else { return true }
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        var drained = true
+        for gate in gates {
+            let left = deadline - clock.now
+            if !(await gate.retireAndDrain(timeout: max(left, Duration.zero))) { drained = false }
+        }
+        if !drained { print("[Maestro] Quit: a hardware write was still in the driver after \(timeout); quitting anyway") }
+        return drained
     }
 }

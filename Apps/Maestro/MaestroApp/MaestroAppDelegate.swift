@@ -96,26 +96,36 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Quit at once unless a unit's Identify lights are on. Otherwise send
-        // OFF first (a write started in willTerminate can be killed at exit),
-        // but never let a stuck device hold up quitting: 1.5 s at most.
-        guard let appState, appState.identifyA.isOn || appState.identifyB.isOn else { return .terminateNow }
-        let a = appState.identifyA.reset()
-        let b = appState.identifyB.reset()
-        var replied = false
-        let reply = { @MainActor in
-            guard !replied else { return }
-            replied = true
+        // Send Identify OFF first if a unit's lights are on (a write started
+        // in willTerminate can be killed at exit), 1.5 s at most. Then admit
+        // no new hardware write and wait, 2 s at most, for those already in
+        // the driver: the lock is released when this process ends, and the
+        // restore agent must not write alongside one of ours (issue 70).
+        // A stuck device never holds up quitting beyond those bounds.
+        guard let appState else { return .terminateNow }
+        let identify = appState.identifyA.isOn || appState.identifyB.isOn
+        // Nothing to send and nothing in the driver: quit now.
+        if !identify, appState.retireHardwareWritesForQuit().isEmpty { return .terminateNow }
+        let a = identify ? appState.identifyA.reset() : nil
+        let b = identify ? appState.identifyB.reset() : nil
+        Task { @MainActor in
+            if identify {
+                let lights = Task { @MainActor in
+                    await a?.value
+                    await b?.value
+                }
+                let bound = Task { try? await Task.sleep(for: .milliseconds(1500)) }
+                // Whichever ends first.
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { await lights.value }
+                    group.addTask { await bound.value }
+                    await group.next()
+                    group.cancelAll()
+                }
+                bound.cancel()
+            }
+            _ = await appState.retireAndDrainHardwareWritesForQuit()
             sender.reply(toApplicationShouldTerminate: true)
-        }
-        Task { @MainActor in
-            await a.value
-            await b.value
-            reply()
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1500))
-            reply()
         }
         return .terminateLater
     }

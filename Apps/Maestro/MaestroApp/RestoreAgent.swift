@@ -41,9 +41,10 @@ final class RestoreAgent {
     /// Everything the agent asks of the system, so tests run it against a
     /// fake driver and a scratch lock file.
     struct Environment {
-        /// The lock, after `holdOff`; nil only when cancelled.
-        var acquireLock: (_ holdOff: Duration) async -> RestoreOwnershipLock? = { holdOff in
-            await RestoreOwnershipLock.waitForLock(holdOff: holdOff, note: AppState.restoreNote)
+        /// The lock, after `holdOff`, and whether another process held it
+        /// meanwhile; nil only when cancelled.
+        var acquireLock: (_ holdOff: Duration) async -> (lock: RestoreOwnershipLock, foundHeld: Bool)? = { holdOff in
+            await RestoreOwnershipLock.waitForLockNotingHolder(holdOff: holdOff, note: AppState.restoreNote)
         }
         /// Find and attach the ThunderBridge/PCIe device, with a new state
         /// (`headlessRestore` set); nil when there is none.
@@ -55,7 +56,11 @@ final class RestoreAgent {
         /// Faster looks for the device for a while after an IOKit match.
         var burst: Duration = .seconds(2)
         var burstLength = 15
-        var backoff: Duration = .seconds(10)
+        /// The first pause after a connection error; it doubles after each
+        /// error in a row, up to `backoffCap`, and starts again from here
+        /// once a connection is evaluated.
+        var backoff: Duration = .seconds(2)
+        var backoffCap: Duration = .seconds(60)
         /// Longer than the app's whole hand-over window, so a yielded agent
         /// never takes the lock back first (flock is not fair).
         var yieldHoldOff: Duration = .seconds(15)
@@ -203,10 +208,22 @@ final class RestoreAgent {
                 if Task.isCancelled { return }
             }
             enter(.waitingForLock)
-            // Held only through `ownership`: a local reference would keep the
-            // lock after a yield released it.
-            ownership = await environment.acquireLock(holdOff)
+            // Held only through `ownership`: a local reference (even the
+            // acquired tuple) would keep the lock after a yield released it.
+            var foundHeld = false
+            if let acquired = await environment.acquireLock(holdOff) {
+                ownership = acquired.lock
+                foundHeld = acquired.foundHeld
+            }
             guard ownership != nil else { return }
+            // Someone held the unit before us: the app, or this user's agent
+            // before launchd restarted it (ended during a hand-over, so its
+            // `adoptNext` was lost). What is on the driver now is theirs:
+            // adopt it, exactly as after a yield.
+            if foundHeld, !adoptNext {
+                adoptNext = true
+                AppState.restoreNote("the lock was held by another process; adopting what it left")
+            }
             if let task = yieldTask { await task.value; yieldTask = nil }
             yielding = false
             AppState.restoreNote("hardware owner lock acquired")
@@ -257,6 +274,21 @@ final class RestoreAgent {
         return tb
     }
 
+    /// Connection errors since the last connection that was evaluated.
+    private var errorsInARow = 0
+    /// Every error pause taken, in order (tests and the log).
+    private(set) var backoffs: [Duration] = []
+
+    /// 2 s, 4 s, 8 s ... up to 60 s for errors in a row (p146 amendment 4).
+    private func nextBackoff() -> Duration {
+        var delay = environment.backoff
+        for _ in 0..<min(errorsInARow, 16) where delay < environment.backoffCap { delay = delay * 2 }
+        delay = min(delay, environment.backoffCap)
+        errorsInARow += 1
+        backoffs.append(delay)
+        return delay
+    }
+
     private func closeConnection() {
         state?.headlessStopWriting()
         connection?.closeDextClient()
@@ -278,7 +310,7 @@ final class RestoreAgent {
                 if misses >= environment.lostAfter {
                     enter(.errorBackoff, "the driver stopped answering")
                     closeConnection()
-                    await pause(environment.backoff)
+                    await pause(nextBackoff())
                     return
                 }
                 await pause(environment.idle)
@@ -302,10 +334,11 @@ final class RestoreAgent {
             }
             if !evaluated || reading.nonce != lastDriver?.nonce {
                 evaluated = await evaluate(state, tb, reading)
+                if evaluated { errorsInARow = 0 }
                 if !evaluated, !yielding {
                     // Error backoff: closed, and tried again on a new connection.
                     closeConnection()
-                    await pause(environment.backoff)
+                    await pause(nextBackoff())
                     return
                 }
             } else if reading.recoveryCount != lastDriver?.recoveryCount {

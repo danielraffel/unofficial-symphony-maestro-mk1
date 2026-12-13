@@ -66,10 +66,11 @@ struct RestoreAgentTests {
                            present: @escaping () -> Bool = { true },
                            knownIdentity: @escaping () -> UInt64? = { 0xF2C0_7001 },
                            onConsole: @escaping () -> Bool = { true },
-                           store: DeviceSettingsStore = DeviceSettingsStore()) -> RestoreAgent {
+                           store: DeviceSettingsStore = DeviceSettingsStore(),
+                           backoffCap: Duration = .seconds(1)) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
-            await RestoreOwnershipLock.waitForLock(at: url, holdOff: holdOff, poll: .milliseconds(5))
+            await RestoreOwnershipLock.waitForLockNotingHolder(at: url, holdOff: holdOff, poll: .milliseconds(5))
         }
         env.connect = { [layout, identity] in
             guard present() else { return nil }
@@ -103,6 +104,7 @@ struct RestoreAgentTests {
         env.noDriverPoll = .milliseconds(15)
         env.burst = .milliseconds(5)
         env.backoff = .milliseconds(15)
+        env.backoffCap = backoffCap
         env.yieldHoldOff = .milliseconds(300)
         env.settlePasses = 12
         env.settlePause = .zero
@@ -452,6 +454,42 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
+    /// p150 finding 5.
+    @Test("connection errors in a row: the pause doubles to the cap; an evaluated connection starts it again")
+    func backoffDoublesAndResets() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let known = AgentTestFlag()
+        let agent = makeAgent(driver, lock: url, knownIdentity: { known.value ? 0xF2C0_7001 : nil },
+                              backoffCap: .milliseconds(120))
+        let run = Task { await agent.run() }
+        // Identity unreadable: each connection fails evaluation.
+        #expect(await until { agent.backoffs.count >= 6 })
+        #expect(Array(agent.backoffs.prefix(6)) == [.milliseconds(15), .milliseconds(30), .milliseconds(60),
+                                                   .milliseconds(120), .milliseconds(120), .milliseconds(120)])
+        known.set()
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let before = agent.backoffs.count
+        // The connection that was evaluated reset the count: the next
+        // error pauses for the first step again.
+        driver.linkReported = false
+        #expect(await until { agent.backoffs.count > before })
+        #expect(agent.backoffs[before] == .milliseconds(15))
+        driver.linkReported = true
+        await stop(run)
+    }
+
+    @Test("the production pauses: 2 s doubling to 60 s")
+    func productionBackoff() {
+        let env = RestoreAgent.Environment()
+        #expect(env.backoff == .seconds(2))
+        #expect(env.backoffCap == .seconds(60))
+    }
+
     @Test("the driver stops answering: back off, reconnect, and a same-instance return with a recovery is a recovery")
     func lostThenBack() async throws {
         let restore = restoringDefaults()
@@ -562,10 +600,60 @@ struct RestoreAgentTests {
         #expect(agent.phase == .waitingForLock)
         #expect(counter.connects == 0)
         #expect(driver.sent.isEmpty)
-        // The app quits: the agent takes over and evaluates.
+        // The app quits: the agent takes over and adopts what it left.
         app = nil
         #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.adopt))
+        #expect(!agent.history.contains(.fresh))
         #expect(app == nil)
+        await stop(run)
+    }
+
+    /// p150 finding 3: the app ended the agent during a hand-over (SIGTERM or
+    /// SIGKILL), so the yield's adopt marker died with it, and launchd started
+    /// a new agent while the app held the unit. When the app quits, the new
+    /// agent finds a driver whose flags are clear and must still adopt.
+    @Test("an agent started while the app holds the unit adopts when it gets the lock, even with flags clear")
+    func restartedAgentAdopts() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        var app = RestoreOwnershipLock.tryAcquire(at: url)
+        try #require(app != nil)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        let linkState = try #require(driver.readLinkState())
+        #expect(linkState.mixerInstance?.holdsAppState == [false, false], "a driver the app left with flags clear")
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter)
+        let run = Task { await agent.run() }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(agent.phase == .waitingForLock)
+        app = nil
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(count(agent, .adopt) == 1)
+        #expect(!agent.history.contains(.fresh))
+        #expect(driver.sent.isEmpty, "nothing written: \(driver.sent)")
+        #expect(cardWrites(driver.log[...]) == 0)
+        #expect(app == nil)
+        await stop(run)
+    }
+
+    /// The lock free at start (no app): the agent's own fresh evaluation.
+    @Test("an agent that finds the lock free evaluates the driver itself")
+    func freeLockEvaluates() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(!agent.history.contains(.adopt))
         await stop(run)
     }
 
