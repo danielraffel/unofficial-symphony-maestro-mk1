@@ -1097,11 +1097,9 @@ final class AppState: @unchecked Sendable {
                     await self.serviceConverterRoutingAfterHealth(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
-                    // Headless: done once nothing is owed on this connection.
-                    if self.headlessRestore, self.headlessRestoreSettled(tb) {
-                        self.finishHeadless(.restored)
-                        break
-                    }
+                    // Headless: done once nothing is owed on this connection,
+                    // or given up after a bounded time.
+                    if self.headlessRestore, self.headlessCheckSettled(tb) { break }
                     if failures > 0 {
                         print("[Maestro] ThunderBridge health probe recovered")
                         Self.tbLog.notice("probe recovered after \(failures) failures")
@@ -3275,6 +3273,13 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var headlessOutcome: HeadlessRestoreOutcome?
     /// Called once with that outcome. The entry point exits the process.
     @ObservationIgnored var headlessFinish: (@MainActor (HeadlessRestoreOutcome) -> Void)?
+    /// When the headless restore began writing on a live endpoint, and how
+    /// long it may then take before it gives up (`headlessCheckSettled`).
+    @ObservationIgnored var headlessLiveSince: Date?
+    @ObservationIgnored var headlessSettleLimit: TimeInterval = 180
+    /// The headless restore's first discovery has finished: an IOKit event
+    /// from then on is a device that came back (`headlessNoteDeviceEvent`).
+    @ObservationIgnored var headlessDiscoveryDone = false
     /// The app's hold on the unit against the headless restore
     /// (`RestoreOwnershipLock`); nil when a headless run did not let go in time.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
@@ -4711,9 +4716,12 @@ final class AppState: @unchecked Sendable {
                     // Headless: the Symphony came on after the restore started
                     // waiting for it. Still only on a driver that holds no
                     // app state (`headlessDriverVerdict`).
-                    if headlessRestore, let verdict = await headlessDriverVerdict(tbDevice) {
-                        finishHeadless(verdict)
-                        return
+                    if headlessRestore {
+                        if let verdict = await headlessDriverVerdict(tbDevice) {
+                            finishHeadless(verdict)
+                            return
+                        }
+                        headlessLiveSince = Date()
                     }
                 } else if headlessRestore {
                     // Headless is ThunderBridge/PCIe only.

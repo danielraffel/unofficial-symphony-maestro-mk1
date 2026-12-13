@@ -13,7 +13,8 @@ import XPC
 enum HeadlessRestore {
     static let argument = "--restore-saved-state"
     static let agentLabel = "com.danielraffel.Maestro.restore"
-    /// The stream the agent's LaunchEvents name (man xpc_events).
+    /// The stream the agent's LaunchEvents name (man xpc_events). Events
+    /// that arrive while the run is alive are consumed by the same handler.
     static let iokitStream = "com.apple.iokit.matching"
 
     /// Kept for the life of the process; the kernel releases it at exit.
@@ -30,6 +31,8 @@ enum HeadlessRestore {
         xpc_set_event_stream_handler(iokitStream, DispatchQueue.main) { event in
             let name = xpc_dictionary_get_string(event, XPC_EVENT_KEY_NAME).map { String(cString: $0) } ?? "?"
             AppState.restoreLog.notice("headless restore: IOKit event \(name, privacy: .public)")
+            // A card that came back while this run waits for the Symphony.
+            MainActor.assumeIsolated { Self.state?.headlessNoteDeviceEvent() }
         }
         sendOutputToLogFile()
         guard let lock = RestoreOwnershipLock.tryAcquire() else {

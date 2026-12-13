@@ -22,6 +22,10 @@ enum HeadlessRestoreOutcome: String, Equatable, Sendable {
     case appTookOver
     /// The app had the unit when the headless run started.
     case appOwnsUnit
+    /// Something stayed owed for `headlessSettleLimit` after the endpoint
+    /// went live (identity unreadable, a write the driver keeps refusing).
+    /// What was owed is in the log; the app restores it when it opens.
+    case incomplete
 }
 
 /// Issue 70: with the Maestro app closed, the saved ThunderBridge/PCIe
@@ -67,6 +71,7 @@ extension AppState {
             if !discovered.isEmpty || attempt == discoveryAttempts { break }
             try? await Task.sleep(for: discoveryPause)
         }
+        headlessDiscoveryDone = true
         guard headlessOutcome == nil else { return }
         guard connected, let tb = device as? ThunderboltDeviceConnection else {
             finishHeadless(.notThunderBridge)
@@ -94,6 +99,7 @@ extension AppState {
             finishHeadless(verdict)
             return false
         }
+        headlessLiveSince = Date()
         await initializeHardwareIfNeeded()
         await readCardTypes()
         guard headlessOutcome == nil, device === tb else { return false }
@@ -120,18 +126,64 @@ extension AppState {
         return nil
     }
 
-    /// Nothing is owed on this connection: the card output table and both
-    /// card mixers (and the D5 restore), the input routing, the two-unit and
-    /// converter replays, and the levels at connect.
+    /// What is still owed on this connection, empty when nothing is: the
+    /// card output table and both card mixers (and the D5 restore), the
+    /// input routing, the two-unit and converter replays, the levels at
+    /// connect and the Volume Keys output.
+    @MainActor
+    func headlessRestoreOwed(_ tb: ThunderboltDeviceConnection) -> [String] {
+        guard device === tb, connectionMode == .hardware, !hardwareWritesSuspended else { return ["connection"] }
+        var owed: [String] = []
+        if unitAIdentityState == .pending { owed.append("identity") }
+        if cardOutputTableReplayNeeded || cardOutputRestoreRunning || tb.cardMixers.needsRestore { owed.append("output table and card mixers") }
+        if cardMixerRestoreRun != nil || cardMixerLedger.isPending { owed.append("card mixer restore") }
+        if twoUnitReplayNeeded { owed.append("two-unit replay") }
+        if inputRoutingReplayNeeded { owed.append("input routing") }
+        if converterRoutingReplayNeeded || (mixedPort2ConverterRouting && converterRoutingRestoreOwed) {
+            owed.append("converter routing")
+        }
+        if monitorLevelsOwed != nil { owed.append("levels at connect") }
+        if let wanted = keyboardVolumeWanted(), wanted != keyboardVolumeSent { owed.append("volume keys output") }
+        return owed
+    }
+
     @MainActor
     func headlessRestoreSettled(_ tb: ThunderboltDeviceConnection) -> Bool {
-        device === tb && connectionMode == .hardware && !hardwareWritesSuspended
-            && unitAIdentityState != .pending
-            && !cardOutputTableReplayNeeded && !cardOutputRestoreRunning && !tb.cardMixers.needsRestore
-            && cardMixerRestoreRun == nil && !cardMixerLedger.isPending
-            && !twoUnitReplayNeeded && !inputRoutingReplayNeeded
-            && !converterRoutingReplayNeeded && !(mixedPort2ConverterRouting && converterRoutingRestoreOwed)
-            && monitorLevelsOwed == nil
+        headlessRestoreOwed(tb).isEmpty
+    }
+
+    /// The health loop's end-of-pass check. True when the run ended: nothing
+    /// owed, or still owed `headlessSettleLimit` after the endpoint went live.
+    @MainActor
+    func headlessCheckSettled(_ tb: ThunderboltDeviceConnection, now: Date = Date()) -> Bool {
+        let owed = headlessRestoreOwed(tb)
+        if owed.isEmpty {
+            finishHeadless(.restored)
+            return true
+        }
+        guard let since = headlessLiveSince, now.timeIntervalSince(since) >= headlessSettleLimit else { return false }
+        Self.restoreLog.notice("headless restore: still owed after \(Int(self.headlessSettleLimit)) s: \(owed.joined(separator: ", "), privacy: .public)")
+        print("[Maestro] Headless restore: still owed after \(Int(headlessSettleLimit)) s: \(owed.joined(separator: ", "))")
+        finishHeadless(.incomplete)
+        return true
+    }
+
+    /// launchd delivered an IOKit match while this run is alive (the card
+    /// was reconnected, or the driver restarted). While it waits for the
+    /// Symphony after its first discovery, connect again as the app's
+    /// device-list listener does; never during the first connect and
+    /// restore, which a reconnect would tear down.
+    @MainActor
+    func headlessNoteDeviceEvent() {
+        guard headlessRestore, headlessOutcome == nil, headlessDiscoveryDone,
+              connectionMode == .disconnected, !isReconnecting else { return }
+        Self.restoreLog.notice("headless restore: card event while waiting; reconnecting")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reconnectHardware()
+            // The reconnect found nothing to connect to.
+            if self.headlessOutcome == nil, self.transportType == nil { self.finishHeadless(.notThunderBridge) }
+        }
     }
 
     /// End the run: nothing more reaches the unit from this process, then

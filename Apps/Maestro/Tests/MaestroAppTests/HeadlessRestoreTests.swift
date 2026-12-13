@@ -59,7 +59,8 @@ struct HeadlessRestoreTests {
     }
 
     /// Health cycles (no waiting for the backoff) until nothing is owed: the
-    /// health loop's channel-order read, card restore, then input routing replay.
+    /// health loop's channel-order read, card restore, Volume Keys output,
+    /// then input routing replay.
     private func settle(_ state: AppState, _ tb: ThunderboltDeviceConnection, cycles: Int = 12) async {
         for _ in 0..<cycles {
             // A restore a step spawned runs to its end first, as between two
@@ -70,6 +71,7 @@ struct HeadlessRestoreTests {
             await state.refreshThunderboltChannelOrder(tb)
             state.cardOutputRetryAfter = .distantPast
             await state.serviceCardOutputTable(tb)
+            await state.serviceKeyboardVolumeOutput()
             if state.inputRoutingReplayNeeded {
                 state.inputRoutingReplayNeeded = false
                 await state.syncInputRoutingToHardware()
@@ -127,8 +129,10 @@ struct HeadlessRestoreTests {
         let firstMixer = try #require(log.firstIndex { if case .mixer = $0 { true } else { false } })
         let routed = try #require(log.firstIndex(of: .route(channel: 0, mixer: 0, enabled: true)))
         #expect(disabled < firstMixer && firstMixer < routed)
+        // The Volume Keys output went to the new driver too.
+        #expect(driver.monitorOutputCalls.contains { $0.unit == .a })
         #expect(finished.isEmpty, "the run ends from the health loop, not before")
-        state.finishHeadless(.restored)
+        #expect(state.headlessCheckSettled(tb))
         #expect(finished == [.restored])
         // Nothing more reaches the unit from this process.
         let mark = driver.sent.count
@@ -236,6 +240,66 @@ struct HeadlessRestoreTests {
         #expect(finished == [.notThunderBridge])
         #expect(state.headlessRestore)
         #expect(!(state.device is ThunderboltDeviceConnection))
+    }
+
+    @Test("a write the driver keeps refusing: the run gives up after its limit and writes nothing more")
+    func refusedWriteGivesUp() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, tb, driver) = makeState(headless: true)
+        driver.shouldFail = { $0.command == 0xB3 }
+        var finished: [HeadlessRestoreOutcome] = []
+        state.headlessFinish = { finished.append($0) }
+        #expect(await state.headlessRestoreConnected(tb))
+        await settle(state, tb, cycles: 2)
+        #expect(!state.headlessRestoreSettled(tb))
+        #expect(!state.headlessRestoreOwed(tb).isEmpty)
+        // Within the limit the run goes on.
+        #expect(!state.headlessCheckSettled(tb))
+        #expect(finished.isEmpty)
+        #expect(!driver.log.contains { if case .route(_, .some, true) = $0 { true } else { false } },
+                "no output is routed from a mixer that could not be written")
+        // Past it, it ends.
+        #expect(state.headlessCheckSettled(tb, now: Date().addingTimeInterval(state.headlessSettleLimit + 1)))
+        #expect(finished == [.incomplete])
+        let mark = driver.sent.count
+        driver.shouldFail = nil
+        state.cardOutputRetryAfter = .distantPast
+        state.cardOutputTableReplayNeeded = true
+        await state.serviceCardOutputTable(tb)
+        #expect(driver.sent.count == mark)
+    }
+
+    @Test("a card event while waiting for the Symphony reconnects; none during the first connect or once connected")
+    func deviceEventReconnectsOnlyWhileWaiting() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, _, _) = makeState(headless: true)
+        var reconnects = 0
+        state.reconnectOperation = { reconnects += 1 }
+        state.headlessFinish = { _ in }
+        state.connectionMode = .disconnected
+        // The launch event, delivered while the first discovery runs.
+        state.headlessNoteDeviceEvent()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(reconnects == 0)
+        state.headlessDiscoveryDone = true
+        state.headlessNoteDeviceEvent()
+        for _ in 0..<50 where reconnects == 0 { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(reconnects == 1)
+        // Connected (restoring or restored): left alone.
+        state.connectionMode = .hardware
+        state.headlessNoteDeviceEvent()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(reconnects == 1)
+        // Not headless: never.
+        let (app, _, _) = makeState(headless: false)
+        app.reconnectOperation = { reconnects += 1 }
+        app.connectionMode = .disconnected
+        app.headlessDiscoveryDone = true
+        app.headlessNoteDeviceEvent()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(reconnects == 1)
     }
 
     // MARK: Left out
