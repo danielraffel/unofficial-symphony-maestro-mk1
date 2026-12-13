@@ -308,24 +308,18 @@ extension AppState {
             Self.levelsLog.info("restore agent: level changes are not saved on this connection (levels not settled)")
             return
         }
-        if !headlessRecordsMonitorChanges, !TestEnvironment.isRunningTests {
-            installASPListeners()
-        }
+        if !headlessRecordsMonitorChanges { installASPListeners() }
         headlessRecordsMonitorChanges = true
         Self.levelsLog.info("restore agent: saving level and mute changes made while Maestro is closed")
     }
 
-    /// Stop saving observed changes, and stop listening. The listeners hold
-    /// this state unretained, so it is kept alive until callbacks already
-    /// queued on the main queue have run.
+    /// Stop saving observed changes, and stop listening (exactly the
+    /// listeners added; none on a device that has gone).
     @MainActor
     func headlessStopRecordingMonitorChanges() {
         guard headlessRecordsMonitorChanges else { return }
         headlessRecordsMonitorChanges = false
-        if !TestEnvironment.isRunningTests {
-            removeASPListeners()
-            DispatchQueue.main.async { withExtendedLifetime(self) {} }
-        }
+        removeASPListeners()
         Self.levelsLog.info("restore agent: stopped saving level and mute changes")
     }
 }

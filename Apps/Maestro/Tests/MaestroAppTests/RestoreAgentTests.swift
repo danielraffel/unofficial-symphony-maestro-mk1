@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import Testing
 @testable import MaestroApp
@@ -68,6 +69,12 @@ struct RestoreAgentTests {
                            onConsole: @escaping () -> Bool = { true },
                            store: DeviceSettingsStore = DeviceSettingsStore(),
                            backoffCap: Duration = .seconds(1),
+                           yieldHoldOff: Duration = .milliseconds(300),
+                           serviceInRegistry: @escaping () -> Bool = { false },
+                           coreAudioLists: @escaping () -> Bool = { false },
+                           staleLimit: Duration = .milliseconds(200),
+                           minimumUptime: Duration = .zero,
+                           configure: @escaping @MainActor (AppState) -> Void = { _ in },
                            audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true }) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
@@ -99,6 +106,7 @@ struct RestoreAgentTests {
             state.primaryBoardSource = .cached
             state.secondaryBoardSource = .cached
             _ = identity
+            configure(state)
             return (state, tb)
         }
         env.idle = .milliseconds(15)
@@ -106,7 +114,12 @@ struct RestoreAgentTests {
         env.burst = .milliseconds(5)
         env.backoff = .milliseconds(15)
         env.backoffCap = backoffCap
-        env.yieldHoldOff = .milliseconds(300)
+        env.yieldHoldOff = yieldHoldOff
+        // The Mac's own IORegistry and Core Audio are never consulted in tests.
+        env.driverServicePresent = serviceInRegistry
+        env.coreAudioListsDriver = coreAudioLists
+        env.staleDeviceListLimit = staleLimit
+        env.selfHealMinimumUptime = minimumUptime
         env.settlePasses = 12
         env.settlePause = .zero
         env.identityWait = .milliseconds(50)
@@ -1189,6 +1202,147 @@ struct RestoreAgentTests {
 
     // MARK: Left out
 
+    // MARK: A replug after many hand-overs (issue 70, 2026-12-12)
+
+    @Test("the Mac-control listeners: added once per device, removed exactly as added, never from a device that has gone")
+    func aspListenerSymmetry() {
+        let recorder = AgentListenerRecorder()
+        let state = AppState()
+        state.aspListenerHAL = recorder.hal
+        state.transportType = .thunderbolt
+        recorder.setAlive([7, 8])
+        state.aspDeviceID = 7
+        state.installASPListeners()
+        state.installASPListeners()
+        #expect(recorder.adds(7) == [kAudioDevicePropertyVolumeDecibels, kAudioDevicePropertyMute], "added once")
+        // The ID and the transport change before the removal: removed from
+        // 7, as added, and never the volume selector that was not added.
+        state.aspDeviceID = 8
+        state.transportType = nil
+        state.removeASPListeners()
+        #expect(recorder.removes(7) == [kAudioDevicePropertyVolumeDecibels, kAudioDevicePropertyMute])
+        #expect(recorder.removes(8).isEmpty)
+        let asked = recorder.events.count
+        state.removeASPListeners()
+        #expect(recorder.events.count == asked, "a second removal asks nothing")
+        // The device leaves Core Audio before the removal: nothing is asked of it.
+        state.transportType = .thunderbolt
+        state.installASPListeners()
+        #expect(recorder.adds(8).count == 2)
+        recorder.setAlive([7])
+        state.removeASPListeners()
+        #expect(recorder.removes(8).isEmpty)
+        #expect(recorder.unmatchedRemoves().isEmpty)
+    }
+
+    @Test("20 hand-overs, then a replug: FRESH on the new driver; listeners removed as added, none from the departed device")
+    func replugAfterManyHandOvers() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 30)
+        let driver = FakeThunderboltDriver()
+        seedUnitLevels(driver, 30, headphones: 30)
+        let recorder = AgentListenerRecorder()
+        recorder.setAlive([100])
+        let deviceID = AgentConsoleValue<AudioObjectID>(100)
+        let present = AgentConsoleFlag(true)
+        let stale = AgentStaleStates()
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, present: { present.value }, store: store,
+                              yieldHoldOff: .milliseconds(20),
+                              configure: { state in
+                                  state.aspListenerHAL = recorder.hal
+                                  state.aspDeviceID = deviceID.value
+                              },
+                              audioDeviceCurrent: { !stale.contains($0) })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(await until { counter.states.last?.headlessRecordsMonitorChanges == true })
+        for cycle in 1...20 {
+            agent.requestYield()
+            #expect(await until { count(agent, .adopt) == cycle && agent.phase == .ownerIdle })
+            #expect(await until { counter.states.last?.headlessRecordsMonitorChanges == true })
+        }
+        #expect(recorder.adds(100).count == 42, "21 connections, volume and mute each")
+        // The cable comes out: the device leaves Core Audio.
+        let last = try #require(counter.states.last)
+        recorder.setAlive([])
+        present.value = false
+        stale.add(last)
+        #expect(await until { agent.phase == .noDriver })
+        #expect(!last.headlessRecordsMonitorChanges)
+        // Back: a new driver instance (flags clear) under a new device ID.
+        driver.simulateDriverRestart()
+        deviceID.value = 200
+        recorder.setAlive([200])
+        present.value = true
+        agent.noteDriverEvent()
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 2 })
+        #expect(recorder.removes(100).count == 40, "every listener removed except the departed device's last two")
+        #expect(recorder.unmatchedRemoves().isEmpty, "nothing removed that was not added")
+        #expect(await until { recorder.adds(200).count == 2 }, "listening again on the new device")
+        await stop(run)
+    }
+
+    @Test("the driver in the IORegistry, its device missing from this process's Core Audio list: the process ends after the bound, lock released")
+    func staleDeviceListSelfHeals() async throws {
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, present: { false }, serviceInRegistry: { true },
+                              coreAudioLists: { false }, staleLimit: .milliseconds(200))
+        let calls = AgentConsoleValue(0)
+        agent.onStaleDeviceList = { calls.value += 1 }
+        let clock = ContinuousClock()
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        let seen = clock.now
+        #expect(await until { calls.value > 0 })
+        #expect(clock.now - seen >= .milliseconds(150), "not before the bound")
+        await run.value   // the run ends by itself
+        #expect(agent.ended)
+        #expect(calls.value == 1, "called once")
+        #expect(RestoreOwnershipLock.tryAcquire(at: url) != nil, "the lock is free for the next process")
+        #expect(driver.sent.isEmpty)
+    }
+
+    @Test("no self-heal: a young process, the driver absent from the IORegistry, the device listed, or the lock not ours")
+    func staleDeviceListNotHealed() async throws {
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        for (service, listed, uptime, holdLock) in [(true, false, Duration.seconds(3600), false),
+                                                    (false, false, .zero, false),
+                                                    (true, true, .zero, false),
+                                                    (true, false, .zero, true)] {
+            let app = holdLock ? RestoreOwnershipLock.tryAcquire(at: url) : nil
+            let agent = makeAgent(FakeThunderboltDriver(), lock: url, present: { false },
+                                  serviceInRegistry: { service }, coreAudioLists: { listed },
+                                  staleLimit: .milliseconds(50), minimumUptime: uptime)
+            let healed = AgentTestFlag()
+            agent.onStaleDeviceList = { healed.set() }
+            let run = Task { await agent.run() }
+            if !holdLock { #expect(await until { agent.phase == .noDriver }) }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(!healed.value, "service \(service) listed \(listed) uptime \(uptime) lock held \(holdLock)")
+            #expect(!agent.ended)
+            await stop(run)
+            withExtendedLifetime(app) {}
+        }
+    }
+
+    @Test("the production self-heal: 10 s with the driver present and unlisted, a process at least 60 s old, a non-zero exit")
+    func productionSelfHealTimings() {
+        let env = RestoreAgent.Environment()
+        #expect(env.staleDeviceListLimit == .seconds(10))
+        #expect(env.selfHealMinimumUptime == .seconds(60))
+        #expect(RestoreAgent.staleDeviceListExitStatus != 0)
+    }
+
     @Test("the app's side effects stay off in the agent: no meters, no reconnect of its own")
     func sideEffectsStayOff() async {
         let restore = restoringDefaults()
@@ -1240,4 +1394,60 @@ final class AgentStaleStates {
     private var ids: Set<ObjectIdentifier> = []
     func add(_ state: AppState) { ids.insert(ObjectIdentifier(state)) }
     func contains(_ state: AppState) -> Bool { ids.contains(ObjectIdentifier(state)) }
+}
+
+/// A settable thread-safe value for the agent tests.
+final class AgentConsoleValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+/// Records the Mac-control listener calls a state makes, and which devices
+/// are still in Core Audio's list.
+final class AgentListenerRecorder: @unchecked Sendable {
+    struct Event { let add: Bool; let device: AudioObjectID; let selector: AudioObjectPropertySelector }
+    private let lock = NSLock()
+    private var alive: Set<AudioObjectID> = []
+    private var recorded: [Event] = []
+    var events: [Event] { lock.withLock { recorded } }
+    func setAlive(_ ids: Set<AudioObjectID>) { lock.withLock { alive = ids } }
+    var hal: ASPListenerHAL {
+        ASPListenerHAL(
+            add: { [self] device, address, _, _ in
+                lock.withLock { recorded.append(Event(add: true, device: device, selector: address.mSelector)) }
+                return noErr
+            },
+            remove: { [self] device, address, _, _ in
+                lock.withLock { recorded.append(Event(add: false, device: device, selector: address.mSelector)) }
+                return noErr
+            },
+            deviceExists: { [self] device in lock.withLock { alive.contains(device) } })
+    }
+    func adds(_ device: AudioObjectID) -> [AudioObjectPropertySelector] {
+        events.filter { $0.add && $0.device == device }.map(\.selector)
+    }
+    func removes(_ device: AudioObjectID) -> [AudioObjectPropertySelector] {
+        events.filter { !$0.add && $0.device == device }.map(\.selector)
+    }
+    /// Removals with no listener outstanding for that device and selector.
+    func unmatchedRemoves() -> [Event] {
+        var outstanding: [String: Int] = [:]
+        var unmatched: [Event] = []
+        for event in events {
+            let key = "\(event.device)/\(event.selector)"
+            if event.add {
+                outstanding[key, default: 0] += 1
+            } else if outstanding[key, default: 0] > 0 {
+                outstanding[key, default: 0] -= 1
+            } else {
+                unmatched.append(event)
+            }
+        }
+        return unmatched
+    }
 }

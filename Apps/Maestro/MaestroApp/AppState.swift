@@ -47,9 +47,9 @@ private func aspVolumeChanged(
     _ clientData: UnsafeMutableRawPointer?
 ) -> OSStatus {
     guard let clientData else { return noErr }
-    nonisolated(unsafe) let appState = Unmanaged<AppState>.fromOpaque(clientData).takeUnretainedValue()
+    let context = Unmanaged<ASPListenerContext>.fromOpaque(clientData).takeUnretainedValue()
     DispatchQueue.main.async {
-        appState.adoptMacMonitorChange(mute: false)
+        context.state?.adoptMacMonitorChange(mute: false)
     }
     return noErr
 }
@@ -63,11 +63,62 @@ private func aspMuteChanged(
     _ clientData: UnsafeMutableRawPointer?
 ) -> OSStatus {
     guard let clientData else { return noErr }
-    nonisolated(unsafe) let appState = Unmanaged<AppState>.fromOpaque(clientData).takeUnretainedValue()
+    let context = Unmanaged<ASPListenerContext>.fromOpaque(clientData).takeUnretainedValue()
     DispatchQueue.main.async {
-        appState.adoptMacMonitorChange(mute: true)
+        context.state?.adoptMacMonitorChange(mute: true)
     }
     return noErr
+}
+
+/// What the Mac-control listeners are registered with: the state, held
+/// weakly, so a call that arrives after the listeners were dropped (or
+/// left on a device that has gone) reaches nothing.
+final class ASPListenerContext: @unchecked Sendable {
+    weak var state: AppState?
+    init(_ state: AppState) { self.state = state }
+}
+
+/// The Core Audio calls behind the Mac-control listeners (tests record them).
+struct ASPListenerHAL {
+    typealias Call = (AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerProc,
+                      UnsafeMutableRawPointer) -> OSStatus
+    var add: Call
+    var remove: Call
+    /// The device is still in this process's Core Audio device list.
+    var deviceExists: (AudioObjectID) -> Bool
+
+    static var live: ASPListenerHAL { ASPListenerHAL(
+        add: { device, address, proc, context in
+            var address = address
+            return AudioObjectAddPropertyListener(device, &address, proc, context)
+        },
+        remove: { device, address, proc, context in
+            var address = address
+            return AudioObjectRemovePropertyListener(device, &address, proc, context)
+        },
+        deviceExists: { device in
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                     mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var size: UInt32 = 0
+            let system = AudioObjectID(kAudioObjectSystemObject)
+            guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+            var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+            guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return false }
+            return ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).contains(device)
+        }) }
+
+    /// Tests: nothing reaches Core Audio.
+    static var inert: ASPListenerHAL {
+        ASPListenerHAL(add: { _, _, _, _ in noErr }, remove: { _, _, _, _ in noErr }, deviceExists: { _ in true })
+    }
+}
+
+/// Exactly the listeners added, on the device they were added to.
+struct ASPListenerRegistration {
+    let device: AudioObjectID
+    let listeners: [(address: AudioObjectPropertyAddress, proc: AudioObjectPropertyListenerProc)]
+    let context: Unmanaged<ASPListenerContext>
 }
 
 private func micPreDAWPropertyChanged(
@@ -2707,6 +2758,9 @@ final class AppState: @unchecked Sendable {
         didSet { if aspDeviceID != oldValue { lastMacMonitorWrite = nil } }
     }
     @ObservationIgnored var setUSBMacControl = AudioObjectSetPropertyData
+    /// The volume and mute listeners added, removed exactly as added.
+    @ObservationIgnored private(set) var aspListeners: ASPListenerRegistration?
+    @ObservationIgnored var aspListenerHAL: ASPListenerHAL = TestEnvironment.isRunningTests ? .inert : .live
     private var lastMacMonitorWrite: ObservedMonitorLevel?
     private var macVolumeOverlayAfter = ContinuousClock.now + .seconds(3)
 
@@ -6194,29 +6248,31 @@ final class AppState: @unchecked Sendable {
     /// The listeners on the Mac's volume and mute controls of `aspDeviceID`
     /// (a listen, never a write). The restore agent installs them too
     /// (`headlessStartRecordingMonitorChanges`) and removes them before its
-    /// state is let go (`removeASPListeners`): they hold it unretained.
+    /// state is let go (`removeASPListeners`). What was added is recorded
+    /// (`aspListeners`) and exactly that is removed; adding again for the
+    /// same device adds nothing.
     func installASPListeners() {
         guard aspDeviceID != kAudioObjectUnknown else { return }
-        // Install volume listener — VolumeDecibels for Thunderbolt, VolumeScalar for USB/ASP.
+        if let current = aspListeners {
+            if current.device == aspDeviceID { return }
+            removeASPListeners()
+        }
+        // VolumeDecibels for Thunderbolt, VolumeScalar for USB/ASP; mute on
+        // the output scope for both.
         let volumeSelector = transportType == .thunderbolt
             ? kAudioDevicePropertyVolumeDecibels
             : kAudioDevicePropertyVolumeScalar
-        var volumeAddr = AudioObjectPropertyAddress(
-            mSelector: volumeSelector,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectAddPropertyListener(
-            aspDeviceID, &volumeAddr, aspVolumeChanged, Unmanaged.passUnretained(self).toOpaque())
-
-        // Install mute listener on output scope (same for both transports).
-        var muteAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectAddPropertyListener(
-            aspDeviceID, &muteAddr, aspMuteChanged, Unmanaged.passUnretained(self).toOpaque())
+        let context = Unmanaged.passRetained(ASPListenerContext(self))
+        var added: [(address: AudioObjectPropertyAddress, proc: AudioObjectPropertyListenerProc)] = []
+        for (selector, proc) in [(volumeSelector, aspVolumeChanged as AudioObjectPropertyListenerProc),
+                                 (kAudioDevicePropertyMute, aspMuteChanged as AudioObjectPropertyListenerProc)] {
+            let address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeOutput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            if aspListenerHAL.add(aspDeviceID, address, proc, context.toOpaque()) == noErr {
+                added.append((address, proc))
+            }
+        }
+        aspListeners = ASPListenerRegistration(device: aspDeviceID, listeners: added, context: context)
     }
 
     /// Observe the standard HAL controls that a DAW edits on an installed 8MicPre
@@ -6708,28 +6764,29 @@ final class AppState: @unchecked Sendable {
         removeASPListeners()
     }
 
-    /// Remove volume/mute listeners from the synced audio device. Both volume
-    /// selectors: the transport may already be cleared when this runs (a
-    /// removal sets it to nil before the reconnect stops the sync), and
-    /// removing one that was never added does nothing.
+    /// Remove the volume/mute listeners: exactly the ones added, from the
+    /// device they were added to (not the current `aspDeviceID` or
+    /// transport, which can have changed since). A device that has left
+    /// Core Audio's device list took its listeners with it: nothing is asked
+    /// of Core Audio about an object it has dropped (issue 70: the restore
+    /// agent's device list stopped updating after a replug that removed
+    /// listeners from the departed device). Either way the context stops
+    /// reaching this state, so a late call does nothing.
     func removeASPListeners() {
-        guard aspDeviceID != kAudioObjectUnknown else { return }
-        for volumeSelector in [kAudioDevicePropertyVolumeDecibels, kAudioDevicePropertyVolumeScalar] {
-            var volumeAddr = AudioObjectPropertyAddress(
-                mSelector: volumeSelector,
-                mScope: kAudioObjectPropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListener(
-                aspDeviceID, &volumeAddr, aspVolumeChanged, Unmanaged.passUnretained(self).toOpaque())
+        guard let registration = aspListeners else { return }
+        aspListeners = nil
+        let context = registration.context
+        context.takeUnretainedValue().state = nil
+        guard aspListenerHAL.deviceExists(registration.device) else {
+            // Left allocated: Core Audio may still hold the pointer.
+            print("[Maestro] Mac volume listeners: device \(registration.device) is gone; its listeners went with it")
+            return
         }
-        var muteAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectRemovePropertyListener(
-            aspDeviceID, &muteAddr, aspMuteChanged, Unmanaged.passUnretained(self).toOpaque())
+        for listener in registration.listeners {
+            _ = aspListenerHAL.remove(registration.device, listener.address, listener.proc, context.toOpaque())
+        }
+        // A call already under way on Core Audio's queue finishes with it first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { context.release() }
     }
 
     /// Parse raw USB meter data (UInt8 bytes) into dBFS array.

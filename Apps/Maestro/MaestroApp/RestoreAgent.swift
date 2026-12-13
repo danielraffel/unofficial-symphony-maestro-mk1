@@ -1,6 +1,7 @@
 import CoreAudio
 import CoreGraphics
 import Foundation
+import IOKit
 import MaestroCore
 import MaestroDevice
 
@@ -18,7 +19,10 @@ import MaestroDevice
 /// - `waitingForLock`: no connection, no writes, until it holds the
 ///   machine-wide hardware owner lock (`RestoreOwnershipLock`).
 /// - `noDriver`: no ThunderBridge/PCIe Core Audio device. Woken by an IOKit
-///   match (`noteDriverEvent`) or a slow poll.
+///   match of the card or the driver (`noteDriverEvent`) or a slow poll.
+///   With the driver in the IORegistry the look is fast; if this process's
+///   Core Audio list still lacks its device after `staleDeviceListLimit`,
+///   the process ends (non-zero) so that launchd starts a fresh one.
 /// - `unitOff`: connected, the link is not up. Reads link state only.
 /// - `fresh`: a driver instance whose card mixer flags are both clear: the
 ///   whole of `HeadlessRestorePlan.fresh`, once per instance.
@@ -80,6 +84,18 @@ final class RestoreAgent {
         /// was made with. A coreaudiod restart gives the device a new
         /// AudioDeviceID; the old one names nothing, or another device.
         var audioDeviceCurrent: @MainActor (AppState) -> Bool = RestoreAgent.audioDeviceStillPresent
+        /// The driver's own service is in the IORegistry (IOKit, not Core
+        /// Audio): the dext's audio driver has matched.
+        var driverServicePresent: () -> Bool = RestoreAgent.driverServiceInRegistry
+        /// This process's Core Audio device list has the driver's device.
+        var coreAudioListsDriver: () -> Bool = RestoreAgent.coreAudioListsDriverDevice
+        /// How long the driver may be in the IORegistry while this process's
+        /// Core Audio device list lacks its device before the process ends
+        /// so that launchd starts a fresh one (its Core Audio client is new).
+        var staleDeviceListLimit: Duration = .seconds(10)
+        /// A process younger than this has a new Core Audio client: ending
+        /// it would not help (and could loop), so it keeps looking.
+        var selfHealMinimumUptime: Duration = .seconds(60)
         /// The app was removed: end for good (exit 0, launchd does not restart).
         var appRemoved: () -> Bool = {
             guard let path = Bundle.main.executablePath else { return false }
@@ -108,6 +124,18 @@ final class RestoreAgent {
     private(set) var lastDrain: (drained: Bool, inFlight: Int)?
     /// Called when the app has been removed.
     var onAppRemoved: () -> Void = { exit(EXIT_SUCCESS) }
+    /// Called when this process's Core Audio device list has gone stale:
+    /// a non-zero exit, so launchd (KeepAlive SuccessfulExit false) starts
+    /// a fresh process, which finds the lock free and evaluates the driver.
+    var onStaleDeviceList: () -> Void = { exit(RestoreAgent.staleDeviceListExitStatus) }
+    static let staleDeviceListExitStatus: Int32 = 75   // EX_TEMPFAIL
+    /// The run has ended (the self-heal in tests; the process exits in use).
+    private(set) var ended = false
+    /// Since when the driver has been in the IORegistry without its device
+    /// in this process's Core Audio list.
+    private var driverUnlistedSince: ContinuousClock.Instant?
+    private var youngProcessNoted = false
+    private let startedAt = ContinuousClock.now
 
     init(environment: Environment = Environment()) {
         self.environment = environment
@@ -138,6 +166,7 @@ final class RestoreAgent {
 
     /// An IOKit match or termination for the card: look again now.
     func noteDriverEvent() {
+        AppState.restoreNote("IOKit: the card or its driver came or went")
         burstLeft = environment.burstLength
         wake()
     }
@@ -223,7 +252,7 @@ final class RestoreAgent {
     /// For the life of the process: own the unit whenever the lock is free.
     func run() async {
         var holdOff: Duration = .zero
-        while !Task.isCancelled {
+        while !Task.isCancelled, !ended {
             // Decision F: only the login session at the screen contends.
             while !environment.onConsole() {
                 enter(.offConsole)
@@ -276,16 +305,93 @@ final class RestoreAgent {
             guard let tb = await attach() else {
                 if yielding { return }
                 enter(.noDriver)
+                if driverUnlistedTooLong() {
+                    ended = true
+                    closeConnection()
+                    ownership = nil
+                    onStaleDeviceList()
+                    return
+                }
                 if burstLeft > 0 {
                     burstLeft -= 1
+                    await pause(environment.burst)
+                } else if driverUnlistedSince != nil {
                     await pause(environment.burst)
                 } else {
                     await pause(environment.noDriverPoll)
                 }
                 continue
             }
+            driverUnlistedSince = nil
             await watch(tb)
             if yielding { return }
+        }
+    }
+
+    /// No connection could be made. True when the driver's service has been
+    /// in the IORegistry for `staleDeviceListLimit` while this process's
+    /// Core Audio device list still lacks its device, and the process is old
+    /// enough that a new one would have a new Core Audio client. Driver
+    /// presence comes from IOKit; Core Audio only gives the device's ID,
+    /// and a process whose Core Audio client stopped seeing arrivals would
+    /// otherwise wait in noDriver forever (issue 70, 2026-12-12: a replug
+    /// the agent never saw while a new process listed the device).
+    private func driverUnlistedTooLong() -> Bool {
+        guard environment.driverServicePresent(), !environment.coreAudioListsDriver() else {
+            driverUnlistedSince = nil
+            return false
+        }
+        let now = ContinuousClock.now
+        guard let since = driverUnlistedSince else {
+            driverUnlistedSince = now
+            AppState.restoreNote("the driver is in the IORegistry; waiting for Core Audio to list its device")
+            return false
+        }
+        guard now - since >= environment.staleDeviceListLimit else { return false }
+        guard now - startedAt >= environment.selfHealMinimumUptime else {
+            if !youngProcessNoted {
+                youngProcessNoted = true
+                AppState.restoreNote("the driver is in the IORegistry but Core Audio does not list its device; "
+                    + "this process started moments ago, so a new one would see the same; still looking")
+            }
+            return false
+        }
+        AppState.restoreNote("the driver has been in the IORegistry for \((now - since).components.seconds) s "
+            + "but this process's Core Audio device list still lacks its device; ending so that launchd "
+            + "starts a new process (exit \(Self.staleDeviceListExitStatus))")
+        return true
+    }
+
+    /// The dext's service (its IOUserClass, as `DextUserClient` finds it).
+    nonisolated static func driverServiceInRegistry() -> Bool {
+        guard let matching = IOServiceNameMatching("SymphonyThunderbridge") else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        IOObjectRelease(service)
+        return true
+    }
+
+    /// A device with the dext's UID ("SymphonyThunderbridge-…", both the
+    /// ThunderBridge and the PCIe card) in this process's Core Audio device
+    /// list. Quiet: no per-device log lines.
+    nonisolated static func coreAudioListsDriverDevice() -> Bool {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return false }
+        return ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).contains { id in
+            var uidAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                        mScope: kAudioObjectPropertyScopeGlobal,
+                                                        mElement: kAudioObjectPropertyElementMain)
+            var uid: Unmanaged<CFString>?
+            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &uidAddress, 0, nil, &uidSize, &uid) == noErr,
+                  let value = uid?.takeRetainedValue() else { return false }
+            return (value as String).hasPrefix("SymphonyThunderbridge-")
         }
     }
 

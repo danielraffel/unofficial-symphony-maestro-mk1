@@ -25,14 +25,23 @@ enum HeadlessRestore {
     static func run() -> Never {
         sendOutputToLogFile()
         AppState.restoreAgentProcess = true
+        // Before any other Core Audio call: this process never runs the main
+        // CFRunLoop (dispatchMain), and the HAL otherwise does its
+        // notification work on CFRunLoopGetMain() (AudioHardwareDeprecated.h,
+        // kAudioHardwarePropertyRunLoop). NULL gives it its own thread. The
+        // window has a running main run loop and does not need this.
+        useHALNotificationThread()
         let agent = RestoreAgent()
         Self.agent = agent
         // The app (any user's) wants the unit.
         notify_register_dispatch(RestoreOwnershipLock.yieldNotificationName, &yieldToken, DispatchQueue.main) { _ in
             MainActor.assumeIsolated { Self.agent?.requestYield() }
         }
-        // The card or its driver came or went: look again now.
-        watcher = DriverArrivalWatcher(matches: Array(AutoLaunchManager.pciMatches().values)) {
+        // The card or its driver came or went: look again now. The driver's
+        // own service too: it matches after the card's PCI function, and its
+        // audio device is published after that.
+        watcher = DriverArrivalWatcher(matches: Array(AutoLaunchManager.pciMatches().values)
+                                           + [["IONameMatch": "SymphonyThunderbridge"]]) {
             MainActor.assumeIsolated { Self.agent?.noteDriverEvent() }
         }
         // Core Audio's device list: the signal the window uses for "audio
@@ -45,6 +54,16 @@ enum HeadlessRestore {
         }
         Task { @MainActor in await agent.run() }
         dispatchMain()
+    }
+
+    private static func useHALNotificationThread() {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyRunLoop,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var runLoop: CFRunLoop? = nil
+        let status = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                                UInt32(MemoryLayout<CFRunLoop?>.size), &runLoop)
+        if status != noErr { print("[Maestro] restore agent: HAL notification thread not set (\(status))") }
     }
 
     /// ~/Library/Logs/Maestro/restore-agent.log, started afresh when it has
