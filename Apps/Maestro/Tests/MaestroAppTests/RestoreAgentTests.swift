@@ -63,19 +63,18 @@ struct RestoreAgentTests {
     private final class Counter { var connects = 0; var states: [AppState] = [] }
 
     private func makeAgent(_ driver: FakeThunderboltDriver, lock url: URL, counter: Counter = Counter(),
-                           present: @escaping () -> Bool = { true }) -> RestoreAgent {
+                           present: @escaping () -> Bool = { true },
+                           knownIdentity: @escaping () -> UInt64? = { 0xF2C0_7001 }) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
             await RestoreOwnershipLock.waitForLock(at: url, holdOff: holdOff, poll: .milliseconds(5))
         }
-        env.makeState = {
+        env.connect = { [layout, identity] in
+            guard present() else { return nil }
             let state = AppState()
+            state.headlessRestore = true
             state.cardMixerCommandGap = .zero
             state.cardMixerEditQuietWindow = .zero
-            return state
-        }
-        env.connect = { [layout, identity] state in
-            guard present() else { return nil }
             counter.connects += 1
             counter.states.append(state)
             // A new client process opens a new gate (the real user client
@@ -87,13 +86,16 @@ struct RestoreAgentTests {
             state.connectionMode = .hardware
             state.transportType = .thunderbolt
             state.isHardwareInitialized = true
-            state.unitAIdentity = identity
-            state.unitAIdentityState = .known(identity)
+            if let known = knownIdentity() {
+                state.unitAIdentity = known
+                state.unitAIdentityState = .known(known)
+            }
             state.primaryBoardType = layout.slot1
             state.secondaryBoardType = layout.slot2
             state.primaryBoardSource = .cached
             state.secondaryBoardSource = .cached
-            return tb
+            _ = identity
+            return (state, tb)
         }
         env.idle = .milliseconds(15)
         env.noDriverPoll = .milliseconds(15)
@@ -171,10 +173,19 @@ struct RestoreAgentTests {
         try await Task.sleep(for: .milliseconds(200))
         #expect(driver.sent.count == mark)
         #expect(driver.meterReadCount == 0)
+        #expect(driver.timingHealthReadCount == 0)
         #expect(agent.phase == .ownerIdle)
         #expect(count(agent, .fresh) == 1)
+        // Nothing the agent must never send went over the wire.
+        let forbidden = driver.sent.filter { Self.forbiddenOpcodes.contains($0.command) }
+        #expect(forbidden.isEmpty, "\(forbidden)")
         await stop(run)
     }
+
+    /// Sample rate, clock, analog and digital reference levels, soft limit,
+    /// input type, the HD board clocks, and every Mic Pre command.
+    static let forbiddenOpcodes: Set<UInt8> = Set([0x03, 0x04, 0x20, 0x21, 0x22, 0x50, 0x60]
+        + Array(0x81...0x84) + Array(0x91...0x94) + Array(0xC0...0xCF))
 
     @Test("the fresh list leaves out what can play louder or play elsewhere")
     func freshListExclusions() {
@@ -293,7 +304,9 @@ struct RestoreAgentTests {
         driver.linkUp = true
         #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.recovery) })
         #expect(cardWrites(driver.log[logMark...]) == 0, "no output route or mixer control was written")
-        #expect(driver.sent.count > sentMark, "the input routing was written")
+        #expect(driver.sent[sentMark...].contains { $0.command == SymphonyIOCommand.audioRouting.rawValue },
+                "the input routing was written")
+        #expect(driver.timingHealthReadCount == 0, "no round trip over XLink while the unit was off")
         #expect(count(agent, .fresh) == 1)
         await stop(run)
     }
@@ -314,7 +327,7 @@ struct RestoreAgentTests {
         let logMark = driver.log.count
         driver.simulateLinkRecovery()
         #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
-        #expect(!driver.sent.isEmpty)
+        #expect(driver.sent.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue })
         #expect(cardWrites(driver.log[logMark...]) == 0)
         await stop(run)
     }
@@ -355,6 +368,29 @@ struct RestoreAgentTests {
         #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
         #expect(counter.connects >= 2)
         #expect(count(agent, .fresh) == 1)
+        #expect(driver.timingHealthReadCount == 0)
+        await stop(run)
+    }
+
+    @Test("the unit's identity cannot be read: nothing written, retried, restored once it is known")
+    func identityUnknownWaits() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let known = AgentTestFlag()
+        let agent = makeAgent(driver, lock: url, knownIdentity: { known.value ? 0xF2C0_7001 : nil })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.history.contains(.errorBackoff) })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!agent.history.contains(.fresh))
+        #expect(cardWrites(driver.log[...]) == 0)
+        #expect(!driver.sent.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue })
+        known.set()
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(driver.mixerFeeds == [0: 0, 1: 0])
         await stop(run)
     }
 

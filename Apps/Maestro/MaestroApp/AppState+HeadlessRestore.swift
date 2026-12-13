@@ -105,14 +105,15 @@ extension AppState {
 
     @MainActor
     func headlessReadDriver(_ tb: ThunderboltDeviceConnection) async -> HeadlessDriverReading? {
-        let (verdict, link) = await Task.detached(priority: .utility) { () -> (ThunderboltEndpointVerdict, LinkState?) in
-            let verdict = tb.probeEndpoint()
-            return (verdict, tb.lastLinkState)
-        }.value
+        // The driver's cached link state only (no bus traffic). Never
+        // `probeEndpoint`, which falls back to a round trip over XLink when
+        // this read fails, as it does for hours while the unit is off.
+        let link = await Task.detached(priority: .utility) { tb.linkState() }.value
         guard let link else { return nil }
         return HeadlessDriverReading(nonce: link.mixerInstance?.nonce,
                                      holdsAppState: link.mixerInstance?.holdsAppState,
-                                     recoveryCount: link.recoveryCount, live: verdict.isLive)
+                                     recoveryCount: link.recoveryCount,
+                                     live: ThunderboltEndpointHealth.evaluate(linkState: link).isLive)
     }
 
     /// Why the agent must leave this system alone, nil when it may write:

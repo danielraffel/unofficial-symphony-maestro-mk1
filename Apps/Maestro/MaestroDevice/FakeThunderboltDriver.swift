@@ -425,7 +425,9 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
         }
     }
     public func retireForUpgrade(replacementBuild: UInt32) -> DextUserClient.RetireReply { .refused(0) }
-    public func readTimingHealth() -> TimingHealth? { nil }
+    /// How many times the timing health (a round trip over XLink) was read.
+    public private(set) var timingHealthReadCount = 0
+    public func readTimingHealth() -> TimingHealth? { lock.withLock { timingHealthReadCount += 1 }; return nil }
     public func readBoardTypes() -> (primary: UInt8?, secondary: UInt8?)? { boards }
     public func readUnitBState() -> UnitBState? { unitB }
     /// Selector 17. Unless a test sets `channelOrder`, what a build-150

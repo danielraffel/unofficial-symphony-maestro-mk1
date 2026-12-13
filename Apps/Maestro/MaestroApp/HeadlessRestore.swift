@@ -23,6 +23,7 @@ enum HeadlessRestore {
 
     static func run() -> Never {
         sendOutputToLogFile()
+        AppState.restoreAgentProcess = true
         let agent = RestoreAgent()
         Self.agent = agent
         // The app (any user's) wants the unit.

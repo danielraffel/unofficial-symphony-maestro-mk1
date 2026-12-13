@@ -973,6 +973,8 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func startThunderboltHealthCheck() {
         thunderboltHealthTask?.cancel()
+        // The restore agent writes only through `RestoreAgent`.
+        guard !headlessRestore else { return }
         guard device is ThunderboltDeviceConnection else { return }
         // Do not let the first meter poll trust stale DMA contents while the
         // first live FPGA/XLink probe is still in flight.
@@ -3238,7 +3240,10 @@ final class AppState: @unchecked Sendable {
             port2ConverterOutputMeterLevels = port2ConverterOutputMeterLevels.indices.map { -10.0 - Double($0) * 2 }
             port2ConverterMixerMeterLevels = port2ConverterMixerMeterLevels.indices.map { -40.0 + Double($0) * 2 }
         }
-        installSleepWakeObservers()
+        // The restore agent follows sleep and wake through the driver's
+        // recovery count (`RestoreAgent`); the app's wake validation would
+        // hold its writes and could start the app's health loop.
+        if !Self.restoreAgentProcess { installSleepWakeObservers() }
     }
 
     private func installSleepWakeObservers() {
@@ -3266,6 +3271,9 @@ final class AppState: @unchecked Sendable {
     /// default-device switch, no reconnect of its own (the agent connects and
     /// writes only through `RestoreAgent`). False in the app.
     @ObservationIgnored var headlessRestore = false
+    /// Set once, before any AppState exists, when this process is the
+    /// restore agent (`HeadlessRestore.run`).
+    nonisolated(unsafe) static var restoreAgentProcess = false
     /// The app's hold on the machine-wide hardware owner lock
     /// (`RestoreOwnershipLock`); nil when it went on without it.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?

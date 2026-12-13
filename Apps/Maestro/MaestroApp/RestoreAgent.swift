@@ -41,9 +41,9 @@ final class RestoreAgent {
         var acquireLock: (_ holdOff: Duration) async -> RestoreOwnershipLock? = { holdOff in
             await RestoreOwnershipLock.waitForLock(holdOff: holdOff, note: AppState.restoreNote)
         }
-        var makeState: @MainActor () -> AppState = { AppState() }
-        /// Find and attach the ThunderBridge/PCIe device; nil when there is none.
-        var connect: @MainActor (AppState) async -> ThunderboltDeviceConnection? = RestoreAgent.connectViaCoreAudio
+        /// Find and attach the ThunderBridge/PCIe device, with a new state
+        /// (`headlessRestore` set); nil when there is none.
+        var connect: @MainActor () async -> (AppState, ThunderboltDeviceConnection)? = RestoreAgent.connectViaCoreAudio
         /// Link state is read this often while owner, and the device looked
         /// for this often while there is none.
         var idle: Duration = .seconds(5)
@@ -93,8 +93,11 @@ final class RestoreAgent {
         self.environment = environment
     }
 
+    private var lastDetail = ""
+
     private func enter(_ next: Phase, _ detail: String = "") {
-        guard next != phase || !detail.isEmpty else { return }
+        guard next != phase || (!detail.isEmpty && detail != lastDetail) else { return }
+        lastDetail = detail
         phase = next
         history.append(next)
         AppState.restoreNote("state \(next.rawValue)" + (detail.isEmpty ? "" : ": \(detail)"))
@@ -214,10 +217,11 @@ final class RestoreAgent {
     }
 
     private func attach() async -> ThunderboltDeviceConnection? {
-        let state = environment.makeState()
-        state.headlessRestore = true
-        state.launchDiscoveryPending = false
-        guard let tb = await environment.connect(state), !yielding else { return nil }
+        guard let (state, tb) = await environment.connect() else { return nil }
+        guard !yielding, ownership != nil else {
+            tb.closeDextClient()
+            return nil
+        }
         self.state = state
         self.connection = tb
         return tb
@@ -266,8 +270,13 @@ final class RestoreAgent {
                 continue
             }
             if !evaluated || reading.nonce != lastDriver?.nonce {
-                await evaluate(state, tb, reading)
-                evaluated = true
+                evaluated = await evaluate(state, tb, reading)
+                if !evaluated, !yielding {
+                    // Error backoff: closed, and tried again on a new connection.
+                    closeConnection()
+                    await pause(environment.backoff)
+                    return
+                }
             } else if reading.recoveryCount != lastDriver?.recoveryCount {
                 await recover(state, tb, reading)
             } else if phase != .failSafe {
@@ -279,18 +288,22 @@ final class RestoreAgent {
     }
 
     /// Decide FRESH, ADOPT or RECOVERY for a connection just made (or a new
-    /// driver instance) and act on it.
+    /// driver instance) and act on it. False when it could not decide yet
+    /// (the unit's identity is unknown): nothing was written, and the
+    /// connection is closed and made again after the backoff.
     private func evaluate(_ state: AppState, _ tb: ThunderboltDeviceConnection,
-                          _ reading: AppState.HeadlessDriverReading) async {
-        defer { lastDriver = (reading.nonce, reading.recoveryCount) }
+                          _ reading: AppState.HeadlessDriverReading) async -> Bool {
+        func remember() { lastDriver = (reading.nonce, reading.recoveryCount) }
         if adoptNext {
             adoptNext = false
+            remember()
             enter(.adopt, "taking over after the app; nothing written")
-            return
+            return true
         }
         guard let nonce = reading.nonce, let flags = reading.holdsAppState else {
+            remember()
             enter(.adopt, "the driver does not report its mixer state; nothing written")
-            return
+            return true
         }
         if let last = lastDriver, last.nonce == nonce {
             if last.recoveryCount != reading.recoveryCount {
@@ -298,26 +311,36 @@ final class RestoreAgent {
             } else {
                 enter(.adopt, "same driver instance as before; nothing written")
             }
-            return
+            return true
         }
         if flags.contains(true) || restoredNonces.contains(nonce) {
+            remember()
             enter(.adopt, "the driver already holds Maestro's mixers \(flags); nothing written")
-            return
+            return true
         }
-        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
+        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return false }
+        // The saved state is kept per Symphony I/O: without its identity
+        // nothing can be looked up, and nothing is written.
+        guard state.unitAIdentity != nil else {
+            enter(.errorBackoff, "the Symphony I/O's identity could not be read yet; nothing written")
+            return false
+        }
         if let reason = state.headlessFailSafeReason(tb) {
+            remember()
             enter(.failSafe, "\(reason); the driver's state is left alone")
-            return
+            return true
         }
+        remember()
         enter(.fresh, "fresh driver; restoring the saved state")
         restoredNonces.insert(nonce)
         let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
         let owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
                                               stop: { [unowned self] in self.yielding })
-        guard !yielding else { return }
+        guard !yielding else { return true }
         AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
         enter(.ownerIdle)
+        return true
     }
 
     private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
@@ -343,13 +366,20 @@ final class RestoreAgent {
 
     // MARK: Production connect
 
-    /// Core Audio discovery, ThunderBridge/PCIe only, then the app's attach.
-    static func connectViaCoreAudio(_ state: AppState) async -> ThunderboltDeviceConnection? {
+    /// The card's PCI function first (an IORegistry read, so a Mac without
+    /// the card never asks Core Audio anything), then Core Audio discovery,
+    /// ThunderBridge/PCIe only, then the app's attach on a new state.
+    static func connectViaCoreAudio() async -> (AppState, ThunderboltDeviceConnection)? {
+        guard SystemExtensionInstaller.shared.isThunderBridgePresent() else { return nil }
         let discovered = await Task.detached(priority: .utility) {
             CoreAudioDeviceConnection.discoverAllSymphonyIO()
         }.value
         let bridges = discovered.filter { $0.transportType == .thunderbolt }
-        guard !bridges.isEmpty, state.connectAtLaunch(bridges) else { return nil }
-        return state.device as? ThunderboltDeviceConnection
+        guard !bridges.isEmpty else { return nil }
+        let state = AppState()
+        state.headlessRestore = true
+        state.launchDiscoveryPending = false
+        guard state.connectAtLaunch(bridges), let tb = state.device as? ThunderboltDeviceConnection else { return nil }
+        return (state, tb)
     }
 }
