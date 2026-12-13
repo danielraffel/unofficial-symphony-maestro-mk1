@@ -760,6 +760,176 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
+    // MARK: Levels changed while Maestro is closed
+
+    /// The unit's speakers and headphones at `attenuation`, unmuted.
+    private func seedUnitLevels(_ driver: FakeThunderboltDriver, _ attenuation: UInt8, headphones: UInt8? = nil) {
+        driver.seedRead(command: 0x25, reply: [2])
+        driver.seedRead(command: 0x26, reply: [attenuation])
+        driver.seedRead(command: 0x23, value: 0, reply: [headphones ?? attenuation])
+        driver.seedRead(command: 0x23, value: 1, reply: [headphones ?? attenuation])
+        driver.seedRead(command: 0x27, reply: [0])
+        driver.seedRead(command: 0x24, value: 0, reply: [0])
+        driver.seedRead(command: 0x24, value: 1, reply: [0])
+    }
+
+    private func levelWrites(_ driver: FakeThunderboltDriver) -> [FakeThunderboltDriver.Command] {
+        driver.sent.filter { $0.command == 0x26 || $0.command == 0x23 }
+    }
+
+    /// A window launch on its own driver that reads the unit at `unit` dB
+    /// attenuation, with the saved values in `store` (the shared defaults).
+    private func windowLaunchLevelWrites(store: DeviceSettingsStore, unit: UInt8,
+                                         headphones: UInt8? = nil) async -> [FakeThunderboltDriver.Command] {
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        seedUnitLevels(driver, unit, headphones: headphones)
+        let (window, tb) = windowState(driver, store: store)
+        await window.applyMonitorLevelsAtConnect(tb)
+        return levelWrites(driver)
+    }
+
+    @Test("a level raised with the keys while the agent owns (after FRESH) is saved; the window's launch then moves nothing")
+    func raisedAfterFreshIsSaved() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 20)
+        let driver = FakeThunderboltDriver()
+        seedUnitLevels(driver, 20)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let state = try #require(counter.states.last)
+        #expect(await until { state.headlessRecordsMonitorChanges })
+        // The keys turn the speakers up to -16 dB: the driver's control moves.
+        seedUnitLevels(driver, 16, headphones: 20)
+        state.adoptObservedThunderboltMacVolume(-16)
+        #expect(seed.savedMonitorLevel(.speakers) == 16)
+        await stop(run)
+        // Maestro opens: saved == unit, nothing is turned down.
+        #expect(await windowLaunchLevelWrites(store: store, unit: 16, headphones: 20).isEmpty)
+        #expect(seed.savedMonitorLevel(.speakers) == 16)
+    }
+
+    /// Daniel's case (2026-12-12 19:50): the agent adopted after the app
+    /// quit (nothing written), the level was turned up, Maestro opened and
+    /// turned it back down to the stale saved level.
+    @Test("after ADOPT: a level raised is saved, so the window's launch moves nothing; still nothing written by the adopt")
+    func raisedAfterAdoptIsSaved() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 32)
+        seed.recordSavedMonitorMute(.speakers, muted: false)
+        let driver = FakeThunderboltDriver()
+        driver.connect(audioDeviceID: 0)
+        driver.claimAppState()
+        seedUnitLevels(driver, 20)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .adopt) == 1 })
+        let state = try #require(counter.states.last)
+        #expect(await until { state.headlessRecordsMonitorChanges })
+        #expect(driver.sent.isEmpty, "adopt writes nothing to the unit: \(driver.sent)")
+        seedUnitLevels(driver, 16, headphones: 20)
+        state.adoptObservedThunderboltMacVolume(-16)
+        #expect(seed.savedMonitorLevel(.speakers) == 16)
+        // A mute with the keys is saved too, and so is the unmute after it
+        // (a save, not a write).
+        state.adoptObservedMacMute(true)
+        #expect(seed.savedMonitorMute(.speakers) == true)
+        state.adoptObservedMacMute(false)
+        #expect(seed.savedMonitorMute(.speakers) == false)
+        #expect(driver.sent.isEmpty)
+        await stop(run)
+        #expect(await windowLaunchLevelWrites(store: store, unit: 16).isEmpty)
+    }
+
+    @Test("power cycle while the agent owns: the boot level is never saved; RECOVERY restores the saved level, which stays")
+    func powerCycleBootLevelNotSaved() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        for output in MonitorLevelsAtConnect.Output.allCases { seed.recordSavedMonitorLevel(output, attenuation: 32) }
+        let driver = FakeThunderboltDriver()
+        seedUnitLevels(driver, 32)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let state = try #require(counter.states.last)
+        #expect(await until { state.headlessRecordsMonitorChanges })
+        // The unit power-cycles and boots at -20 dB; the driver shows that
+        // on its control before the agent's next look at the link state.
+        seedUnitLevels(driver, 20)
+        let mark = driver.sent.count
+        driver.simulateLinkRecovery()
+        state.adoptObservedThunderboltMacVolume(-20)
+        #expect(seed.savedMonitorLevel(.speakers) == 32, "the boot level is not the user's")
+        #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
+        let restored = driver.sent[mark...].filter { $0.command == 0x26 }
+        #expect(restored.contains { $0.payload == [32] }, "RECOVERY set the saved level: \(restored)")
+        #expect(seed.savedMonitorLevel(.speakers) == 32)
+        #expect(await until { state.headlessRecordsMonitorChanges }, "recording resumes after the restore")
+        await stop(run)
+    }
+
+    @Test("unit off, during a yield, or without the lock: nothing is saved")
+    func notSavedWhenOffOrNotOwner() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let seed = windowState(FakeThunderboltDriver(), store: store).1
+        seed.recordSavedMonitorLevel(.speakers, attenuation: 30)
+        seed.recordSavedMonitorMute(.speakers, muted: false)
+        let driver = FakeThunderboltDriver()
+        seedUnitLevels(driver, 30)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let state = try #require(counter.states.last)
+        #expect(await until { state.headlessRecordsMonitorChanges })
+        // Link down (unit off): not saved, even before the agent notices.
+        driver.linkUp = false
+        state.adoptObservedThunderboltMacVolume(-10)
+        state.adoptObservedMacMute(true)
+        #expect(seed.savedMonitorLevel(.speakers) == 30)
+        #expect(seed.savedMonitorMute(.speakers) == false)
+        driver.linkUp = true
+        #expect(await until { agent.phase == .ownerIdle && state.headlessRecordsMonitorChanges })
+        // The app asks for the unit: recording stops at the request.
+        agent.requestYield()
+        #expect(!state.headlessRecordsMonitorChanges)
+        state.adoptObservedThunderboltMacVolume(-12)
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        state.adoptObservedThunderboltMacVolume(-14)
+        state.adoptObservedMacMute(true)
+        #expect(seed.savedMonitorLevel(.speakers) == 30)
+        #expect(seed.savedMonitorMute(.speakers) == false)
+        // The restores never wrote an unmute.
+        #expect(!driver.sent.contains { ($0.command == 0x27 || $0.command == 0x24) && $0.payload.first == 0 })
+        await stop(run)
+    }
+
     // MARK: Two users (decision F)
 
     @Test("a session not at the screen never takes the lock or connects; it does once it is")

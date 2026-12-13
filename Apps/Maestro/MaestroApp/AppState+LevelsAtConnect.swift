@@ -1,6 +1,7 @@
 import Foundation
 import MaestroCore
 import MaestroDevice
+import os
 
 /// See `AppState.monitorLevelsSettled`.
 struct MonitorLevelsSettled {
@@ -143,11 +144,16 @@ extension AppState {
         guard let settled = monitorLevelsSettled, settled.outputs.contains(output),
               let tb = device as? ThunderboltDeviceConnection,
               settled.connection === tb,
-              tb.lastLinkState?.recoveryCount == settled.recoveryCount,
+              // The agent reads the link state afresh below instead.
+              headlessRestore || tb.lastLinkState?.recoveryCount == settled.recoveryCount,
               transportType == .thunderbolt, connectionMode == .hardware,
               !hardwareWritesSuspended, connectedUnit == nil, converterSystem == nil,
               output != .speakers || speakerOutputMode != SpeakerOutputLogic.line,
               let attenuation = MonitorLevelsAtConnect.attenuation(dB: dB) else { return }
+        if headlessRestore {
+            guard headlessMayRecordMonitorChange(tb, recoveryCount: settled.recoveryCount) else { return }
+            Self.levelsLog.info("restore agent: saved \(String(describing: output), privacy: .public) level -\(attenuation, privacy: .public) dB (changed while Maestro is closed)")
+        }
         tb.recordSavedMonitorLevel(output, attenuation: attenuation)
     }
 
@@ -162,9 +168,14 @@ extension AppState {
               !hardwareWritesSuspended, connectedUnit == nil, converterSystem == nil,
               unitAIdentity != nil,
               output != .speakers || speakerOutputMode != SpeakerOutputLogic.line else { return }
-        if let recovery = settled.recoveryCount,
+        if !headlessRestore, let recovery = settled.recoveryCount,
            (connection as? ThunderboltDeviceConnection)?.lastLinkState?.recoveryCount != recovery { return }
         if let tb = connection as? ThunderboltDeviceConnection {
+            if headlessRestore {
+                guard let recovery = settled.recoveryCount,
+                      headlessMayRecordMonitorChange(tb, recoveryCount: recovery) else { return }
+                Self.levelsLog.info("restore agent: saved \(String(describing: output), privacy: .public) \(muted ? "muted" : "unmuted", privacy: .public) (changed while Maestro is closed)")
+            }
             tb.recordSavedMonitorMute(output, muted: muted)
         } else if let xpc = connection as? XPCDeviceConnection {
             // Same app-side store as 0.9.35. Only front-panel observations

@@ -238,8 +238,84 @@ extension AppState {
     /// the unit over): no new write is admitted from here on.
     @MainActor
     func headlessStopWriting() {
+        headlessStopRecordingMonitorChanges()
         device?.hardwareWriteGate?.retire()
         stopThunderboltHealthCheck()
         cardMixerRestoreRun?.task.cancel()
+    }
+
+    // MARK: Levels changed while Maestro is closed
+
+    static let levelsLog = Logger(subsystem: "com.danielraffel.maestro", category: "levels")
+
+    /// A level or mute seen on the Mac's control may be saved now: the agent
+    /// allows it, still has this connection, and the driver's cached link
+    /// state (selector 5, no bus traffic), read now rather than at the last
+    /// idle tick, says the unit is live with the recovery count the levels
+    /// were settled at. A unit that has just power-cycled reports its boot
+    /// level through the same control before the agent's RECOVERY has run;
+    /// that value is never saved.
+    func headlessMayRecordMonitorChange(_ tb: ThunderboltDeviceConnection, recoveryCount: UInt32) -> Bool {
+        guard headlessRecordsMonitorChanges, device === tb, !hardwareWritesSuspended,
+              connectedUnit == nil, converterSystem == nil, unitAIdentity != nil,
+              let link = tb.linkState(), link.recoveryCount == recoveryCount,
+              ThunderboltEndpointHealth.evaluate(linkState: link).isLive else {
+            Self.levelsLog.debug("restore agent: a level or mute change was seen and not saved (not owner, restoring, or the unit is not live)")
+            return false
+        }
+        return true
+    }
+
+    /// After an adopt (nothing written): what the window's connect step
+    /// would know, found without writing to the unit, so changes can be
+    /// saved from here on. The unit's identity and cards (reads), the saved
+    /// Volume Keys output given to our driver again (selector 15, a choice
+    /// in the driver, not a unit write; the window gave it the same), and
+    /// recording opened for every output at the current recovery count.
+    /// False when it cannot be known (identity, fail-safe systems).
+    @MainActor
+    func headlessPrepareRecordingAfterAdopt(_ tb: ThunderboltDeviceConnection, identityWait: Duration) async -> Bool {
+        guard await headlessReadUnit(tb, identityWait: identityWait), device === tb,
+              unitAIdentity != nil, headlessFailSafeReason(tb) == nil else { return false }
+        if tb.storedSpeakerModeIsLine { speakerOutputMode = SpeakerOutputLogic.line }
+        await serviceKeyboardVolumeOutput()
+        guard device === tb, let link = tb.linkState(),
+              ThunderboltEndpointHealth.evaluate(linkState: link).isLive else { return false }
+        monitorLevelsSettled = MonitorLevelsSettled(connection: tb, recoveryCount: link.recoveryCount,
+                                                    outputs: Set(MonitorLevelsAtConnect.Output.allCases))
+        monitorMutesSettled = MonitorMutesSettled(connection: tb, generation: unitAGeneration,
+                                                  recoveryCount: link.recoveryCount,
+                                                  outputs: Set(MonitorMutesAtConnect.Output.allCases))
+        return true
+    }
+
+    /// Start saving observed level and mute changes (the agent owns the unit
+    /// and its own restore has finished). Listens to the driver's volume and
+    /// mute controls, as the window does (`installASPListeners`).
+    @MainActor
+    func headlessStartRecordingMonitorChanges(_ tb: ThunderboltDeviceConnection) {
+        guard device === tb, monitorLevelsSettled?.connection === tb else {
+            Self.levelsLog.info("restore agent: level changes are not saved on this connection (levels not settled)")
+            return
+        }
+        if !headlessRecordsMonitorChanges, !TestEnvironment.isRunningTests {
+            installASPListeners()
+        }
+        headlessRecordsMonitorChanges = true
+        Self.levelsLog.info("restore agent: saving level and mute changes made while Maestro is closed")
+    }
+
+    /// Stop saving observed changes, and stop listening. The listeners hold
+    /// this state unretained, so it is kept alive until callbacks already
+    /// queued on the main queue have run.
+    @MainActor
+    func headlessStopRecordingMonitorChanges() {
+        guard headlessRecordsMonitorChanges else { return }
+        headlessRecordsMonitorChanges = false
+        if !TestEnvironment.isRunningTests {
+            removeASPListeners()
+            DispatchQueue.main.async { withExtendedLifetime(self) {} }
+        }
+        Self.levelsLog.info("restore agent: stopped saving level and mute changes")
     }
 }

@@ -3274,6 +3274,11 @@ final class AppState: @unchecked Sendable {
     /// Set once, before any AppState exists, when this process is the
     /// restore agent (`HeadlessRestore.run`).
     nonisolated(unsafe) static var restoreAgentProcess = false
+    /// The restore agent saves level and mute changes it observes (the
+    /// Volume Keys, the Mac's Sound settings) as the window does. Set by
+    /// `RestoreAgent` only while it owns the unit and its own restore has
+    /// finished; cleared before any restore, a yield, a fail-safe or a close.
+    @ObservationIgnored var headlessRecordsMonitorChanges = false
     /// Values asked of the Mac's mute over ThunderBridge, and the number of
     /// Mac volume writes, in order (tests: the agent behaves as the window).
     @ObservationIgnored var macMuteWrites: [Bool] = []
@@ -6183,6 +6188,15 @@ final class AppState: @unchecked Sendable {
             }
         }
 
+        installASPListeners()
+    }
+
+    /// The listeners on the Mac's volume and mute controls of `aspDeviceID`
+    /// (a listen, never a write). The restore agent installs them too
+    /// (`headlessStartRecordingMonitorChanges`) and removes them before its
+    /// state is let go (`removeASPListeners`): they hold it unretained.
+    func installASPListeners() {
+        guard aspDeviceID != kAudioObjectUnknown else { return }
         // Install volume listener — VolumeDecibels for Thunderbolt, VolumeScalar for USB/ASP.
         let volumeSelector = transportType == .thunderbolt
             ? kAudioDevicePropertyVolumeDecibels
@@ -6295,13 +6309,7 @@ final class AppState: @unchecked Sendable {
             var dB: Float32 = 0
             var size = UInt32(MemoryLayout<Float32>.size)
             if AudioObjectGetPropertyData(aspDeviceID, &addr, 0, nil, &size, &dB) == noErr {
-                // Whose level the control holds (`macVolumeAdoption`).
-                switch currentMacVolumeAdoption() {
-                case .level(let output): setKeyboardVolumeLevel(Double(dB), of: output)
-                case .legacyHeadphone1: hp1Level = Double(dB)
-                case .legacySpeaker: speakerLevel = Double(dB)
-                case .ignore, .putBack: break
-                }
+                adoptObservedThunderboltMacVolume(Double(dB))
             }
         } else {
             // USB/ASP: read VolumeScalar and convert to dB
@@ -6344,14 +6352,33 @@ final class AppState: @unchecked Sendable {
         var muted: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         if AudioObjectGetPropertyData(aspDeviceID, &addr, 0, nil, &size, &muted) == noErr {
-            // Whose mute the control holds (`macVolumeAdoption`).
-            switch currentMacVolumeAdoption(mute: true) {
-            case .level(let output): setKeyboardVolumeMute(muted != 0, of: output)
-            case .legacyHeadphone1: hp1Muted = muted != 0
-            case .legacySpeaker: speakerMuted = muted != 0
-            case .putBack: if (muted != 0) != speakerMuted { writeMacMute(speakerMuted) }
-            case .ignore: break
-            }
+            adoptObservedMacMute(muted != 0)
+        }
+    }
+
+    /// ThunderBridge: the driver's volume control now reads `dB`. It holds
+    /// the level of the output the Volume Keys move (`macVolumeAdoption`):
+    /// that output's shown level follows, and is saved by its `didSet`
+    /// (`noteMonitorLevel`). The window and the restore agent both come here
+    /// from the control's listener.
+    func adoptObservedThunderboltMacVolume(_ dB: Double) {
+        switch currentMacVolumeAdoption() {
+        case .level(let output): setKeyboardVolumeLevel(dB, of: output)
+        case .legacyHeadphone1: hp1Level = dB
+        case .legacySpeaker: speakerLevel = dB
+        case .ignore, .putBack: break
+        }
+    }
+
+    /// The Mac's mute control now reads `muted` (see above).
+    func adoptObservedMacMute(_ muted: Bool) {
+        // Whose mute the control holds (`macVolumeAdoption`).
+        switch currentMacVolumeAdoption(mute: true) {
+        case .level(let output): setKeyboardVolumeMute(muted, of: output)
+        case .legacyHeadphone1: hp1Muted = muted
+        case .legacySpeaker: speakerMuted = muted
+        case .putBack: if muted != speakerMuted { writeMacMute(speakerMuted) }
+        case .ignore: break
         }
     }
 
@@ -6685,7 +6712,7 @@ final class AppState: @unchecked Sendable {
     /// selectors: the transport may already be cleared when this runs (a
     /// removal sets it to nil before the reconnect stops the sync), and
     /// removing one that was never added does nothing.
-    private func removeASPListeners() {
+    func removeASPListeners() {
         guard aspDeviceID != kAudioObjectUnknown else { return }
         for volumeSelector in [kAudioDevicePropertyVolumeDecibels, kAudioDevicePropertyVolumeScalar] {
             var volumeAddr = AudioObjectPropertyAddress(

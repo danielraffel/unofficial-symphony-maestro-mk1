@@ -107,6 +107,9 @@ final class RestoreAgent {
     private var lastDetail = ""
 
     private func enter(_ next: Phase, _ detail: String = "") {
+        // Saving observed level changes is for an owner at rest only: never
+        // while restoring, handing over, failed safe or without the unit.
+        if ![.ownerIdle, .adopt].contains(next) { state?.headlessStopRecordingMonitorChanges() }
         guard next != phase || (!detail.isEmpty && detail != lastDetail) else { return }
         lastDetail = detail
         phase = next
@@ -164,6 +167,9 @@ final class RestoreAgent {
             }
         }
         closeConnection()
+        // Saved levels recorded while owner reach the preferences daemon
+        // before the app that takes the lock reads them.
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         ownership = nil   // releases the lock
         adoptNext = true
         enter(next, "writes drained, connection closed, lock released")
@@ -345,6 +351,11 @@ final class RestoreAgent {
                 await recover(state, tb, reading)
             } else if phase != .failSafe {
                 enter(.ownerIdle)
+                // Back from a short link drop with the same recovery count:
+                // the levels settled on this connection still hold.
+                if !state.headlessRecordsMonitorChanges, state.monitorLevelsSettled?.connection === tb {
+                    state.headlessStartRecordingMonitorChanges(tb)
+                }
             }
             if yielding { return }
             await pause(environment.idle)
@@ -362,11 +373,13 @@ final class RestoreAgent {
             adoptNext = false
             remember()
             enter(.adopt, "taking over after the app; nothing written")
+            await recordAfterAdopt(state, tb)
             return true
         }
         guard let nonce = reading.nonce, let flags = reading.holdsAppState else {
             remember()
             enter(.adopt, "the driver does not report its mixer state; nothing written")
+            await recordAfterAdopt(state, tb)
             return true
         }
         if let last = lastDriver, last.nonce == nonce {
@@ -374,12 +387,14 @@ final class RestoreAgent {
                 await recover(state, tb, reading)
             } else {
                 enter(.adopt, "same driver instance as before; nothing written")
+                await recordAfterAdopt(state, tb)
             }
             return true
         }
         if flags.contains(true) || restoredNonces.contains(nonce) {
             remember()
             enter(.adopt, "the driver already holds Maestro's mixers \(flags); nothing written")
+            await recordAfterAdopt(state, tb)
             return true
         }
         guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return false }
@@ -404,7 +419,20 @@ final class RestoreAgent {
         AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
         enter(.ownerIdle)
+        state.headlessStartRecordingMonitorChanges(tb)
         return true
+    }
+
+    /// Adopted (nothing written): learn what is needed, without writing to
+    /// the unit, to save the level and mute changes made from here on.
+    private func recordAfterAdopt(_ state: AppState, _ tb: ThunderboltDeviceConnection) async {
+        guard !yielding, ownership != nil else { return }
+        guard await state.headlessPrepareRecordingAfterAdopt(tb, identityWait: environment.identityWait),
+              !yielding, phase == .adopt || phase == .ownerIdle else {
+            AppState.levelsLog.info("restore agent: adopted; level changes are not saved on this connection")
+            return
+        }
+        state.headlessStartRecordingMonitorChanges(tb)
     }
 
     private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
@@ -426,6 +454,9 @@ final class RestoreAgent {
         guard !yielding else { return }
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
         enter(.ownerIdle)
+        // Restored first (the quieter of the saved and the unit's boot
+        // level), then changes are saved again.
+        state.headlessStartRecordingMonitorChanges(tb)
     }
 
     /// The console user's session (kCGSessionOnConsoleKey); true when it

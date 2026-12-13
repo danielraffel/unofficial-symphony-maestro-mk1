@@ -10,6 +10,7 @@
 import MaestroCore
 import CoreAudio
 import Foundation
+import os
 
 // MARK: - ThunderboltDeviceConnection
 
@@ -267,6 +268,10 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         return UInt32(data[0])
     }
 
+    /// The levels-at-connect step in the unified log (window and restore
+    /// agent): `log show --predicate 'subsystem == "com.danielraffel.maestro" && category == "levels"'`.
+    static let levelsLog = Logger(subsystem: "com.danielraffel.maestro", category: "levels")
+
     private func applySavedMonitorLevelsNow() -> MonitorLevelsResult? {
         presetLock.lock()
         defer { presetLock.unlock() }
@@ -279,7 +284,10 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         var result = MonitorLevelsResult(speakersInLine: inLine, speakerMode: mode, settled: [:], written: [])
         var speakerAtMinimum = false
         for output in MonitorLevelsAtConnect.Output.allCases {
-            if output == .speakers && inLine { continue }
+            if output == .speakers && inLine {
+                Self.levelsLog.info("levels at connect: speakers left alone (Line, or the mode could not be read: \(mode.map(String.init) ?? "unread", privacy: .public))")
+                continue
+            }
             let address = Self.savedLevelAddress(output)
             let saved = savedMonitorLevel(output)
             let unit = readUnitByte(address)
@@ -295,6 +303,9 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
                     print("[Maestro] Levels at connect: \(output) could not be set to -\(level) dB: \(error)")
                 }
             }
+            let wroteLevel = written ? MonitorLevelsAtConnect.write(output: output, saved: saved, unit: unit,
+                                                                    speakersInLine: inLine) : nil
+            Self.levelsLog.info("levels at connect: \(String(describing: output), privacy: .public) saved=\(saved.map { "-\($0) dB" } ?? "none", privacy: .public) unit=\(unit.map { "-\($0) dB" } ?? "unread", privacy: .public) wrote=\(wroteLevel.map { "-\($0) dB" } ?? "nothing", privacy: .public)")
             if let settled = MonitorLevelsAtConnect.settled(output: output, saved: saved, unit: unit,
                                                             speakersInLine: inLine, written: written) {
                 result.settled[output] = settled
@@ -327,6 +338,7 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
                     result.mutesOwed = true
                 }
             }
+            Self.levelsLog.info("mutes at connect: \(String(describing: output), privacy: .public) saved=\(saved.map { $0 ? "muted" : "unmuted" } ?? "none", privacy: .public) unit=\(speakerMuteReadAmbiguous ? "ambiguous (at minimum)" : (unit.map { $0 ? "muted" : "unmuted" } ?? "unread"), privacy: .public) wrote=\(written ? "muted" : (wanted ? "failed" : "nothing"), privacy: .public)")
             if wanted && !written { continue }
             if speakerMuteReadAmbiguous {
                 // Open recording for later user changes without saving the
