@@ -922,7 +922,11 @@ final class AppState: @unchecked Sendable {
     private var thunderboltHasHealthyProbe = false
     /// The driver's link-recovery count when last seen, nil until the first
     /// probe. A recovery re-sends the board-order capture table.
-    private var thunderboltSeenRecoveryCount: UInt32?
+    @ObservationIgnored var thunderboltSeenRecoveryCount: UInt32?
+    /// The pause between health-loop passes (tests shorten it).
+    @ObservationIgnored var thunderboltHealthPause: Duration = .seconds(2)
+    /// Healthy health-loop passes completed (tests).
+    @ObservationIgnored private(set) var thunderboltHealthyPasses = 0
     /// Avoid reopening the private dext client on every one-second failed probe.
     private var thunderboltControlReconnectAttempted = false
     /// Bounded tolerance for a DriverKit upgrade handoff, owned by the health
@@ -1150,6 +1154,7 @@ final class AppState: @unchecked Sendable {
                     await self.serviceConverterRoutingAfterHealth(tb)
                     // D5: a restore still pending on this driver instance.
                     self.rearmCardMixerRestoreIfPending()
+                    self.thunderboltHealthyPasses += 1
                     if failures > 0 {
                         print("[Maestro] ThunderBridge health probe recovered")
                         Self.tbLog.notice("probe recovered after \(failures) failures")
@@ -1191,7 +1196,7 @@ final class AppState: @unchecked Sendable {
                         }
                     }
                 }
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: self.thunderboltHealthPause)
             }
         }
     }
@@ -3340,6 +3345,21 @@ final class AppState: @unchecked Sendable {
     /// The app's hold on the machine-wide hardware owner lock
     /// (`RestoreOwnershipLock`); nil when it went on without it.
     @ObservationIgnored var restoreOwnership: RestoreOwnershipLock?
+    /// Who and what the owner stamp is for (`HardwareOwnerStamp`): this
+    /// login's user and this app's build (tests set them).
+    @ObservationIgnored var ownerStampUID: uid_t = getuid()
+    @ObservationIgnored var ownerStampBuild: String? = HardwareOwnerStamp.currentBuild
+    /// The quit's stamp, decided once before the writes are retired
+    /// (`retireHardwareWritesForQuit`); nil inside: nothing to stamp.
+    @ObservationIgnored var ownerStampAtQuit: HardwareOwnerStamp??
+    /// A saved device setting this connection's replay could not write
+    /// (no owner stamp while set).
+    @ObservationIgnored weak var deviceSettingsOwed: ThunderboltDeviceConnection?
+    /// The stamp as found when the lock was taken at launch
+    /// (`takeOwnerStampAtLaunch`), for the launch's decision.
+    @ObservationIgnored var launchStampRead: HardwareOwnerStampRead?
+    /// How the last window launch went (tests and the log).
+    @ObservationIgnored var lastLaunchDecision: LaunchStateDecision?
     private var launchDiscoveryInProgress = false
     /// What the launch discovery found, reused by the device-list listener and the
     /// ThunderBridge watch so they do not ask Core Audio again straight away.
@@ -4465,6 +4485,11 @@ final class AppState: @unchecked Sendable {
                 spacing: recorder == nil && device is XPCDeviceConnection ? .milliseconds(25) : nil)
         }
         if recorder != nil { return replay.failed.isEmpty && channelReplay.failed == 0 }
+        // A refused one stays saved but is not on the unit: no owner stamp
+        // (`HardwareOwnerStamp`) until a replay lands them all.
+        if let tb = device as? ThunderboltDeviceConnection {
+            deviceSettingsOwed = replay.failed.isEmpty && channelReplay.failed == 0 ? nil : tb
+        }
         if channelReplay.applied > 0 || channelReplay.failed > 0 {
             print("[Maestro] syncDeviceSettings: " + String(channelReplay.applied)
                 + " analog channel setting(s) on the unit (sent or already there)"

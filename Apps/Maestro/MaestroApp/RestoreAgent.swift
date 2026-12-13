@@ -544,10 +544,14 @@ final class RestoreAgent {
         }
         if let reason = state.headlessFailSafeReason(tb) {
             remember()
+            ownership?.writeStamp(nil)
             enter(.failSafe, "\(reason); the driver's state is left alone")
             return true
         }
         remember()
+        // No stamp while the restore runs: a hand-over or an end partway
+        // leaves none (`HardwareOwnerStamp`).
+        ownership?.writeStamp(nil)
         enter(.fresh, "fresh driver; restoring the saved state")
         restoredNonces.insert(nonce)
         let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
@@ -556,9 +560,28 @@ final class RestoreAgent {
         guard !yielding else { return true }
         AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
+        stampAfterFresh(state, tb, completed: ran == HeadlessRestorePlan.fresh.steps && owed.isEmpty)
         enter(.ownerIdle)
         state.headlessStartRecordingMonitorChanges(tb)
         return true
+    }
+
+    /// A fresh restore that ran every step and settled with nothing owed:
+    /// the window that opens next may adopt it. Otherwise no stamp.
+    private func stampAfterFresh(_ state: AppState, _ tb: ThunderboltDeviceConnection, completed: Bool) {
+        guard let ownership, !yielding else { return }
+        guard completed else {
+            ownership.writeStamp(nil)
+            AppState.restoreNote("no owner stamp: the restore did not complete")
+            return
+        }
+        let (stamp, reason) = state.settledOwnerStamp(tb, link: tb.linkState())
+        if let stamp, ownership.writeStamp(stamp) {
+            AppState.restoreNote("owner stamp written (nonce \(String(stamp.nonce, radix: 16)), recovery \(stamp.recoveryCount), build \(stamp.build))")
+        } else {
+            ownership.writeStamp(nil)
+            AppState.restoreNote("no owner stamp: \(stamp == nil ? reason : "the lock file could not be written")")
+        }
     }
 
     /// Adopted (nothing written): learn what is needed, without writing to
@@ -580,13 +603,18 @@ final class RestoreAgent {
         let seen = lastDriver?.recoveryCount
         guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
         if let reason = state.headlessFailSafeReason(tb) {
+            ownership?.writeStamp(nil)
             enter(.failSafe, "\(reason); the driver's state is left alone")
             return
         }
         if before.slot1 != nil, before != state.cardLayout {
+            ownership?.writeStamp(nil)
             enter(.failSafe, "the cards changed while the unit was off; left for the app")
             return
         }
+        // The recovery plan does not rewrite the card's output table: the
+        // window that opens next restores in full.
+        ownership?.writeStamp(nil)
         enter(.recovery, "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)")
         let ran = await state.runHeadlessPlan(.recovery, on: tb, stop: { [unowned self] in self.yielding })
         guard !yielding else { return }

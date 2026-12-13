@@ -32,8 +32,12 @@ import Synchronization
 // * the marks are dropped whenever the driver's state changes (a new driver
 //   instance, a link recovery, a card re-init) and at connect.
 //
-// The driver's own "holds app state" flag is never used as evidence: one
-// write sets it, and it says nothing about whose state it was.
+// The driver's own "holds app state" flag is never used as evidence on its
+// own: one write sets it, and it says nothing about whose state it was. The
+// one exception is the window's launch adopting a driver the last holder of
+// the hardware owner lock stamped as completely restored for this user and
+// build (`CardMixerLedger.adopt`); the stamp names the driver instance, so
+// the flag only confirms that instance still holds both mixers.
 
 /// Helpers for reading card output routes.
 public enum CardOutputTableOrder {
@@ -263,6 +267,29 @@ public final class CardMixerLedger: @unchecked Sendable {
             if written.contains(mixer) { return true }
             guard !mayFeedLocked(mixer) else { return false }
             written.insert(mixer)
+            return true
+        }
+    }
+
+    /// The window's launch on a driver that the last holder of the hardware
+    /// owner lock left with the whole saved state on the card, as its stamp
+    /// says (same driver instance and counts, both mixers held; see
+    /// `HardwareOwnerStamp` in the app): the state is taken as written,
+    /// both mixers marked, every table channel recorded as the saved table
+    /// routes it, the restore complete in this driver state. Nothing is
+    /// sent. False (nothing recorded) with converters on the cable.
+    @discardableResult
+    public func adopt(_ link: LinkState, routes: [UInt8: Int?]) -> Bool {
+        let now = CardDriverState(link)
+        return lock.withLock {
+            guard !bypassed else { return false }
+            state = now
+            clearLocked()
+            table = Set(routes.keys)
+            channels = routes
+            written = [0, 1]
+            restoredEpoch = epochValue
+            coveredCount = owedCount
             return true
         }
     }

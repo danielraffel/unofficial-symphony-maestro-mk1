@@ -27,6 +27,7 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
 ### Fixed
 
 - **Maestro no longer freezes when the Device Settings page is open while a ThunderBridge or PCIe unit connects or changes sample rate.** If the page was the last one you had open, Maestro could freeze each time it started. Sound was not affected.
+- **ThunderBridge and PCIe: opening Maestro no longer interrupts the sound for a moment when the Symphony is already set up.**
 
 ### Please test
 

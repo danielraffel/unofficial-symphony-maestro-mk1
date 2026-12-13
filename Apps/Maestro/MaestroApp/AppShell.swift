@@ -217,6 +217,9 @@ struct ContentView: View {
             if appState.restoreOwnership == nil, !TestEnvironment.isRunningTests {
                 appState.restoreOwnership = await RestoreOwnershipLock.acquireForApp().lock
                 if appState.restoreOwnership == nil { appState.keepTryingForRestoreOwnership() }
+                // What the last owner left on the unit, for this launch only
+                // (`restoreOrAdoptSavedStateAtLaunch`).
+                appState.takeOwnerStampAtLaunch()
                 // What the agent saved while it owned the unit, read afresh
                 // (it synchronised before it let go).
                 CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
@@ -247,8 +250,10 @@ struct ContentView: View {
                 // The input routing and the settings this Mac owns (peak hold,
                 // monitor mode, ...) go with it, in the order each transport
                 // needs, after the optical formats, Replaces and Mirrors
-                // (`restoreSavedStateAtLaunch`).
-                await appState.restoreSavedStateAtLaunch()
+                // (`restoreSavedStateAtLaunch`). Over ThunderBridge nothing
+                // is written when the driver already holds that state, as the
+                // last owner stamped it (`restoreOrAdoptSavedStateAtLaunch`).
+                await appState.restoreOrAdoptSavedStateAtLaunch()
                 // And the names that follow them (prefix, optical format, Replaces).
                 await appState.refreshChannelNaming()
             }

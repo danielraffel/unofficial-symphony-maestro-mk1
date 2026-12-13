@@ -689,7 +689,8 @@ struct RestoreAgentTests {
         #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
         #expect(agent.lastDrain?.drained == true)
         #expect(!driver.isConnected, "the agent's user client is closed")
-        var app = RestoreOwnershipLock.tryAcquire(at: url)
+        // The agent's hold-off look takes the lock for an instant: look as the app does, every few ms.
+        var app = await takeLock(url)
         #expect(app != nil, "the lock is free for the app")
         // The app's session: it writes its mixers (flags set) as it would.
         driver.simulateNewClientProcess()
@@ -769,7 +770,8 @@ struct RestoreAgentTests {
         #expect(agent.lastDrain?.drained == true)
         #expect(!driver.isConnected)
         #expect(driver.sent.count <= atYield + 1, "only the blocked write landed after the request")
-        let app = RestoreOwnershipLock.tryAcquire(at: url)
+        // The agent's hold-off look takes the lock for an instant: look as the app does, every few ms.
+        let app = await takeLock(url)
         #expect(app != nil)
         withExtendedLifetime(app) {}
         await stop(run)
@@ -1122,7 +1124,8 @@ struct RestoreAgentTests {
         #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
         // The app takes it within its hand-over window (here after 100 ms).
         try await Task.sleep(for: .milliseconds(100))
-        var app = RestoreOwnershipLock.tryAcquire(at: url)
+        // The agent's hold-off look takes the lock for an instant: look as the app does, every few ms.
+        var app = await takeLock(url, within: .milliseconds(200))
         #expect(app != nil, "the agent did not take it back first")
         try await Task.sleep(for: .milliseconds(400))
         #expect(agent.phase == .waitingForLock)
@@ -1359,6 +1362,436 @@ struct RestoreAgentTests {
         app.startMeterPolling()
         #expect(app.meterPollingTask != nil)
         app.stopMeterPolling()
+    }
+
+    // MARK: The window adopts a driver that already holds its state (issue 70, 2026-12-13)
+
+    private let stampBuild = "1185"
+    private let stampUID: uid_t = 501
+
+    /// The window's launch as AppShell runs it over ThunderBridge, holding
+    /// `lock`: the cards, the launch restore or the adopt, then the health
+    /// loop (fast) and D5.
+    private func openWindow(_ driver: FakeThunderboltDriver, store: DeviceSettingsStore,
+                            lock: RestoreOwnershipLock?, build: String? = nil,
+                            uid: uid_t? = nil) async -> AppState {
+        if !driver.hardwareWriteGate.allowsWrites { driver.simulateNewClientProcess() }
+        driver.connect(audioDeviceID: 0)
+        let (window, _) = windowState(driver, store: store)
+        window.restoreOwnership = lock
+        window.takeOwnerStampAtLaunch()
+        #expect(lock.map { $0.readStamp() == .none } ?? true, "read once, cleared at once")
+        window.ownerStampBuild = build ?? stampBuild
+        window.ownerStampUID = uid ?? stampUID
+        window.thunderboltHealthPause = .milliseconds(5)
+        await window.initializeHardwareIfNeeded()
+        await window.readCardTypes()
+        await window.restoreOrAdoptSavedStateAtLaunch()
+        window.startThunderboltHealthCheck()
+        window.syncCardMixerToHardware()
+        return window
+    }
+
+    /// `passes` more healthy health-loop passes, and D5 ended.
+    private func healthPasses(_ window: AppState, _ passes: Int) async -> Bool {
+        let start = window.thunderboltHealthyPasses
+        guard await until(.seconds(10), { window.thunderboltHealthyPasses >= start + passes && !window.cardOutputRestoreRunning })
+        else { return false }
+        await window.cardMixerRestoreRun?.task.value
+        return await until(.seconds(10), { window.thunderboltHealthyPasses >= start + passes + 1 })
+    }
+
+    /// The window quits as `finishTermination` does with nothing in flight,
+    /// and lets go of the lock.
+    private func quit(_ window: AppState) async {
+        if !window.retireHardwareWritesForQuit().isEmpty {
+            _ = await window.retireAndDrainHardwareWritesForQuit()
+        }
+        window.restoreOwnership = nil
+    }
+
+    /// The lock, as the app takes it (`acquireForApp` looks again every
+    /// 50 ms): the agent's hold-off look holds it for an instant.
+    private func takeLock(_ url: URL, within timeout: Duration = .seconds(10)) async -> RestoreOwnershipLock? {
+        var lock: RestoreOwnershipLock?
+        _ = await until(timeout) { lock = RestoreOwnershipLock.tryAcquire(at: url); return lock != nil }
+        return lock
+    }
+
+    /// A window that restores in full and quits cleanly: the stamp it leaves.
+    private func restoredAndQuit(_ driver: FakeThunderboltDriver, store: DeviceSettingsStore,
+                                 url: URL) async throws -> HardwareOwnerStamp {
+        let lock = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        #expect(await healthPasses(window, 3))
+        #expect(violations(window, driver).isEmpty)
+        await quit(window)
+        let stamp = try #require(lock.readStamp().stamp, "a clean quit leaves a stamp")
+        #expect(stamp.uid == stampUID && stamp.build == stampBuild)
+        return stamp
+    }
+
+    @Test("owner stamp: written as one strict line; anything else is no stamp")
+    func ownerStampParse() {
+        let stamp = HardwareOwnerStamp(nonce: 0x1000, recoveryCount: 3, cardReinitCount: 1, uid: 501, build: "1185")
+        #expect(stamp.line == "maestro-owner-stamp v1 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185\n")
+        #expect(HardwareOwnerStampRead.parse(Array(stamp.line.utf8)) == .stamp(stamp))
+        #expect(HardwareOwnerStampRead.parse([]) == .none)
+        let bad = [
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185",   // no newline
+            "maestro-owner-stamp v1 nonce=1000 recovery=3 reinit=1 uid=501 build=1185\n",             // short nonce
+            "maestro-owner-stamp v1 nonce=000000000000100G recovery=3 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=03 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=-3 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=99999999999 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1.x\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185 extra=1\n",
+            "maestro-owner-stamp v1  nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v2 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 recovery=3 nonce=0000000000001000 reinit=1 uid=501 build=1185\n",
+            "maestro-owner-stamp v1 nonce=0000000000001000 recovery=3 reinit=1 uid=501 build=1185\nmore\n",
+            String(repeating: "x", count: 400),
+        ]
+        for text in bad { #expect(HardwareOwnerStampRead.parse(Array(text.utf8)) == .malformed, "\(text)") }
+        #expect(HardwareOwnerStampRead.parse([0xFF, 0xFE, 0x0A]) == .malformed)
+        // A package's build: the release with the commit it was made from.
+        let commit = String(repeating: "0123456789", count: 4)
+        let build = try? #require(HardwareOwnerStamp.build(version: "0.9.48", commit: commit))
+        #expect(build == "0.9.48+\(commit)")
+        let packaged = HardwareOwnerStamp(nonce: .max, recoveryCount: .max, cardReinitCount: .max, uid: .max,
+                                          build: build ?? "")
+        #expect(HardwareOwnerStampRead.parse(Array(packaged.line.utf8)) == .stamp(packaged))
+        #expect(HardwareOwnerStamp.build(version: "0.9.48", commit: commit + "-dirty") == nil)
+        #expect(HardwareOwnerStamp.build(version: "0.9.48", commit: nil) == nil)
+        #expect(HardwareOwnerStamp.build(version: nil, commit: commit) == nil)
+        #expect(!HardwareOwnerStamp.isValidBuild("0.9.48+0123"))
+        #expect(!HardwareOwnerStamp.isValidBuild("0.9.48+\(commit)+\(commit)"))
+    }
+
+    @Test("owner stamp: only the holder writes it, on the file it holds; the read is bounded")
+    func ownerStampLockFile() async throws {
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let lock = try #require(RestoreOwnershipLock.tryAcquire(at: url))
+        #expect(lock.readStamp() == .none)
+        let stamp = HardwareOwnerStamp(nonce: 0xABCD, recoveryCount: 2, cardReinitCount: 0, uid: 501, build: "1185")
+        #expect(lock.writeStamp(stamp))
+        #expect(lock.readStamp() == .stamp(stamp))
+        #expect(lock.writeStamp(nil))
+        #expect(lock.readStamp() == .none)
+        // Something else in the file (it is mode 666): not a stamp.
+        try Data(repeating: 0x41, count: 4096).write(to: url)
+        #expect(lock.readStamp() == .malformed)
+        // The file replaced under the holder: nothing written.
+        let moved = url.appendingPathExtension("old")
+        try FileManager.default.moveItem(at: url, to: moved)
+        try Data().write(to: url)
+        #expect(!lock.writeStamp(stamp))
+        #expect(try Data(contentsOf: url).isEmpty)
+    }
+
+    @Test("window launch on a driver that holds the stamped state: nothing written, over many health passes, a mixer-fed output saved")
+    func windowAdoptsStampedDriver() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        // Loop Sync off in the driver: the full restore applies the saved
+        // choice (on); the adopted launch only reads it.
+        driver.loopSyncSettings = LoopSyncSettings(enabled: false)
+        let stamp = try await restoredAndQuit(driver, store: store, url: url)
+        #expect(driver.mixerFeeds == [0: 0, 1: 0], "output 1/2 plays Mixer 1")
+        #expect(driver.loopSyncWrites == [LoopSyncSettings()])
+        // Reopened.
+        let sent = driver.sent.count, events = driver.log.count
+        let loopSync = driver.loopSyncWrites.count, keys = driver.monitorOutputCalls.count
+        let vbus = driver.vbusCallCount
+        let lock = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(lock.readStamp() == .none, "the stamp spoke for this launch only")
+        #expect(await healthPasses(window, 6))
+        #expect(driver.sent.count == sent, "nothing sent to the unit: \(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0, "nothing sent to the card: \(Array(driver.log[events...]))")
+        #expect(driver.loopSyncWrites.count == loopSync, "Loop Sync read, not written")
+        #expect(window.loopSyncState?.settings == LoopSyncSettings())
+        // The Volume Keys output and VBus are told to this process's driver
+        // client as at every connect (driver calls, not unit or card writes).
+        #expect(driver.monitorOutputCalls.count - keys <= 1 && driver.vbusCallCount - vbus <= 1,
+                "\(driver.monitorOutputCalls.count - keys) \(driver.vbusCallCount - vbus)")
+        #expect(driver.mixerFeeds == [0: 0, 1: 0])
+        let tb = try #require(window.device as? ThunderboltDeviceConnection)
+        #expect(!tb.cardMixers.needsRestore && tb.cardMixers.writtenMixers == [0, 1])
+        #expect(!window.cardMixerLedger.isPending)
+        #expect(window.headlessRestoreOwed(tb).isEmpty)
+        // A user edit: a strip of Mixer 1 muted, saved then sent as the
+        // Mixer page does. Only that edit is sent.
+        var strips: [MixerChannelState] = try #require(window.channelStateStore.load(ChannelStateStore.mixerKey(0)))
+        strips[3].isMuted = true
+        window.channelStateStore.save(strips, for: ChannelStateStore.mixerKey(0))
+        let strip = layout.mixerChannels[3].hardwareIndex
+        try await tb.setProperty(PropertyAddress(selector: .mixerChannelMute, element: 1 << 16 | UInt32(strip)),
+                                 value: .bool(true))
+        #expect(await healthPasses(window, 4))
+        #expect(driver.sent.count == sent + 1, "\(Array(driver.sent[sent...]))")
+        #expect(Array(driver.log[events...]) == [.mixer(mixer: 0, command: 0xB3, channel: UInt32(strip), byte: 1)])
+        // And it quits cleanly again: stamped for the same driver state.
+        await quit(window)
+        #expect(lock.readStamp() == .stamp(stamp))
+    }
+
+    @Test("window launch: each difference from the stamp, or no valid stamp, is a full restore")
+    func windowStampMismatchRestores() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let stamp = try await restoredAndQuit(driver, store: store, url: url)
+        func launch(_ prepare: (RestoreOwnershipLock) throws -> Void, build: String? = nil,
+                    uid: uid_t? = nil) async throws -> (LaunchStateDecision?, Int) {
+            let lock = try #require(await takeLock(url))
+            try prepare(lock)
+            let events = driver.log.count
+            let window = await openWindow(driver, store: store, lock: lock, build: build, uid: uid)
+            let decision = window.lastLaunchDecision
+            #expect(await healthPasses(window, 2))
+            let writes = cardWrites(driver.log[events...])
+            await quit(window)
+            return (decision, writes)
+        }
+        func isFull(_ decision: LaunchStateDecision?, _ text: String) -> Bool {
+            if case .fullRestore(let reason) = decision { return reason.contains(text) }
+            return false
+        }
+        var other = stamp
+        other.nonce &+= 1
+        var result = try await launch { $0.writeStamp(other) }
+        #expect(isFull(result.0, "another driver instance"), "\(String(describing: result.0))")
+        #expect(result.1 > 0, "the restore ran")
+        other = stamp
+        other.recoveryCount &+= 1
+        result = try await launch { $0.writeStamp(other) }
+        #expect(isFull(result.0, "link recovery"), "\(String(describing: result.0))")
+        other = stamp
+        other.cardReinitCount &+= 1
+        result = try await launch { $0.writeStamp(other) }
+        #expect(isFull(result.0, "card re-init"), "\(String(describing: result.0))")
+        result = try await launch({ $0.writeStamp(stamp) }, uid: 502)
+        #expect(isFull(result.0, "another user"), "\(String(describing: result.0))")
+        result = try await launch({ $0.writeStamp(stamp) }, build: "1186")
+        #expect(isFull(result.0, "build 1185, this is 1186"), "\(String(describing: result.0))")
+        result = try await launch { _ in try Data("maestro-owner-stamp v1 nonce=zz\n".utf8).write(to: url) }
+        #expect(isFull(result.0, "not valid"), "\(String(describing: result.0))")
+        result = try await launch { $0.writeStamp(nil) }
+        #expect(isFull(result.0, "no stamp"), "\(String(describing: result.0))")
+        // Each of these quit cleanly and left a stamp: the stamp is good.
+        result = try await launch { _ in }
+        #expect(result.0 == .adopted(stamp))
+        #expect(result.1 == 0)
+        // Work owed on this Mac whatever the driver holds: the routing and
+        // mixer reset has not reached the unit.
+        RoutingMixerReset.setPending(.thunderboltCardMixer)
+        result = try await launch { _ in }
+        #expect(isFull(result.0, "reset has not reached the unit"), "\(String(describing: result.0))")
+        #expect(result.1 > 0)
+        // A real link recovery since the stamp.
+        driver.simulateLinkRecovery()
+        result = try await launch { _ in }
+        #expect(isFull(result.0, "link recovery"), "\(String(describing: result.0))")
+        // Without the lock: never adopted.
+        let window = await openWindow(driver, store: store, lock: nil)
+        #expect(isFull(window.lastLaunchDecision, "does not hold the hardware owner lock"))
+        window.stopThunderboltHealthCheck()
+    }
+
+    @Test("window launch: a driver that does not hold both mixers is restored in full, whatever the stamp says")
+    func windowStampFlagClearRestores() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let link = try #require(driver.readLinkState())
+        let lock = try #require(RestoreOwnershipLock.tryAcquire(at: url))
+        lock.writeStamp(HardwareOwnerStamp(nonce: try #require(link.mixerInstance?.nonce),
+                                           recoveryCount: link.recoveryCount, cardReinitCount: link.cardReinitCount,
+                                           uid: stampUID, build: stampBuild))
+        let window = await openWindow(driver, store: DeviceSettingsStore(), lock: lock)
+        guard case .fullRestore(let reason) = window.lastLaunchDecision else {
+            Issue.record("adopted a driver without its mixers")
+            return
+        }
+        #expect(reason.contains("does not hold both mixers"), "\(reason)")
+        #expect(await healthPasses(window, 2))
+        #expect(violations(window, driver).isEmpty)
+        window.stopThunderboltHealthCheck()
+    }
+
+    @Test("agent FRESH, then the window opens: adopted, nothing written")
+    func agentFreshThenWindowAdopts() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, store: store, configure: { [stampBuild, stampUID] state in
+            state.ownerStampBuild = stampBuild
+            state.ownerStampUID = stampUID
+        })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.fresh) })
+        agent.requestYield()
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        let lock = try #require(await takeLock(url))
+        let stamp = try #require(lock.readStamp().stamp, "the agent stamped its completed restore")
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 5))
+        #expect(driver.sent.count == sent, "\(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("agent: no stamp while a fresh restore runs; a recovery leaves none")
+    func agentRecoveryClearsStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        // A stamp left from before (a forged one would do the same): gone
+        // before the restore's first write.
+        try Data(HardwareOwnerStamp(nonce: 0x1000, recoveryCount: 0, cardReinitCount: 0, uid: stampUID,
+                                    build: stampBuild).line.utf8).write(to: url)
+        let atFirstWrite = AgentConsoleValue<Data?>(nil)
+        driver.beforeCommand = { _ in
+            if atFirstWrite.value == nil { atFirstWrite.value = try? Data(contentsOf: url) }
+        }
+        let agent = makeAgent(driver, lock: url, configure: { [stampBuild, stampUID] state in
+            state.ownerStampBuild = stampBuild
+            state.ownerStampUID = stampUID
+        })
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.fresh) })
+        #expect(atFirstWrite.value == Data(), "cleared before the first write")
+        driver.beforeCommand = nil
+        func fileStamp() throws -> HardwareOwnerStampRead {
+            HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url)))
+        }
+        #expect(try fileStamp().stamp != nil)
+        driver.simulateLinkRecovery()
+        #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
+        #expect(try fileStamp() == .none, "the recovery does not rewrite the card's table")
+        await stop(run)
+    }
+
+    @Test("a write that failed, or one still in the driver, at the hand-over: no stamp")
+    func failedWriteAtQuitClearsStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let stamp = try await restoredAndQuit(driver, store: store, url: url)
+        // Adopted and settled; then the health loop is stopped so nothing
+        // retries the failed edit before the quit.
+        var lock: RestoreOwnershipLock? = try #require(await takeLock(url))
+        var window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 3))
+        window.stopThunderboltHealthCheck()
+        let tb = try #require(window.device as? ThunderboltDeviceConnection)
+        #expect(window.settledOwnerStamp(tb, link: tb.linkState()).0 == stamp, "before the edit it would stamp")
+        driver.shouldFail = { $0.command == 0xB3 }
+        let strip = layout.mixerChannels[3].hardwareIndex
+        _ = try? await tb.setProperty(PropertyAddress(selector: .mixerChannelMute, element: 1 << 16 | UInt32(strip)),
+                                      value: .bool(true))
+        driver.shouldFail = nil
+        await quit(window)
+        #expect(lock?.readStamp() == HardwareOwnerStampRead.none, "the edit is owed: the next launch restores")
+        lock = nil
+        // The next launch restores in full; one whose write is still in the
+        // driver at quit leaves no stamp.
+        lock = try #require(await takeLock(url))
+        window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        #expect(await healthPasses(window, 3))
+        window.stopThunderboltHealthCheck()
+        window.decideOwnerStampAtQuit()
+        #expect(window.ownerStampAtQuit != nil && window.ownerStampAtQuit! != nil, "this quit would have stamped")
+        window.leaveOwnerStampAtQuit(drained: false)
+        #expect(lock?.readStamp() == HardwareOwnerStampRead.none)
+    }
+
+    @Test("a saved device setting the unit refused: no stamp, the next launch restores in full")
+    func refusedDeviceSettingLeavesNoStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        driver.shouldFail = { $0.command == SymphonyIOCommand.peakHold.rawValue }
+        var lock: RestoreOwnershipLock? = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(await healthPasses(window, 3))
+        await quit(window)
+        #expect(lock?.readStamp() == HardwareOwnerStampRead.none)
+        lock = nil
+        // Accepted this time: the next launch writes it and stamps.
+        driver.shouldFail = nil
+        lock = try #require(await takeLock(url))
+        let next = await openWindow(driver, store: store, lock: lock)
+        #expect(next.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        #expect(driver.sent.contains { $0.command == SymphonyIOCommand.peakHold.rawValue })
+        #expect(await healthPasses(next, 3))
+        await quit(next)
+        #expect(lock?.readStamp().stamp != nil)
+    }
+
+    @Test("window restore, quit, the agent adopts in between, reopen: adopted")
+    func windowQuitAgentAdoptReopen() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let stamp = try await restoredAndQuit(driver, store: store, url: url)
+        // The agent takes the lock after the quit and adopts (writes nothing).
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.adopt) || agent.history.contains(.fresh) == false)
+        agent.requestYield()
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        let lock = try #require(await takeLock(url))
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 4))
+        #expect(driver.sent.count == sent)
+        #expect(cardWrites(driver.log[events...]) == 0)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
     }
 }
 }

@@ -167,6 +167,7 @@ extension AppState {
               tb.storedSpeakerModeIsLine else { return }
         let replay = await tb.reapplyStoredSettings(only: [.speakerOutputMode])
         if !replay.failed.isEmpty {
+            deviceSettingsOwed = tb
             print("[Maestro] syncSavedState: the saved Line mode was refused after the routing restore")
         }
     }

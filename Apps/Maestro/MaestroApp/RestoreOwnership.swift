@@ -23,8 +23,13 @@ import os
 /// file cannot be used, goes on without it (`acquireForApp`).
 final class RestoreOwnershipLock: @unchecked Sendable {
     private let fd: Int32
+    /// The file locked, for the holder's stamp (`writeStamp`).
+    let url: URL
 
-    private init(fd: Int32) { self.fd = fd }
+    private init(fd: Int32, url: URL) { self.fd = fd; self.url = url }
+
+    /// The locked descriptor (read-only), for the stamp read.
+    var descriptor: Int32 { fd }
 
     deinit { close(fd) }
 
@@ -52,7 +57,7 @@ final class RestoreOwnershipLock: @unchecked Sendable {
             close(fd)
             return code == EWOULDBLOCK ? .held : .unavailable("flock: \(String(cString: strerror(code)))")
         }
-        return .acquired(RestoreOwnershipLock(fd: fd))
+        return .acquired(RestoreOwnershipLock(fd: fd, url: url))
     }
 
     static func tryAcquire(at url: URL = defaultURL) -> RestoreOwnershipLock? {
@@ -282,6 +287,9 @@ extension AppState {
             while let self, self.restoreOwnership == nil {
                 if let lock = RestoreOwnershipLock.tryAcquire(at: url) {
                     self.restoreOwnership = lock
+                    // This launch did not adopt anything: whatever stamp
+                    // is there no longer describes the unit's owner.
+                    lock.writeStamp(nil)
                     CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
                     RestoreOwnershipLock.log.notice("hardware owner lock taken after start")
                     return
@@ -298,6 +306,8 @@ extension AppState {
     @MainActor
     @discardableResult
     func retireHardwareWritesForQuit() -> [HardwareWriteGate] {
+        // What the next launch may adopt, decided while nothing is retired.
+        decideOwnerStampAtQuit()
         var gates: [HardwareWriteGate] = []
         for gate in [device?.hardwareWriteGate, unitBDevice?.hardwareWriteGate].compactMap({ $0 })
             where !gates.contains(where: { $0 === gate }) {
@@ -309,7 +319,9 @@ extension AppState {
         // Everything saved reaches the preferences daemon before the lock is
         // released at exit and the agent reads it.
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
-        return gates.filter { $0.inFlightWrites > 0 }
+        let busy = gates.filter { $0.inFlightWrites > 0 }
+        if busy.isEmpty { leaveOwnerStampAtQuit(drained: true) }
+        return busy
     }
 
     /// The longest a quit waits for the app's own hardware writes.
@@ -333,6 +345,7 @@ extension AppState {
             if !(await gate.retireAndDrain(timeout: max(left, Duration.zero))) { drained = false }
         }
         if !drained { print("[Maestro] Quit: a hardware write was still in the driver after \(timeout); quitting anyway") }
+        leaveOwnerStampAtQuit(drained: drained)
         return drained
     }
 }
