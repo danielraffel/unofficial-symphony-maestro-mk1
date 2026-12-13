@@ -22,11 +22,17 @@ LAUNCHCTL=/bin/launchctl
 SUDO=/usr/bin/sudo
 OPEN=/usr/bin/open
 SLEEP=/bin/sleep
+PS=/bin/ps
+INSTALL=/usr/bin/install
+CHOWN=/usr/sbin/chown
 # Issue 70: the login agent that restores the saved ThunderBridge/PCIe routing
 # and card mixers with Maestro closed (Installer/LaunchAgents). launchd loads it
 # by itself at every later login; this loads it for the person at the console now.
 RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
 RESTORE_AGENT_PLIST="/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist"
+# Which of the app and the agent owns the hardware (flock). Uninstall removes it.
+OWNER_LOCK_DIR="/Library/Application Support/Maestro"
+OWNER_LOCK="$OWNER_LOCK_DIR/hardware-owner.lock"
 
 log() { echo "[postinstall/core] $(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
@@ -75,26 +81,68 @@ start_reopen() {
     log "waiting to reopen Maestro for $user"
 }
 
-# Loads the restore agent into the console user's session, replacing a copy
-# loaded from an earlier install. Never fails the install: at worst the agent
-# loads at the next login. Its first run starts now (RunAtLoad); it writes
-# nothing to a driver Maestro has already set up, and stops when Maestro opens.
+# The uid of every person with a GUI session: the console user, plus anyone
+# kept logged in by fast user switching (each of them runs a loginwindow
+# process under their own uid). One per line, lowest first. Never fails.
+restore_agent_uids() {
+    {
+        local target
+        if target="$(reopen_target)"; then echo "${target#* }"; fi
+        "$PS" -axo uid=,comm= 2>/dev/null | while read -r uid comm; do
+            case "$comm" in */loginwindow) ;; *) continue ;; esac
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            if [ "$uid" -ge 501 ]; then echo "$uid"; fi
+        done
+    } | sort -un || true
+}
+
+# Loads the restore agent into every logged-in person's GUI session,
+# replacing a copy loaded from an earlier install. Never fails the install: at
+# worst the agent loads at that person's next login. Its first run starts now
+# (RunAtLoad); it writes nothing to a driver Maestro has already set up, and
+# stays out of the way while Maestro is open. A failure for one user is logged
+# ("could not load the restore agent for uid N") and the others still load.
 bootstrap_restore_agent() {
-    local target uid
+    local uid uids loaded=0 failed=0
     if [ ! -f "$RESTORE_AGENT_PLIST" ]; then
         log "restore agent $RESTORE_AGENT_PLIST is missing; not loaded"
         return 0
     fi
-    if ! target="$(reopen_target)"; then
+    uids="$(restore_agent_uids)"
+    if [ -z "$uids" ]; then
         log "no user logged in at the console; the restore agent loads at the next login"
         return 0
     fi
-    uid="${target#* }"
-    "$LAUNCHCTL" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 || true
-    if "$LAUNCHCTL" bootstrap "gui/$uid" "$RESTORE_AGENT_PLIST" >/dev/null 2>&1; then
-        log "restore agent loaded for uid $uid"
+    for uid in $uids; do
+        "$LAUNCHCTL" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 || true
+        if "$LAUNCHCTL" bootstrap "gui/$uid" "$RESTORE_AGENT_PLIST" >/dev/null 2>&1; then
+            log "restore agent loaded for uid $uid"
+            loaded=$((loaded + 1))
+        else
+            log "could not load the restore agent for uid $uid; it loads at the next login"
+            failed=$((failed + 1))
+        fi
+    done
+    log "restore agent: loaded for $loaded user(s), not loaded for $failed"
+    return 0
+}
+
+# The machine-wide file the Maestro app and the restore agent flock to agree
+# which one writes to the hardware. Mode 666 so any logged-in user's process
+# can lock it; it is never written to. The directory is root-owned, so only
+# root can replace the file. Never fails the install.
+create_owner_lock() {
+    if [ -L "$OWNER_LOCK_DIR" ] || [ -L "$OWNER_LOCK" ]; then
+        log "ERROR: $OWNER_LOCK_DIR or $OWNER_LOCK is a symbolic link; the hardware owner lock was not created"
+        return 0
+    fi
+    if "$INSTALL" -d -m 755 -o root -g wheel "$OWNER_LOCK_DIR" 2>/dev/null \
+        && { [ -e "$OWNER_LOCK" ] || : >> "$OWNER_LOCK"; } 2>/dev/null \
+        && "$CHOWN" root:wheel "$OWNER_LOCK" 2>/dev/null \
+        && chmod 666 "$OWNER_LOCK" 2>/dev/null; then
+        log "hardware owner lock ready: $OWNER_LOCK"
     else
-        log "could not load the restore agent for uid $uid; it loads at the next login"
+        log "ERROR: could not create the hardware owner lock $OWNER_LOCK"
     fi
     return 0
 }
@@ -122,6 +170,7 @@ main() {
 
     chown root:wheel "$RESTORE_AGENT_PLIST" 2>/dev/null || true
     chmod 644 "$RESTORE_AGENT_PLIST" 2>/dev/null || true
+    create_owner_lock
     bootstrap_restore_agent
     start_reopen
     exit 0

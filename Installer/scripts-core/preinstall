@@ -476,17 +476,57 @@ original_apogee_gate() {
 }
 
 # Issue 70: the restore agent (Installer/LaunchAgents) runs Maestro's binary.
-# Unloaded from the console user's session before the app is replaced, so
-# launchd does not start it from a half-copied app when the card appears;
-# postinstall loads it again.
+# Unloaded from every GUI session where it is loaded, and waited for, before the
+# app is replaced, so launchd does not start it from a half-copied app or leave
+# an old binary running; postinstall loads it again.
 RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
+restore_log() { echo "[preinstall] $*" >> "${LOG:-/dev/null}"; }
+
+# The uid of every person with a GUI session: the console user, plus anyone
+# kept logged in by fast user switching (each runs a loginwindow process under
+# their own uid). One per line. Never fails.
+restore_agent_uids() {
+    {
+        local user uid
+        user="$(console_user)"
+        if [ -n "$user" ]; then
+            uid="$(id -u "$user" 2>/dev/null || true)"
+            if [ -n "$uid" ]; then echo "$uid"; fi
+        fi
+        "$(test_override PS /bin/ps)" -axo uid=,comm= 2>/dev/null | while read -r uid comm; do
+            case "$comm" in */loginwindow) ;; *) continue ;; esac
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            if [ "$uid" -ge 501 ]; then echo "$uid"; fi
+        done
+    } | sort -un || true
+}
+
+# True while a headless restore process (any user) is running.
+restore_agent_running() {
+    "$(test_override PGREP /usr/bin/pgrep)" -f -- 'MaestroApp --restore-saved-state' >/dev/null 2>&1
+}
+
 stop_restore_agent() {
-    local user uid
-    user="$(console_user)"
-    [ -n "$user" ] || return 0
-    uid="$(id -u "$user" 2>/dev/null || true)"
-    [ -n "$uid" ] || return 0
-    "$(test_override LAUNCHCTL launchctl)" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 || true
+    local uid launchctl ticks max
+    launchctl="$(test_override LAUNCHCTL /bin/launchctl)"
+    for uid in $(restore_agent_uids); do
+        if "$launchctl" print "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1; then
+            restore_log "restore agent is loaded for uid $uid; unloading it"
+            "$launchctl" bootout "gui/$uid/$RESTORE_AGENT_LABEL" >/dev/null 2>&1 \
+                || restore_log "could not unload the restore agent for uid $uid"
+        fi
+    done
+    # bootout stops the job; make sure the process is gone before the app is
+    # replaced. Bounded (about 10 s); the kill of any MaestroApp below follows.
+    max="$(test_override RESTORE_STOP_TICKS 20)"
+    ticks=0
+    while restore_agent_running && [ "$ticks" -lt "$max" ]; do
+        sleep 0.5
+        ticks=$((ticks + 1))
+    done
+    if restore_agent_running; then
+        restore_log "the restore agent process is still running after the wait; continuing"
+    fi
     return 0
 }
 

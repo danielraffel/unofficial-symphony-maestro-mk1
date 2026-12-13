@@ -182,15 +182,46 @@ EOF
 }
 
 # Issue 70: the login agent that restores the saved ThunderBridge/PCIe routing
-# with Maestro closed. Unloaded from the invoking user's session, then removed
-# from /Library/LaunchAgents (it would otherwise load for every user at login
-# and start a deleted binary). $1 = uid ("" when unknown).
+# with Maestro closed. Unloaded from every logged-in person's GUI session (the
+# console user, the person who ran sudo, anyone kept logged in by fast user
+# switching), its process waited for, then the plist and the machine-wide
+# hardware-owner lock removed (otherwise it would load for every user at login
+# and start a deleted binary). $1 = uid of the invoking user ("" when unknown).
 RESTORE_AGENT_LABEL="com.danielraffel.Maestro.restore"
+RESTORE_OWNER_LOCK_DEFAULT="/Library/Application Support/Maestro/hardware-owner.lock"
+restore_agent_uids() {
+    {
+        local console cuid
+        if [ -n "${1:-}" ]; then echo "$1"; fi
+        console="$(test_override CONSOLE_USER "$(stat -f %Su /dev/console 2>/dev/null || true)")"
+        cuid="$(id -u "$console" 2>/dev/null || true)"
+        if [ -n "$console" ] && [ "$console" != root ] && [ -n "$cuid" ] && [ "$cuid" -ge 501 ]; then echo "$cuid"; fi
+        "$(test_override PS /bin/ps)" -axo uid=,comm= 2>/dev/null | while read -r uid comm; do
+            case "$comm" in */loginwindow) ;; *) continue ;; esac
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            if [ "$uid" -ge 501 ]; then echo "$uid"; fi
+        done
+    } | sort -un || true
+}
+
+# True while a headless restore process (any user) is running.
+restore_agent_running() {
+    "$(test_override PGREP /usr/bin/pgrep)" -f -- 'MaestroApp --restore-saved-state' >/dev/null 2>&1
+}
+
 remove_restore_agent() {
-    if [ -n "${1:-}" ]; then
-        "$(test_override LAUNCHCTL /bin/launchctl)" bootout "gui/$1/$RESTORE_AGENT_LABEL" 2>/dev/null || true
-    fi
+    local uid ticks=0 max
+    for uid in $(restore_agent_uids "${1:-}"); do
+        "$(test_override LAUNCHCTL /bin/launchctl)" bootout "gui/$uid/$RESTORE_AGENT_LABEL" 2>/dev/null || true
+    done
+    # Bounded (about 10 s): the process must not still hold the lock or the app.
+    max="$(test_override RESTORE_STOP_TICKS 20)"
+    while restore_agent_running && [ "$ticks" -lt "$max" ]; do
+        sleep 0.5
+        ticks=$((ticks + 1))
+    done
     rm -f "$(test_override RESTORE_AGENT_PLIST "/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist")"
+    rm -f "$(test_override RESTORE_OWNER_LOCK "$RESTORE_OWNER_LOCK_DEFAULT")"
 }
 
 # Sourced by Tools/test-installer-tools.sh for the functions above; run otherwise.
@@ -217,7 +248,8 @@ echo "  - The Symphony ThunderBridge driver extension (if activated)"
 echo "  - /Library/Audio/Plug-Ins/HAL/ApogeeSymIO.driver"
 echo "  - /usr/local/bin/MaestroVolumeProxy"
 echo "  - /Library/LaunchDaemons/com.danielraffel.Maestro.volumeproxy.plist"
-echo "  - /Library/LaunchAgents/com.danielraffel.Maestro.restore.plist"
+echo "  - /Library/LaunchAgents/com.danielraffel.Maestro.restore.plist (and its loaded copy for every logged-in user)"
+echo "  - /Library/Application Support/Maestro/hardware-owner.lock"
 echo "  - /Library/Application Support/Maestro (the USB helper's saved level and digital settings)"
 echo ""
 echo "And restore the original Apogee HAL plugin (if it was disabled)."

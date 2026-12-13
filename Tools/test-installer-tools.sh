@@ -968,129 +968,295 @@ ok "uninstall: launches as the console user and skips the launch with an older a
 AGENT_LABEL_RESTORE="com.danielraffel.Maestro.restore"
 AGENT_SRC="$REPO_ROOT/Installer/LaunchAgents/$AGENT_LABEL_RESTORE.plist"
 plutil -lint "$AGENT_SRC" >/dev/null || fail "restore agent plist does not lint"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_SRC")" = "$AGENT_LABEL_RESTORE" ] \
+# The whole plist, key for key: nothing may be added (LaunchEvents, a log file
+# in a shared path) or dropped without this test changing.
+APP_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$REPO_ROOT/Apps/Maestro/MaestroApp/Resources/Info.plist")"
+python3 -I - "$AGENT_SRC" "$APP_BUNDLE_ID" <<'PY' || fail "restore agent plist differs from the contract"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    got = plistlib.load(f)
+want = {
+    "Label": "com.danielraffel.Maestro.restore",
+    "ProgramArguments": ["/Applications/Maestro.app/Contents/MacOS/MaestroApp", "--restore-saved-state"],
+    "AssociatedBundleIdentifiers": sys.argv[2],
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "ThrottleInterval": 30,
+    "LimitLoadToSessionType": "Aqua",
+    "ProcessType": "Background",
+    "StandardOutPath": "/dev/null",
+    "StandardErrorPath": "/dev/null",
+}
+if got != want:
+    print("got ", got); print("want", want); sys.exit(1)
+PY
+[ "$(basename "$AGENT_SRC" .plist)" = "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$AGENT_SRC")" ] \
     || fail "restore agent label differs from its file name"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_SRC")" = "/Applications/Maestro.app/Contents/MacOS/MaestroApp" ] \
-    || fail "restore agent does not run the installed Maestro"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$AGENT_SRC")" = "--restore-saved-state" ] \
-    || fail "restore agent does not ask for the headless restore"
-if /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$AGENT_SRC" >/dev/null 2>&1; then
-    fail "restore agent is KeepAlive"
-fi
 grep -q 'install -m 644 "$SCRIPT_DIR/LaunchAgents/$RESTORE_AGENT" "$CORE_ROOT/Library/LaunchAgents/$RESTORE_AGENT"' \
     "$REPO_ROOT/Installer/build-installer.sh" || fail "the core payload does not carry the restore agent"
 grep -q "^RESTORE_AGENT_PLIST=\"/Library/LaunchAgents/\$RESTORE_AGENT_LABEL.plist\"$" "$CORE" \
     || fail "postinstall loads the restore agent from somewhere else"
-ok "restore agent: lints, runs the installed Maestro headless, no KeepAlive, in the core payload"
+ok "restore agent plist: exact keys (the app's bundle ID as the associated item, RunAtLoad, KeepAlive SuccessfulExit=false, ThrottleInterval 30, Aqua, Background, no LaunchEvents, no shared log path), in the core payload"
 
-# postinstall: bootstrap_restore_agent with stubs. $1 = console user, $2 = uid,
-# $3 = case dir, $4 = "missing" to leave the plist out, $5 = launchctl exit status.
+# postinstall: bootstrap_restore_agent with stubs. $1 = console user, $2 = its
+# uid, $3 = case dir, $4 = "missing" to leave the plist out, $5 = uid whose
+# bootstrap fails ("" for none), $6 = ps output (extra GUI sessions).
 run_agent_bootstrap() {
     local user="$1" uid="$2" dir="$3"
     mkdir -p "$dir"
     mkstub "$dir/stat" "echo '$user'"
     mkstub "$dir/id" "echo '$uid'"
-    mkstub "$dir/launchctl" "echo \"\$*\" >> '$dir/launchctl.log'; exit ${5:-0}"
+    mkstub "$dir/ps" "printf '%s\n' '${6:-}'"
+    mkstub "$dir/launchctl" "echo \"\$*\" >> '$dir/launchctl.log'
+case \"\$*\" in \"bootstrap gui/${5:-none}\"*) exit 5 ;; esac"
     [ "${4:-}" = missing ] || cp "$AGENT_SRC" "$dir/agent.plist"
     (
         set +e
         # shellcheck source=/dev/null
         . "$CORE"
-        LOG="$dir/log"; STAT="$dir/stat"; ID="$dir/id"; LAUNCHCTL="$dir/launchctl"
+        LOG="$dir/log"; STAT="$dir/stat"; ID="$dir/id"; LAUNCHCTL="$dir/launchctl"; PS="$dir/ps"
         RESTORE_AGENT_PLIST="$dir/agent.plist"
         bootstrap_restore_agent
         echo "status=$?" >> "$dir/log"
     )
 }
+LW="/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
+# console user present
 C="$WORK/agent-load"
 run_agent_bootstrap tester 501 "$C"
 [ "$(cat "$C/launchctl.log")" = "bootout gui/501/$AGENT_LABEL_RESTORE
 bootstrap gui/501 $C/agent.plist" ] || fail "restore agent load: $(cat "$C/launchctl.log")"
 grep -q "restore agent loaded for uid 501" "$C/log" || fail "restore agent load not logged"
-C="$WORK/agent-load-fails"
-run_agent_bootstrap tester 501 "$C" "" 5
-grep -q "could not load the restore agent" "$C/log" && grep -q "status=0" "$C/log" \
-    || fail "a failed restore agent load fails the install"
+grep -q "status=0" "$C/log" || fail "restore agent load fails the install"
+# two users: the console user and one kept logged in by fast user switching (and
+# the same console user's own loginwindow, root's loginwindow at the login
+# window and an unrelated process, which must be ignored)
+C="$WORK/agent-two-users"
+run_agent_bootstrap tester 501 "$C" "" "" "  501 $LW
+    0 $LW
+  502 $LW
+  502 /usr/bin/something-else"
+[ "$(cat "$C/launchctl.log")" = "bootout gui/501/$AGENT_LABEL_RESTORE
+bootstrap gui/501 $C/agent.plist
+bootout gui/502/$AGENT_LABEL_RESTORE
+bootstrap gui/502 $C/agent.plist" ] || fail "restore agent, two users: $(cat "$C/launchctl.log")"
+grep -q "loaded for 2 user(s), not loaded for 0" "$C/log" || fail "two-user summary not logged"
+# no console user (login window): nothing to load, the install goes on
 for case in "root 0" "loginwindow 0" " 0"; do
     set -- $case
     C="$WORK/agent-none-${1:-empty}"
-    run_agent_bootstrap "${1:-}" "${2:-0}" "$C"
+    run_agent_bootstrap "${1:-}" "${2:-0}" "$C" "" "" "    0 $LW"
     [ ! -e "$C/launchctl.log" ] || fail "restore agent loaded with console user '${1:-}'"
-    grep -q "loads at the next login" "$C/log" || fail "no-user restore agent case not logged"
+    grep -q "loads at the next login" "$C/log" && grep -q "status=0" "$C/log" || fail "no-user restore agent case not logged"
 done
+# no console user but a user kept logged in: still loaded for them
+C="$WORK/agent-background-user"
+run_agent_bootstrap loginwindow 0 "$C" "" "" "  502 $LW"
+[ "$(cat "$C/launchctl.log")" = "bootout gui/502/$AGENT_LABEL_RESTORE
+bootstrap gui/502 $C/agent.plist" ] || fail "restore agent, background user only: $(cat "$C/launchctl.log")"
+# bootstrap failure: logged clearly, the install succeeds, and the other user loads
+C="$WORK/agent-load-fails"
+run_agent_bootstrap tester 501 "$C" "" 501
+grep -q "could not load the restore agent for uid 501; it loads at the next login" "$C/log" && grep -q "status=0" "$C/log" \
+    || fail "a failed restore agent load fails the install or is not logged"
+C="$WORK/agent-load-fails-one"
+run_agent_bootstrap tester 501 "$C" "" 501 "  502 $LW"
+grep -q "could not load the restore agent for uid 501" "$C/log" && grep -q "restore agent loaded for uid 502" "$C/log" \
+    && grep -q "loaded for 1 user(s), not loaded for 1" "$C/log" && grep -q "status=0" "$C/log" \
+    || fail "one user's failed load stopped the others or the install: $(cat "$C/log")"
 C="$WORK/agent-missing"
 run_agent_bootstrap tester 501 "$C" missing
 [ ! -e "$C/launchctl.log" ] || fail "restore agent loaded without its plist"
 grep -q "is missing; not loaded" "$C/log" || fail "missing restore agent not logged"
+# nothing but our own job is ever named
+for f in "$WORK"/agent-*/launchctl.log; do
+    ! grep -v "$AGENT_LABEL_RESTORE\|^bootstrap gui/[0-9]* .*agent.plist$" "$f" || fail "launchctl was asked about something else: $f"
+done
 BOOT_LINE="$(grep -n '^    bootstrap_restore_agent$' "$CORE" | cut -d: -f1)"
+LOCK_LINE="$(grep -n '^    create_owner_lock$' "$CORE" | cut -d: -f1)"
 REOPEN_LINE="$(grep -n '^    start_reopen$' "$CORE" | cut -d: -f1)"
-[ -n "$BOOT_LINE" ] && [ -n "$REOPEN_LINE" ] && [ "$BOOT_LINE" -lt "$REOPEN_LINE" ] \
-    || fail "postinstall does not load the restore agent before reopening Maestro"
-ok "postinstall: loads the restore agent for the console user, never fails the install, skips with no one at the console"
+[ -n "$LOCK_LINE" ] && [ -n "$BOOT_LINE" ] && [ -n "$REOPEN_LINE" ] \
+    && [ "$LOCK_LINE" -lt "$BOOT_LINE" ] && [ "$BOOT_LINE" -lt "$REOPEN_LINE" ] \
+    || fail "postinstall order: lock, then the agent, then reopening Maestro"
+ok "postinstall: loads the agent for the console user, for two users, for a background user only; no console user and a failed load never fail the install"
 
-# preinstall: stop_restore_agent unloads it from the console user's session
-# before the running app is stopped and the old app removed.
-C="$WORK/agent-stop"
+# postinstall: the machine-wide hardware-owner lock. $1 = case dir, $2 = "fail"
+# to make the directory step fail. chown is stubbed (not root); chmod is real.
+run_owner_lock() {
+    local dir="$1"
+    mkdir -p "$dir"
+    mkstub "$dir/install" "[ '${2:-}' = fail ] && exit 1; echo \"\$*\" >> '$dir/install.log'; for last; do :; done; mkdir -p \"\$last\"; chmod 755 \"\$last\""
+    mkstub "$dir/chown" "echo \"\$*\" >> '$dir/chown.log'"
+    (
+        set +e
+        # shellcheck source=/dev/null
+        . "$CORE"
+        LOG="$dir/log"; INSTALL="$dir/install"; CHOWN="$dir/chown"
+        OWNER_LOCK_DIR="$dir/Library/Application Support/Maestro"; OWNER_LOCK="$OWNER_LOCK_DIR/hardware-owner.lock"
+        create_owner_lock
+        echo "status=$?" >> "$dir/log"
+    )
+}
+C="$WORK/lock-new"
+run_owner_lock "$C"
+LOCK="$C/Library/Application Support/Maestro/hardware-owner.lock"
+[ "$(stat -f %Lp "$LOCK")" = 666 ] || fail "hardware-owner.lock mode: $(stat -f %Lp "$LOCK")"
+[ "$(stat -f %Lp "$C/Library/Application Support/Maestro")" = 755 ] || fail "lock directory mode"
+[ ! -s "$LOCK" ] || fail "hardware-owner.lock has content"
+[ "$(cat "$C/install.log")" = "-d -m 755 -o root -g wheel $C/Library/Application Support/Maestro" ] || fail "lock directory is not created root:wheel 755: $(cat "$C/install.log")"
+[ "$(cat "$C/chown.log")" = "root:wheel $LOCK" ] || fail "lock file is not owned by root:wheel: $(cat "$C/chown.log")"
+grep -q "hardware owner lock ready" "$C/log" && grep -q "status=0" "$C/log" || fail "lock creation not logged"
+grep -q '"$INSTALL" -d -m 755 -o root -g wheel "$OWNER_LOCK_DIR"' "$CORE" || fail "postinstall: real directory command is not root:wheel 755"
+grep -q '^INSTALL=/usr/bin/install$' "$CORE" && grep -q '^CHOWN=/usr/sbin/chown$' "$CORE" || fail "postinstall: lock tools are not the system ones"
+# an existing lock (mode 600, held by a running process) keeps its inode and becomes 666
+C="$WORK/lock-existing"
+mkdir -p "$C/Library/Application Support/Maestro"
+: > "$C/Library/Application Support/Maestro/hardware-owner.lock"
+chmod 600 "$C/Library/Application Support/Maestro/hardware-owner.lock"
+INODE="$(stat -f %i "$C/Library/Application Support/Maestro/hardware-owner.lock")"
+run_owner_lock "$C"
+[ "$(stat -f %Lp "$C/Library/Application Support/Maestro/hardware-owner.lock")" = 666 ] || fail "existing lock not made 666"
+[ "$(stat -f %i "$C/Library/Application Support/Maestro/hardware-owner.lock")" = "$INODE" ] || fail "existing lock was replaced"
+# a symbolic link in its place is refused
+C="$WORK/lock-symlink"
+mkdir -p "$C/Library/Application Support/Maestro" "$C/elsewhere"
+ln -s "$C/elsewhere/target" "$C/Library/Application Support/Maestro/hardware-owner.lock"
+run_owner_lock "$C"
+[ ! -e "$C/elsewhere/target" ] || fail "a symbolic link lock was followed"
+grep -q "is a symbolic link" "$C/log" && grep -q "status=0" "$C/log" || fail "symbolic link lock not refused cleanly"
+# a failure is logged and never fails the install
+C="$WORK/lock-fails"
+run_owner_lock "$C" fail
+grep -q "ERROR: could not create the hardware owner lock" "$C/log" && grep -q "status=0" "$C/log" || fail "lock failure fails the install or is not logged"
+ok "postinstall: hardware-owner.lock is root:wheel in a 755 directory, mode 666, empty, kept when present, never fails the install"
+
+# preinstall (update): stop_restore_agent unloads the agent in every GUI session
+# where it is loaded, waits for the process, and only then lets the app be
+# replaced. $1 = case dir, $2 = uids with the job loaded (space separated),
+# $3 = ps output, $4 = number of pgrep answers "still running" ("always" = never gone).
+run_agent_stop() {
+    local dir="$1" loaded="$2"
+    mkdir -p "$dir"
+    mkstub "$dir/launchctl" "echo \"launchctl \$*\" >> '$dir/order.log'
+case \"\$1\" in print) for u in $loaded; do [ \"\$2\" = \"gui/\$u/$AGENT_LABEL_RESTORE\" ] && exit 0; done; exit 113 ;; esac"
+    mkstub "$dir/ps" "printf '%s\n' '${3:-}'"
+    mkstub "$dir/pgrep" "echo pgrep >> '$dir/order.log'
+n=\$(cat '$dir/pgrep.count' 2>/dev/null || echo 0); echo \$((n + 1)) > '$dir/pgrep.count'
+[ '${4:-0}' = always ] && exit 0
+[ \"\$n\" -lt '${4:-0}' ]"
+    (
+        set +e
+        # shellcheck source=/dev/null
+        . "$PRE"
+        LOG="$dir/log"
+        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" PGREP="$dir/pgrep" RESTORE_STOP_TICKS=3 \
+            stop_restore_agent
+        echo "status=$?" >> "$dir/log"
+    )
+}
+C="$WORK/agent-stop-two"
+run_agent_stop "$C" "501 502" "  501 $LW
+  502 $LW
+  502 $LW" 2
+[ "$(grep -c '^launchctl bootout' "$C/order.log")" = 2 ] \
+    && grep -q "^launchctl bootout gui/501/$AGENT_LABEL_RESTORE$" "$C/order.log" \
+    && grep -q "^launchctl bootout gui/502/$AGENT_LABEL_RESTORE$" "$C/order.log" \
+    || fail "preinstall: both users' agents are not unloaded: $(cat "$C/order.log")"
+# the process wait comes after every bootout, and it waited until the process was gone
+LAST_BOOTOUT="$(grep -n '^launchctl bootout' "$C/order.log" | tail -1 | cut -d: -f1)"
+FIRST_WAIT="$(grep -n '^pgrep' "$C/order.log" | head -1 | cut -d: -f1)"
+[ "$LAST_BOOTOUT" -lt "$FIRST_WAIT" ] || fail "preinstall: waited for the process before unloading: $(cat "$C/order.log")"
+[ "$(cat "$C/pgrep.count")" -ge 3 ] || fail "preinstall did not wait for the process to exit"
+! grep -q "still running" "$C/log" && grep -q "status=0" "$C/log" || fail "preinstall: gone process reported as running"
+# only the sessions where it is loaded are touched
+C="$WORK/agent-stop-one-loaded"
+run_agent_stop "$C" "502" "  501 $LW
+  502 $LW"
+[ "$(grep '^launchctl bootout' "$C/order.log")" = "launchctl bootout gui/502/$AGENT_LABEL_RESTORE" ] \
+    || fail "preinstall booted out a session where the agent is not loaded: $(cat "$C/order.log")"
+# nothing logged in, nothing loaded: nothing booted out
+C="$WORK/agent-stop-nobody"
+run_agent_stop "$C" "" "    0 $LW"
+! grep -q '^launchctl bootout' "$C/order.log" && grep -q "status=0" "$C/log" || fail "preinstall unloaded an agent that is not loaded"
+# the wait is bounded and never fails the install
+C="$WORK/agent-stop-stuck"
+START=$SECONDS
+run_agent_stop "$C" "501" "  501 $LW" always
+[ $((SECONDS - START)) -le 5 ] || fail "preinstall wait for the agent is not bounded"
+grep -q "still running after the wait; continuing" "$C/log" && grep -q "status=0" "$C/log" \
+    || fail "preinstall: a stuck agent process fails the install or is not logged"
+# the console user counts even without a loginwindow row
+C="$WORK/agent-stop-console"
 mkdir -p "$C"
 mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
+mkstub "$C/ps" ":"
+mkstub "$C/pgrep" "exit 1"
 ME="$(id -un)"; MY_UID="$(id -u)"
 (
     # shellcheck source=/dev/null
     . "$PRE"
-    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER="$ME" LAUNCHCTL="$C/launchctl" stop_restore_agent
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER="$ME" LAUNCHCTL="$C/launchctl" PS="$C/ps" PGREP="$C/pgrep" stop_restore_agent
 )
 if [ "$MY_UID" -ge 501 ]; then
-    [ "$(cat "$C/launchctl.log")" = "bootout gui/$MY_UID/$AGENT_LABEL_RESTORE" ] \
-        || fail "preinstall restore agent bootout: $(cat "$C/launchctl.log" 2>/dev/null)"
+    grep -q "^bootout gui/$MY_UID/$AGENT_LABEL_RESTORE$" "$C/launchctl.log" || fail "preinstall: console user's agent not unloaded"
 fi
-C="$WORK/agent-stop-nobody"
-mkdir -p "$C"
-mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
-(
-    # shellcheck source=/dev/null
-    . "$PRE"
-    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$C/launchctl" stop_restore_agent
-)
-[ ! -e "$C/launchctl.log" ] || fail "preinstall unloaded the restore agent for root"
 STOP_LINE="$(grep -n '^stop_restore_agent$' "$PRE" | cut -d: -f1)"
 PKILL_LINE="$(grep -n '^    pkill -x MaestroApp' "$PRE" | head -1 | cut -d: -f1)"
 RMAPP_LINE="$(grep -n 'rm -rf "\$OLD_APP"' "$PRE" | cut -d: -f1)"
 GATE_LINE="$(grep -n '^original_apogee_gate || exit 1$' "$PRE" | cut -d: -f1)"
 [ -n "$STOP_LINE" ] && [ "$GATE_LINE" -lt "$STOP_LINE" ] && [ "$STOP_LINE" -lt "$PKILL_LINE" ] && [ "$PKILL_LINE" -lt "$RMAPP_LINE" ] \
     || fail "preinstall: restore agent unload is not after the Apogee gate and before the app is stopped and removed"
-ok "preinstall: unloads the restore agent for the console user after the Apogee gate, before the app is replaced"
+ok "preinstall: unloads the agent in every session where it is loaded, waits (bounded) for the process, and does so before the app is stopped and replaced"
 
-# uninstall: remove_restore_agent unloads it and removes the plist.
+# uninstall: remove_restore_agent unloads it everywhere, removes the plist and
+# the lock. $1 = case dir, $2 = uid of the invoking user, $3 = ps output.
+run_agent_uninstall() {
+    local dir="$1"
+    mkdir -p "$dir"
+    mkstub "$dir/launchctl" "echo \"\$*\" >> '$dir/launchctl.log'"
+    mkstub "$dir/ps" "printf '%s\n' '${3:-}'"
+    mkstub "$dir/pgrep" "exit 1"
+    cp "$AGENT_SRC" "$dir/agent.plist"
+    : > "$dir/hardware-owner.lock"
+    (
+        # shellcheck source=/dev/null
+        . "$UNINSTALL"
+        MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$dir/launchctl" PS="$dir/ps" PGREP="$dir/pgrep" \
+            RESTORE_AGENT_PLIST="$dir/agent.plist" RESTORE_OWNER_LOCK="$dir/hardware-owner.lock" remove_restore_agent "${2:-}"
+    )
+}
 C="$WORK/agent-uninstall"
-mkdir -p "$C"
-mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
-cp "$AGENT_SRC" "$C/agent.plist"
-(
-    # shellcheck source=/dev/null
-    . "$UNINSTALL"
-    MAESTRO_PREINSTALL_TEST=1 LAUNCHCTL="$C/launchctl" RESTORE_AGENT_PLIST="$C/agent.plist" remove_restore_agent 502
-)
-[ "$(cat "$C/launchctl.log")" = "bootout gui/502/$AGENT_LABEL_RESTORE" ] || fail "uninstall restore agent bootout: $(cat "$C/launchctl.log")"
+run_agent_uninstall "$C" 502 "  502 $LW
+  503 $LW
+    0 $LW"
+[ "$(cat "$C/launchctl.log")" = "bootout gui/502/$AGENT_LABEL_RESTORE
+bootout gui/503/$AGENT_LABEL_RESTORE" ] || fail "uninstall restore agent bootout: $(cat "$C/launchctl.log")"
 [ ! -e "$C/agent.plist" ] || fail "uninstall left the restore agent plist"
+[ ! -e "$C/hardware-owner.lock" ] || fail "uninstall left the hardware-owner lock"
 C="$WORK/agent-uninstall-nouid"
-mkdir -p "$C"
-mkstub "$C/launchctl" "echo \"\$*\" >> '$C/launchctl.log'"
-cp "$AGENT_SRC" "$C/agent.plist"
+run_agent_uninstall "$C" ""
+[ ! -e "$C/launchctl.log" ] && [ ! -e "$C/agent.plist" ] && [ ! -e "$C/hardware-owner.lock" ] \
+    || fail "uninstall without a uid: unload skipped and files removed expected"
+# a missing plist and lock are not an error
 (
     # shellcheck source=/dev/null
     . "$UNINSTALL"
-    MAESTRO_PREINSTALL_TEST=1 LAUNCHCTL="$C/launchctl" RESTORE_AGENT_PLIST="$C/agent.plist" remove_restore_agent ""
-)
-[ ! -e "$C/launchctl.log" ] && [ ! -e "$C/agent.plist" ] || fail "uninstall without a uid: unload skipped and plist removed expected"
-# Without the test switch the overrides are ignored: the real path is used.
+    MAESTRO_PREINSTALL_TEST=1 CONSOLE_USER=root LAUNCHCTL="$C/launchctl" PS="$C/ps" PGREP="$C/pgrep" \
+        RESTORE_AGENT_PLIST="$C/agent.plist" RESTORE_OWNER_LOCK="$C/hardware-owner.lock" remove_restore_agent ""
+) || fail "uninstall fails when the agent files are already gone"
+# Without the test switch the overrides are ignored: the real paths are used.
 grep -q '"$(test_override RESTORE_AGENT_PLIST "/Library/LaunchAgents/$RESTORE_AGENT_LABEL.plist")"' "$UNINSTALL" \
     || fail "uninstall removes the restore agent from somewhere else"
+grep -q '^RESTORE_OWNER_LOCK_DEFAULT="/Library/Application Support/Maestro/hardware-owner.lock"$' "$UNINSTALL" \
+    || fail "uninstall removes the lock from somewhere else"
 REMOVE_LINE="$(grep -n '^remove_restore_agent "\$REAL_UID"$' "$UNINSTALL" | cut -d: -f1)"
 UPKILL_LINE="$(grep -n '^pkill -x MaestroApp' "$UNINSTALL" | head -1 | cut -d: -f1)"
 [ -n "$REMOVE_LINE" ] && [ "$CHECK_LINE" -lt "$REMOVE_LINE" ] && [ "$REMOVE_LINE" -lt "$UPKILL_LINE" ] \
     || fail "uninstall: restore agent removal is not after the Apogee check and before the app is stopped"
 grep -q '/Library/LaunchAgents/com.danielraffel.Maestro.restore.plist' "$UNINSTALL" \
-    || fail "uninstall does not list the restore agent"
-ok "uninstall: unloads and removes the restore agent after the Apogee check, before stopping Maestro"
+    && grep -q '/Library/Application Support/Maestro/hardware-owner.lock' "$UNINSTALL" \
+    || fail "uninstall does not list the restore agent and the lock"
+ok "uninstall: unloads the agent for every logged-in user, removes its plist and the hardware-owner lock, after the Apogee check and before stopping Maestro"
 
 echo "Installer tool tests passed ($PASS)"
