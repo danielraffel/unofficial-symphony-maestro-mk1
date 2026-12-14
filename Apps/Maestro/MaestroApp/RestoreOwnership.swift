@@ -39,6 +39,34 @@ final class RestoreOwnershipLock: @unchecked Sendable {
     /// lock to let go. Agents that do not hold it ignore it.
     static let yieldNotificationName = "com.danielraffel.maestro.restore.yield"
 
+    /// The agent's answer to a yield asked for while it runs a FRESH or
+    /// RECOVERY restore: it finishes that restore (and stamps it) first,
+    /// then lets go. The app then waits for it, bounded (`AppHandOver.finishWait`).
+    static let finishingNotificationName = "com.danielraffel.maestro.restore.finishing"
+
+    static func postFinishing() {
+        notify_post(finishingNotificationName)
+    }
+
+    /// Whether the finishing answer has been posted since this was made.
+    /// Registered before the yield is asked for, so the answer is never
+    /// missed; delivered on the main queue, which the app's wait leaves free.
+    @MainActor
+    final class FinishingWatch {
+        private var token: Int32 = 0
+        private var registered = false
+        private(set) var signalled = false
+
+        init() {
+            registered = notify_register_dispatch(RestoreOwnershipLock.finishingNotificationName, &token,
+                                                  DispatchQueue.main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.signalled = true }
+            } == NOTIFY_STATUS_OK
+        }
+
+        deinit { if registered { notify_cancel(token) } }
+    }
+
     static let log = Logger(subsystem: "com.danielraffel.maestro", category: "hardware-owner")
 
     enum Attempt {
@@ -87,6 +115,15 @@ final class RestoreOwnershipLock: @unchecked Sendable {
         var findAgents: () -> [pid_t] = { RestoreAgentProcesses.find() }
         var signal: (pid_t, Int32) -> Void = { pid, sig in _ = kill(pid, sig) }
         var yieldWait: Duration = .seconds(3)
+        /// Starts listening for the agent's "finishing a restore first"
+        /// answer; the closure says whether it has come.
+        var watchFinishing: @MainActor () -> () -> Bool = {
+            let watch = FinishingWatch()
+            return { watch.signalled }
+        }
+        /// How long the app waits, from that answer, for the agent to let go
+        /// (a FRESH restore takes 14-15 s on the unit). Then as without it.
+        var finishWait: Duration = .seconds(30)
         var killWait: Duration = .seconds(1)
         var poll: Duration = .milliseconds(50)
         var note: (String) -> Void = { RestoreOwnershipLock.log.notice("\($0, privacy: .public)") }
@@ -107,15 +144,24 @@ final class RestoreOwnershipLock: @unchecked Sendable {
             handOver.note("hardware owner lock: going on without it: \(reason)")
             return .proceeded(reason)
         }
-        func wait(_ span: Duration) async -> RestoreOwnershipLock? {
+        func wait(_ span: Duration, finishing: (() -> Bool)? = nil) async -> RestoreOwnershipLock? {
             let clock = ContinuousClock()
-            let deadline = clock.now + span
+            var deadline = clock.now + span
+            var extended = false
             while clock.now < deadline {
                 try? await Task.sleep(for: handOver.poll)
                 switch attempt(at: url) {
                 case .acquired(let lock): return lock
-                case .held: continue
                 case .unavailable: return nil
+                case .held: break
+                }
+                // The agent is finishing a restore first: wait for it to let
+                // go, at most `finishWait` from its answer. If it ends
+                // instead, the kernel frees the lock and the next look has it.
+                if !extended, let finishing, finishing() {
+                    extended = true
+                    deadline = clock.now + handOver.finishWait
+                    handOver.note("hardware owner lock: the restore agent is finishing a restore first; waiting at most \(handOver.finishWait)")
                 }
             }
             return nil
@@ -127,8 +173,9 @@ final class RestoreOwnershipLock: @unchecked Sendable {
         case .held: break
         }
         handOver.note("hardware owner lock held; asking the restore agent to yield")
+        let finishing = handOver.watchFinishing()
         handOver.requestYield()
-        if let lock = await wait(handOver.yieldWait) {
+        if let lock = await wait(handOver.yieldWait, finishing: finishing) {
             handOver.note("hardware owner lock: the restore agent yielded")
             return .acquired(lock)
         }

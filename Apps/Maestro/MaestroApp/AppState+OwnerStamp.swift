@@ -93,6 +93,36 @@ extension AppState {
         return stamp.adoptRefusal(link: link, uid: ownerStampUID, build: ownerStampBuild)
     }
 
+    /// After the agent's RECOVERY: `prior` carried to the driver state now,
+    /// or why not. The same driver instance with no card re-init, at the
+    /// same or a later recovery count, both mixers held, the unit live, the
+    /// same user and build; the recovery's device settings and input
+    /// routing all written, nothing else owed on this Mac.
+    @MainActor
+    func recoveryOwnerStamp(_ tb: ThunderboltDeviceConnection, prior: HardwareOwnerStamp,
+                            link: LinkState?) -> (HardwareOwnerStamp?, String) {
+        if let veto = ownerStampVeto(tb) { return (nil, veto) }
+        guard let build = ownerStampBuild, build == prior.build, ownerStampUID == prior.uid else {
+            return (nil, "the stamp before the recovery is another user's or build's")
+        }
+        guard let link, let instance = link.mixerInstance else { return (nil, "the driver does not report its mixer state") }
+        guard ThunderboltEndpointHealth.evaluate(linkState: link).isLive else {
+            return (nil, "the unit is off or its link is recovering")
+        }
+        guard instance.nonce == prior.nonce, link.cardReinitCount == prior.cardReinitCount,
+              link.recoveryCount >= prior.recoveryCount else {
+            return (nil, "the stamp before the recovery named another driver state")
+        }
+        guard instance.holdsAppState.count >= 2, instance.holdsAppState.prefix(2).allSatisfy({ $0 }) else {
+            return (nil, "the driver does not hold both mixers")
+        }
+        guard headlessInputRoutingWritten else { return (nil, "the input routing was not all written") }
+        if deviceSettingsOwed === tb { return (nil, "a saved device setting was refused by the unit") }
+        if monitorLevelsOwed != nil { return (nil, "the levels at connect are still owed") }
+        return (HardwareOwnerStamp(nonce: instance.nonce, recoveryCount: link.recoveryCount,
+                                   cardReinitCount: link.cardReinitCount, uid: prior.uid, build: build), "")
+    }
+
     // MARK: The window's launch
 
     /// The launch restore over ThunderBridge, or the adopt (see above). Any

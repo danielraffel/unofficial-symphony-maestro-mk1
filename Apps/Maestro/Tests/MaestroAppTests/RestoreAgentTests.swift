@@ -74,6 +74,7 @@ struct RestoreAgentTests {
                            coreAudioLists: @escaping () -> Bool = { false },
                            staleLimit: Duration = .milliseconds(200),
                            minimumUptime: Duration = .zero,
+                           finishLimit: Duration = .seconds(10),
                            configure: @escaping @MainActor (AppState) -> Void = { _ in },
                            audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true }) -> RestoreAgent {
         var env = RestoreAgent.Environment()
@@ -123,6 +124,7 @@ struct RestoreAgentTests {
         env.coreAudioListsDriver = coreAudioLists
         env.staleDeviceListLimit = staleLimit
         env.selfHealMinimumUptime = minimumUptime
+        env.finishBeforeYieldLimit = finishLimit
         env.settlePasses = 12
         env.settlePause = .zero
         env.identityWait = .milliseconds(50)
@@ -131,6 +133,8 @@ struct RestoreAgentTests {
         env.audioDeviceCurrent = audioDeviceCurrent
         let agent = RestoreAgent(environment: env)
         agent.onAppRemoved = {}
+        // Never a machine-wide notification from a test.
+        agent.onFinishingBeforeYield = {}
         return agent
     }
 
@@ -779,7 +783,9 @@ struct RestoreAgentTests {
             entered.signal()
             _ = release.wait(timeout: .now() + 10)
         }
-        let agent = makeAgent(driver, lock: url)
+        // The yield comes during FRESH, which it would let finish: a short
+        // bound makes the agent let go while the write is still blocked.
+        let agent = makeAgent(driver, lock: url, finishLimit: .milliseconds(30))
         let run = Task { await agent.run() }
         let blocked = await Task.detached { agentTestWait(entered) }.value
         #expect(blocked)
@@ -1705,7 +1711,7 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
-    @Test("agent: no stamp while a fresh restore runs; a recovery leaves none")
+    @Test("agent: no stamp while a fresh restore or a recovery runs; a completed recovery carries the stamp")
     func agentRecoveryClearsStamp() async throws {
         let restore = restoringDefaults()
         defer { restore() }
@@ -1733,9 +1739,21 @@ struct RestoreAgentTests {
             HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url)))
         }
         #expect(try fileStamp().stamp != nil)
+        let before = try #require(try fileStamp().stamp)
+        // No stamp while the recovery writes.
+        let duringRecovery = AgentConsoleValue<Data?>(nil)
+        driver.beforeCommand = { _ in
+            if duringRecovery.value == nil { duringRecovery.value = try? Data(contentsOf: url) }
+        }
         driver.simulateLinkRecovery()
         #expect(await until { agent.history.contains(.recovery) && agent.phase == .ownerIdle })
-        #expect(try fileStamp() == .none, "the recovery does not rewrite the card's table")
+        driver.beforeCommand = nil
+        #expect(duringRecovery.value == Data())
+        // The card keeps its routes and mixers across a link recovery; the
+        // recovery put the rest back: the same stamp at the new count.
+        var carried = before
+        carried.recoveryCount = 1
+        #expect(try fileStamp() == .stamp(carried))
         await stop(run)
     }
 
@@ -1926,6 +1944,198 @@ struct RestoreAgentTests {
         #expect(violations(window, driver).isEmpty)
         await quit(window)
         #expect(lock.readStamp().stamp?.recoveryCount == 1, "stamped again once it was all back")
+    }
+
+    // MARK: The window opens while the agent restores (2026-12-13, build 1185)
+
+    /// The app's hand-over (`acquireForApp`) against this in-process agent:
+    /// the yield goes to it, its "finishing" answer to `finishing`. A pid
+    /// is given so that a lock still held at the deadline is signalled.
+    private func appHandOver(_ agent: RestoreAgent, finishing: AgentConsoleFlag,
+                             finishWait: Duration = .seconds(10),
+                             signals: AgentConsoleValue<[Int32]> = AgentConsoleValue([])) -> RestoreOwnershipLock.AppHandOver {
+        agent.onFinishingBeforeYield = { finishing.value = true }
+        var seams = RestoreOwnershipLock.AppHandOver()
+        seams.requestYield = { MainActor.assumeIsolated { agent.requestYield() } }
+        seams.watchFinishing = { { finishing.value } }
+        seams.findAgents = { [4242] }
+        seams.signal = { _, sig in signals.value.append(sig) }
+        seams.yieldWait = .milliseconds(150)
+        seams.killWait = .milliseconds(100)
+        seams.finishWait = finishWait
+        seams.poll = .milliseconds(5)
+        seams.note = { _ in }
+        return seams
+    }
+
+    @Test("the window opens during FRESH: the agent finishes and stamps it, then lets go; the window waits, adopts and writes nothing")
+    func yieldDuringFreshFinishesFirst() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        // Each write takes 2 ms, so the restore is still running when asked.
+        driver.beforeCommand = { _ in usleep(2000) }
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .fresh && driver.log.count > 4 })
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        let lock = try #require(result.lock)
+        // (f) While the window waited, every write was the agent's: it had
+        // drained and closed its client before the window got the lock.
+        let atAcquire = driver.sent.count
+        #expect(finishing.value, "the agent said it finishes the restore first")
+        #expect(signals.value.isEmpty, "the agent was not ended")
+        #expect(agent.lastDrain?.drained == true)
+        #expect(!driver.isConnected)
+        #expect(count(agent, .fresh) == 1 && agent.history.contains(.ownerIdle))
+        driver.beforeCommand = nil
+        let stamp = try #require(lock.readStamp().stamp, "the completed restore was stamped")
+        #expect(driver.sent.count == atAcquire)
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 3))
+        #expect(driver.sent.count == sent, "\(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0)
+        #expect(violations(window, driver).isEmpty)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("the window opens during RECOVERY: the agent finishes it and carries the stamp; the window adopts and writes nothing")
+    func yieldDuringRecoveryFinishesFirst() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let before = try #require(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))).stamp)
+        // A power cycle; the recovery's writes take 20 ms each.
+        driver.beforeCommand = { _ in usleep(20_000) }
+        let mark = driver.sent.count
+        driver.simulateLinkRecovery()
+        #expect(await until { agent.phase == .recovery && driver.sent.count > mark })
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        let lock = try #require(result.lock)
+        driver.beforeCommand = nil
+        #expect(finishing.value)
+        #expect(signals.value.isEmpty)
+        let recovered = driver.sent[mark...]
+        #expect(recovered.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue }, "input routing written")
+        #expect(recovered.contains { $0.command == SymphonyIOCommand.peakHold.rawValue }, "device settings written")
+        let stamp = try #require(lock.readStamp().stamp, "the stamp was carried across the recovery")
+        #expect(stamp.recoveryCount == 1 && stamp.nonce == before.nonce)
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 3))
+        #expect(driver.sent.count == sent, "\(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("a recovery with no stamp before it, or one that did not complete, leaves no stamp")
+    func recoveryCarriesOnlyAMatchingStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        func fileStamp() throws -> HardwareOwnerStampRead { HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))) }
+        // Another build's stamp before the power cycle: not carried.
+        var other = try #require(try fileStamp().stamp)
+        other.build = "1186"
+        try FileHandle(forWritingTo: url).write(contentsOf: Data(other.line.utf8))
+        driver.simulateLinkRecovery()
+        #expect(await until { count(agent, .recovery) == 1 && agent.phase == .ownerIdle })
+        #expect(try fileStamp() == .none)
+        // The next recovery: no stamp before it, none after.
+        driver.simulateLinkRecovery()
+        #expect(await until { count(agent, .recovery) == 2 && agent.phase == .ownerIdle })
+        #expect(try fileStamp() == .none, "nothing to carry")
+        await stop(run)
+    }
+
+    @Test("yield while idle: let go at once, no finishing answer, no added wait")
+    func yieldWhileIdleIsImmediate() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        #expect(result.lock != nil)
+        #expect(ContinuousClock.now - started < .milliseconds(150), "within the yield wait, not the finish wait")
+        #expect(!finishing.value)
+        #expect(signals.value.isEmpty)
+        await stop(run)
+    }
+
+    @Test("a restore that does not end within the agent's bound: it lets go anyway, unstamped; the window restores in full")
+    func restoreOverrunYields() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        driver.beforeCommand = { _ in usleep(20_000) }
+        let agent = makeAgent(driver, lock: url, store: store, finishLimit: .milliseconds(200))
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .fresh && driver.log.count > 2 })
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        let lock = try #require(result.lock)
+        driver.beforeCommand = nil
+        #expect(finishing.value)
+        #expect(ContinuousClock.now - started < .seconds(3))
+        #expect(signals.value.isEmpty, "it let go by itself")
+        #expect(lock.readStamp() == HardwareOwnerStampRead.none)
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("the production bounds: the agent finishes for at most 25 s, the window waits at most 30 s from the answer")
+    func productionFinishBounds() {
+        #expect(RestoreAgent.Environment().finishBeforeYieldLimit == .seconds(25))
+        #expect(RestoreOwnershipLock.AppHandOver().finishWait == .seconds(30))
+        #expect(RestoreAgent.Environment().finishBeforeYieldLimit < RestoreOwnershipLock.AppHandOver().finishWait)
+        #expect(RestoreOwnershipLock.finishingNotificationName == "com.danielraffel.maestro.restore.finishing")
     }
 
     @Test("window restore, quit, the agent adopts in between, reopen: adopted")

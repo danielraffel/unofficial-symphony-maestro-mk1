@@ -40,6 +40,7 @@ struct RestoreOwnershipTests {
         seams.killWait = .milliseconds(150)
         seams.poll = .milliseconds(10)
         seams.note = { recorder.notes.append($0) }
+        seams.watchFinishing = { { false } }
         return seams
     }
 
@@ -127,6 +128,73 @@ struct RestoreOwnershipTests {
         #expect(result.lock != nil)
         #expect(agent == nil)
         #expect(recorder.signals.map(\.1) == [SIGTERM, SIGKILL])
+    }
+
+    @Test("the agent says it finishes a restore first, then never lets go: the window waits to the deadline, then as before")
+    func finishingAgentNeverReleases() async throws {
+        let url = try scratchLock()
+        defer { cleanUp(url) }
+        var agent = RestoreOwnershipLock.tryAcquire(at: url)
+        let recorder = Recorder()
+        var seams = handOver(recorder, agents: [4242], onSignal: { _, sig in if sig == SIGTERM { agent = nil } })
+        var answered = false
+        seams.requestYield = { recorder.yields += 1; answered = true }
+        seams.watchFinishing = { { answered } }
+        seams.finishWait = .milliseconds(500)
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: seams)
+        let waited = ContinuousClock.now - started
+        #expect(result.lock != nil)
+        #expect(agent == nil)
+        #expect(waited >= .milliseconds(500), "waited for the agent: \(waited)")
+        #expect(waited < .seconds(3), "and no longer than the deadline: \(waited)")
+        #expect(recorder.signals.map(\.1) == [SIGTERM], "then ended as before")
+    }
+
+    @Test("the agent dies while the window waits for its restore: the window goes on at once, ending nobody")
+    func finishingAgentDies() async throws {
+        let url = try scratchLock()
+        defer { cleanUp(url) }
+        var agent = RestoreOwnershipLock.tryAcquire(at: url)
+        let recorder = Recorder()
+        var seams = handOver(recorder, agents: [4242])
+        var answered = false
+        seams.requestYield = {
+            recorder.yields += 1
+            answered = true
+            // Ends 300 ms later without letting go itself: the kernel frees the lock.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                agent = nil
+            }
+        }
+        seams.watchFinishing = { { answered } }
+        seams.finishWait = .seconds(20)
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: seams)
+        let waited = ContinuousClock.now - started
+        let lock = try #require(result.lock)
+        #expect(agent == nil)
+        #expect(waited < .seconds(2), "\(waited)")
+        #expect(recorder.signals.isEmpty, "nobody ended")
+        #expect(lock.readStamp() == HardwareOwnerStampRead.none, "no stamp: the window restores in full")
+    }
+
+    @Test("no finishing answer: exactly as before (the yield wait, then the agent is ended)")
+    func noFinishingAnswerAsBefore() async throws {
+        let url = try scratchLock()
+        defer { cleanUp(url) }
+        var agent = RestoreOwnershipLock.tryAcquire(at: url)
+        let recorder = Recorder()
+        var seams = handOver(recorder, agents: [4242], onSignal: { _, sig in if sig == SIGTERM { agent = nil } })
+        seams.watchFinishing = { { false } }
+        seams.finishWait = .seconds(20)
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: seams)
+        #expect(result.lock != nil)
+        #expect(agent == nil)
+        #expect(ContinuousClock.now - started < .seconds(1))
+        #expect(recorder.signals.map(\.1) == [SIGTERM])
     }
 
     @Test("held by something that is not our agent: the app goes on without the lock, signalling nobody")

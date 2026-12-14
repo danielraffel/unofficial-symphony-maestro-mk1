@@ -73,6 +73,11 @@ final class RestoreAgent {
         /// it is owner again within about half a second of the app quitting
         /// (it was a fixed 15 s, and changes made then were seen by no one).
         var yieldHoldOff: Duration = .seconds(2)
+        /// A yield asked for during a FRESH or RECOVERY restore waits for the
+        /// restore to end, at most this long (FRESH takes 14-15 s on the
+        /// unit); then it is let go as any other yield. Below the app's wait
+        /// (`AppHandOver.finishWait`, 30 s), so the agent lets go first.
+        var finishBeforeYieldLimit: Duration = .seconds(25)
         var settlePasses = 30
         var settlePause: Duration = .seconds(2)
         var identityWait: Duration = .seconds(10)
@@ -115,6 +120,13 @@ final class RestoreAgent {
     /// The next evaluation adopts: the agent is taking over after the app.
     private(set) var adoptNext = false
     private var yielding = false
+    /// The app asked for the unit while a restore was running: it is let go
+    /// as soon as that restore ends (`requestYield`).
+    private(set) var yieldAfterRestore = false
+    private var yieldAfterRestoreLimit: Task<Void, Never>?
+    /// Tells the app that the restore is finished first (a Darwin
+    /// notification it registered for before asking).
+    var onFinishingBeforeYield: () -> Void = { RestoreOwnershipLock.postFinishing() }
     private var yieldTask: Task<Void, Never>?
     private var wakeContinuation: CheckedContinuation<Void, Never>?
     private var burstLeft = 0
@@ -150,7 +162,16 @@ final class RestoreAgent {
         phase = next
         history.append(next)
         AppState.restoreNote("state \(next.rawValue)" + (detail.isEmpty ? "" : ": \(detail)"))
+        // The restore the app waited for has ended (completed and stamped,
+        // or stopped): let go now.
+        if yieldAfterRestore, !Self.restoring.contains(next) {
+            release(reason: "the restore ended; the app asked for the unit", then: .guiOwned)
+        }
     }
+
+    /// The phases in which a yield waits for the restore to end. A restore
+    /// that failed and is backing off is not one of them.
+    static let restoring: Set<Phase> = [.fresh, .recovery]
 
     // MARK: Events
 
@@ -173,13 +194,32 @@ final class RestoreAgent {
     /// No new write is admitted from this call on; the in-flight ones are
     /// awaited, then the connection is closed and the lock released.
     func requestYield() {
-        release(reason: "the app asked for the unit", then: .guiOwned)
+        guard ownership != nil, !yielding, Self.restoring.contains(phase) else {
+            release(reason: "the app asked for the unit", then: .guiOwned)
+            return
+        }
+        // Mid-restore: let it finish and stamp, so the app adopts it instead
+        // of writing it all again (an audible cut on a mixer-fed output).
+        // Told again on each request (the app may have been opened again).
+        onFinishingBeforeYield()
+        guard !yieldAfterRestore else { return }
+        yieldAfterRestore = true
+        let limit = environment.finishBeforeYieldLimit
+        AppState.restoreNote("the app asked for the unit during the \(phase.rawValue) restore; finishing it first (at most \(limit))")
+        yieldAfterRestoreLimit = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled, let self, self.yieldAfterRestore else { return }
+            self.release(reason: "the restore did not end within \(limit); the app asked for the unit", then: .guiOwned)
+        }
     }
 
     private var releasedForConsole = false
 
     private func release(reason: String, then next: Phase) {
         guard ownership != nil, !yielding else { return }
+        yieldAfterRestore = false
+        yieldAfterRestoreLimit?.cancel()
+        yieldAfterRestoreLimit = nil
         yielding = true
         releasedForConsole = next == .offConsole
         state?.headlessStopWriting()
@@ -489,7 +529,7 @@ final class RestoreAgent {
                 enter(.ownerIdle)
                 // Back from a short link drop with the same recovery count:
                 // the levels settled on this connection still hold.
-                if !state.headlessRecordsMonitorChanges, state.monitorLevelsSettled?.connection === tb {
+                if !yielding, !state.headlessRecordsMonitorChanges, state.monitorLevelsSettled?.connection === tb {
                     state.headlessStartRecordingMonitorChanges(tb)
                 }
             }
@@ -571,7 +611,7 @@ final class RestoreAgent {
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
         stampAfterFresh(state, tb, completed: ran == HeadlessRestorePlan.fresh.steps && owed.isEmpty)
         enter(.ownerIdle)
-        state.headlessStartRecordingMonitorChanges(tb)
+        if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
         return true
     }
 
@@ -587,6 +627,30 @@ final class RestoreAgent {
         let (stamp, reason) = state.settledOwnerStamp(tb, link: tb.linkState())
         if let stamp, ownership.writeStamp(stamp) {
             AppState.restoreNote("owner stamp written (nonce \(String(stamp.nonce, radix: 16)), recovery \(stamp.recoveryCount), build \(stamp.build))")
+        } else {
+            ownership.writeStamp(nil)
+            AppState.restoreNote("no owner stamp: \(stamp == nil ? reason : "the lock file could not be written")")
+        }
+    }
+
+    /// A recovery that ran every step: the stamp of the driver state before
+    /// the power cycle is carried to the new recovery count when it named
+    /// this driver instance with no card re-init since. A link recovery
+    /// leaves the card's output routes and mixers as they were (the driver
+    /// re-programs the card only after the card itself lost its
+    /// configuration, which is a re-init: Drivers/Thunderbolt/Source/
+    /// SymphonyThunderbridge.cpp, link recovery and ReprogramCardAfterReset),
+    /// and the recovery put back everything else. Otherwise no stamp.
+    private func stampAfterRecovery(_ state: AppState, _ tb: ThunderboltDeviceConnection,
+                                    prior: HardwareOwnerStamp?, completed: Bool) {
+        guard let ownership, !yielding else { return }
+        guard completed, let prior else {
+            AppState.restoreNote("no owner stamp: " + (completed ? "none named the state before the recovery" : "the recovery did not complete"))
+            return
+        }
+        let (stamp, reason) = state.recoveryOwnerStamp(tb, prior: prior, link: tb.linkState())
+        if let stamp, ownership.writeStamp(stamp) {
+            AppState.restoreNote("owner stamp carried to recovery \(stamp.recoveryCount)")
         } else {
             ownership.writeStamp(nil)
             AppState.restoreNote("no owner stamp: \(stamp == nil ? reason : "the lock file could not be written")")
@@ -621,17 +685,20 @@ final class RestoreAgent {
             enter(.failSafe, "the cards changed while the unit was off; left for the app")
             return
         }
-        // The recovery plan does not rewrite the card's output table: the
-        // window that opens next restores in full.
+        // No stamp while the recovery runs. The stamp before it, if it named
+        // this driver instance before the power cycle, is carried forward
+        // when the recovery completes (`stampAfterRecovery`).
+        let prior = ownership?.readStamp().stamp
         ownership?.writeStamp(nil)
         enter(.recovery, "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)")
         let ran = await state.runHeadlessPlan(.recovery, on: tb, stop: { [unowned self] in self.yielding })
         guard !yielding else { return }
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
+        stampAfterRecovery(state, tb, prior: prior, completed: ran == HeadlessRestorePlan.recovery.steps)
         enter(.ownerIdle)
         // Restored first (the quieter of the saved and the unit's boot
         // level), then changes are saved again.
-        state.headlessStartRecordingMonitorChanges(tb)
+        if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
     }
 
     /// The connection's AudioDeviceID still names a device with the UID it

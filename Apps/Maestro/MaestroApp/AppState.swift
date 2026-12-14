@@ -3355,6 +3355,8 @@ final class AppState: @unchecked Sendable {
     /// A saved device setting this connection's replay could not write
     /// (no owner stamp while set).
     @ObservationIgnored weak var deviceSettingsOwed: ThunderboltDeviceConnection?
+    /// The agent's RECOVERY wrote every saved input route (`headlessReplayInputRouting`).
+    @ObservationIgnored var headlessInputRoutingWritten = false
     /// The stamp as found when the lock was taken at launch
     /// (`takeOwnerStampAtLaunch`), for the launch's decision.
     @ObservationIgnored var launchStampRead: HardwareOwnerStampRead?

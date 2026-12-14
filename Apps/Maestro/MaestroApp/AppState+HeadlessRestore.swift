@@ -163,6 +163,7 @@ extension AppState {
     /// inputs are the XLink slots this table puts back.
     @MainActor
     func headlessReplayInputRouting(_ tb: ThunderboltDeviceConnection) async {
+        headlessInputRoutingWritten = false
         guard connectedUnit == nil else { return }
         await refreshThunderboltChannelOrder(tb)
         if let reason = thunderboltChannelOrderUnknownReason {
@@ -186,6 +187,7 @@ extension AppState {
             }
         }
         Self.restoreNote("input routing: wrote \(written) of \(writes.count)")
+        headlessInputRoutingWritten = device === tb && written == writes.count
         await replaySymphonyCardInputs()
     }
 
