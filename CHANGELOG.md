@@ -33,6 +33,7 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
 ### Please test
 
 - **ThunderBridge or PCIe:** with audio playing, open the Input page and then the Output page. Do the meters now move in time with the sound? Do you hear any click or dropout while a meter page is open, or when you change a level or routing while it is open?
+- **ThunderBridge or PCIe:** set up your routing and a mixer, quit Maestro, and then restart your Mac, switch the Symphony off and on, unplug and reconnect the cable, and let the Mac sleep and wake. Without opening Maestro, is your routing and mixer back each time, and does the sound return to the Symphony? If something does not come back, open Maestro and send a Diagnostics report.
 
 ## 0.9.47 (beta)
 
