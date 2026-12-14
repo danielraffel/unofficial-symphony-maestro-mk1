@@ -2816,6 +2816,12 @@ final class AppState: @unchecked Sendable {
     /// so we only auto-switch when a Symphony *newly appears* (a plug-in), never on unrelated
     /// device-list changes or while it stays connected — that would fight a deliberate user choice.
     private var knownSymphonyDeviceIDs: Set<AudioDeviceID> = []
+    /// What each of them was (UID, transport): a removed device's ID no
+    /// longer names anything, so the output-return marker is written from this.
+    private var knownSymphonyDevices: [AudioDeviceID: CoreAudioDeviceConnection.DiscoveredSymphonyIO] = [:]
+    /// Puts the Mac's output back on a returning ThunderBridge Symphony after
+    /// Maestro itself moved it to the built-in device (`OutputReturn`).
+    @ObservationIgnored @MainActor lazy var outputReturn = OutputReturn()
     /// The CoreAudio device ID currently backing the app's active hardware connection.
     /// Used to invalidate the UI immediately when that device disappears.
     private(set) var activeAudioDeviceID: AudioDeviceID?
@@ -2834,9 +2840,13 @@ final class AppState: @unchecked Sendable {
         deviceListenerInstalled = true
         // Seed the known set so the currently-present device isn't treated as "newly appeared"
         // at launch — we only hijack the default output on an actual plug-in event.
-        knownSymphonyDeviceIDs = Set((lastLaunchDiscovered ?? CoreAudioDeviceConnection.discoverAllSymphonyIO())
-                                         .map { $0.audioDeviceID })
+        let present = lastLaunchDiscovered ?? CoreAudioDeviceConnection.discoverAllSymphonyIO()
+        knownSymphonyDeviceIDs = Set(present.map { $0.audioDeviceID })
+        knownSymphonyDevices = Dictionary(present.map { ($0.audioDeviceID, $0) }, uniquingKeysWith: { first, _ in first })
         knownDefaultOutputDeviceID = CoreAudioDeviceConnection.currentDefaultOutputDevice()
+        // A move made before this launch is still watched for a choice of
+        // another output.
+        outputReturn.refreshWatching()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -2925,7 +2935,12 @@ final class AppState: @unchecked Sendable {
         let looksLikeCoreAudioRestart = !knownSymphonyDeviceIDs.isEmpty
             && knownSymphonyDeviceIDs.isDisjoint(with: currentIDs)
         let newlyAppearedIDs = currentIDs.subtracting(knownSymphonyDeviceIDs)
+        let previouslyKnown = knownSymphonyDevices
+        // The driver instance the active ThunderBridge was on, before the
+        // removal below forgets the connection's state.
+        let activeDriverNonce = lastSeenDriverNonce
         knownSymphonyDeviceIDs = currentIDs
+        knownSymphonyDevices = Dictionary(discovered.map { ($0.audioDeviceID, $0) }, uniquingKeysWith: { first, _ in first })
 
         // A removal notification is the authoritative disconnect signal. Previously we only
         // handled the rising edge (newly appeared), so unplugging ThunderBridge left the UI
@@ -2975,6 +2990,13 @@ final class AppState: @unchecked Sendable {
             // selected; it must not prevent recovery from a removed default.
             print("[Maestro] Symphony output disappeared; default output → built-in device \(fallback)")
             knownDefaultOutputDeviceID = fallback
+            if let removed = previouslyKnown[previousDefaultOutput] {
+                noteOutputMovedToBuiltIn(symphonyUID: removed.identifier.deviceUID,
+                                         transport: removed.transportType,
+                                         stillListedUIDs: Set(discovered.map(\.identifier.deviceUID)),
+                                         builtInUID: CoreAudioDeviceConnection.deviceUID(of: fallback),
+                                         driverNonce: activeDriverNonce)
+            }
         } else {
             // Refresh this snapshot after CoreAudio has processed the event;
             // future removals should compare against the latest user choice.
@@ -3059,14 +3081,51 @@ final class AppState: @unchecked Sendable {
         }
     }
 
+    /// The window's removed-default recovery just moved the output from a
+    /// Symphony that was unplugged to the built-in device: remember it, so
+    /// the output goes back when a ThunderBridge Symphony returns, also with
+    /// the window closed (`OutputReturn`). USB is left as it was. A Symphony
+    /// still listed under the same UID was not unplugged: Core Audio
+    /// restarted and gave it a new ID.
+    @MainActor
+    func noteOutputMovedToBuiltIn(symphonyUID: String, transport: TransportType,
+                                  stillListedUIDs: Set<String>, builtInUID: String?, driverNonce: UInt64?) {
+        guard !headlessRestore, transport == .thunderbolt, !stillListedUIDs.contains(symphonyUID),
+              let builtInUID else { return }
+        outputReturn.record(OutputReturnMarker(builtInUID: builtInUID, symphonyUID: symphonyUID,
+                                               driverNonce: driverNonce))
+    }
+
+    /// The ThunderBridge driver instance this window last saw: the health
+    /// loop's last read, or the instance the card mixer ledger latched (kept
+    /// when a read has already failed because the driver went away).
+    var lastSeenDriverNonce: UInt64? {
+        (device as? ThunderboltDeviceConnection)?.lastLinkState?.mixerInstance?.nonce ?? cardMixerLedger.nonce
+    }
+
+    /// The ThunderBridge Symphony this window is connected to, live: use the
+    /// output-return marker once (at launch, and when the Symphony returns
+    /// while the window is open).
+    @MainActor
+    func applyOutputReturnIfOwed() {
+        guard !headlessRestore, connectionMode == .hardware, transportType == .thunderbolt,
+              let tb = device as? ThunderboltDeviceConnection else { return }
+        let nonce = (tb.lastLinkState ?? tb.linkState())?.mixerInstance?.nonce
+        outputReturn.applyOnSymphonyReturn(symphonyUID: tb.identifier.deviceUID, nonce: nonce)
+    }
+
     /// Complete a deferred auto-switch once the reconnect path has decided
     /// which transport is live: ThunderBridge → its device; USB → Maestro USB.
     @MainActor
     private func applyPendingAutoSwitch() {
         guard pendingAutoSwitchAfterReconnect else { return }
         pendingAutoSwitchAfterReconnect = false
-        // The headless restore never changes the Mac's default output.
+        // The headless restore never changes the Mac's default output here
+        // (the agent's own output return is `RestoreAgent`).
         guard !headlessRestore else { return }
+        // A ThunderBridge Symphony back after Maestro moved the output away
+        // from it: the marker is used (or cleared) whatever the preference.
+        applyOutputReturnIfOwed()
         guard UserDefaults.standard.object(forKey: "autoSwitchToSymphony") as? Bool ?? true else { return }
         guard connectionMode == .hardware else { return }
         switch transportType {

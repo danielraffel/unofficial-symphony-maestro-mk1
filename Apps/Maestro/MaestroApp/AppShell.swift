@@ -254,6 +254,9 @@ struct ContentView: View {
                 // is written when the driver already holds that state, as the
                 // last owner stamped it (`restoreOrAdoptSavedStateAtLaunch`).
                 await appState.restoreOrAdoptSavedStateAtLaunch()
+                // The output Maestro moved away from this Symphony when it
+                // was unplugged goes back to it (`OutputReturn`).
+                appState.applyOutputReturnIfOwed()
                 // And the names that follow them (prefix, optical format, Replaces).
                 await appState.refreshChannelNaming()
             }

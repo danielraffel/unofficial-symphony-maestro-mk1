@@ -101,6 +101,10 @@ final class RestoreAgent {
         /// A process younger than this has a new Core Audio client: ending
         /// it would not help (and could loop), so it keeps looking.
         var selfHealMinimumUptime: Duration = .seconds(60)
+        /// The Mac's default output and Maestro's defaults, for putting the
+        /// output back on a returning Symphony (`OutputReturn`).
+        var outputSystem: OutputReturn.System = .live
+        var outputDefaults: UserDefaults = .standard
         /// The app was removed: end for good (exit 0, launchd does not restart).
         var appRemoved: () -> Bool = {
             guard let path = Bundle.main.executablePath else { return false }
@@ -147,8 +151,12 @@ final class RestoreAgent {
     private var youngProcessNoted = false
     private let startedAt = ContinuousClock.now
 
+    /// The output Maestro moved off an unplugged Symphony goes back to it.
+    let outputReturn: OutputReturn
+
     init(environment: Environment = Environment()) {
         self.environment = environment
+        outputReturn = OutputReturn(defaults: environment.outputDefaults, system: environment.outputSystem)
     }
 
     private var lastDetail = ""
@@ -289,6 +297,7 @@ final class RestoreAgent {
 
     /// For the life of the process: own the unit whenever the lock is free.
     func run() async {
+        defer { outputReturn.stopWatching() }
         var holdOff: Duration = .zero
         while !Task.isCancelled, !ended {
             // Decision F: only the login session at the screen contends.
@@ -309,6 +318,10 @@ final class RestoreAgent {
             // Read what the app saved while it owned the unit afresh: every
             // store the agent uses is made after this, per connection.
             CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            // A move of the output the window made (the Symphony was
+            // unplugged while it was open) is watched for another choice
+            // from now on, also while the Symphony is away.
+            outputReturn.refreshWatching()
             // Someone held the unit before us: the app, or this user's agent
             // before launchd restarted it (ended during a hand-over, so its
             // `adoptNext` was lost). What is on the driver now is theirs:
@@ -515,8 +528,14 @@ final class RestoreAgent {
                 continue
             }
             if !evaluated || reading.nonce != lastDriver?.nonce {
+                // A driver instance this process has not watched: a Symphony
+                // that returned (a replug starts a new instance), or the
+                // first this process sees. Not the same instance found again
+                // after a coreaudiod restart.
+                let newInstance = lastDriver == nil || (reading.nonce != nil && reading.nonce != lastDriver?.nonce)
                 evaluated = await evaluate(state, tb, reading)
                 if evaluated { errorsInARow = 0 }
+                if evaluated, newInstance { returnOutputIfOwed(tb, reading) }
                 if !evaluated, !yielding {
                     // Error backoff: closed, and tried again on a new connection.
                     closeConnection()
@@ -615,6 +634,15 @@ final class RestoreAgent {
         enter(.ownerIdle)
         if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
         return true
+    }
+
+    /// The Symphony is back and live and its FRESH, RECOVERY or ADOPT has
+    /// settled: the output Maestro moved off it when it was unplugged goes
+    /// back to it (`OutputReturn`; not a unit write, so the owner stamp is
+    /// untouched). Only for the session at the screen, while owner.
+    private func returnOutputIfOwed(_ tb: ThunderboltDeviceConnection, _ reading: AppState.HeadlessDriverReading) {
+        guard ownership != nil, !yielding, environment.onConsole() else { return }
+        outputReturn.applyOnSymphonyReturn(symphonyUID: tb.identifier.deviceUID, nonce: reading.nonce)
     }
 
     /// A fresh restore that ran every step and settled with nothing owed:

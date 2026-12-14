@@ -76,7 +76,8 @@ struct RestoreAgentTests {
                            minimumUptime: Duration = .zero,
                            finishLimit: Duration = .seconds(10),
                            configure: @escaping @MainActor (AppState) -> Void = { _ in },
-                           audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true }) -> RestoreAgent {
+                           audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true },
+                           output: FakeMacOutput = FakeMacOutput()) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
             await RestoreOwnershipLock.waitForLockNotingHolder(at: url, holdOff: holdOff, poll: .milliseconds(5))
@@ -131,6 +132,9 @@ struct RestoreAgentTests {
         env.appRemoved = { false }
         env.onConsole = onConsole
         env.audioDeviceCurrent = audioDeviceCurrent
+        // The Mac's own output is never read or changed by a test.
+        env.outputSystem = output.system
+        env.outputDefaults = .standard
         let agent = RestoreAgent(environment: env)
         agent.onAppRemoved = {}
         // Never a machine-wide notification from a test.
@@ -2288,6 +2292,318 @@ struct RestoreAgentTests {
         lock = nil
     }
 
+    // MARK: The output goes back to the Symphony after Maestro moved it away
+
+    private var symphonyUID: String { SimulatedDevice.symphonyIO32ch().identifier.deviceUID }
+    private var builtInUID: String { "BuiltInSpeakerDevice" }
+
+    private func outputMarker() -> OutputReturnMarker? {
+        OutputReturnMarker(plist: UserDefaults.standard.object(forKey: OutputReturn.markerKey))
+    }
+
+    /// The window is open with the Symphony as the Mac's output, and the
+    /// cable is pulled: its removed-default recovery moves the output to the
+    /// built-in device and records it on the driver instance it was on. Then
+    /// the window quits (its listener removed).
+    private func windowMovedOutputOnUnplug(_ driver: FakeThunderboltDriver, _ output: FakeMacOutput) {
+        let (window, tb) = windowState(driver)
+        window.outputReturn = OutputReturn(defaults: .standard, system: output.system)
+        driver.connect(audioDeviceID: 0)
+        _ = tb.probeEndpoint()
+        output.current = builtInUID
+        window.noteOutputMovedToBuiltIn(symphonyUID: symphonyUID, transport: .thunderbolt, stillListedUIDs: [],
+                                        builtInUID: builtInUID,
+                                        driverNonce: window.lastSeenDriverNonce)
+        window.outputReturn.stopWatching()
+    }
+
+    /// The agent owns the unit with the cable out, then the Symphony is
+    /// plugged back in: a new driver instance, live.
+    private func replug(_ driver: FakeThunderboltDriver, _ present: AgentConsoleFlag, _ agent: RestoreAgent,
+                        fresh: Int = 1) async -> Bool {
+        driver.simulateDriverRestart()
+        present.value = true
+        agent.noteDriverEvent()
+        return await until { agent.phase == .ownerIdle && count(agent, .fresh) == fresh }
+    }
+
+    @Test("(a) Symphony unplugged while the window had it as the output, window quit, replugged: the agent switches back once and clears the marker")
+    func outputReturnsAfterReplugWithWindowClosed() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        output.current = symphonyUID
+        windowMovedOutputOnUnplug(driver, output)
+        let marker = try #require(outputMarker(), "the window recorded the move")
+        #expect(marker.builtInUID == builtInUID && marker.symphonyUID == symphonyUID && marker.driverNonce != nil)
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        #expect(output.listening == 1, "watching for another choice while the Symphony is away")
+        #expect(await replug(driver, present, agent))
+        #expect(await until { output.sets == [symphonyUID] })
+        #expect(output.current == symphonyUID)
+        #expect(outputMarker() == nil)
+        #expect(await until { output.listening == 0 })
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets.count == 1, "once")
+        await stop(run)
+        #expect(output.unmatchedRemoves == 0)
+    }
+
+    @Test("(b) another output chosen while the Symphony is away: marker cleared at once, no switch on its return")
+    func outputChosenWhileAwayIsKept() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver && output.listening == 1 })
+        output.choose("AirPodsUID")
+        #expect(await until { outputMarker() == nil })
+        #expect(await until { output.listening == 0 }, "the listener goes with the marker")
+        #expect(await replug(driver, present, agent))
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets.isEmpty)
+        #expect(output.current == "AirPodsUID")
+        await stop(run)
+    }
+
+    @Test("(b) another output chosen while no Maestro process watched: no switch on the Symphony's return, marker cleared")
+    func outputChosenUnwatchedIsKept() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        output.current = "AirPodsUID"   // no listener told
+        let agent = makeAgent(driver, lock: url, output: output)
+        driver.simulateDriverRestart()
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(await until { outputMarker() == nil })
+        #expect(output.sets.isEmpty)
+        #expect(output.current == "AirPodsUID")
+        await stop(run)
+    }
+
+    @Test("(c) built-in, then another output, then built-in again by hand: no switch")
+    func builtInChosenAgainByHandIsKept() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver && output.listening == 1 })
+        output.choose("AirPodsUID")
+        output.choose(builtInUID)
+        #expect(await until { outputMarker() == nil })
+        #expect(await replug(driver, present, agent))
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets.isEmpty)
+        #expect(output.current == builtInUID)
+        await stop(run)
+    }
+
+    @Test("(d) switching to the Symphony when it connects is off: no switch, marker cleared")
+    func preferenceOffNoSwitch() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        UserDefaults.standard.set(false, forKey: OutputReturn.autoSwitchKey)
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        #expect(await replug(driver, present, agent))
+        #expect(await until { outputMarker() == nil })
+        #expect(output.sets.isEmpty)
+        #expect(output.current == builtInUID)
+        await stop(run)
+    }
+
+    @Test("(e) no marker (the window was closed at the unplug, macOS moved the output): the agent never sets the output or listens")
+    func noMarkerNeverSwitches() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        #expect(await replug(driver, present, agent))
+        // The cable out and in again.
+        present.value = false
+        let last = agent.state
+        #expect(last != nil)
+        #expect(await replug(driver, present, agent, fresh: 2))
+        #expect(output.sets.isEmpty)
+        #expect(output.adds == 0)
+        await stop(run)
+    }
+
+    @Test("(f) a coreaudiod restart is not an unplug: no marker from the window, and the same driver instance never switches")
+    func coreAudioRestartNeverSwitches() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        // The window: the Symphony's old ID vanished, but a device with its
+        // UID is listed under a new ID.
+        let (window, tb) = windowState(driver)
+        window.outputReturn = OutputReturn(defaults: .standard, system: output.system)
+        driver.connect(audioDeviceID: 0)
+        _ = tb.probeEndpoint()
+        window.noteOutputMovedToBuiltIn(symphonyUID: symphonyUID, transport: .thunderbolt,
+                                        stillListedUIDs: [symphonyUID], builtInUID: builtInUID,
+                                        driverNonce: window.lastSeenDriverNonce)
+        #expect(outputMarker() == nil)
+        // A marker on this driver instance (as if one were left): the
+        // agent, first seeing that same instance, never switches.
+        windowMovedOutputOnUnplug(driver, output)
+        #expect(outputMarker() != nil)
+        let stale = AgentStaleStates()
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, audioDeviceCurrent: { !stale.contains($0) },
+                              output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(await until { outputMarker() == nil }, "the same instance: the Symphony never left")
+        #expect(output.sets.isEmpty)
+        // Then a coreaudiod restart while owner, with a marker present (on
+        // another instance): made again on the same instance, adopted, no switch.
+        let other = FakeThunderboltDriver()
+        other.simulateDriverRestart()
+        windowMovedOutputOnUnplug(other, output)
+        #expect(outputMarker() != nil)
+        let before = try #require(counter.states.last)
+        let connects = counter.connects
+        stale.add(before)
+        #expect(await until { counter.connects > connects && agent.phase == .ownerIdle && count(agent, .adopt) >= 1 })
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets.isEmpty)
+        await stop(run)
+    }
+
+    @Test("(g) the window launches with a marker and the Symphony back and live: it switches once, writes nothing; not over USB")
+    func windowLaunchSwitchesOnce() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        driver.simulateDriverRestart()
+        let (window, _) = windowState(driver)
+        window.outputReturn = OutputReturn(defaults: .standard, system: output.system)
+        let mark = driver.sent.count
+        window.applyOutputReturnIfOwed()
+        window.applyOutputReturnIfOwed()
+        #expect(output.sets == [symphonyUID])
+        #expect(outputMarker() == nil)
+        #expect(driver.sent.count == mark, "nothing written to the unit")
+        window.outputReturn.stopWatching()
+        // Over USB nothing is done with it.
+        windowMovedOutputOnUnplug(driver, output)
+        driver.simulateDriverRestart()
+        let (usbWindow, _) = windowState(driver)
+        usbWindow.outputReturn = OutputReturn(defaults: .standard, system: output.system)
+        usbWindow.transportType = .usb
+        usbWindow.applyOutputReturnIfOwed()
+        #expect(output.sets == [symphonyUID])
+        #expect(outputMarker() != nil)
+        usbWindow.outputReturn.stopWatching()
+    }
+
+    @Test("(h) the marker survives the window quitting and the agent restarting")
+    func markerSurvivesAgentRestart() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        let present = AgentConsoleFlag(false)
+        let first = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let firstRun = Task { await first.run() }
+        #expect(await until { first.phase == .noDriver && output.listening == 1 })
+        await stop(firstRun)
+        #expect(output.listening == 0, "removed exactly as added when the process ends")
+        #expect(outputMarker() != nil)
+        let second = makeAgent(driver, lock: url, present: { present.value }, output: output)
+        let run = Task { await second.run() }
+        #expect(await until { second.phase == .noDriver && output.listening == 1 })
+        #expect(await replug(driver, present, second))
+        #expect(await until { output.sets == [symphonyUID] })
+        #expect(outputMarker() == nil)
+        await stop(run)
+        #expect(output.unmatchedRemoves == 0)
+    }
+
+    @Test("a session not at the screen never switches the output")
+    func offConsoleNeverSwitches() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        driver.simulateDriverRestart()
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let agent = makeAgent(driver, lock: url, onConsole: { false }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .offConsole })
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets.isEmpty)
+        #expect(outputMarker() != nil)
+        await stop(run)
+    }
+
+    @Test("the marker: one dictionary, devices by UID, the driver instance as hex; anything else is no marker")
+    func markerFormat() {
+        let marker = OutputReturnMarker(builtInUID: "B", symphonyUID: "S", driverNonce: 0xFEDC_BA98_7654_3211,
+                                        movedAt: Date(timeIntervalSince1970: 0))
+        #expect(marker.plist["driverNonce"] as? String == "fedcba9876543211")
+        #expect(OutputReturnMarker(plist: marker.plist) == marker)
+        #expect(OutputReturnMarker(plist: ["builtInUID": "B"]) == nil)
+        #expect(OutputReturnMarker(plist: ["builtInUID": "B", "symphonyUID": "S", "driverNonce": "zz"]) == nil)
+        #expect(OutputReturnMarker(plist: "x") == nil)
+    }
+
     @Test("window restore, quit, the agent adopts in between, reopen: adopted")
     func windowQuitAgentAdoptReopen() async throws {
         let restore = restoringDefaults()
@@ -2404,5 +2720,48 @@ final class AgentListenerRecorder: @unchecked Sendable {
             }
         }
         return unmatched
+    }
+}
+
+/// The Mac's default output in memory: what is chosen, what Maestro set,
+/// and the default-output listeners added and removed.
+final class FakeMacOutput: @unchecked Sendable {
+    private final class Token {}
+    var current: String? = "BuiltInSpeakerDevice"
+    private(set) var sets: [String] = []
+    private(set) var adds = 0
+    private(set) var removes = 0
+    private(set) var unmatchedRemoves = 0
+    private var handlers: [ObjectIdentifier: @MainActor () -> Void] = [:]
+    var listening: Int { handlers.count }
+
+    /// Held strongly: an agent made with the default fake keeps it.
+    var system: OutputReturn.System {
+        OutputReturn.System(
+            defaultOutputUID: { self.current },
+            setDefaultOutput: { uid in
+                self.sets.append(uid)
+                self.current = uid
+                // Core Audio tells every listener, Maestro's own included.
+                let pending = Array(self.handlers.values)
+                Task { @MainActor in for handler in pending { handler() } }
+                return true
+            },
+            addDefaultOutputListener: { handler in
+                let token = Token()
+                self.adds += 1
+                self.handlers[ObjectIdentifier(token)] = handler
+                return token
+            },
+            removeDefaultOutputListener: { token in
+                self.removes += 1
+                if self.handlers.removeValue(forKey: ObjectIdentifier(token)) == nil { self.unmatchedRemoves += 1 }
+            })
+    }
+
+    /// Someone picks an output in Sound settings or the menu bar.
+    @MainActor func choose(_ uid: String) {
+        current = uid
+        for handler in Array(handlers.values) { handler() }
     }
 }

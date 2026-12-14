@@ -750,9 +750,45 @@ public final class CoreAudioDeviceConnection: DeviceConnection, @unchecked Senda
             && removedSymphonyIDs.contains(previousDefault)
     }
 
+    /// A device's persistent UID (stable across reboots and coreaudiod
+    /// restarts, unlike its AudioDeviceID); nil when it names nothing.
+    public static func deviceUID(of deviceID: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard deviceID != kAudioObjectUnknown,
+              AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &uid) == noErr,
+              let value = uid?.takeRetainedValue() else { return nil }
+        return value as String
+    }
+
+    /// The AudioDeviceID that has `uid` in this process now; nil when none.
+    public static func deviceID(forUID uid: String) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID = uid as CFString
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafeMutablePointer(to: &cfUID) { pointer in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), pointer, &size, &id)
+        }
+        guard status == noErr, id != kAudioObjectUnknown else { return nil }
+        return id
+    }
+
     /// Set the system default output device. Returns true on success.
+    /// Never from a test: the Mac running the tests keeps its output.
     @discardableResult
     public static func setDefaultOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        if TestEnvironment.isRunningTests { return false }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
