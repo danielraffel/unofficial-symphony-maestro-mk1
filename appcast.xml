@@ -7,6 +7,53 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.48</title>
+      <pubDate>Mon, 14 Dec 2026 16:56:42 GMT</pubDate>
+      <sparkle:version>0.9.48</sparkle:version>
+      <sparkle:shortVersionString>0.9.48</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.48</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+## 0.9.48 (beta)
+
+Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software, and your ThunderBridge and PCIe routing and mixers come back after a restart, or after the Symphony is switched off and on, without opening Maestro. The Maestro app and the ThunderBridge and PCIe driver change in this beta. The USB helper is the same as in 0.9.47.
+
+### Changes that may affect your setup
+
+- **ThunderBridge and PCIe: the Input and Output page meters now take a new reading from the Symphony I/O as soon as the previous one has arrived,** as Apogee's software did, and the Input page reads the levels from the Symphony I/O itself. Before, the Input page showed the card's own meter values, which change only ten times a second, and the Output page took about two readings a second, so the bars ran behind drum hits and other short sounds.
+  - How many readings a second you get depends on how fast the Symphony answers over the card; Maestro never takes more than twenty a second. After a reading fails, it takes at most ten a second for two seconds. Anything you change in Maestro is always sent before the next meter reading.
+  - The driver now asks the card whether it is ready for the next byte ten times as often as before, as Apogee's driver did. On the unit we tested, one reading takes about 13 ms (before: about 90 ms), so the pages get about nineteen or twenty readings a second (before: about two). The front panel draws its own meters and will still be slightly ahead.
+  - Between readings a bar falls at the usual speed. If the Symphony stops answering for half a second, the page shows the card's meter values until it answers again.
+  - The Mixer page, Apogee converters, and the inputs of a second Symphony I/O are read as before.
+- **ThunderBridge and PCIe: your routing and mixers now come back after you restart your Mac or switch the Symphony off and on, even if you don't open Maestro,** as with Apogee's software. Before, until you opened Maestro, every output played its own channel from the Mac, the mixers were at their starting levels, and Input Routing was at its default.
+  - While you are logged in, a second **Maestro** process now runs in the background without a window. You can see it in Activity Monitor. It starts when you log in.
+  - After a Mac restart, a cable reconnect or a driver update, it puts back everything Maestro puts back when it opens: your saved Input Routing, Output Routing, both mixers, the clock source, the monitor mode (Line included), the speaker set, the analog input and output settings and reference levels, soft limit, the Mic Pre settings (gain and phantom power included), mono, dim, the optical format and S/PDIF settings, front-panel meters, peak and over hold, Loop Sync, headphone sources, the Volume Keys output and VBus. When you switch the Symphony off and on, or the Mac wakes from sleep, it puts back Input Routing and those settings, except the Volume Keys output and VBus, which stay as the driver has them; Output Routing and the mixers are kept by the driver. If the Symphony is off, it waits until you switch it on.
+  - Speaker and headphone levels are only ever turned down to the level you saved, never up. It may mute an output you saved muted, it never unmutes, and it never changes the Mac's volume or sample rate, as when Maestro opens. It changes the Mac's sound output only to switch it back to the Symphony after Maestro itself moved the sound to the Mac's speakers when the Symphony was unplugged. A level or mute you change while Maestro is closed, with the volume keys, in Sound settings or with the front-panel knob, stays where you put it when Maestro opens, unless the Symphony was switched off and on, or its driver restarted, since Maestro last had it.
+  - While the Maestro app is open, the background process leaves the Symphony alone. When you quit Maestro it takes over again without changing anything.
+  - With two Symphony I/Os at 64 channels or with Apogee converters it changes nothing, and your setup comes back when you open Maestro, as before. USB is not affected.
+  - macOS may tell you that Maestro added an item that can run in the background. The background process is listed as **Maestro**, with Maestro's icon, under **System Settings › General › Login Items & Extensions**. The USB helper is listed there too, as **Maestro** or under the developer's name (Daniel Raffel). Switching the **Maestro** background item off stops the background restore; your setup then comes back when you open Maestro, as before. The uninstaller removes them.
+- **ThunderBridge and PCIe: when Maestro moved the Mac's sound to its speakers because the Symphony was unplugged, the sound now goes back to the Symphony when you plug it in again, also with Maestro closed.** Before, it went back only while Maestro was open. If you choose another output yourself while the Symphony is unplugged, it stays on the one you chose, also if you then choose the Mac's speakers again. This follows **Automatically switch to Symphony when connected** in **App Settings › When a Device Connects**. Nothing changes when macOS moved the sound itself (Maestro was closed when you unplugged the Symphony): macOS then decides, as before.
+- Nothing saved is changed. The driver change is only in how often it asks the card whether it can take the next control byte; the part of the driver that carries audio and the USB helper are not touched.
+
+### Changed
+
+- **Diagnostics reports include how many meter readings a second were made on ThunderBridge and PCIe and how long they took.**
+
+### Fixed
+
+- **Maestro no longer freezes when the Device Settings page is open while a ThunderBridge or PCIe unit connects or changes sample rate.** If the page was the last one you had open, Maestro could freeze each time it started. Sound was not affected.
+- **ThunderBridge and PCIe: opening Maestro no longer interrupts the sound for a moment when the Symphony is already set up.**
+
+### Please test
+
+- **ThunderBridge or PCIe:** with audio playing, open the Input page and then the Output page. Do the meters now move in time with the sound? Do you hear any click or dropout while a meter page is open, or when you change a level or routing while it is open?
+- **ThunderBridge or PCIe:** set up your routing and a mixer, quit Maestro, and then restart your Mac, switch the Symphony off and on, unplug and reconnect the cable, and let the Mac sleep and wake. Without opening Maestro, is your routing and mixer back each time, and does the sound return to the Symphony? If something does not come back, open Maestro and send a Diagnostics report.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.48/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="/GB7oKWNjRitJHFDGifJCjhPn+/gLLuwa3fT21uXIy8a24rwNr45519UqzHHcUiZmfnIxFsLZd4YAJ/nvU/vAw==" length="7512113" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.47</title>
       <pubDate>Thu, 10 Dec 2026 19:13:01 GMT</pubDate>
       <sparkle:version>0.9.47</sparkle:version>
@@ -2347,6 +2394,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Yx07MPQqzwMZptpMJt1uO9kwQDOcopf3xJbBSSbgK2y22DSMgx20XIAZPp2QbPLt4SHg8qFz8nouk0XHvoOYAg==
-length: 244551
+edSignature: kwH3zR0lugGY8Ccs5YilFYQB42iAT2ZiTyd4BL/hua3nIb5YHkM/rmOGgSu13UFJBvSPkg1wex2q90pWoMzeCw==
+length: 252188
 -->
