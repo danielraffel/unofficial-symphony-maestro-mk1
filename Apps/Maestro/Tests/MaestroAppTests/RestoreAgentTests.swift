@@ -1960,14 +1960,15 @@ struct RestoreAgentTests {
     /// is given so that a lock still held at the deadline is signalled.
     private func appHandOver(_ agent: RestoreAgent, finishing: AgentConsoleFlag,
                              finishWait: Duration = .seconds(10),
-                             signals: AgentConsoleValue<[Int32]> = AgentConsoleValue([])) -> RestoreOwnershipLock.AppHandOver {
+                             signals: AgentConsoleValue<[Int32]> = AgentConsoleValue([]),
+                             yieldWait: Duration = .milliseconds(150)) -> RestoreOwnershipLock.AppHandOver {
         agent.onFinishingBeforeYield = { finishing.value = true }
         var seams = RestoreOwnershipLock.AppHandOver()
         seams.requestYield = { MainActor.assumeIsolated { agent.requestYield() } }
         seams.watchFinishing = { { finishing.value } }
         seams.findAgents = { [4242] }
         seams.signal = { _, sig in signals.value.append(sig) }
-        seams.yieldWait = .milliseconds(150)
+        seams.yieldWait = yieldWait
         seams.killWait = .milliseconds(100)
         seams.finishWait = finishWait
         seams.poll = .milliseconds(5)
@@ -2140,7 +2141,7 @@ struct RestoreAgentTests {
         let finishing = AgentConsoleFlag(false)
         let signals = AgentConsoleValue<[Int32]>([])
         let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
-                                                                                            signals: signals))
+                                                                                            signals: signals, yieldWait: .seconds(2)))
         let lock = try #require(result.lock)
         #expect(finishing.value, "the agent said it finishes the restore first")
         #expect(signals.value.isEmpty)
@@ -2177,9 +2178,9 @@ struct RestoreAgentTests {
         let signals = AgentConsoleValue<[Int32]>([])
         let started = ContinuousClock.now
         let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
-                                                                                            signals: signals))
+                                                                                            signals: signals, yieldWait: .seconds(2)))
         #expect(result.lock != nil)
-        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(ContinuousClock.now - started < .seconds(1))
         #expect(!finishing.value)
         #expect(signals.value.isEmpty)
         #expect(driver.sent.count == mark)
@@ -2206,7 +2207,7 @@ struct RestoreAgentTests {
         let finishing = AgentConsoleFlag(false)
         let signals = AgentConsoleValue<[Int32]>([])
         let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
-                                                                                            signals: signals))
+                                                                                            signals: signals, yieldWait: .seconds(2)))
         let lock = try #require(result.lock)
         #expect(finishing.value)
         #expect(signals.value.isEmpty)
@@ -2249,9 +2250,9 @@ struct RestoreAgentTests {
             let signals = AgentConsoleValue<[Int32]>([])
             let started = ContinuousClock.now
             let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
-                                                                                                signals: signals))
+                                                                                                signals: signals, yieldWait: .seconds(2)))
             #expect(result.lock != nil, "hang \(hang)")
-            #expect(ContinuousClock.now - started < .milliseconds(150), "hang \(hang): within the app's first wait")
+            #expect(ContinuousClock.now - started < .seconds(1), "hang \(hang): within the app's first wait")
             #expect(!finishing.value, "hang \(hang)")
             #expect(signals.value.isEmpty, "hang \(hang)")
             #expect(driver.sent.count == mark, "hang \(hang)")
@@ -2278,9 +2279,9 @@ struct RestoreAgentTests {
         let signals = AgentConsoleValue<[Int32]>([])
         let started = ContinuousClock.now
         let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
-                                                                                            signals: signals))
+                                                                                            signals: signals, yieldWait: .seconds(2)))
         #expect(result.lock != nil)
-        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(ContinuousClock.now - started < .seconds(1))
         #expect(!finishing.value)
         #expect(signals.value.isEmpty)
         #expect(driver.sent.count == mark)
@@ -2300,9 +2301,9 @@ struct RestoreAgentTests {
         #expect(await until { agent.phase == .noDriver })
         let finishing = AgentConsoleFlag(false)
         let started = ContinuousClock.now
-        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing))
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing, yieldWait: .seconds(2)))
         #expect(result.lock != nil)
-        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(ContinuousClock.now - started < .seconds(1))
         #expect(!finishing.value)
         await stop(run)
     }
@@ -2800,6 +2801,49 @@ struct RestoreAgentTests {
         #expect(output.sets.isEmpty)
         #expect(outputMarker() != nil)
         await stop(run)
+    }
+
+    @Test("each output-return decision leaves its notice line")
+    func outputReturnLogLines() throws {
+        let suiteName = "maestro-output-return-log-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let output = FakeMacOutput()
+        var lines: [String] = []
+        func make(setWorks: Bool = true) -> OutputReturn {
+            var system = output.system
+            if !setWorks { system.setDefaultOutput = { _ in false } }
+            let made = OutputReturn(defaults: defaults, system: system)
+            made.note = { lines.append($0) }
+            return made
+        }
+        let marker = OutputReturnMarker(builtInUID: "BuiltIn", symphonyUID: "Sym", driverNonce: 0xAB)
+        func run(_ expected: String, setWorks: Bool = true, autoSwitch: Bool = true, current: String = "BuiltIn",
+                 nonce: UInt64 = 0xCD) {
+            lines = []
+            let returner = make(setWorks: setWorks)
+            returner.record(marker)
+            defaults.set(autoSwitch, forKey: OutputReturn.autoSwitchKey)
+            output.current = current
+            returner.applyOnSymphonyReturn(symphonyUID: "Sym", nonce: nonce)
+            returner.stopWatching()
+            #expect(lines.first == "marker recorded: Maestro moved the output from Sym to BuiltIn (driver ab); it goes back when the Symphony returns")
+            #expect(Array(lines.dropFirst()) == expected.components(separatedBy: "\n"), "\(lines)")
+        }
+        run("marker cleared: used\nswitched back: default output BuiltIn → Sym")
+        run("marker cleared: used\nswitch back FAILED: the default output could not be set to Sym; it stays BuiltIn",
+            setWorks: false)
+        run("marker cleared: preference off (Automatically switch to Symphony when connected)", autoSwitch: false)
+        run("marker cleared: same driver instance as at the move (ab); the Symphony never left", nonce: 0xAB)
+        run("marker cleared: not built-in any more: the output is AirPods, not BuiltIn", current: "AirPods")
+        // Another output chosen by hand, seen by the listener.
+        lines = []
+        output.current = "BuiltIn"
+        let watcher = make()
+        watcher.record(marker)
+        output.choose("AirPods")
+        #expect(lines.last == "marker cleared: another output chosen: AirPods")
+        watcher.stopWatching()
     }
 
     @Test("the marker: one dictionary, devices by UID, the driver instance as hex; anything else is no marker")

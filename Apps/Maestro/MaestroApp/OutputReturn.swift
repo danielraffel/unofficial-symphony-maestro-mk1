@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import os
 import MaestroCore
 import MaestroDevice
 
@@ -107,7 +108,23 @@ final class OutputReturn {
     let defaults: UserDefaults
     let system: System
     private var listener: AnyObject?
-    var note: (String) -> Void = { print("[Maestro] output return: \($0)") }
+    /// Every decision, at notice level: in the agent through
+    /// `AppState.restoreNote` (category restore-agent, and
+    /// ~/Library/Logs/Maestro/restore-agent.log), in the window in the
+    /// category "output". Tests replace it.
+    var note: (String) -> Void = OutputReturn.log
+
+    nonisolated static let outputLog = Logger(subsystem: "com.danielraffel.maestro", category: "output")
+
+    nonisolated static func log(_ message: String) {
+        let line = "output return: \(message)"
+        if AppState.restoreAgentProcess {
+            AppState.restoreNote(line)
+        } else {
+            outputLog.notice("\(line, privacy: .public)")
+            print("[Maestro] \(line)")
+        }
+    }
 
     init(defaults: UserDefaults = .standard, system: System = .live) {
         self.defaults = defaults
@@ -132,7 +149,8 @@ final class OutputReturn {
     func record(_ marker: OutputReturnMarker) {
         defaults.set(marker.plist, forKey: Self.markerKey)
         synchronize()
-        note("Maestro moved the output from \(marker.symphonyUID) to \(marker.builtInUID); it goes back when the Symphony returns")
+        note("marker recorded: Maestro moved the output from \(marker.symphonyUID) to \(marker.builtInUID)"
+             + " (driver \(marker.driverNonce.map { String($0, radix: 16) } ?? "unknown")); it goes back when the Symphony returns")
         refreshWatching()
     }
 
@@ -155,11 +173,11 @@ final class OutputReturn {
                                    currentDefaultUID: String?, returningNonce: UInt64?) -> Decision {
         guard let marker else { return .none }
         if let moved = marker.driverNonce, moved == returningNonce {
-            return .clearOnly("the same driver instance as at the move: the Symphony never left")
+            return .clearOnly("same driver instance as at the move (\(String(moved, radix: 16))); the Symphony never left")
         }
-        guard autoSwitch else { return .clearOnly("switching to the Symphony when it connects is off") }
+        guard autoSwitch else { return .clearOnly("preference off (Automatically switch to Symphony when connected)") }
         guard let currentDefaultUID, currentDefaultUID == marker.builtInUID else {
-            return .clearOnly("the output is \(currentDefaultUID ?? "unknown") now, not the device Maestro chose")
+            return .clearOnly("not built-in any more: the output is \(currentDefaultUID ?? "unknown"), not \(marker.builtInUID)")
         }
         return .switchBack(marker)
     }
@@ -180,8 +198,8 @@ final class OutputReturn {
         case .switchBack(let marker):
             clear("used")
             let moved = system.setDefaultOutput(symphonyUID)
-            note(moved ? "the Symphony is back; default output \(marker.builtInUID) → \(symphonyUID)"
-                       : "the Symphony is back; setting the default output to \(symphonyUID) FAILED")
+            note(moved ? "switched back: default output \(marker.builtInUID) → \(symphonyUID)"
+                       : "switch back FAILED: the default output could not be set to \(symphonyUID); it stays \(marker.builtInUID)")
             return moved
         }
     }
@@ -199,7 +217,7 @@ final class OutputReturn {
         guard let marker else { return }
         guard let current = system.defaultOutputUID() else { return }
         if current != marker.builtInUID {
-            clear("the default output was changed to \(current)")
+            clear("another output chosen: \(current)")
         }
     }
 
