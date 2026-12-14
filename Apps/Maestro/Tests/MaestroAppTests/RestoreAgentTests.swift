@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import MaestroApp
 import MaestroCore
-import MaestroDevice
+@testable import MaestroDevice
 
 extension StandardDefaultsSuites {
 /// Issue 70: the resident background restore agent (`RestoreAgent`) over an
@@ -2821,6 +2821,7 @@ struct RestoreAgentTests {
         func run(_ expected: String, setWorks: Bool = true, autoSwitch: Bool = true, current: String = "BuiltIn",
                  nonce: UInt64 = 0xCD) {
             lines = []
+            output.current = "BuiltIn"   // Maestro has just chosen it
             let returner = make(setWorks: setWorks)
             returner.record(marker)
             defaults.set(autoSwitch, forKey: OutputReturn.autoSwitchKey)
@@ -2844,6 +2845,197 @@ struct RestoreAgentTests {
         output.choose("AirPods")
         #expect(lines.last == "marker cleared: another output chosen: AirPods")
         watcher.stopWatching()
+    }
+
+    // MARK: Review of 8c76bcd: the device, the driver instance, the window's device list
+
+    @Test("a different ThunderBridge Symphony returns: no switch, the marker waits for its own; its own then switches")
+    func otherSymphonyKeepsMarker() throws {
+        let suiteName = "maestro-output-return-uid-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let output = FakeMacOutput()
+        output.current = "BuiltIn"
+        let returner = OutputReturn(defaults: defaults, system: output.system)
+        returner.note = { _ in }
+        returner.record(OutputReturnMarker(builtInUID: "BuiltIn", symphonyUID: "S1", driverNonce: 0xA))
+        #expect(!returner.applyOnSymphonyReturn(symphonyUID: "S2", nonce: 0xB))
+        #expect(output.sets.isEmpty)
+        #expect(returner.marker != nil, "kept for S1")
+        #expect(returner.applyOnSymphonyReturn(symphonyUID: "S1", nonce: 0xC))
+        #expect(output.sets == ["S1"])
+        #expect(returner.marker == nil)
+        returner.stopWatching()
+    }
+
+    @Test("an unknown driver instance on either side: no switch, the marker cleared")
+    func unknownNonceNeverSwitches() throws {
+        let suiteName = "maestro-output-return-nonce-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let output = FakeMacOutput()
+        for (moved, returning) in [(UInt64?.none, UInt64?.some(0xB)), (UInt64?.some(0xA), UInt64?.none),
+                                   (UInt64?.none, UInt64?.none)] {
+            output.current = "BuiltIn"
+            let returner = OutputReturn(defaults: defaults, system: output.system)
+            returner.note = { _ in }
+            returner.record(OutputReturnMarker(builtInUID: "BuiltIn", symphonyUID: "S1", driverNonce: moved))
+            #expect(!returner.applyOnSymphonyReturn(symphonyUID: "S1", nonce: returning))
+            #expect(output.sets.isEmpty, "\(String(describing: moved)) \(String(describing: returning))")
+            #expect(returner.marker == nil, "cleared, so it never lingers")
+            returner.stopWatching()
+        }
+    }
+
+    @Test("the agent on a driver that reports no instance: no switch, the marker cleared")
+    func agentUnknownNonceNeverSwitches() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        #expect(outputMarker()?.driverNonce != nil)
+        driver.simulateDriverRestart()
+        driver.reportsMixerInstance = false
+        let agent = makeAgent(driver, lock: url, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle || agent.phase == .adopt })
+        #expect(await until { outputMarker() == nil })
+        #expect(output.sets.isEmpty)
+        await stop(run)
+    }
+
+    @Test("a process that finds a marker while another output is chosen clears it at once")
+    func markerClearedAtStartWhenOutputChanged() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let output = FakeMacOutput()
+        windowMovedOutputOnUnplug(driver, output)
+        output.current = "AirPodsUID"   // chosen while no Maestro process watched
+        let addsBefore = output.adds
+        let agent = makeAgent(driver, lock: url, present: { false }, output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        #expect(outputMarker() == nil, "cleared when the agent took the lock, before any return")
+        #expect(output.adds == addsBefore, "no listener for a marker that is gone")
+        await stop(run)
+    }
+
+    /// A window whose device-list handler sees `devices` (the fakes) and the
+    /// Mac's default output `defaultID`; built-in is device 50.
+    @MainActor
+    private final class WindowDevices {
+        var devices: [CoreAudioDeviceConnection.DiscoveredSymphonyIO] = []
+        var defaultID: AudioDeviceID = 0
+        var sets: [AudioDeviceID] = []
+        var uids: [AudioDeviceID: String] = [50: "BuiltInSpeakerDevice"]
+        var seams: AppState.OutputDeviceSeams {
+            var seams = AppState.OutputDeviceSeams()
+            seams.discover = { self.devices }
+            seams.currentDefaultOutput = { self.defaultID }
+            seams.builtInOutput = { 50 }
+            seams.setDefaultOutput = { id in self.sets.append(id); self.defaultID = id; return true }
+            seams.deviceUID = { self.uids[$0] }
+            seams.reconnect = { _ in }
+            return seams
+        }
+    }
+
+    private func symphonyDevice(_ id: AudioDeviceID) -> CoreAudioDeviceConnection.DiscoveredSymphonyIO {
+        CoreAudioDeviceConnection.DiscoveredSymphonyIO(audioDeviceID: id, identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                                      transportType: .thunderbolt, name: "Symphony I/O")
+    }
+
+    /// A window connected over ThunderBridge (device 10) with the Mac's output
+    /// on `defaultID`, its device tracking seeded as at launch.
+    private func trackingWindow(_ driver: FakeThunderboltDriver, _ devices: WindowDevices,
+                                _ output: FakeMacOutput) -> AppState {
+        let (window, tb) = windowState(driver)
+        driver.connect(audioDeviceID: 0)
+        _ = tb.probeEndpoint()
+        window.outputReturn = OutputReturn(defaults: .standard, system: output.system)
+        window.outputReturn.note = { _ in }
+        window.outputDevices = devices.seams
+        devices.devices = [symphonyDevice(10)]
+        window.seedDeviceTracking()
+        return window
+    }
+
+    @Test("the window, through its device-list handler: the Symphony as the output, unplugged: built-in and a marker on its driver instance")
+    func windowUnplugRecordsMarker() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let driver = FakeThunderboltDriver()
+        let devices = WindowDevices()
+        devices.defaultID = 10
+        let output = FakeMacOutput()
+        let window = trackingWindow(driver, devices, output)
+        // Unplugged: Core Audio first picks some device, and may tell the
+        // default-output listener before the device-list handler runs.
+        devices.devices = []
+        devices.defaultID = 77
+        output.current = "BuiltInSpeakerDevice"
+        window.noteDefaultOutputChanged()
+        window.handleHardwareDeviceListChanged()
+        #expect(devices.sets == [50])
+        let marker = try #require(outputMarker())
+        #expect(marker.builtInUID == "BuiltInSpeakerDevice" && marker.symphonyUID == symphonyUID)
+        #expect(marker.driverNonce == window.lastSeenDriverNonce && marker.driverNonce != nil)
+        window.outputReturn.stopWatching()
+    }
+
+    @Test("(5a) the output moved off the Symphony by hand while it stays connected, then unplugged: no move, no marker")
+    func windowChoiceBeforeUnplugIsKept() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let driver = FakeThunderboltDriver()
+        let devices = WindowDevices()
+        devices.defaultID = 10
+        let output = FakeMacOutput()
+        let window = trackingWindow(driver, devices, output)
+        // AirPods chosen; the Symphony is still connected.
+        devices.defaultID = 30
+        window.noteDefaultOutputChanged()
+        #expect(window.knownDefaultOutputDeviceID == 30)
+        devices.devices = []
+        window.handleHardwareDeviceListChanged()
+        #expect(devices.sets.isEmpty, "the output stays on AirPods")
+        #expect(outputMarker() == nil)
+        window.outputReturn.stopWatching()
+    }
+
+    @Test("(5b) coreaudiod restarts with the window open: no marker; and a marker on that driver instance never switches")
+    func windowCoreAudioRestartNeverSwitches() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let driver = FakeThunderboltDriver()
+        let devices = WindowDevices()
+        devices.defaultID = 10
+        let output = FakeMacOutput()
+        let window = trackingWindow(driver, devices, output)
+        // Every device gets a new ID; the Symphony is listed again as 20.
+        devices.devices = [symphonyDevice(20)]
+        devices.defaultID = 0
+        window.noteDefaultOutputChanged()
+        window.handleHardwareDeviceListChanged()
+        #expect(outputMarker() == nil, "a restart is not an unplug")
+        output.current = "BuiltInSpeakerDevice"
+        window.applyOutputReturnIfOwed()
+        #expect(output.sets.isEmpty)
+        // A marker on this same driver instance (as if one were left).
+        window.outputReturn.record(OutputReturnMarker(builtInUID: "BuiltInSpeakerDevice", symphonyUID: symphonyUID,
+                                                      driverNonce: window.lastSeenDriverNonce))
+        window.applyOutputReturnIfOwed()
+        #expect(output.sets.isEmpty)
+        #expect(outputMarker() == nil, "cleared only")
+        window.outputReturn.stopWatching()
     }
 
     @Test("the marker: one dictionary, devices by UID, the driver instance as hex; anything else is no marker")

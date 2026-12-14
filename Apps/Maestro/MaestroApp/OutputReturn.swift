@@ -163,16 +163,31 @@ final class OutputReturn {
 
     enum Decision: Equatable {
         case none
+        /// Another Symphony returned: the marker waits for its own.
+        case keep(String)
         case clearOnly(String)
         case switchBack(OutputReturnMarker)
     }
 
-    /// What a ThunderBridge Symphony returning live (on driver instance
-    /// `returningNonce`) does with the marker.
-    nonisolated static func decide(marker: OutputReturnMarker?, autoSwitch: Bool,
-                                   currentDefaultUID: String?, returningNonce: UInt64?) -> Decision {
+    /// What a ThunderBridge Symphony (`returningUID`) returning live on
+    /// driver instance `returningNonce` does with the marker. A switch needs
+    /// the marker's own Symphony, and a driver instance known on both sides
+    /// and different (a replug starts a new instance): an instance that
+    /// cannot be read is no proof that the Symphony left, and such a marker
+    /// is cleared so that it never lingers.
+    nonisolated static func decide(marker: OutputReturnMarker?, autoSwitch: Bool, currentDefaultUID: String?,
+                                   returningUID: String, returningNonce: UInt64?) -> Decision {
         guard let marker else { return .none }
-        if let moved = marker.driverNonce, moved == returningNonce {
+        guard returningUID == marker.symphonyUID else {
+            return .keep("another ThunderBridge device returned (\(returningUID), not \(marker.symphonyUID))")
+        }
+        guard let moved = marker.driverNonce else {
+            return .clearOnly("driver instance unknown at the move; no proof the Symphony left")
+        }
+        guard let returningNonce else {
+            return .clearOnly("driver instance of the returning Symphony unknown; no proof it left")
+        }
+        if moved == returningNonce {
             return .clearOnly("same driver instance as at the move (\(String(moved, radix: 16))); the Symphony never left")
         }
         guard autoSwitch else { return .clearOnly("preference off (Automatically switch to Symphony when connected)") }
@@ -186,11 +201,14 @@ final class OutputReturn {
     /// is live: use the marker once. True when the output was moved back.
     @discardableResult
     func applyOnSymphonyReturn(symphonyUID: String, nonce: UInt64?) -> Bool {
-        let decision = Self.decide(marker: marker, autoSwitch: autoSwitchOn,
-                                   currentDefaultUID: system.defaultOutputUID(), returningNonce: nonce)
+        let decision = Self.decide(marker: marker, autoSwitch: autoSwitchOn, currentDefaultUID: system.defaultOutputUID(),
+                                   returningUID: symphonyUID, returningNonce: nonce)
         defer { refreshWatching() }
         switch decision {
         case .none:
+            return false
+        case .keep(let reason):
+            note("marker kept: \(reason)")
             return false
         case .clearOnly(let reason):
             clear(reason)
@@ -223,8 +241,15 @@ final class OutputReturn {
 
     /// Listen for default-output changes while a marker exists, and only then.
     func refreshWatching() {
-        if marker != nil {
+        if let marker {
             guard listener == nil else { return }
+            // Starting to watch (a process that finds a marker, or one just
+            // recorded): a choice made while nobody watched, and not undone,
+            // clears it now.
+            if let current = system.defaultOutputUID(), current != marker.builtInUID {
+                clear("another output chosen: \(current)")
+                return
+            }
             listener = system.addDefaultOutputListener { [weak self] in self?.defaultOutputChanged() }
         } else {
             stopWatching()
@@ -239,7 +264,7 @@ final class OutputReturn {
 }
 
 /// One default-output listener block, removed exactly as it was added.
-private final class DefaultOutputListener {
+final class DefaultOutputListener {
     private let block: AudioObjectPropertyListenerBlock
     private var added = false
     private static var address: AudioObjectPropertyAddress {

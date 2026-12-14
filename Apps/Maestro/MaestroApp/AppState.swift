@@ -2828,8 +2828,24 @@ final class AppState: @unchecked Sendable {
     /// Last default-output ID observed by the device-list listener. Capturing
     /// this before CoreAudio finishes its removal fallback lets us distinguish
     /// "Symphony was the default and vanished" from an unrelated device event.
-    private var knownDefaultOutputDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private(set) var knownDefaultOutputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var deviceListenerInstalled = false
+    /// The window's own default-output listener (`noteDefaultOutputChanged`),
+    /// added once with the device-list listener.
+    private var defaultOutputListener: DefaultOutputListener?
+
+    /// What the device-list handler asks of Core Audio, so tests drive
+    /// `handleHardwareDeviceListChanged` itself without the Mac's devices.
+    struct OutputDeviceSeams {
+        var discover: () -> [CoreAudioDeviceConnection.DiscoveredSymphonyIO] = CoreAudioDeviceConnection.discoverAllSymphonyIO
+        var currentDefaultOutput: () -> AudioDeviceID = CoreAudioDeviceConnection.currentDefaultOutputDevice
+        var builtInOutput: () -> AudioDeviceID? = CoreAudioDeviceConnection.builtInOutputDevice
+        var setDefaultOutput: (AudioDeviceID) -> Bool = { CoreAudioDeviceConnection.setDefaultOutputDevice($0) }
+        var deviceUID: (AudioDeviceID) -> String? = CoreAudioDeviceConnection.deviceUID(of:)
+        /// Nil: the reconnect the handler starts (`reconnectHardware`).
+        var reconnect: (@MainActor (Set<AudioDeviceID>?) -> Void)?
+    }
+    @ObservationIgnored var outputDevices = OutputDeviceSeams()
 
     /// Install the system device-list listener that powers auto-switch-on-connect. Idempotent.
     @MainActor
@@ -2838,15 +2854,12 @@ final class AppState: @unchecked Sendable {
         // Card simulation: a plug-in must not swap the simulated unit for hardware.
         guard cardSimulation == nil else { return }
         deviceListenerInstalled = true
-        // Seed the known set so the currently-present device isn't treated as "newly appeared"
-        // at launch — we only hijack the default output on an actual plug-in event.
-        let present = lastLaunchDiscovered ?? CoreAudioDeviceConnection.discoverAllSymphonyIO()
-        knownSymphonyDeviceIDs = Set(present.map { $0.audioDeviceID })
-        knownSymphonyDevices = Dictionary(present.map { ($0.audioDeviceID, $0) }, uniquingKeysWith: { first, _ in first })
-        knownDefaultOutputDeviceID = CoreAudioDeviceConnection.currentDefaultOutputDevice()
-        // A move made before this launch is still watched for a choice of
-        // another output.
-        outputReturn.refreshWatching()
+        seedDeviceTracking()
+        // Keep the last default output current: a choice made while the
+        // Symphony stays connected is the user's, and an unplug after it
+        // must not be taken for "the Symphony was the default".
+        let listener = DefaultOutputListener { [weak self] in self?.noteDefaultOutputChanged() }
+        if listener.add() { defaultOutputListener = listener }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -2856,6 +2869,21 @@ final class AppState: @unchecked Sendable {
             AudioObjectID(kAudioObjectSystemObject), &addr,
             hardwareDevicesChanged, Unmanaged.passUnretained(self).toOpaque()
         )
+    }
+
+    /// What the device-list handler compares against: the Symphony devices
+    /// present and the default output now. Internal for the tests.
+    @MainActor
+    func seedDeviceTracking() {
+        // Seed the known set so the currently-present device isn't treated as "newly appeared"
+        // at launch — we only hijack the default output on an actual plug-in event.
+        let present = lastLaunchDiscovered ?? outputDevices.discover()
+        knownSymphonyDeviceIDs = Set(present.map { $0.audioDeviceID })
+        knownSymphonyDevices = Dictionary(present.map { ($0.audioDeviceID, $0) }, uniquingKeysWith: { first, _ in first })
+        knownDefaultOutputDeviceID = outputDevices.currentDefaultOutput()
+        // A move made before this launch is still watched for a choice of
+        // another output.
+        outputReturn.refreshWatching()
     }
 
     /// When a Symphony audio device last appeared in the system device list.
@@ -2917,13 +2945,29 @@ final class AppState: @unchecked Sendable {
 
     /// Called on any audio-device-list change. If a Symphony device NEWLY appeared, reconnect the
     /// app to it and (if the preference is on) make it the macOS default output.
+    /// The Mac's default output changed. Recorded as the last known
+    /// default, except while that was a Symphony that has just left the
+    /// device list: that change is Core Audio's own fallback for the
+    /// removal, which the device-list handler deals with (it may arrive
+    /// first).
+    @MainActor
+    func noteDefaultOutputChanged() {
+        let current = outputDevices.currentDefaultOutput()
+        guard current != kAudioObjectUnknown else { return }
+        if knownSymphonyDeviceIDs.contains(knownDefaultOutputDeviceID),
+           !Set(outputDevices.discover().map(\.audioDeviceID)).contains(knownDefaultOutputDeviceID) {
+            return
+        }
+        knownDefaultOutputDeviceID = current
+    }
+
     @MainActor
     func handleHardwareDeviceListChanged() {
         linkLateASPDevice()
-        let discovered = CoreAudioDeviceConnection.discoverAllSymphonyIO()
+        let discovered = outputDevices.discover()
         let currentIDs = Set(discovered.map { $0.audioDeviceID })
         let previousDefaultOutput = knownDefaultOutputDeviceID == kAudioObjectUnknown
-            ? CoreAudioDeviceConnection.currentDefaultOutputDevice()
+            ? outputDevices.currentDefaultOutput()
             : knownDefaultOutputDeviceID
         let removedSymphonyIDs = knownSymphonyDeviceIDs.subtracting(currentIDs)
         let newlyAppeared = !currentIDs.subtracting(knownSymphonyDeviceIDs).isEmpty
@@ -2968,7 +3012,7 @@ final class AppState: @unchecked Sendable {
             invalidateUnitBIdentity()
             unitBIdentityAttempted = false
             viewReloadToken = UUID()
-            Task { await reconnectHardware() }
+            if let reconnect = outputDevices.reconnect { reconnect(nil) } else { Task { await reconnectHardware() } }
         }
 
         // If the Symphony that was actually selected as the system output was
@@ -2980,8 +3024,8 @@ final class AppState: @unchecked Sendable {
         if CoreAudioDeviceConnection.shouldRecoverRemovedDefault(
             removedSymphonyIDs: removedSymphonyIDs,
             previousDefault: previousDefaultOutput),
-           let fallback = CoreAudioDeviceConnection.builtInOutputDevice(),
-           CoreAudioDeviceConnection.setDefaultOutputDevice(fallback) {
+           let fallback = outputDevices.builtInOutput(),
+           outputDevices.setDefaultOutput(fallback) {
             // This is a safety recovery, not the connect-time auto-switch
             // preference. If Symphony was already the user's default and then
             // disappears, leaving CoreAudio's arbitrary virtual fallback can
@@ -2994,19 +3038,23 @@ final class AppState: @unchecked Sendable {
                 noteOutputMovedToBuiltIn(symphonyUID: removed.identifier.deviceUID,
                                          transport: removed.transportType,
                                          stillListedUIDs: Set(discovered.map(\.identifier.deviceUID)),
-                                         builtInUID: CoreAudioDeviceConnection.deviceUID(of: fallback),
+                                         builtInUID: outputDevices.deviceUID(fallback),
                                          driverNonce: activeDriverNonce)
             }
         } else {
             // Refresh this snapshot after CoreAudio has processed the event;
             // future removals should compare against the latest user choice.
-            knownDefaultOutputDeviceID = CoreAudioDeviceConnection.currentDefaultOutputDevice()
+            knownDefaultOutputDeviceID = outputDevices.currentDefaultOutput()
         }
 
         guard newlyAppeared else { return }
 
         // Reconnect the app's own control connection to the best (Thunderbolt-preferred) device.
-        Task { await reconnectHardware(appeared: newlyAppearedIDs) }
+        if let reconnect = outputDevices.reconnect {
+            reconnect(newlyAppearedIDs)
+        } else {
+            Task { await reconnectHardware(appeared: newlyAppearedIDs) }
+        }
 
         // Then, if enabled, switch the macOS default OUTPUT device — only on a genuine plug-in.
         guard !looksLikeCoreAudioRestart else { return }
