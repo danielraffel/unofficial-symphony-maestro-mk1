@@ -195,6 +195,7 @@ During development I sent countless commands that could easily have bricked my d
 - <a href="https://www.soundonsound.com/reviews/apogee-symphony-io">Sound on Sound Review of Apogee Symphony I/O MK I</a>
 - <a href="https://gearspace.com/threads/apogee-symphony-i-o.516748/page-45">Gearspace Thread Announcing project</a>
 - <a href="https://apogeedigital.com/blog/symphony-io-mk1-independent-mac-software/">Apogee blogged about the project</a>
+- <a href="https://github.com/danielraffel/unofficial-symphony-io-mk1-firmware-updater">Unofficial Symphony I/O MK1 Firmware Updater</a>: to update the firmware of the Symphony I/O or its modules we recommend Apogee's own updater, from their <a href="https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg">Symphony I/O Release 5.4c installer</a>. If you have no Mac that can run it, this separate tool is available. It was tested on one unit only and you use it entirely at your own risk; read its terms first.
 
 ## Appearance and updates
 
