@@ -77,7 +77,9 @@ struct RestoreAgentTests {
                            finishLimit: Duration = .seconds(10),
                            configure: @escaping @MainActor (AppState) -> Void = { _ in },
                            audioDeviceCurrent: @escaping @MainActor (AppState) -> Bool = { _ in true },
-                           output: FakeMacOutput = FakeMacOutput()) -> RestoreAgent {
+                           output: FakeMacOutput = FakeMacOutput(),
+                           idle: Duration = .milliseconds(15),
+                           lookLimit: Duration = .milliseconds(60)) -> RestoreAgent {
         var env = RestoreAgent.Environment()
         env.acquireLock = { holdOff in
             await RestoreOwnershipLock.waitForLockNotingHolder(at: url, holdOff: holdOff, poll: .milliseconds(5))
@@ -114,8 +116,9 @@ struct RestoreAgentTests {
             configure(state)
             return (state, tb)
         }
-        env.idle = .milliseconds(15)
-        env.noDriverPoll = .milliseconds(15)
+        env.idle = idle
+        env.noDriverPoll = idle
+        env.lookBeforeYieldLimit = lookLimit
         env.burst = .milliseconds(5)
         env.backoff = .milliseconds(15)
         env.backoffCap = backoffCap
@@ -2102,6 +2105,212 @@ struct RestoreAgentTests {
         #expect(!finishing.value)
         #expect(signals.value.isEmpty)
         await stop(run)
+    }
+
+    // MARK: A yield while the unit is off: one look at the driver first
+
+    /// The agent owns a restored unit and idles at `idle`; the unit goes off
+    /// and the agent sees it (woken by a device-list event).
+    private func agentSeesUnitOff(_ driver: FakeThunderboltDriver, _ agent: RestoreAgent) async -> Bool {
+        guard await until(.seconds(10), { agent.phase == .ownerIdle && count(agent, .fresh) == 1 }) else { return false }
+        driver.linkUp = false
+        agent.noteAudioDevicesChanged()
+        return await until { agent.phase == .unitOff }
+    }
+
+    @Test("(a) the window asks while the agent still thinks the unit is off, but it is back with a recovery: RECOVERY first, stamp carried, the window adopts and writes nothing")
+    func yieldInUnitOffRunsDueRecovery() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, store: store, idle: .seconds(60))
+        let run = Task { await agent.run() }
+        #expect(await agentSeesUnitOff(driver, agent))
+        let before = try #require(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))).stamp)
+        // The unit is back and the driver has recovered the link; the agent
+        // has not looked yet (its next look is a minute away).
+        let mark = driver.sent.count
+        driver.simulateLinkRecovery()
+        driver.linkUp = true
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        let lock = try #require(result.lock)
+        #expect(finishing.value, "the agent said it finishes the restore first")
+        #expect(signals.value.isEmpty)
+        #expect(agent.history.contains(.recovery))
+        let recovered = driver.sent[mark...]
+        #expect(recovered.contains { $0.command == SymphonyIOCommand.audioRouting.rawValue }, "input routing written")
+        #expect(recovered.contains { $0.command == SymphonyIOCommand.peakHold.rawValue }, "device settings written")
+        let stamp = try #require(lock.readStamp().stamp, "the stamp was carried across the recovery")
+        #expect(stamp.recoveryCount == 1 && stamp.nonce == before.nonce)
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 3))
+        #expect(driver.sent.count == sent, "\(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("(b) the window asks while the unit is still off: let go at once, no finishing answer, nothing written")
+    func yieldInUnitOffStillOffIsImmediate() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        // A long look bound: letting go comes from the look, not the bound.
+        let agent = makeAgent(driver, lock: url, idle: .seconds(60), lookLimit: .seconds(5))
+        let run = Task { await agent.run() }
+        #expect(await agentSeesUnitOff(driver, agent))
+        let mark = driver.sent.count
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        #expect(result.lock != nil)
+        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(!finishing.value)
+        #expect(signals.value.isEmpty)
+        #expect(driver.sent.count == mark)
+        #expect(!agent.history.contains(.recovery))
+        await stop(run)
+    }
+
+    @Test("(c) the window asks while the agent has not found the device yet, and a fresh driver is there and live: FRESH first, then the window adopts")
+    func yieldInNoDriverRunsDueFresh() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, store: store, idle: .seconds(60),
+                              lookLimit: .milliseconds(100))
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        // The device is listed now; the agent has not looked again yet.
+        present.value = true
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        let lock = try #require(result.lock)
+        #expect(finishing.value)
+        #expect(signals.value.isEmpty)
+        #expect(count(agent, .fresh) == 1)
+        let stamp = try #require(lock.readStamp().stamp, "the fresh restore was stamped")
+        let sent = driver.sent.count, events = driver.log.count
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .adopted(stamp))
+        #expect(await healthPasses(window, 3))
+        #expect(driver.sent.count == sent, "\(Array(driver.sent[sent...]))")
+        #expect(cardWrites(driver.log[events...]) == 0)
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("(d) the look fails, or hangs in the driver: let go at once, within the look's bound")
+    func yieldLookFailsOrHangs() async throws {
+        for hang in [false, true] {
+            let restore = restoringDefaults()
+            defer { restore() }
+            let url = try scratchLock()
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            saveState(AppState())
+            let driver = FakeThunderboltDriver()
+            // A failed read lets go at once; a hung one at the look's bound.
+            let agent = makeAgent(driver, lock: url, idle: .seconds(60),
+                                  lookLimit: hang ? .milliseconds(60) : .seconds(5))
+            let run = Task { await agent.run() }
+            #expect(await agentSeesUnitOff(driver, agent))
+            driver.simulateLinkRecovery()
+            driver.linkUp = true
+            let release = DispatchSemaphore(value: 0)
+            if hang {
+                driver.beforeLinkStateRead = { release.wait() }
+            } else {
+                driver.linkReported = false
+            }
+            let mark = driver.sent.count
+            let finishing = AgentConsoleFlag(false)
+            let signals = AgentConsoleValue<[Int32]>([])
+            let started = ContinuousClock.now
+            let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                                signals: signals))
+            #expect(result.lock != nil, "hang \(hang)")
+            #expect(ContinuousClock.now - started < .milliseconds(150), "hang \(hang): within the app's first wait")
+            #expect(!finishing.value, "hang \(hang)")
+            #expect(signals.value.isEmpty, "hang \(hang)")
+            #expect(driver.sent.count == mark, "hang \(hang)")
+            driver.beforeLinkStateRead = nil
+            release.signal()
+            await stop(run)
+        }
+    }
+
+    @Test("(e) the window asks while the agent thinks the unit is off; it is live again with nothing due (a link drop, no power cycle): let go at once, no finishing answer")
+    func yieldInUnitOffNothingDueIsImmediate() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, idle: .seconds(60), lookLimit: .seconds(5))
+        let run = Task { await agent.run() }
+        #expect(await agentSeesUnitOff(driver, agent))
+        driver.linkUp = true
+        let mark = driver.sent.count
+        let finishing = AgentConsoleFlag(false)
+        let signals = AgentConsoleValue<[Int32]>([])
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing,
+                                                                                            signals: signals))
+        #expect(result.lock != nil)
+        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(!finishing.value)
+        #expect(signals.value.isEmpty)
+        #expect(driver.sent.count == mark)
+        await stop(run)
+    }
+
+    @Test("(f) the window asks while the agent has no device, and there still is none: let go at once, no finishing answer")
+    func yieldInNoDriverStillNoneIsImmediate() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, present: { false }, idle: .seconds(60), lookLimit: .seconds(5))
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        let finishing = AgentConsoleFlag(false)
+        let started = ContinuousClock.now
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing))
+        #expect(result.lock != nil)
+        #expect(ContinuousClock.now - started < .milliseconds(150))
+        #expect(!finishing.value)
+        await stop(run)
+    }
+
+    @Test("the production bound for the look: 1 s, inside the app's 3 s first wait")
+    func lookBoundProduction() {
+        #expect(RestoreAgent.Environment().lookBeforeYieldLimit == .seconds(1))
+        #expect(RestoreOwnershipLock.AppHandOver().yieldWait == .seconds(3))
     }
 
     @Test("a restore that does not end within the agent's bound: it lets go anyway, unstamped; the window restores in full")

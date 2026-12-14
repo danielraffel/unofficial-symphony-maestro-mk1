@@ -70,6 +70,9 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     /// Called before a vendor command is processed. Tests use this to hold a
     /// lifecycle write while changing the AppState target.
     public var beforeCommand: (@Sendable (Command) -> Void)?
+    /// Runs before each link-state read, outside the lock (a read that
+    /// hangs, in tests).
+    public var beforeLinkStateRead: (@Sendable () -> Void)?
     /// Called before each vendor read with its command, outside the lock
     /// (a test can make a read slow).
     public var onRead: (@Sendable (UInt8) -> Void)?
@@ -343,7 +346,8 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
     public var converterConfigWrites: [UInt32] { lock.withLock { converterConfigWritesValue } }
 
     public func readLinkState() -> LinkState? {
-        lock.withLock {
+        beforeLinkStateRead?()
+        return lock.withLock {
             guard connected, linkReported else { return nil }
             return LinkState(state: linkUp ? .up : .down, clockPresent: linkUp, ioRunning: linkUp, irqCount: 1,
                              recoveryCount: recoveryCount, hwSuspended: false, linkConfigured: true,

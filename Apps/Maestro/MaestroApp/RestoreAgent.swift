@@ -78,6 +78,12 @@ final class RestoreAgent {
         /// unit); then it is let go as any other yield. Below the app's wait
         /// (`AppHandOver.finishWait`, 30 s), so the agent lets go first.
         var finishBeforeYieldLimit: Duration = .seconds(25)
+        /// A yield asked for while the unit is off (or its device not yet
+        /// found) waits at most this long for one look at the driver: if a
+        /// restore is due and the unit is live, it runs as above; otherwise
+        /// the agent lets go. Well inside the app's first wait
+        /// (`AppHandOver.yieldWait`, 3 s), which ends at the finishing answer.
+        var lookBeforeYieldLimit: Duration = .seconds(1)
         var settlePasses = 30
         var settlePause: Duration = .seconds(2)
         var identityWait: Duration = .seconds(10)
@@ -202,18 +208,60 @@ final class RestoreAgent {
     /// No new write is admitted from this call on; the in-flight ones are
     /// awaited, then the connection is closed and the lock released.
     func requestYield() {
-        guard ownership != nil, !yielding, Self.restoring.contains(phase) else {
+        guard ownership != nil, !yielding else {
             release(reason: "the app asked for the unit", then: .guiOwned)
             return
         }
-        // Mid-restore: let it finish and stamp, so the app adopts it instead
-        // of writing it all again (an audible cut on a mixer-fed output).
-        // Told again on each request (the app may have been opened again).
+        if Self.restoring.contains(phase) || yieldAfterRestore {
+            finishRestoreBeforeYield()
+            return
+        }
+        // The unit was off, or its device not yet found, at the last look:
+        // it may be back (2026-12-13: the window opened 9 s after a power
+        // cycle the driver had already recovered, before the agent's next
+        // look, and wrote it all again). One look first, bounded.
+        if Self.lookFirst.contains(phase) {
+            guard !lookBeforeYield else { return }
+            lookBeforeYield = true
+            let limit = environment.lookBeforeYieldLimit
+            AppState.restoreNote("the app asked for the unit while \(phase.rawValue); one look at the driver first (at most \(limit))")
+            lookBeforeYieldLimit = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: limit)
+                guard !Task.isCancelled, let self, self.lookBeforeYield else { return }
+                self.endLookAndYield("the look at the driver did not answer within \(limit)")
+            }
+            wake()
+            return
+        }
+        release(reason: "the app asked for the unit", then: .guiOwned)
+    }
+
+    /// The phases in which a yield first takes one look at the driver.
+    static let lookFirst: Set<Phase> = [.unitOff, .noDriver]
+    /// A yield waits for the one look (`requestYield`).
+    private(set) var lookBeforeYield = false
+    private var lookBeforeYieldLimit: Task<Void, Never>?
+
+    /// The look found nothing to restore, failed or did not answer in time:
+    /// let go now, as any other yield.
+    private func endLookAndYield(_ reason: String) {
+        guard lookBeforeYield else { return }
+        release(reason: "the app asked for the unit; \(reason)", then: .guiOwned)
+    }
+
+    /// Mid-restore (or a restore the look found due): let it finish and
+    /// stamp, so the app adopts it instead of writing it all again (an
+    /// audible cut on a mixer-fed output). Told again on each request (the
+    /// app may have been opened again).
+    private func finishRestoreBeforeYield() {
+        lookBeforeYield = false
+        lookBeforeYieldLimit?.cancel()
+        lookBeforeYieldLimit = nil
         onFinishingBeforeYield()
         guard !yieldAfterRestore else { return }
         yieldAfterRestore = true
         let limit = environment.finishBeforeYieldLimit
-        AppState.restoreNote("the app asked for the unit during the \(phase.rawValue) restore; finishing it first (at most \(limit))")
+        AppState.restoreNote("the app asked for the unit; \(Self.restoring.contains(phase) ? "during the \(phase.rawValue) restore" : "a restore is due"); finishing it first (at most \(limit))")
         yieldAfterRestoreLimit = Task { @MainActor [weak self] in
             try? await Task.sleep(for: limit)
             guard !Task.isCancelled, let self, self.yieldAfterRestore else { return }
@@ -228,6 +276,9 @@ final class RestoreAgent {
         yieldAfterRestore = false
         yieldAfterRestoreLimit?.cancel()
         yieldAfterRestoreLimit = nil
+        lookBeforeYield = false
+        lookBeforeYieldLimit?.cancel()
+        lookBeforeYieldLimit = nil
         yielding = true
         releasedForConsole = next == .offConsole
         state?.headlessStopWriting()
@@ -355,6 +406,7 @@ final class RestoreAgent {
             }
             guard let tb = await attach() else {
                 if yielding { return }
+                if lookBeforeYield { endLookAndYield("no ThunderBridge device yet"); return }
                 enter(.noDriver)
                 if driverUnlistedTooLong() {
                     ended = true
@@ -501,6 +553,7 @@ final class RestoreAgent {
                 return
             }
             guard let reading = await state.headlessReadDriver(tb) else {
+                if lookBeforeYield { endLookAndYield("the driver did not answer the look"); return }
                 misses += 1
                 if misses >= environment.lostAfter {
                     enter(.errorBackoff, "the driver stopped answering")
@@ -514,6 +567,7 @@ final class RestoreAgent {
             misses = 0
             if yielding { return }
             guard reading.live else {
+                if lookBeforeYield { endLookAndYield("the unit is still off"); return }
                 liveReads = 0
                 enter(.unitOff)
                 await pause(environment.idle)
@@ -521,9 +575,18 @@ final class RestoreAgent {
             }
             liveReads += 1
             state.headlessMarkLive(tb)
-            // A unit that has just come on is left alone for one idle
-            // period, as the app waits after a Symphony returns.
-            if liveReads < 2, phase == .unitOff {
+            if lookBeforeYield {
+                // The look: the unit is live. A new driver instance, or a
+                // recovery since the last look, is a restore due (FRESH,
+                // RECOVERY, or ADOPT by the stamp rule): finished first, as
+                // a yield during a restore is. Anything else: let go now.
+                let due = !evaluated || reading.nonce != lastDriver?.nonce
+                    || reading.recoveryCount != lastDriver?.recoveryCount
+                guard due else { endLookAndYield("the unit is live and nothing is due"); return }
+                finishRestoreBeforeYield()
+            } else if liveReads < 2, phase == .unitOff {
+                // A unit that has just come on is left alone for one idle
+                // period, as the app waits after a Symphony returns.
                 await pause(environment.idle)
                 continue
             }
