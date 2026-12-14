@@ -25,6 +25,14 @@ enum LaunchStateDecision: Equatable, Sendable {
 /// launch, so a crash leaves none; the agent clears it before a recovery or
 /// a fresh restore, and after a fail-safe stop.
 extension AppState {
+    /// A write of the restore was refused on `device` (see `restoreWriteRefused`).
+    @MainActor
+    func noteRestoreWriteRefused(on device: (any DeviceConnection)?, _ what: String) {
+        guard let tb = device as? ThunderboltDeviceConnection else { return }
+        if restoreWriteRefused !== tb { Self.launchNote("no owner stamp on this connection: refused \(what)") }
+        restoreWriteRefused = tb
+    }
+
     static let launchLog = Logger(subsystem: "com.danielraffel.maestro", category: "launch")
 
     static func launchNote(_ message: String) {
@@ -55,7 +63,8 @@ extension AppState {
     /// The stamp for what is on the unit now, or why there is none: read
     /// afresh (the ledger sees the driver state with it), nothing owed.
     @MainActor
-    func settledOwnerStamp(_ tb: ThunderboltDeviceConnection, link: LinkState?) -> (HardwareOwnerStamp?, String) {
+    func settledOwnerStamp(_ tb: ThunderboltDeviceConnection, link: LinkState?,
+                           entry: LinkState?? = nil) -> (HardwareOwnerStamp?, String) {
         if let veto = ownerStampVeto(tb) { return (nil, veto) }
         guard let build = ownerStampBuild else { return (nil, "this app's build is unknown") }
         guard let link, let instance = link.mixerInstance else { return (nil, "the driver does not report its mixer state") }
@@ -75,8 +84,22 @@ extension AppState {
         }
         if twoUnitReplayNeeded || converterRoutingReplayNeeded { return (nil, "a replay is owed") }
         if deviceSettingsOwed === tb { return (nil, "a saved device setting was refused by the unit") }
+        if restoreWriteRefused === tb { return (nil, "a saved setting was refused by the unit") }
+        if let entry, let reason = Self.driverStateMoved(since: entry, link) { return (nil, reason) }
         return (HardwareOwnerStamp(nonce: instance.nonce, recoveryCount: link.recoveryCount,
                                    cardReinitCount: link.cardReinitCount, uid: ownerStampUID, build: build), "")
+    }
+
+    /// Why the driver state now is not the one a restore started on (nil:
+    /// the same instance at the same recovery and re-init counts). A power
+    /// cycle that completed while the restore ran was not replayed by it.
+    static func driverStateMoved(since entry: LinkState?, _ link: LinkState) -> String? {
+        guard let entry else { return "the driver state at the start of the restore is unknown" }
+        guard entry.mixerInstance?.nonce == link.mixerInstance?.nonce,
+              entry.recoveryCount == link.recoveryCount, entry.cardReinitCount == link.cardReinitCount else {
+            return "the driver state changed during the restore (recovery \(entry.recoveryCount) → \(link.recoveryCount), re-init \(entry.cardReinitCount) → \(link.cardReinitCount))"
+        }
+        return nil
     }
 
     /// Why the state on the driver now is not the one the last owner
@@ -100,7 +123,7 @@ extension AppState {
     /// routing all written, nothing else owed on this Mac.
     @MainActor
     func recoveryOwnerStamp(_ tb: ThunderboltDeviceConnection, prior: HardwareOwnerStamp,
-                            link: LinkState?) -> (HardwareOwnerStamp?, String) {
+                            link: LinkState?, entry: LinkState?) -> (HardwareOwnerStamp?, String) {
         if let veto = ownerStampVeto(tb) { return (nil, veto) }
         guard let build = ownerStampBuild, build == prior.build, ownerStampUID == prior.uid else {
             return (nil, "the stamp before the recovery is another user's or build's")
@@ -119,6 +142,10 @@ extension AppState {
         guard headlessInputRoutingWritten else { return (nil, "the input routing was not all written") }
         if deviceSettingsOwed === tb { return (nil, "a saved device setting was refused by the unit") }
         if monitorLevelsOwed != nil { return (nil, "the levels at connect are still owed") }
+        if restoreWriteRefused === tb { return (nil, "a saved setting was refused by the unit") }
+        // Exactly the recovery this replayed: not a later one that completed
+        // while its plan ran.
+        if let reason = Self.driverStateMoved(since: entry, link) { return (nil, reason) }
         return (HardwareOwnerStamp(nonce: instance.nonce, recoveryCount: link.recoveryCount,
                                    cardReinitCount: link.cardReinitCount, uid: prior.uid, build: build), "")
     }

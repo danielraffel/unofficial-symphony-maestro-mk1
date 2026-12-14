@@ -84,6 +84,7 @@ extension AppState {
             ? SymphonyCardInputTransitionPolicy.restoreSingleUnitRoutes(loaded)
             : loaded
         if !(await applySymphonyCardInputs(symphonyCardInputEdits)) {
+            noteRestoreWriteRefused(on: device, "the card input routing")
             print("[Maestro] Card input routing replay refused")
         }
     }

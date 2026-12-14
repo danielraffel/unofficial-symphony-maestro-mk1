@@ -1509,18 +1509,25 @@ final class AppState: @unchecked Sendable {
     /// unit, as the daemon did at connect. Both drivers start the optical ports
     /// at ADAT/SMUX and the firmware starts Replaces Off, Mirrors Analog 1-2.
     @MainActor
-    func reapplyDigitalSettings() async {
-        guard !hardwareWritesSuspended else { return }
-        guard !isControlOnlyUnit else { return }
-        if usesTwoUnitReplay { twoUnitReplayNeeded = true; return }
-        guard let device else { return }
+    /// False when one was refused: it stays saved, is not on the unit, and
+    /// no owner stamp is left for this connection (`restoreWriteRefused`).
+    @discardableResult
+    func reapplyDigitalSettings() async -> Bool {
+        guard !hardwareWritesSuspended else { return false }
+        guard !isControlOnlyUnit else { return true }
+        if usesTwoUnitReplay { twoUnitReplayNeeded = true; return false }
+        guard let device else { return false }
+        var allWritten = true
         for write in rememberedDigitalSettings.writes(layout: cardLayout) {
             do {
                 try await device.setProperty(write.address, value: .uint32(write.value))
             } catch {
+                allWritten = false
+                noteRestoreWriteRefused(on: device, "\(write.address.selector) slot \(write.address.element): \(error)")
                 print("[Maestro] reapplyDigitalSettings \(write.address.selector) slot \(write.address.element): \(error)")
             }
         }
+        return allWritten
     }
 
     /// Read each slot's optical format and S/PDIF Coax Replaces from the unit
@@ -3355,6 +3362,11 @@ final class AppState: @unchecked Sendable {
     /// A saved device setting this connection's replay could not write
     /// (no owner stamp while set).
     @ObservationIgnored weak var deviceSettingsOwed: ThunderboltDeviceConnection?
+    /// A saved setting a restore on this connection could not write and
+    /// does not try again by itself (an optical format, S/PDIF Replace or
+    /// Mirror, the clock source, a headphone crosspoint, card inputs, Loop
+    /// Sync): no owner stamp on it, so the next window restores in full.
+    @ObservationIgnored weak var restoreWriteRefused: ThunderboltDeviceConnection?
     /// The agent's RECOVERY wrote every saved input route (`headlessReplayInputRouting`).
     @ObservationIgnored var headlessInputRoutingWritten = false
     /// The stamp as found when the lock was taken at launch

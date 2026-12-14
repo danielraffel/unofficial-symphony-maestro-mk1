@@ -600,8 +600,10 @@ final class RestoreAgent {
         }
         remember()
         // No stamp while the restore runs: a hand-over or an end partway
-        // leaves none (`HardwareOwnerStamp`).
+        // leaves none (`HardwareOwnerStamp`). The driver state it starts on
+        // is the only one it may stamp.
         ownership?.writeStamp(nil)
+        let entry = tb.linkState()
         enter(.fresh, "fresh driver; restoring the saved state")
         let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
         let owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
@@ -609,7 +611,7 @@ final class RestoreAgent {
         guard !yielding else { return true }
         AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
-        stampAfterFresh(state, tb, completed: ran == HeadlessRestorePlan.fresh.steps && owed.isEmpty)
+        stampAfterFresh(state, tb, entry: entry, completed: ran == HeadlessRestorePlan.fresh.steps && owed.isEmpty)
         enter(.ownerIdle)
         if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
         return true
@@ -617,14 +619,15 @@ final class RestoreAgent {
 
     /// A fresh restore that ran every step and settled with nothing owed:
     /// the window that opens next may adopt it. Otherwise no stamp.
-    private func stampAfterFresh(_ state: AppState, _ tb: ThunderboltDeviceConnection, completed: Bool) {
+    private func stampAfterFresh(_ state: AppState, _ tb: ThunderboltDeviceConnection, entry: LinkState?,
+                                 completed: Bool) {
         guard let ownership, !yielding else { return }
         guard completed else {
             ownership.writeStamp(nil)
             AppState.restoreNote("no owner stamp: the restore did not complete")
             return
         }
-        let (stamp, reason) = state.settledOwnerStamp(tb, link: tb.linkState())
+        let (stamp, reason) = state.settledOwnerStamp(tb, link: tb.linkState(), entry: .some(entry))
         if let stamp, ownership.writeStamp(stamp) {
             AppState.restoreNote("owner stamp written (nonce \(String(stamp.nonce, radix: 16)), recovery \(stamp.recoveryCount), build \(stamp.build))")
         } else {
@@ -642,13 +645,13 @@ final class RestoreAgent {
     /// SymphonyThunderbridge.cpp, link recovery and ReprogramCardAfterReset),
     /// and the recovery put back everything else. Otherwise no stamp.
     private func stampAfterRecovery(_ state: AppState, _ tb: ThunderboltDeviceConnection,
-                                    prior: HardwareOwnerStamp?, completed: Bool) {
+                                    prior: HardwareOwnerStamp?, entry: LinkState?, completed: Bool) {
         guard let ownership, !yielding else { return }
         guard completed, let prior else {
             AppState.restoreNote("no owner stamp: " + (completed ? "none named the state before the recovery" : "the recovery did not complete"))
             return
         }
-        let (stamp, reason) = state.recoveryOwnerStamp(tb, prior: prior, link: tb.linkState())
+        let (stamp, reason) = state.recoveryOwnerStamp(tb, prior: prior, link: tb.linkState(), entry: entry)
         if let stamp, ownership.writeStamp(stamp) {
             AppState.restoreNote("owner stamp carried to recovery \(stamp.recoveryCount)")
         } else {
@@ -672,6 +675,8 @@ final class RestoreAgent {
     private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
                          _ reading: AppState.HeadlessDriverReading) async {
         defer { lastDriver = (reading.nonce, reading.recoveryCount) }
+        // The driver state this recovery replays: the only one it may stamp.
+        let entry = tb.linkState()
         let before = state.cardLayout
         let seen = lastDriver?.recoveryCount
         guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
@@ -694,7 +699,7 @@ final class RestoreAgent {
         let ran = await state.runHeadlessPlan(.recovery, on: tb, stop: { [unowned self] in self.yielding })
         guard !yielding else { return }
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
-        stampAfterRecovery(state, tb, prior: prior, completed: ran == HeadlessRestorePlan.recovery.steps)
+        stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: ran == HeadlessRestorePlan.recovery.steps)
         enter(.ownerIdle)
         // Restored first (the quieter of the saved and the unit's boot
         // level), then changes are saved again.

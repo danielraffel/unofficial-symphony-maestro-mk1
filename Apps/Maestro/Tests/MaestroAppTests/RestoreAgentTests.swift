@@ -2138,6 +2138,156 @@ struct RestoreAgentTests {
         #expect(RestoreOwnershipLock.finishingNotificationName == "com.danielraffel.maestro.restore.finishing")
     }
 
+    // MARK: The stamp names only what was restored (review of 12d393d, 2026-12-13)
+
+    /// Writes 0x35 (S/PDIF Coax Replace) for slot 1: saved as Maestro saves it.
+    private func saveSPDIFReplace() {
+        let (state, _) = windowState(FakeThunderboltDriver())
+        state.rememberDigitalSetting(.spdifReplaceID, slot: 0, value: 1)
+        #expect(state.rememberedDigitalSettings.writes(layout: state.cardLayout).count == 1)
+    }
+
+    @Test("a second power cycle completes while the first recovery is replayed: no stamp; the window restores in full")
+    func secondRecoveryDuringFirstPlanNoStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let store = DeviceSettingsStore()
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))).stamp != nil)
+        // The first recovery's first write: the unit power-cycles again
+        // and that recovery completes at once.
+        let second = AgentTestFlag()
+        second.set()
+        driver.beforeCommand = { _ in
+            if second.take() { driver.simulateLinkRecovery() }
+            usleep(20_000)
+        }
+        driver.simulateLinkRecovery()
+        #expect(await until { agent.phase == .recovery })
+        let finishing = AgentConsoleFlag(false)
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing))
+        let lock = try #require(result.lock)
+        driver.beforeCommand = nil
+        #expect(finishing.value, "the window waited for the recovery")
+        driver.connect(audioDeviceID: 0)
+        #expect(driver.readLinkState()?.recoveryCount == 2)
+        #expect(lock.readStamp() == HardwareOwnerStampRead.none, "only the first recovery was replayed")
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("a power cycle completes during FRESH, after its first writes: no stamp; the window restores in full")
+    func recoveryDuringFreshNoStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        saveSPDIFReplace()
+        let store = DeviceSettingsStore()
+        store.record(.uint32(1), for: PropertyAddress(selector: .peakHoldMode))
+        let driver = FakeThunderboltDriver()
+        // FRESH's first write (the S/PDIF Replace) lands; before the next
+        // (the saved peak hold) the unit power-cycles and the link recovers:
+        // the firmware is back at Replace Off, and nothing writes it again.
+        let once = AgentTestFlag()
+        driver.beforeCommand = { command in
+            usleep(2000)
+            if command.command == SymphonyIOCommand.peakHold.rawValue, once.take() {
+                driver.simulateLinkRecovery()
+            }
+        }
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .fresh && driver.log.count > 4 })
+        let finishing = AgentConsoleFlag(false)
+        let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: appHandOver(agent, finishing: finishing))
+        let lock = try #require(result.lock)
+        driver.beforeCommand = nil
+        #expect(finishing.value)
+        driver.connect(audioDeviceID: 0)
+        #expect(driver.readLinkState()?.recoveryCount == 1)
+        #expect(lock.readStamp() == HardwareOwnerStampRead.none, "the restore started before the power cycle")
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("a saved S/PDIF Replace the unit refuses during RECOVERY: no stamp; the window restores in full")
+    func refusedDigitalDuringRecoveryNoStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        saveSPDIFReplace()
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url, store: store)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(driver.sent.contains { $0.command == SymphonyIOCommand.spdifCoaxReplaceInput.rawValue })
+        #expect(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))).stamp != nil)
+        driver.shouldFail = { $0.command == SymphonyIOCommand.spdifCoaxReplaceInput.rawValue }
+        driver.simulateLinkRecovery()
+        #expect(await until { count(agent, .recovery) == 1 && agent.phase == .ownerIdle })
+        #expect(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))) == .none)
+        agent.requestYield()
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        driver.shouldFail = nil
+        let lock = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(window.lastLaunchDecision == .fullRestore("no stamp (cleared, or never written)"))
+        window.stopThunderboltHealthCheck()
+        await stop(run)
+    }
+
+    @Test("a saved S/PDIF Replace the unit refuses during FRESH: no stamp")
+    func refusedDigitalDuringFreshNoStamp() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        saveSPDIFReplace()
+        let driver = FakeThunderboltDriver()
+        driver.shouldFail = { $0.command == SymphonyIOCommand.spdifCoaxReplaceInput.rawValue }
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle && count(agent, .fresh) == 1 })
+        #expect(HardwareOwnerStampRead.parse(Array(try Data(contentsOf: url))) == .none)
+        await stop(run)
+    }
+
+    @Test("the window: a refused S/PDIF Replace at launch leaves no stamp at quit")
+    func refusedDigitalInWindowNoStampAtQuit() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        saveSPDIFReplace()
+        let store = DeviceSettingsStore()
+        let driver = FakeThunderboltDriver()
+        driver.shouldFail = { $0.command == SymphonyIOCommand.spdifCoaxReplaceInput.rawValue }
+        var lock: RestoreOwnershipLock? = try #require(await takeLock(url))
+        let window = await openWindow(driver, store: store, lock: lock)
+        #expect(await healthPasses(window, 3))
+        await quit(window)
+        #expect(lock?.readStamp() == HardwareOwnerStampRead.none)
+        lock = nil
+    }
+
     @Test("window restore, quit, the agent adopts in between, reopen: adopted")
     func windowQuitAgentAdoptReopen() async throws {
         let restore = restoringDefaults()

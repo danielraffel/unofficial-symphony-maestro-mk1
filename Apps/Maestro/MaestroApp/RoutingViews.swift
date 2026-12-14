@@ -1924,6 +1924,7 @@ enum HeadphoneCrosspoint {
             return true
         } catch {
             print("[Maestro] HP\(headphone.rawValue + 1) crosspoint failed: \(error)")
+            state.noteRestoreWriteRefused(on: device, "a headphone crosspoint")
             if let usb = device as? XPCDeviceConnection {
                 // A selector write can succeed while its audible crosspoint
                 // is refused. Keep the saved selector, but make the failed

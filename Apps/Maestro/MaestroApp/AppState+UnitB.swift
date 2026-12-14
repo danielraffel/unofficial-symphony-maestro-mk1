@@ -65,6 +65,7 @@ extension AppState {
                 loopSyncState = state
             } catch {
                 guard device === tb, unitBDevice === owner else { return }
+                noteRestoreWriteRefused(on: tb, "Loop Sync")
                 print("[Maestro] Loop Sync: applying \(wanted) failed: \(error)")
                 loopSyncError = "Maestro could not set Loop Sync just now; it tries again when it reconnects."
                 return

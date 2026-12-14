@@ -41,6 +41,7 @@ extension AppState {
                 reportedClockSource = key
                 print("[Maestro] clock: saved card input \(String(key, radix: 16)) sent as clock source")
             } catch {
+                noteRestoreWriteRefused(on: tb, "the saved clock source")
                 print("[Maestro] clock: saved card input not accepted: \(error)")
             }
         case .forget:
