@@ -350,16 +350,17 @@ struct AudioOutputControlsView: View {
 
                 // Two scopes, matching SymphonyIOResetRequestType. The default
                 // offered first preserves trims — they are calibration data.
-                Menu("Reset Defaults") {
+                Menu {
                     Button("Reset Monitor Settings (keep trims)") {
                         pendingResetScope = .allButCalibration
                     }
                     Button("Reset Monitor Settings and Trims", role: .destructive) {
                         pendingResetScope = .all
                     }
+                } label: {
+                    DropdownLabel { Text("Reset Defaults") }
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                .dropdownMenuStyle()
                 .maestroHelp("Restore speaker/headphone levels, mute, dim, sum and speaker mode "
                       + "to the factory defaults. Headphone sources and outputs freed from speaker sets "
                       + "also return to their defaults.")

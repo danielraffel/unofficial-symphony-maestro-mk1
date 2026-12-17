@@ -265,16 +265,17 @@ private struct AudioInputControlsView: View {
                 // shape as the Output page. The default offered first preserves
                 // trims: they are calibration data (and legacy groups the two
                 // reference levels in with them).
-                Menu("Reset Defaults") {
+                Menu {
                     Button("Reset Input Settings (keep trims)") {
                         pendingResetScope = .allButCalibration
                     }
                     Button("Reset Input Settings and Trims", role: .destructive) {
                         pendingResetScope = .all
                     }
+                } label: {
+                    DropdownLabel { Text("Reset Defaults") }
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                .dropdownMenuStyle()
                 .maestroHelp("Restore the input channel settings to the factory defaults. "
                       + "Routing is not touched.")
                 .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)

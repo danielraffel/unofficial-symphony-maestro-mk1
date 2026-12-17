@@ -261,13 +261,12 @@ struct MixerView: View {
                     Toggle("Pre-Mute Metering", isOn: $preMuteMetering)
                         .maestroHelp("When on, mixer meters show input signal even when a channel is muted — useful for seeing signal before unmuting. When off, meters drop to silence on mute (legacy behavior).")
                 } label: {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 11))
+                    DropdownLabel {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 11))
+                    }
                 }
-                .menuStyle(.borderlessButton)
-                // Its own width: a fixed 24 pt squeezed the menu's chevron
-                // onto the icon. Sized like "Reset Defaults" on the Input page.
-                .fixedSize()
+                .dropdownMenuStyle()
                 .maestroHelp("Channel Visibility")
 
                 Spacer()

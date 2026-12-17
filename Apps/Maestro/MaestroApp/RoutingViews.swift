@@ -1753,13 +1753,12 @@ struct PresetMenuButton: View {
                 }
             }
         } label: {
-            Image(systemName: "square.and.arrow.down")
-                .font(.system(size: 12))
+            DropdownLabel {
+                Image(systemName: "square.and.arrow.down")
+                    .font(.system(size: 12))
+            }
         }
-        .menuStyle(.borderlessButton)
-        // Its own width: a fixed 24 pt squeezed the menu's chevron
-                // onto the icon. Sized like "Reset Defaults" on the Input page.
-                .fixedSize()
+        .dropdownMenuStyle()
         .maestroHelp("Presets")
         .alert("Save Preset", isPresented: $showSaveAlert) {
             TextField("Preset Name", text: $newPresetName)

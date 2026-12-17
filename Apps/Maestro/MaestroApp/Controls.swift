@@ -1233,3 +1233,36 @@ struct DigitalCoaxColumn<Menus: View>: View {
         .padding(.horizontal, 5)
     }
 }
+
+// MARK: - Dropdown menus
+
+/// The label of every dropdown menu button: its icon or text, then one small,
+/// thin, subdued chevron centred on it. One convention for icon-only and
+/// text menus (owner, 2026-12-16): the system's own indicator was as heavy as
+/// the content and, on icon menus, read as part of the icon.
+struct DropdownLabel<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 4) {
+            // As the system's borderless menu button draws its label.
+            content.fontWeight(.medium).foregroundStyle(.primary)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .regular))
+                .foregroundStyle(.secondary)
+                // Optical centre: a down chevron's weight sits low.
+                .offset(y: 0.5)
+                .accessibilityHidden(true)
+        }
+        // The whole label, gaps included, takes the click.
+        .contentShape(Rectangle())
+    }
+}
+
+extension View {
+    /// A menu whose label is a `DropdownLabel`: borderless, sized to its
+    /// label, and without the system indicator the label replaces.
+    func dropdownMenuStyle() -> some View {
+        menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+    }
+}
