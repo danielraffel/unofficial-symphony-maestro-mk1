@@ -328,8 +328,8 @@ struct AudioOutputControlsView: View {
                 // A16 IP). Legacy does exactly this — hides, never disables:
                 // `APAnalogOutputSidebarViewController.m:86-88`.
                 if analogOutputStripCount > 0 {
-                    Button(appState.showOutputTrims ? "Hide Trims" : "Show Trims") {
-                        appState.showOutputTrims.toggle()
+                    Button { appState.showOutputTrims.toggle() } label: {
+                        TrimsToggleLabel(shown: appState.showOutputTrims)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

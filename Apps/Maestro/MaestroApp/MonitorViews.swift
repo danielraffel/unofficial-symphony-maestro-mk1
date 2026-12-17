@@ -178,10 +178,16 @@ struct StatusBarView: View {
         // page in dark, as before; in light a grey between the white toolbar
         // and the page, which the system bar material no longer gave in the
         // macOS 26 style (owner, 2026-12-16).
-        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor)
+        // Dark: a lighter band than the toolbar, as the bar material gave
+        // before; it had blended into the toolbar (owner, 2026-12-16). Both
+        // schemes get a line above and below.
+        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor).mix(with: .white, by: 0.07)
                                          : Color(nsColor: .underPageBackgroundColor).mix(with: .black, by: 0.04))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
+        }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color(nsColor: .separatorColor).opacity(0.5)).frame(height: 1)
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
         }
         .task(id: statusSourceID) {
             if !appState.isControlOnlyUnit { await observeStatus() }

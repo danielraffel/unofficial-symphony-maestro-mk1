@@ -67,6 +67,7 @@ struct InputControlsView: View {
 private struct AudioInputControlsView: View {
     private let appState: AppState
     @State private var loadedScope: PreferenceViewScope
+    @State private var viewportHeight: CGFloat = 0
     private var canEditPreferences: Bool {
         loadedScope.isWritable && loadedScope == appState.preferenceViewScope(for: appState.activeUnit)
     }
@@ -243,8 +244,8 @@ private struct AudioInputControlsView: View {
         VStack(spacing: 0) {
             // Toolbar row — Show/Hide Trims, Reset Trims (styled like Reset Routing)
             HStack {
-                Button(appState.showInputTrims ? "Hide Trims" : "Show Trims") {
-                    appState.showInputTrims.toggle()
+                Button { appState.showInputTrims.toggle() } label: {
+                    TrimsToggleLabel(shown: appState.showInputTrims)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -326,7 +327,14 @@ private struct AudioInputControlsView: View {
             // Mic Pre controls can be taller than the available window. Let the
             // rack scroll vertically instead of imposing its intrinsic height
             // on the NavigationSplitView and displacing the sidebar bottom.
-            GeometryReader { viewport in
+            // Only the height is read, from a layer the strips cannot size: a
+            // GeometryReader here rebuilt every strip on each frame of a width
+            // change (the sidebar sliding, the window zooming), which made both
+            // sluggish (owner, 2026-12-17).
+            Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+            .overlay(alignment: .topLeading) {
             ScrollViewReader { scrollProxy in
             ScrollView(.horizontal) {
                 let captions = visibleRowCaptions
@@ -530,7 +538,7 @@ private struct AudioInputControlsView: View {
                 .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
                 // 34 = 16 pt of padding + room for an always-visible scroll bar
                 // (mouse users); filling the whole view hid the bar on this page.
-                .frame(minHeight: StripRackSizing.height(in: viewport.size.height), alignment: .top)
+                .frame(minHeight: StripRackSizing.height(in: viewportHeight), alignment: .top)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
                 .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }

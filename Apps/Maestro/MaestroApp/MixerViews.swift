@@ -36,6 +36,7 @@ private struct MixerStripFramePreferenceKey: PreferenceKey {
 struct MixerView: View {
     private let appState: AppState
     @State private var selectedMixer: Int = 0
+    @State private var viewportHeight: CGFloat = 0
     /// Restored together before the first body evaluation; tied to a physical scope.
     @State private var editor: MixerEditorState
     @State private var errorMessage: String?
@@ -193,10 +194,10 @@ struct MixerView: View {
         VStack(spacing: 0) {
             // Toolbar row — Mixer selector + channel visibility (matches Input/Output toolbar style)
             HStack {
-                // A standard segmented control: the mix being shown is the
-                // raised segment, as in App Settings › Appearance, not a bold
-                // blue button (owner, 2026-12-16).
-                Picker("Mix", selection: Binding(
+                // The mix being shown is a grey segment, like the sidebar
+                // selection: the blue segmented control drew too much
+                // attention (owner, 2026-12-16).
+                QuietSegmentedPicker(title: "Mix", labels: ["Mix 1", "Mix 2"], selection: Binding(
                     get: { selectedMixer },
                     set: { index in
                         guard index != selectedMixer else { return }
@@ -209,14 +210,7 @@ struct MixerView: View {
                         initializeChannels()
                         Task { await syncMixerToHardware(recalling: true) }
                     }
-                )) {
-                    Text("Mix 1").tag(0)
-                    Text("Mix 2").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
+                ))
                 .maestroHelp("Mix \(selectedMixer + 1) is shown; choose the mix to show and edit")
 
                 Menu {
@@ -303,7 +297,14 @@ struct MixerView: View {
             // Channel strips — left-aligned horizontal scroll matching Input/Output tab layout.
             // Give the scroll container the available window height so its
             // indicator stays bottom-aligned while strips remain top-aligned.
-            GeometryReader { viewport in
+            // Only the height is read, from a layer the strips cannot size: a
+            // GeometryReader here rebuilt every strip on each frame of a width
+            // change (the sidebar sliding, the window zooming), which made both
+            // sluggish (owner, 2026-12-17).
+            Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+            .overlay(alignment: .topLeading) {
             ScrollViewReader { scrollProxy in
             ZStack(alignment: .topLeading) {
             ScrollView(.horizontal) {
@@ -436,7 +437,7 @@ struct MixerView: View {
                 // "Show scroll bars: Always"; issue 68). Mixer has no vertical
                 // content padding, so 18 here equals Input's 34 - 16.
                 .frame(maxHeight: .infinity, alignment: .top)
-                .frame(minHeight: max(0, viewport.size.height - 18), alignment: .top)
+                .frame(minHeight: max(0, viewportHeight - 18), alignment: .top)
                 // A plain click on empty space clears the selection; it has to
                 // be inside the scroll view, which takes clicks first.
                 .background(Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -2178,5 +2179,40 @@ final class ControlWriteThrottle {
             }
             running.remove(key)
         }
+    }
+}
+
+/// A segmented choice whose selected segment is the quiet grey of the sidebar
+/// selection rather than the accent colour (owner, 2026-12-16).
+struct QuietSegmentedPicker: View {
+    let title: String
+    let labels: [String]
+    @Binding var selection: Int
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(labels.indices, id: \.self) { index in
+                let selected = index == selection
+                Button { selection = index } label: {
+                    Text(labels[index])
+                        .font(.system(size: 12))
+                        .foregroundStyle(selected ? .primary : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(selected ? Color.primary.opacity(0.13) : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(labels[index])
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color.primary.opacity(0.05)))
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
     }
 }

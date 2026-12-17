@@ -1376,11 +1376,32 @@ struct ChannelRackCardFill: View {
 
 /// The line between rack columns on the Input, Output and Mixer pages. A
 /// plain Divider at 0.4 all but vanished in the macOS 26 style, while the
-/// Mixer's own line (this colour) stayed visible (owner, 2026-12-16).
+/// Mixer's own line stayed visible (owner, 2026-12-16). Light is right at
+/// 0.4; dark needs the full separator colour or the line matches the strips.
 struct RackDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         Divider().hidden()
-            .overlay(Rectangle().fill(Color(nsColor: .separatorColor).opacity(0.4)))
+            .overlay(Rectangle().fill(Color(nsColor: .separatorColor)
+                .opacity(colorScheme == .dark ? 1 : 0.4)))
             .accessibilityHidden(true)
+    }
+}
+
+/// "Show Trims" / "Hide Trims" at the width of the wider of the two, so the
+/// button and the rest of its row keep their place when it is clicked
+/// (owner, 2026-12-17).
+struct TrimsToggleLabel: View {
+    let shown: Bool
+
+    var body: some View {
+        ZStack {
+            Text("Show Trims").hidden()
+            Text("Hide Trims").hidden()
+            Text(shown ? "Hide Trims" : "Show Trims")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(shown ? "Hide Trims" : "Show Trims")
     }
 }

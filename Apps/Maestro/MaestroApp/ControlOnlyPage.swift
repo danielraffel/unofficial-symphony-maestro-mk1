@@ -158,7 +158,7 @@ struct ControlOnlyRack: View {
         VStack(alignment: .leading, spacing: 0) {
             if strips.contains(where: { $0[.trim] != nil }) {
                 HStack {
-                    Button(showTrims ? "Hide Trims" : "Show Trims") { showTrims.toggle() }
+                    Button { showTrims.toggle() } label: { TrimsToggleLabel(shown: showTrims) }
                         .maestroHelp("Show or hide the Trim faders on every strip.")
                     Button("Reset Trims") { confirmReset = true }
                         .maestroHelp("Reset Trims — sets every trim on this page to 0.0 dB and changes nothing else.")

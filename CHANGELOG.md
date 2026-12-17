@@ -17,11 +17,13 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 - **A Mixer strip's own label is centred in its box and ends in "…" when too long.** It no longer moves when you click into it to edit.
 - **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
 - **The sidebar's selection is a quiet grey,** as in Finder and Photos, instead of bold blue. The up and down arrow keys still move between pages.
-- **Input and Output: the lines between channel strips are visible again,** as on the Mixer.
+- **Input and Output: the lines between channel strips are visible again,** as on the Mixer, in dark as well as light.
 - **The sidebar button no longer shows a capsule outline at launch.**
-- **The status bar (Ready, sample rate, clock) is its own band again,** between the toolbar and the page, with a line under it.
+- **The status bar (Ready, sample rate, clock) is its own band again,** between the toolbar and the page, with a line above and below it. In dark it is a lighter grey than the toolbar.
 - **"Open the most recent setup file at launch" has an info button** that says what a setup file is. Show Trims on the Input page, and Reset Routing on the Symphony 64 card's Input Routing page, now have tooltips.
-- **Mixer: Mix 1 and Mix 2 are a standard segmented control,** as in App Settings › Appearance, instead of a bold blue button.
+- **Mixer: the mix shown is marked in grey,** like the sidebar selection, instead of a bold blue button.
+- **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
+- **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window width changes.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 - **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
 - **Maestro now uses the macOS 26 look** for its window, sidebar and controls. Every page has the same grey background, with the channel strips lighter than the page, and the Speaker and headphone controls in the toolbar no longer show a capsule behind them.
