@@ -1542,8 +1542,8 @@ struct RoutingGridView: View {
     var isEnabled: Bool = true
     let onCellTap: (Int, Int) -> Void
 
-    private let cellSize: CGFloat = 40
-    private let cellHeight: CGFloat = 22
+    private let cellSize: CGFloat = 44
+    private let cellHeight: CGFloat = 24
 
     /// How far an "N.A." column header or row name is faded.
     static let notApplicableOpacity: Double = 0.45
@@ -1551,9 +1551,9 @@ struct RoutingGridView: View {
     static func isNotApplicable(_ labels: [(type: String, channels: String)], _ col: Int) -> Bool {
         col < labels.count && labels[col].channels.isEmpty && CardLayout.isNotApplicable(labels[col].type)
     }
-    private let numWidth: CGFloat = 40   // wide enough for "23-24" without wrapping
-    private let nameWidth: CGFloat = 86
-    private let colHeaderHeight: CGFloat = 40
+    private let numWidth: CGFloat = 44   // wide enough for "23-24" without wrapping
+    private let nameWidth: CGFloat = 96
+    private let colHeaderHeight: CGFloat = 44
 
     var labelWidth: CGFloat { numWidth + nameWidth }
 
@@ -1565,7 +1565,7 @@ struct RoutingGridView: View {
                 Color.clear.frame(width: labelWidth, height: colHeaderHeight)
                 if columnGroups.isEmpty {
                     Text(colGroupLabel)
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.leading, 6)
                         .frame(width: CGFloat(columnCount) * cellSize, height: colHeaderHeight, alignment: .leading)
@@ -1579,7 +1579,7 @@ struct RoutingGridView: View {
                             Text(index == 0 ? colGroupLabel : " ")
                             Text(group.label)
                         }
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -1596,7 +1596,7 @@ struct RoutingGridView: View {
             // first data row) matches the legacy Maestro 2 layout.
             HStack(spacing: 0) {
                 Text(rowGroupLabel)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.leading, 6)
                     .frame(width: labelWidth, height: colHeaderHeight, alignment: .leading)
@@ -1619,10 +1619,13 @@ struct RoutingGridView: View {
                             .frame(width: cellSize - 8, height: 12)
                         }
                         Text(col < columnLabels.count ? columnLabels[col].type : "")
-                            .font(.system(size: 8))
+                            .font(.system(size: 9))
+                            // "SPDIF Opt" is a little wider than a cell.
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .foregroundStyle(.secondary)
                         Text(col < columnLabels.count ? columnLabels[col].channels : "\(col)")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.primary)
                     }
                     // A pair the rate or format does not carry stays, as the
@@ -1639,7 +1642,7 @@ struct RoutingGridView: View {
                     // Number cell — bold, slightly darker background.
                     // numWidth=40 gives ~36pt of text space; .lineLimit(1) prevents wrapping.
                     Text(row < rowLabels.count ? rowLabels[row].number : "\(row)")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .padding(.trailing, 4)
@@ -1648,7 +1651,7 @@ struct RoutingGridView: View {
 
                     // Name cell — secondary style. Interior padding keeps width = nameWidth.
                     Text(row < rowLabels.count ? rowLabels[row].name : "")
-                        .font(.system(size: 9))
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -1676,7 +1679,7 @@ struct RoutingGridView: View {
 
                                 if isActive {
                                     Text("X")
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(.white)
                                 }
                             }

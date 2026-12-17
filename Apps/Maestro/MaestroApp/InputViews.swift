@@ -1225,11 +1225,8 @@ struct ADATStereoPairView: View {
             // One line at the strip's size, shrunk to fit a long pair name
             // ("SPDIF Opt 1/2", "SPDIF Cx 3/4") rather than truncated; the row
             // keeps its height so the meters stay level with the other strips.
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+            ChannelStripTitle(text: label, minimumScale: Self.labelMinimumScale)
                 .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(Self.labelMinimumScale)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
                 .background(
@@ -1610,10 +1607,8 @@ struct InputChannelStripView: View {
     var body: some View {
         VStack(spacing: 3) {
             // Channel label — styled prominently with background pill
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+            ChannelStripTitle(text: label)
                 .foregroundStyle(.primary)
-                .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
                 .background(
@@ -1764,7 +1759,7 @@ struct InputChannelStripView: View {
                         peak: resolvedMeterPeakHold,
                         label: "",
                         height: 200,
-                        width: hasSideControl ? 10 : 14,
+                        width: ChannelStripStandard.monoMeterWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -1773,7 +1768,7 @@ struct InputChannelStripView: View {
                         onClear: appState.map { state in { state.clearMeters() } }
                     )
                 } else {
-                    LEDMeterView.emptyScaledLane(height: 200, width: hasSideControl ? 10 : 14)
+                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.monoMeterWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)

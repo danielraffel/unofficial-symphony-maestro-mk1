@@ -1266,3 +1266,37 @@ extension View {
         menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
     }
 }
+
+// MARK: - Channel strip standard
+
+/// The sizes every channel strip shares (Input, Output, Mixer, and the
+/// digital pair columns), so like things are the same size on every page
+/// (owner, 2026-12-16).
+enum ChannelStripStandard {
+    /// Strip title: 11 pt bold rounded.
+    static let titleFont = Font.system(size: 11, weight: .bold, design: .rounded)
+    /// One meter bar for one channel, with or without a trim fader or gain
+    /// knob beside it.
+    static let monoMeterWidth: CGFloat = 10
+}
+
+/// A strip's title at the standard size. It is only made smaller when the
+/// name does not fit at full size ("SPDIF Opt 1/2" on a pair column):
+/// `minimumScaleFactor` by itself let titles that fit be drawn smaller than
+/// the strips beside them (ADAT pairs and Mixer strips, macOS 26).
+struct ChannelStripTitle: View {
+    let text: String
+    /// The smallest scale for a name that does not fit; 1 truncates instead.
+    var minimumScale: CGFloat = 1
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            title.fixedSize()
+            title.minimumScaleFactor(minimumScale)
+        }
+    }
+
+    private var title: some View {
+        Text(text).font(ChannelStripStandard.titleFont).lineLimit(1)
+    }
+}

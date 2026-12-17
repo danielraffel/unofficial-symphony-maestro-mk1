@@ -1231,10 +1231,8 @@ struct MixerView: View {
     @ViewBuilder
     private var masterStripBody: some View {
     VStack(spacing: 3) {
-        Text("Master")
-            .font(.system(size: 11, weight: .bold, design: .rounded))
+        ChannelStripTitle(text: "Master")
             .foregroundStyle(.primary)
-            .lineLimit(1)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
             .background(
@@ -1837,11 +1835,8 @@ struct MixerChannelStripView: View {
             // channel list once from the boards' channel counts, whatever the
             // rate or format (`SymphonyIOMixer.cpp:142-152`), so the channel
             // and its 0xB0-0xB3 ID stay; only its name changes.
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+            ChannelStripTitle(text: label, minimumScale: 0.7)
                 .foregroundStyle(isSelected ? .white : .primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
                 .opacity(CardLayout.isNotApplicable(label) && !isSelected ? 0.45 : 1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)

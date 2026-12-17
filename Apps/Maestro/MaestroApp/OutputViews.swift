@@ -1918,10 +1918,8 @@ struct OutputChannelStripView: View {
     var body: some View {
         VStack(spacing: 3) {
             // Channel label pill
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+            ChannelStripTitle(text: label)
                 .foregroundStyle(.primary)
-                .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
                 .background(
@@ -2000,7 +1998,7 @@ struct OutputChannelStripView: View {
                         peak: resolvedMeterPeakHold,
                         label: "",
                         height: 200,
-                        width: showTrims ? 10 : 14,
+                        width: ChannelStripStandard.monoMeterWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -2011,7 +2009,7 @@ struct OutputChannelStripView: View {
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
                           + "-48 to 0 dBfs. It does not show the analog output level.")
                 } else {
-                    LEDMeterView.emptyScaledLane(height: 200, width: showTrims ? 10 : 14)
+                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.monoMeterWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
