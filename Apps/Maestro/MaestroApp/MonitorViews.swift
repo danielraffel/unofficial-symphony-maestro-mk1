@@ -331,7 +331,7 @@ struct MonitorToolbarView: View {
             let label = speaker ? "Speaker" : output.label(speakerMode: 0)
             HStack(spacing: 4) {
                 muteButton(icon: speaker ? (muted ? "speaker.slash.fill" : "speaker.wave.2.fill") : (muted ? "headphones.slash" : "headphones"),
-                           muted: muted, wide: speaker) {
+                           muted: muted) {
                     page.toggleToolbarMute(output)
                 }
                 .maestroHelp("\(label): " + (muted ? "Unmute" : "Mute"))
@@ -369,8 +369,7 @@ struct MonitorToolbarView: View {
             HStack(spacing: 4) {
                 muteButton(
                     icon: appState.speakerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    muted: appState.speakerMuted,
-                    wide: true
+                    muted: appState.speakerMuted
                 ) {
                     guard !appState.hardwareWritesSuspended else { return }
                     appState.speakerMuted.toggle()
@@ -552,11 +551,13 @@ struct MonitorToolbarView: View {
 
     // MARK: - Mute Button
 
-    private func muteButton(icon: String, muted: Bool, wide: Bool = false, action: @escaping () -> Void) -> some View {
+    private func muteButton(icon: String, muted: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 12))
-                .frame(width: wide ? 34 : 26, height: 22)
+                // One width for the speaker and both headphones, so the row
+                // lines up; the widest icon (the speaker with waves) is 18.
+                .frame(width: 28, height: 22)
                 .background(RoundedRectangle(cornerRadius: 4).fill(muted ? Color.red.opacity(0.25) : Color.gray.opacity(0.15)))
         }
         .buttonStyle(.plain)
