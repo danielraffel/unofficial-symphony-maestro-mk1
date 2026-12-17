@@ -478,7 +478,18 @@ struct SidebarView: View {
                 .listRowBackground(Color.clear)
             }
 
-            Section("Controls") {
+            // "Controls" is an ordinary row, not the section's header: macOS
+            // collapses a sidebar section when its header is clicked (the
+            // collapsible modifier did not stop it in 0.9.50's first build),
+            // and collapsing this one hides every page.
+            Section {
+                Text("Controls")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 14)
+                    .selectionDisabled(true)
+                    .listRowSeparator(.hidden)
+                    .accessibilityAddTraits(.isHeader)
                 ForEach(NavigationArea.visible(forControlOnly: appState.isControlOnlyUnit)) { area in
                     // Every icon gets the same centred slot so the labels line up,
                     // wide enough for hifireceiver (much wider than the other
@@ -493,9 +504,6 @@ struct SidebarView: View {
                         .tag(area)
                 }
             }
-            // The only navigation there is: collapsing it would hide every
-            // page, App Settings included.
-            .collapsible(false)
         }
         .listStyle(.sidebar)
         .modifier(SidebarScrollBehavior())
