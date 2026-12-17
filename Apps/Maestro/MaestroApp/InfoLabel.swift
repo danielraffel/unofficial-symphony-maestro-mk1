@@ -55,6 +55,11 @@ enum SettingsInfoText {
         "**Ready**: the unit is running on its clock source. On **Internal** it is always Ready.",
         "**Clock Mismatch**: the source it should follow (Word Clock, a digital input, or Loop Sync from the other unit) has no usable signal, or runs at another sample rate. Check the cable and that both ends are set to the same rate.",
     ]
+    static let openRecentSetup = [
+        "A setup file holds the whole unit: mixer, routing, inputs, outputs and names. You make one with **File › Save** or **Save As**, and load one with **File › Open Preset**.",
+        "With this on, Maestro reopens the last setup file you saved or opened when it starts, once the unit is ready. Speaker and headphone level and mute stay as they are.",
+        "This is not the presets on the Input and Output Routing pages.",
+    ]
     static let autoSwitch = [
         "When you plug the Symphony in or turn it on, Maestro makes it your Mac's sound output, so you don't have to pick it in the Sound menu. The input is left as it is.",
         "**ThunderBridge or PCIe**: the Symphony's device, once the unit answers. **USB**: the device chosen in **Preferred USB output** below.",

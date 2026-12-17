@@ -159,7 +159,9 @@ struct ControlOnlyRack: View {
             if strips.contains(where: { $0[.trim] != nil }) {
                 HStack {
                     Button(showTrims ? "Hide Trims" : "Show Trims") { showTrims.toggle() }
+                        .maestroHelp("Show or hide the Trim faders on every strip.")
                     Button("Reset Trims") { confirmReset = true }
+                        .maestroHelp("Reset Trims — sets every trim on this page to 0.0 dB and changes nothing else.")
                 }
                 .buttonStyle(.bordered).controlSize(.small)
                 .padding(.horizontal, 16).padding(.vertical, 6)
@@ -261,7 +263,7 @@ struct ControlOnlyRack: View {
                 } else { monitorColumn }
             }
             if !coax.isEmpty {
-                if monitorShown { Divider().opacity(0.4) }
+                if monitorShown { RackDivider() }
                 DigitalCoaxColumn(isInput: area == .input) {
                     ForEach(coax) { row in coaxMenu(row) }
                 }
@@ -271,7 +273,7 @@ struct ControlOnlyRack: View {
                 let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
                 ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
                     // As the Output page: none before the first digital pair.
-                    if index > 0 || coax.isEmpty { Divider().opacity(0.4) }
+                    if index > 0 || coax.isEmpty { RackDivider() }
                     ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
                         .rackCardRounding(leading: index == 0 && !coax.isEmpty)
                         .opacity(page.state.controlOnlyMetersUnavailable ? 0 : 1)

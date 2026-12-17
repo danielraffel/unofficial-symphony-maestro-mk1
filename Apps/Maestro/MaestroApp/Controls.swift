@@ -1215,7 +1215,7 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     var body: some View {
         ForEach(indices) { item in
             before(item)
-            if item.id != indices.first?.id { Divider().opacity(0.4) }
+            if item.id != indices.first?.id { RackDivider() }
             strip(item)
                 .rackCardRounding(trailing: sectionFollows && item.id == indices.last?.id)
         }
@@ -1371,5 +1371,16 @@ struct ChannelRackCardFill: View {
             // 2026-12-16).
             .fill(colorScheme == .light ? Color(.controlBackgroundColor)
                                         : Color.white.opacity(0.045))
+    }
+}
+
+/// The line between rack columns on the Input, Output and Mixer pages. A
+/// plain Divider at 0.4 all but vanished in the macOS 26 style, while the
+/// Mixer's own line (this colour) stayed visible (owner, 2026-12-16).
+struct RackDivider: View {
+    var body: some View {
+        Divider().hidden()
+            .overlay(Rectangle().fill(Color(nsColor: .separatorColor).opacity(0.4)))
+            .accessibilityHidden(true)
     }
 }

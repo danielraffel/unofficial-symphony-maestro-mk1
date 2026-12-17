@@ -39,6 +39,7 @@ struct SymphonyCardInputRoutingView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .maestroHelp("Put Input Routing back to the default: each software input records the matching hardware input.")
                 .disabled(!appState.routingHardwareAvailable)
                 .routingResetPrompt($resetPrompt) {
                     Task {

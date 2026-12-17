@@ -419,7 +419,7 @@ struct AudioOutputControlsView: View {
                         let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: false).first(where: { $0.first == i + 1 }) {
-                            Divider().opacity(0.4)
+                            RackDivider()
                             ConverterUnitLabelColumn(range: range, input: false,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
@@ -463,7 +463,7 @@ struct AudioOutputControlsView: View {
 
                     // DIGITAL section — SPDIF Coax Mirrors + ADAT output pair meters
                     if hasDigitalIO && !channels.isEmpty {
-                        Divider().opacity(0.4)
+                        RackDivider()
 
                         DigitalCoaxColumn(isInput: false) {
 
@@ -477,7 +477,7 @@ struct AudioOutputControlsView: View {
                         // not end in a line.
                         let digOutPairs = digitalOutputPairs
                         ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 { Divider().opacity(0.4) }
+                            if index > 0 { RackDivider() }
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
@@ -495,7 +495,7 @@ struct AudioOutputControlsView: View {
                         }
                     }
                     if let section = appState.port2ConverterSection {
-                        Divider().opacity(0.4)
+                        RackDivider()
                         Port2ConverterSectionView(
                             section: section,
                             direction: .output,

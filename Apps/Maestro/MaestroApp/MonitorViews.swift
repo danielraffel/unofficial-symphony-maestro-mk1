@@ -44,6 +44,7 @@ struct StatusBarClock {
 /// Evidence: `og_source/maestro2/App/Views/APMaestroFullViewWindow.m` — toolbar items
 struct StatusBarView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var clockLocked: Bool = false
     @State private var clockSourceDisplayName: String = "Internal"
     @State private var sampleRate: Double?
@@ -173,7 +174,15 @@ struct StatusBarView: View {
         .onChange(of: appState.portStatusMessage == nil) { _, gone in
             if gone { showPortMessageInfo = false }
         }
-        .background(.bar)
+        // Its own band between the toolbar and the page: darker than the
+        // page in dark, as before; in light a grey between the white toolbar
+        // and the page, which the system bar material no longer gave in the
+        // macOS 26 style (owner, 2026-12-16).
+        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor)
+                                         : Color(nsColor: .underPageBackgroundColor).mix(with: .black, by: 0.04))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color(nsColor: .separatorColor).opacity(0.5)).frame(height: 1)
+        }
         .task(id: statusSourceID) {
             if !appState.isControlOnlyUnit { await observeStatus() }
         }

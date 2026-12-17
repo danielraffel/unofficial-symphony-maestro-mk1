@@ -248,6 +248,7 @@ private struct AudioInputControlsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .maestroHelp("Show or hide the Trim faders on every analog input strip.")
                 .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
 
                 // Reset Trims is NOT gated on trims being visible — legacy only
@@ -338,7 +339,7 @@ private struct AudioInputControlsView: View {
                         let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: true).first(where: { $0.first == i + 1 }) {
-                            Divider().opacity(0.4)
+                            RackDivider()
                             ConverterUnitLabelColumn(range: range, input: true,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
@@ -482,7 +483,7 @@ private struct AudioInputControlsView: View {
                         // not end in a line.
                         let digPairs = digitalInputPairs
                         ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 { Divider().opacity(0.4) }
+                            if index > 0 { RackDivider() }
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),
@@ -500,7 +501,7 @@ private struct AudioInputControlsView: View {
                         }
                     }
                     if let section = appState.port2ConverterSection {
-                        Divider().opacity(0.4)
+                        RackDivider()
                         Port2ConverterSectionView(
                             section: section,
                             direction: .input,

@@ -429,14 +429,20 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         // and again after a brief delay (SwiftUI may rebuild items).
         DispatchQueue.main.async { self.removeGlassBacking(from: view) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.removeGlassBacking(from: view) }
+        for delay in [0.5, 1.0, 2.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.removeGlassBacking(from: view) }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            guard let coordinator, coordinator.observer == nil,
-                  let toolbar = view.window?.toolbar else { return }
+            guard let coordinator, coordinator.observer == nil, let window = view.window else { return }
+            // After every window update, not only when an item is added: the
+            // sidebar button got its capsule back at launch after the first
+            // passes and kept it until clicked (owner, 2026-12-16). The pass
+            // only touches items still bordered, so it is cheap.
             coordinator.observer = NotificationCenter.default.addObserver(
-                forName: NSToolbar.willAddItemNotification, object: toolbar, queue: .main
+                forName: NSWindow.didUpdateNotification, object: window, queue: .main
             ) { [weak view] _ in
                 guard let view else { return }
-                DispatchQueue.main.async { self.removeGlassBacking(from: view) }
+                MainActor.assumeIsolated { self.removeGlassBacking(from: view) }
             }
         }
     }
@@ -446,10 +452,10 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         // The automatic sidebar titlebar separator can appear through the window
         // buttons while scrolling. The persistent status bar already divides the
         // detail toolbar from its content, so no additional titlebar line is needed.
-        window.titlebarSeparatorStyle = .none
+        if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         guard let toolbar = window.toolbar else { return }
         for item in toolbar.items {
-            if item.isBordered { item.isBordered = false }
+            if item.isBordered { item.isBordered = false; item.view?.needsDisplay = true }
             if let group = item as? NSToolbarItemGroup {
                 for subItem in group.subitems {
                     if subItem.isBordered { subItem.isBordered = false }
@@ -541,8 +547,8 @@ struct SidebarView: View {
         // focus, and Maestro's pages never take it. Pages have their keyboard
         // shortcuts; the arrow keys no longer move between them (owner,
         // 2026-12-16).
-        .onChange(of: appState.selectedArea) { _, _ in SidebarFocus.release() }
-        .onAppear { SidebarFocus.release(after: 0.3) }
+        .background(SidebarFocus.Configurator())
+        .onAppear { SidebarFocus.installArrowKeys(appState) }
         .navigationTitle("Maestro")
         // Wide enough by default for the longest badge, "ThunderBridge
         // Connected"; it can still be dragged down to the minimum.
@@ -732,15 +738,57 @@ struct DetailView: View {
     }
 }
 
-/// Hands keyboard focus back from the sidebar's list, so its selection is
-/// drawn grey. Only the list's own focus is released, never a text field's.
+/// The sidebar's list never takes keyboard focus, so its selection is
+/// always the quiet grey of Finder and Photos, with no blue flash on a click.
+/// The up and down arrow keys still move between pages, handled here, unless
+/// a text field or a page that uses them has focus (owner, 2026-12-16).
 @MainActor
 enum SidebarFocus {
-    static func release(after delay: TimeInterval = 0) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
-                  window.firstResponder is NSTableView else { return }
-            window.makeFirstResponder(nil)
+    private static var arrowMonitor: Any?
+
+    static func installArrowKeys(_ appState: AppState) {
+        guard arrowMonitor == nil else { return }
+        arrowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak appState] event in
+            guard let appState, event.keyCode == 125 || event.keyCode == 126,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                  let window = event.window, window === mainWindow, window.attachedSheet == nil,
+                  !(window.firstResponder is NSText), !(window.firstResponder is NSTextField)
+            else { return event }
+            let pages = NavigationArea.allCases
+            guard let i = pages.firstIndex(of: appState.selectedArea) else { return event }
+            let next = i + (event.keyCode == 125 ? 1 : -1)
+            guard pages.indices.contains(next) else { return nil }
+            appState.selectedArea = pages[next]
+            return nil
+        }
+    }
+
+    /// The window holding the sidebar; other windows (Help) keep their keys.
+    fileprivate static weak var mainWindow: NSWindow?
+
+    /// Finds the sidebar's table (the one at the window's leading edge) and
+    /// makes it refuse first responder.
+    struct Configurator: NSViewRepresentable {
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            for delay in [0.0, 0.3, 1.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak view] in apply(from: view) }
+            }
+            return view
+        }
+        func updateNSView(_ nsView: NSView, context: Context) {}
+
+        private func apply(from view: NSView?) {
+            guard let window = view?.window, let root = window.contentView else { return }
+            SidebarFocus.mainWindow = window
+            for table in tables(in: root) where table.convert(table.bounds, to: nil).minX < 40 {
+                table.refusesFirstResponder = true
+                if window.firstResponder === table { window.makeFirstResponder(nil) }
+            }
+        }
+
+        private func tables(in view: NSView) -> [NSTableView] {
+            (view as? NSTableView).map { [$0] } ?? view.subviews.flatMap(tables)
         }
     }
 }
