@@ -252,7 +252,7 @@ struct ControlOnlyRack: View {
             }
             if area == .output {
                 if page.unit.supportsMonitor {
-                    Divider().opacity(0.4)
+                    // As the Output page: no divider after the last strip.
                     AudioOutputControlsView(appState: page.state, monitorFor: page)
                 } else { monitorColumn }
             }
@@ -267,8 +267,9 @@ struct ControlOnlyRack: View {
             }
             if page.unit.supportsMeters, let layout = page.layout {
                 let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
-                ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
-                    Divider().opacity(0.4)
+                ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
+                    // As the Output page: none before the first digital pair.
+                    if index > 0 || area == .input || coax.isEmpty { Divider().opacity(0.4) }
                     ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
                         .opacity(page.state.controlOnlyMetersUnavailable ? 0 : 1)
                 }

@@ -452,9 +452,11 @@ struct AudioOutputControlsView: View {
 
                     // Speaker / HP section — inline after analog strips, no header
                     // Gate on !channels.isEmpty so monitor+digital don't flash before analog strips render.
+                    // No divider at a section boundary: none after the last
+                    // analog strip, none before the first digital pair
+                    // (owner, 2026-12-16, to try). Dividers stay between like
+                    // columns, and between the monitor and DIGITAL columns.
                     if !channels.isEmpty {
-                        Divider().opacity(0.4)
-
                         outputMonitorSection
                     }
 
@@ -475,7 +477,7 @@ struct AudioOutputControlsView: View {
                         // not end in a line.
                         let digOutPairs = digitalOutputPairs
                         ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
-                            Divider().opacity(0.4)
+                            if index > 0 { Divider().opacity(0.4) }
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),

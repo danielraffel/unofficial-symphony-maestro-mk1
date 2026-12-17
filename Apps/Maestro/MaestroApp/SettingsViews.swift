@@ -325,6 +325,7 @@ struct DeviceSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .settingsFormLeading()
         .navigationTitle("Device Settings")
     }
 
@@ -2388,6 +2389,26 @@ struct AppSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .settingsFormLeading()
         .navigationTitle("App Settings")
     }
 }
+
+extension View {
+    /// Starts a settings form at the window's leading edge, where every other
+    /// page and the status bar start, instead of centring it (owner,
+    /// 2026-12-16). A grouped form is at most `settingsFormWidth` wide and
+    /// insets its sections by 20 pt, which puts the section titles under the
+    /// status bar's clock name. The spare width goes after the form.
+    func settingsFormLeading() -> some View {
+        GeometryReader { proxy in
+            self
+                .contentMargins(.leading, 0, for: .scrollContent)
+                .contentMargins(.trailing, max(0, proxy.size.width - settingsFormWidth - 40),
+                                for: .scrollContent)
+        }
+    }
+}
+
+/// The width macOS gives a centred grouped form's sections in this window.
+private let settingsFormWidth: CGFloat = 704

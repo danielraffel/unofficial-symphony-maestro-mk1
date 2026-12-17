@@ -1290,9 +1290,16 @@ struct ChannelStripTitle: View {
     var minimumScale: CGFloat = 1
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            title.fixedSize()
-            title.minimumScaleFactor(minimumScale)
+        // The hidden full-size line fixes the row's height: a name drawn
+        // smaller or truncated must not make its strip shorter than the
+        // strips beside it (a long Mixer label did; owner, 2026-12-16).
+        ZStack {
+            Text("Xg").font(ChannelStripStandard.titleFont).lineLimit(1).hidden()
+                .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                title.fixedSize()
+                title.minimumScaleFactor(minimumScale).truncationMode(.tail)
+            }
         }
     }
 

@@ -306,7 +306,6 @@ struct MixerView: View {
             ZStack(alignment: .topLeading) {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
-                    Spacer().frame(width: 7)
                     // Input channel strips (filtered by visibility)
                     ForEach(Array(0..<min(editor.channels.count, channelCount)), id: \.self) { i in
                         if isChannelVisible(i) {
@@ -413,17 +412,21 @@ struct MixerView: View {
                     .frame(width: 116)
                     .padding(.vertical, 4)
                     .padding(.horizontal, 5)
-                    .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.4))
-                            .frame(width: 1)
-                    }
+                    // Master is the last strip: the strips' card, as tall as
+                    // they are, and no divider after it, as there is none
+                    // before the first (owner, 2026-12-16).
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .channelRackCard()
                     .id(MixerLevelReadout.master)
                 }
                 // Keep the scroll content at its intrinsic strip height. A
                 // max-height frame here makes Divider stretch to the window
                 // bottom and leaves Master visually floating above the others.
                 .fixedSize(horizontal: false, vertical: true)
+                // One rounded panel, with the same margin after the last
+                // strip as before the first.
+                .channelRack()
+                .padding(.horizontal, 7)
                 // Same sizing as the Input page, so the scroll bar sits flush
                 // with the bottom of the window as it does there: fill the
                 // page (the scroll view then spans the full height), with
@@ -1835,7 +1838,7 @@ struct MixerChannelStripView: View {
             // channel list once from the boards' channel counts, whatever the
             // rate or format (`SymphonyIOMixer.cpp:142-152`), so the channel
             // and its 0xB0-0xB3 ID stay; only its name changes.
-            ChannelStripTitle(text: label, minimumScale: 0.7)
+            ChannelStripTitle(text: label)
                 .foregroundStyle(isSelected ? .white : .primary)
                 .opacity(CardLayout.isNotApplicable(label) && !isSelected ? 0.45 : 1)
                 .frame(maxWidth: .infinity)
@@ -2117,13 +2120,12 @@ struct MixerChannelStripView: View {
         .frame(width: stereoFader ? 116 : 80)
         .padding(.vertical, 4)
         .padding(.horizontal, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
-        )
+        // The same square card and the same divider as the Input and Output
+        // racks (the Mixer's line was heavier; owner, 2026-12-16).
+        .channelRackCard()
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(Color.primary.opacity(0.4))
+                .fill(Color(nsColor: .separatorColor).opacity(0.4))
                 .frame(width: 1)
         }
     }
