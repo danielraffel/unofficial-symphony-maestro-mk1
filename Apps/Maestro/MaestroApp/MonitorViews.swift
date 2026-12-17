@@ -75,8 +75,14 @@ struct StatusBarView: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text(clock.rateText)
-                    .font(.system(size: 11, design: .monospaced))
+                // A slot as wide as the widest rate, so the divider after it
+                // stays put at every rate and the routing pages' Hardware
+                // column can start under it (owner, 2026-12-17).
+                ZStack(alignment: .leading) {
+                    Text("176.4 kHz").hidden()
+                    Text(clock.rateText)
+                }
+                .font(.system(size: 11, design: .monospaced))
             }
             .contentShape(Rectangle())
             .maestroHelp(appState.isControlOnlyUnit ? "Sample rate measured by the Symphony I/O." : "Sample Rate. Change it in Device Settings > Clock.")
@@ -563,7 +569,8 @@ struct MonitorToolbarView: View {
         RotaryKnobView(value: value, range: -64...0, step: 1, label: "", unit: "dB",
                        size: 28, defaultValue: -20,
                        arcColor: muted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
-                       externalReadout: true, onUserChange: onUserChange, onDragStateChange: onDragStateChange)
+                       externalReadout: true, omitsEmptyLabel: true,
+                       onUserChange: onUserChange, onDragStateChange: onDragStateChange)
     }
 
     // MARK: - Mute Button

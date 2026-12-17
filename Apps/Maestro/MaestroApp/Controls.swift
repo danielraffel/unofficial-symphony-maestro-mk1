@@ -232,6 +232,12 @@ enum RackPalette {
     static let page = dynamic(dark: 0x1E1E1F, light: 0xCFCFCF)
     /// The status bar band: a shade off the page.
     static let band = dynamic(dark: 0x262628, light: 0xC6C6C6)
+    /// The Speaker/Headphone and DIGITAL panel between the strip groups: a
+    /// shade set back from the strips, so it does not read as another strip.
+    static let controlPanel = dynamic(dark: 0x262628, light: 0xC8C8C8)
+    /// Lines inside that panel: as clear against it as the strip dividers
+    /// are against the strips.
+    static let panelDivider = dynamic(dark: 0x323235, light: 0xBBBBBB)
     static let strip = dynamic(dark: 0x313133, light: 0xDEDEDE)
     static let divider = dynamic(dark: 0x242426, light: 0xC4C4C4)
     /// Outline round the sections between strips, which sit on the page.
@@ -340,6 +346,10 @@ struct RotaryKnobView: View {
     /// widen the column: labels of different lengths then start at the same
     /// place (the Output page's Speaker and Headphone knobs; owner, 2026-12-16).
     var leadingLabel: Bool = false
+    /// When true and `label` is empty, no title line is reserved above the
+    /// knob, so its circle centres in its frame (the toolbar knobs, which sat
+    /// below the centre of the buttons beside them; owner, 2026-12-17).
+    var omitsEmptyLabel: Bool = false
     /// Called only when the USER moves the knob (not on external binding updates).
     /// Use this instead of onChange(of: value) to avoid double-writes when the binding
     /// is updated externally (e.g. volume keys changing speakerLevel during a drag).
@@ -382,13 +392,17 @@ struct RotaryKnobView: View {
     private var centerAngle: Double { -90 }
 
     var body: some View {
-        VStack(spacing: 2) {
+        VStack(alignment: leadingLabel ? .leading : .center, spacing: 2) {
+            if !(omitsEmptyLabel && label.isEmpty) {
             Text(label)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(.secondary)
+                // A leading label is a section title (Speaker, Headphone 1),
+                // set like "Digital" (`ControlPanelTitle`).
+                .font(leadingLabel ? ControlPanelTitle.font : .system(size: 9, weight: .medium))
+                .foregroundStyle(leadingLabel ? AnyShapeStyle(ControlPanelTitle.color) : AnyShapeStyle(.secondary))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(width: leadingLabel ? size : nil, alignment: .leading)
+            }
 
             ZStack {
                 // Background track (gray arc)
@@ -528,41 +542,53 @@ struct RotaryKnobView: View {
             // Value readout — double-click to edit, text pre-selected
             if !externalReadout {
                 if isEditing {
-                    TextField("", text: $editText)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(width: size + 8)
-                        .multilineTextAlignment(.center)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            if let parsed = Double(editText) {
-                                value = min(max(parsed, range.lowerBound), range.upperBound)
-                                value = (value / step).rounded() * step
-                            }
-                            isEditing = false
-                        }
-                        .onExitCommand { isEditing = false }
-                        .onAppear {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
-                            }
-                        }
+                    editField.frame(width: size + 8)
                 } else {
                     Text(formatValue())
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(ReadoutType.value)
                         .foregroundStyle(isDragging ? .primary : .secondary)
-                        .onTapGesture(count: 2) {
-                            editText = String(format: step >= 1 ? "%.0f" : "%.1f", value)
-                            isEditing = true
-                        }
+                        .onTapGesture(count: 2) { beginEditing() }
                 }
             }
         }
-        .frame(width: size + 16)
+        // With a leading label the label, knob and value all start at the
+        // column's edge, in line with the controls below (owner, 2026-12-17).
+        .frame(width: leadingLabel ? nil : size + 16, alignment: leadingLabel ? .leading : .center)
         .resolvingFaceScheme(into: $faceScheme)
     }
 
     /// The face is larger when it carries a value, so the number fits.
     private var faceDiameter: CGFloat { size * (faceText == nil ? 0.6 : 0.68) }
+
+    private func beginEditing() {
+        editText = String(format: step >= 1 ? "%.0f" : "%.1f", value)
+        isEditing = true
+    }
+
+    private var editField: some View {
+        TextField("", text: $editText)
+            .font(ReadoutType.value)
+            .multilineTextAlignment(.center)
+            .textFieldStyle(.roundedBorder)
+            .onSubmit {
+                // A typed value goes to the unit like a drag does; before,
+                // it only changed the knob (owner, 2026-12-17).
+                if let parsed = Double(editText) {
+                    let oldValue = value
+                    value = min(max(parsed, range.lowerBound), range.upperBound)
+                    value = (value / step).rounded() * step
+                    onUserChange?(value)
+                    onUserChangeWithOld?(oldValue, value)
+                }
+                isEditing = false
+            }
+            .onExitCommand { isEditing = false }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                }
+            }
+    }
 
     private func formatValue() -> String {
         let numStr = step >= 1 ? String(format: "%.0f", value) : String(format: "%.1f", value)
@@ -686,7 +712,7 @@ struct FaderView: View {
             if !externalReadout {
                 if isEditing {
                     TextField("", text: $editText)
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(ReadoutType.value)
                         .frame(width: 40)
                         .multilineTextAlignment(.center)
                         .textFieldStyle(.roundedBorder)
@@ -705,7 +731,7 @@ struct FaderView: View {
                         }
                 } else {
                     Text(String(format: step >= 1 ? "%.0f" : "%.1f", value))
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .font(ReadoutType.value.weight(.medium))
                         .foregroundStyle(isDragging ? .primary : .secondary)
                         .lineLimit(1)
                         .frame(width: 40)
@@ -1400,18 +1426,20 @@ struct DigitalCoaxColumn<Menus: View>: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Text("DIGITAL")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .foregroundStyle(.primary)
+            // A section label set like "Speaker", not a strip's name box,
+            // and starting where the SPDIF labels and menus do.
+            Text("Digital")
+                .font(ControlPanelTitle.font)
+                .foregroundStyle(ControlPanelTitle.color)
                 .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+                .frame(maxWidth: .infinity, alignment: .leading)
             menus()
         }
-        .frame(width: isInput ? 96 : 110)
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // The menus' own width, so everything starts at one edge, 10 pt from
+        // the panel's edge and line like the Speaker controls (owner, 2026-12-17).
+        .frame(width: isInput ? 90 : 100)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
     }
 }
 
@@ -1548,6 +1576,8 @@ struct ChannelRackCardFill: View {
 /// 0.4; dark needs the full separator colour or the line matches the strips.
 struct RackDivider: View {
     @Environment(\.colorScheme) private var colorScheme
+    /// Replaces the strip divider colour (the control panel's own lines).
+    var color: Color? = nil
 
     static func color(_ scheme: ColorScheme) -> Color {
         RackPalette.divider
@@ -1555,7 +1585,7 @@ struct RackDivider: View {
 
     var body: some View {
         Divider().hidden()
-            .overlay(Rectangle().fill(Self.color(colorScheme)))
+            .overlay(Rectangle().fill(color ?? Self.color(colorScheme)))
             .accessibilityHidden(true)
     }
 }
@@ -1569,11 +1599,13 @@ private struct RackSectionOutline: ViewModifier {
     func body(content: Content) -> some View {
         content
             .frame(maxHeight: .infinity, alignment: .top)
+            // Its own tone and room on either side, so it reads as the unit's
+            // controls rather than one more channel strip (owner, 2026-12-17).
+            .background(RackPalette.controlPanel,
+                        in: RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius))
             .overlay(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)
-                .strokeBorder(RackPalette.outline, lineWidth: 1))
-            // A gap to the strip groups on either side, so the outline does
-            // not touch them (owner, 2026-12-17).
-            .padding(.horizontal, ChannelRackStyle.groupGap)
+                .strokeBorder(RackPalette.outline.opacity(0.5), lineWidth: 0.5))
+            .padding(.horizontal, ChannelRackStyle.sectionGap)
     }
 }
 
@@ -1642,9 +1674,19 @@ extension EnvironmentValues {
 
 /// The corner radius of the channel strip racks, also used for the outer
 /// corners of the routing grid headers (owner, 2026-12-17).
+/// Section titles on the Speaker/Headphone and DIGITAL panel: a step above
+/// the small grey item labels ("SPDIF Coax 1-2 Mirrors") they head
+/// (owner, 2026-12-17).
+enum ControlPanelTitle {
+    static let font = Font.system(size: 10, weight: .semibold)
+    static let color = Color.primary.opacity(0.8)
+}
+
 enum ChannelRackStyle {
     static let cornerRadius: CGFloat = 6
     /// The space between groups of strips and the outlined sections: the
     /// strips' own inner horizontal padding.
     static let groupGap: CGFloat = 5
+    /// Space on either side of the Speaker/Headphone and DIGITAL panel.
+    static let sectionGap: CGFloat = 12
 }

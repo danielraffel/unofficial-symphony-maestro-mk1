@@ -425,8 +425,8 @@ struct MixerView: View {
                     // Stereo master needs room for two faders, the scale, and
                     // both meters without painting into the next strip.
                     .frame(width: 124)
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 5)
+                    // The same inset on all four sides (owner, 2026-12-17).
+                    .padding(5)
                     // Master is the last strip: the strips' card, as tall as
                     // they are, and no divider after it, as there is none
                     // before the first (owner, 2026-12-16).
@@ -2155,8 +2155,8 @@ struct MixerChannelStripView: View {
         // pages (owner, 2026-12-16): one fader, scale and one bar are 80 pt;
         // one fader and two bars 98; two faders and two bars 122.
         .frame(width: stereoFader ? 124 : (resolvedMeters.right != nil ? 100 : 80))
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // The same inset on all four sides (owner, 2026-12-17).
+        .padding(5)
         // The same square card and the same divider as the Input and Output
         // racks (the Mixer's line was heavier; owner, 2026-12-16).
         .channelRackCard()

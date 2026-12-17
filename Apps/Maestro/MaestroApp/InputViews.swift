@@ -1287,8 +1287,8 @@ struct ADATStereoPairView: View {
             }
         }
         .frame(width: 70)
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // The same inset on all four sides (owner, 2026-12-17).
+        .padding(5)
         // An "N.A." pair carries nothing at this rate or format. It stays, as
         // in the original (Maestro 2.10.5, bug 11832), faded so it reads as
         // inactive. The strip has no controls, so it sends nothing.
@@ -1848,8 +1848,8 @@ struct InputChannelStripView: View {
 
         }
         .frame(width: 112)
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // The same inset on all four sides (owner, 2026-12-17).
+        .padding(5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
             // Square, except beside a section (`rackCardRounding`); the rack

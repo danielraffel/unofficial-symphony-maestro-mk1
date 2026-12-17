@@ -468,7 +468,7 @@ struct AudioOutputControlsView: View {
                         HStack(alignment: .top, spacing: 0) {
                             outputMonitorSection
                             if hasDigitalIO {
-                                RackDivider()
+                                RackDivider(color: RackPalette.panelDivider)
                                 DigitalCoaxColumn(isInput: false) {
                                     if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
                                     if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
@@ -863,7 +863,7 @@ struct AudioOutputControlsView: View {
         VStack(spacing: 6) {
             if controlPage == nil || analogOutputStripCount > 0 {
                 speakerMonitorSection
-                Divider().opacity(0.3)
+                RackDivider(color: RackPalette.panelDivider)
             }
 
             // Headphone 1 section — level/mute via AppState for monitor panel sync
@@ -931,7 +931,7 @@ struct AudioOutputControlsView: View {
             }
             .symphonyOnly(converterVolumeKeys)
 
-            Divider().opacity(0.3)
+            RackDivider(color: RackPalette.panelDivider)
 
             // Headphone 2 section — level/mute via AppState for monitor panel sync
             VStack(spacing: 4) {
@@ -999,7 +999,9 @@ struct AudioOutputControlsView: View {
             .symphonyOnly(converterVolumeKeys)
         }
         .onDisappear { controlKnobs.end() }
-        .padding(.horizontal, 8)
+        // 10 pt from the panel's edge and from the line before DIGITAL, as
+        // DIGITAL's menus are (owner, 2026-12-17).
+        .padding(.horizontal, 10)
         .padding(.vertical, 6)
         // No strip fill: this is a section, not a channel strip, and has to
         // read differently from the strips beside it (owner, 2026-12-16).
@@ -2072,8 +2074,8 @@ struct OutputChannelStripView: View {
             }
         }
         .frame(width: 112)
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // The same inset on all four sides (owner, 2026-12-17).
+        .padding(5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
             // Square, except beside a section (`rackCardRounding`); the rack

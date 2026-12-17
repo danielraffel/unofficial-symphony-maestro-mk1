@@ -23,8 +23,10 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Calmer colours in dark and light,** the same on every page: one page colour, channel strips a little lighter than the page, and value boxes, labels and buttons in a matching darker shade. Light mode is less bright. Mute stays red and solo yellow in both.
 - **Faders are slimmer and no longer fill blue below the cap,** as on Apogee's original Maestro. Knobs are flatter, with a thinner pointer.
 - **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch.
-- **Values (levels, trims, meter peaks) use the system font** with even-width digits instead of a typewriter font.
-- **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid is one panel with all four corners rounded, the Software header filling the top-left corner. A route is marked with a check mark instead of an X.
+- **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with more room on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.
+- **Channel strips have the same inset on all four sides.**
+- **Values (levels, trims, meter peaks, the Speaker and Headphone levels) use the system font** with even-width digits instead of a typewriter font.
+- **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid's bottom corners are rounded like its top ones. The Software column is a little wider, so the Hardware column starts under the status bar's line before the clock source. A route is marked with a check mark instead of an X, and Identify is a plain text button like Reset Routing, coloured while the lights are on.
 
 **Channel strips**
 
@@ -32,7 +34,6 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Meters are the same width on the Input, Output and Mixer pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, the digital pairs' bars were narrower again, and the Mixer's were narrower than both. Mixer strips with two meters are a little wider to fit them.
 - **Input page with an 8 Mic Pre: less empty space under the meters,** and a faint empty box where a Mic or Instrument input has no digital reference setting, as under the Mixer's Master.
 - **The strips of a page are drawn as one panel,** with a line between strips from top to bottom, in dark as well as light. There is none after the Mixer's Master.
-- **The Speaker, Headphone and DIGITAL controls between the strips have a thin outline,** in the strips' line colour, with a small gap to the strips on either side, so they no longer float on the page.
 - **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs.
 - **Mixer: a strip's own label is centred in its box and ends in "…" when too long,** at full size. It no longer moves when you click into it to edit.
 - **Mixer: the same margin after Master as before the first strip,** and the mix shown (Mix 1 or Mix 2) is marked in grey instead of a bold blue button.
@@ -42,13 +43,15 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
 - **Input Routing and Output Routing: slightly larger text and cells,** and the grid at the same height on both pages. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
-- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly darker shade than the page, as in the original, and its sample rate has a plain waveform icon.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly darker shade than the page, as in the original, and its sample rate has a plain waveform icon. The sample rate keeps the same space at every rate, so the clock source no longer shifts when the rate changes.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 - **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline,** at launch as well as later.
+- **The Speaker and headphone knobs in the toolbar are level with the buttons beside them.** They sat a little low.
 - **The up and down arrow keys still move between pages** in the sidebar.
 
 **Fixes and text**
 
+- **Output page: a Speaker or Headphone level typed under its knob is now sent to the Symphony.** Before, it changed only the number on screen.
 - **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
 - **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
 - **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing, and **"Open the most recent setup file at launch"** has an info button that links there.

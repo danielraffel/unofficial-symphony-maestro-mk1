@@ -1566,10 +1566,17 @@ struct RoutingGridView: View {
         col < labels.count && labels[col].channels.isEmpty && CardLayout.isNotApplicable(labels[col].type)
     }
     private let numWidth: CGFloat = 44   // wide enough for "23-24" without wrapping
-    private let nameWidth: CGFloat = 96
+    private var nameWidth: CGFloat { Self.labelColumnWidth - numWidth }
     private let colHeaderHeight: CGFloat = 44
 
-    var labelWidth: CGFloat { numWidth + nameWidth }
+    /// The Software Inputs/Outputs column, the same on both routing pages.
+    /// It ends under the status bar's divider before the clock source, which
+    /// is 186.5 pt from the window's edge when the status reads "Ready" (its
+    /// sample rate has a slot of fixed width; measured from a render). With
+    /// the pages' 16 pt margin that leaves 170.5 pt (owner, 2026-12-17).
+    static let labelColumnWidth: CGFloat = 170.5
+
+    var labelWidth: CGFloat { Self.labelColumnWidth }
 
     /// A header cell with its top outer corners rounded like the strip racks.
     static func headerShape(leading: Bool, trailing: Bool) -> UnevenRoundedRectangle {
@@ -1579,23 +1586,10 @@ struct RoutingGridView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-          // The corner holds "Software Inputs/Outputs" over both header rows, so
-          // the grid is one rectangle with all four corners rounded like the
-          // strip racks (owner, 2026-12-17: the stepped corner looked unsettled).
-          HStack(alignment: .top, spacing: 0) {
-            Text(rowGroupLabel)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.primary)
-                .padding(.leading, 6)
-                .padding(.bottom, 8)
-                .frame(width: labelWidth, height: colHeaderHeight * 2, alignment: .bottomLeading)
-                .background(RackPalette.gridHeader)
-                .overlay(alignment: .trailing) {
-                    Rectangle().fill(RackPalette.gridLine).frame(width: 0.5)
-                }
-          VStack(alignment: .leading, spacing: 0) {
-            // ── Row 1: "Hardware Inputs/Outputs" ───────────────
+            // ── Row 1: blank left | "Hardware Inputs/Outputs" ───────────────
+            // Same height as colHeaderHeight so both header cells are the same visual weight.
             HStack(spacing: 0) {
+                Color.clear.frame(width: labelWidth, height: colHeaderHeight)
                 if columnGroups.isEmpty {
                     Text(colGroupLabel)
                         .font(.system(size: 11, weight: .semibold))
@@ -1604,7 +1598,7 @@ struct RoutingGridView: View {
                         .frame(width: CGFloat(columnCount) * cellSize, height: colHeaderHeight, alignment: .leading)
                         // Rounded on its outer corners only, as the strip
                         // racks; the edges that meet the grid stay square.
-                        .background(RackPalette.gridHeader)
+                        .background(RackPalette.gridHeader, in: Self.headerShape(leading: true, trailing: true))
                 } else {
                     // As the original's routing card: "Hardware Outputs" once,
                     // over the first device's block, and each device's own
@@ -1621,8 +1615,8 @@ struct RoutingGridView: View {
                         .padding(.leading, 6)
                         .frame(width: CGFloat(group.count) * cellSize, height: colHeaderHeight, alignment: .leading)
                         .background(RackPalette.gridHeader, in: Self.headerShape(
-                            leading: false, trailing: index == columnGroups.count - 1))
-                        .overlay(Self.headerShape(leading: false, trailing: index == columnGroups.count - 1)
+                            leading: index == 0, trailing: index == columnGroups.count - 1))
+                        .overlay(Self.headerShape(leading: index == 0, trailing: index == columnGroups.count - 1)
                             .stroke(RackPalette.gridLine, lineWidth: 0.5))
                     }
                 }
@@ -1632,6 +1626,13 @@ struct RoutingGridView: View {
             // Placing the row group label here (same row as column headers, above
             // first data row) matches the legacy Maestro 2 layout.
             HStack(spacing: 0) {
+                Text(rowGroupLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.leading, 6)
+                    .frame(width: labelWidth, height: colHeaderHeight, alignment: .leading)
+                    .background(RackPalette.gridHeader, in: Self.headerShape(leading: true, trailing: false))
+
                 ForEach(0..<columnCount, id: \.self) { col in
                     VStack(spacing: 1) {
                         // Show a compact dBFS meter bar above the label when levels are provided.
@@ -1666,10 +1667,9 @@ struct RoutingGridView: View {
                 }
             }
 
-          }
-          }
-
             // ── Grid rows ───────────────────────────────────────────────
+            // Bottom outer corners rounded like the top ones (owner, 2026-12-17).
+            VStack(spacing: 0) {
             ForEach(0..<rowCount, id: \.self) { row in
                 HStack(spacing: 0) {
                     // Number cell — bold, slightly darker background.
@@ -1735,8 +1735,10 @@ struct RoutingGridView: View {
                     }
                 }
             }
+            }
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: ChannelRackStyle.cornerRadius,
+                                              bottomTrailingRadius: ChannelRackStyle.cornerRadius))
         }
-        .clipShape(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius))
     }
 
     private func cellBackground(isActive: Bool, isHovered: Bool, row: Int, col: Int) -> Color {
