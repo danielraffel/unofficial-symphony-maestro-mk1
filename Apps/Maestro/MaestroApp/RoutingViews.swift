@@ -1757,7 +1757,9 @@ struct PresetMenuButton: View {
                 .font(.system(size: 12))
         }
         .menuStyle(.borderlessButton)
-        .frame(width: 24)
+        // Its own width: a fixed 24 pt squeezed the menu's chevron
+                // onto the icon. Sized like "Reset Defaults" on the Input page.
+                .fixedSize()
         .maestroHelp("Presets")
         .alert("Save Preset", isPresented: $showSaveAlert) {
             TextField("Preset Name", text: $newPresetName)

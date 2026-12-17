@@ -265,7 +265,9 @@ struct MixerView: View {
                         .font(.system(size: 11))
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 24)
+                // Its own width: a fixed 24 pt squeezed the menu's chevron
+                // onto the icon. Sized like "Reset Defaults" on the Input page.
+                .fixedSize()
                 .maestroHelp("Channel Visibility")
 
                 Spacer()
