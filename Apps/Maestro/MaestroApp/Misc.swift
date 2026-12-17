@@ -84,12 +84,11 @@ struct AboutView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
 
-                // Copies the WHOLE report - hardware and software - not just the two
-                // lines shown above. One button to point someone at beats "open System
-                // Setup and press both Copy buttons", which loses half the report.
+                // Copies the device and software report (`copyText`), not just the
+                // two lines shown above, the same as Device Settings › Info.
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(appState.diagnosticsText, forType: .string)
+                    NSPasteboard.general.setString(appState.copyText, forType: .string)
                     showCopied = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))

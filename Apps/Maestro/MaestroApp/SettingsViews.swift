@@ -1326,7 +1326,7 @@ struct DeviceSettingsView: View {
                         // report, then the software.
                         appState.deviceInfoSnapshot = currentDeviceReport()
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(appState.diagnosticsText, forType: .string)
+                        NSPasteboard.general.setString(appState.copyText, forType: .string)
                         showCopied = true
                         Task {
                             try? await Task.sleep(for: .seconds(1.5))

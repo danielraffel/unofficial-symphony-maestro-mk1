@@ -731,7 +731,7 @@ extension HelpSection {
                 .text("It records what Maestro, the USB helper and the driver are doing, and checks what is installed, including leftover Apogee software. It includes details about this Mac. We remove names, serial numbers and network addresses as best we can. It cannot see inside your DAW."),
             ]),
             HelpItem(title: "What should I include when I report a problem?", blocks: [
-                .text("Open **Maestro › About Maestro** and click the copy button next to the version. That copies one block covering both halves of the picture — what hardware is attached (model, mode, both I/O modules, firmware) and what software is running (app version and build, macOS, whether audio is going over Thunderbolt or USB, and which driver extension is registered). Paste it into your report along with what you did and what happened."),
+                .text("Open **Maestro › About Maestro** and click the copy button next to the version. That copies one block covering both halves of the picture — what hardware is attached (model, mode, both I/O modules, firmware) and what software is running (app version and build, macOS, whether audio is going over Thunderbolt or USB, and which driver extension is registered), and whether Apogee's original drivers are installed. Paste it into your report along with what you did and what happened."),
                 .text("The same two blocks are in **Device Settings › Info** and **App Settings › About** if you would rather read them on screen."),
             ]),
         ])

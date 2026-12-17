@@ -621,13 +621,22 @@ extension AppState {
         return "\(source.isAnalog ? "Analog" : "Digital") \(source.isInput ? "in" : "out") \(source.firstChannel)–\(source.firstChannel + 7)"
     }
 
-    var controlOnlyDiagnostics: String? {
+    /// What the Copy buttons give for a control-only unit: what it is, not
+    /// the helper and register detail that Diagnostics records.
+    var controlOnlySummary: String? {
         guard isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport else { return nil }
-        var lines = ["Mode: \(unit.identifier.mode.modeDescription)",
-                     String(format: "USB product ID: 0x%02X", unit.identifier.productID),
-                     "Firmware: \(report.firmware ?? "unavailable")",
-                     "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
-                     "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
+        return ["Mode: \(unit.identifier.mode.modeDescription)",
+                String(format: "USB product ID: 0x%02X", unit.identifier.productID),
+                "Firmware: \(report.firmware ?? "unavailable")",
+                "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
+                "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
+            .joined(separator: "\n")
+    }
+
+    var controlOnlyDiagnostics: String? {
+        guard isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport,
+              let summary = controlOnlySummary else { return nil }
+        var lines = [summary]
         lines.append("Helper version: \(report.version); token: \(report.token == 0 ? "zero" : "non-zero")")
         let bytes = controlOnlyClock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
         lines.append("0x51: \(bytes ?? "not read")")

@@ -43,6 +43,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
 - **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
 - **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing, and **"Open the most recent setup file at launch"** has an info button that links there.
+- **Copy (Device Settings › Info, and the About box) copies a shorter report again:** the device, the software and whether Apogee's original drivers are installed. The saved mixer state and the USB start-up log it gained in 0.9.46 are only in Diagnostics recordings now.
 - **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** and Show Trims on the Input page and Reset Routing on the Symphony 64 card's Input Routing page have tooltips.
 
 ### Please test

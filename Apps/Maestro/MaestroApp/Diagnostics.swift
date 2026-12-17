@@ -282,6 +282,26 @@ extension AppState {
     /// Device (name, connection, hardware ID, firmware, FPGA, cards, unit B,
     /// port 2), then Software (Maestro, macOS, audio path, driver extension,
     /// app path), then whether Apogee's original Symphony I/O drivers are installed.
+    /// What the Copy buttons (Device Settings › Info and the About box) put on
+    /// the clipboard: the device, the software and whether Apogee's original
+    /// drivers are installed. The saved mixer state, the USB launch log and the
+    /// helper detail are for diagnosis and stay in `diagnosticsText`, which
+    /// every Diagnostics recording includes (owner, 2026-12-17: the copy should
+    /// not surprise people with more than they expect).
+    var copyText: String {
+        var blocks: [String] = [deviceBlock(controlOnly: controlOnlySummary)]
+        blocks.append(softwareInfoReport.clipboardText)
+        if let originalApogeeDrivers { blocks.append(originalApogeeDrivers.reportText) }
+        return blocks.joined(separator: "\n\n")
+    }
+
+    private func deviceBlock(controlOnly: String?) -> String {
+        if let controlOnly { return controlOnly }
+        if let hardware = deviceInfoReportForDiagnostics { return hardware.clipboardText }
+        if connectionMode == .simulated, cardSimulation != nil { return "Device: card simulation — no hardware connected" }
+        return "Device: not connected"
+    }
+
     var diagnosticsText: String {
         var blocks: [String] = []
         if let controlOnlyDiagnostics {

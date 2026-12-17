@@ -68,7 +68,10 @@ struct DeviceInfoAppTests {
         let settings = try source("MaestroApp/SettingsViews.swift")
         #expect(settings.contains("appState.deviceInfoSnapshot = currentDeviceReport()\n"
             + "                        NSPasteboard.general.clearContents()\n"
-            + "                        NSPasteboard.general.setString(appState.diagnosticsText, forType: .string)"))
+            + "                        NSPasteboard.general.setString(appState.copyText, forType: .string)"))
+        let about = try source("MaestroApp/Misc.swift")
+        #expect(about.contains("NSPasteboard.general.setString(appState.copyText, forType: .string)"))
+        #expect(!about.contains("setString(appState.diagnosticsText"))
         #expect(!settings.contains("setString(currentDeviceReport().clipboardText"))
     }
 
@@ -112,7 +115,7 @@ struct DeviceInfoAppTests {
         state.connectionMode = .hardware
         state.transportType = .thunderbolt
         state.unitAIdentity = 0xFF01_0203_0405_06AB
-        let text = state.diagnosticsText
+        let text = state.copyText
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let order = ["Device Name:", "Connection:", "Channel Count:", "Hardware ID: 10203040506AB",
                      "Firmware:", "FPGA version:", "IOBoard1:", "IOBoard2:",
@@ -123,6 +126,27 @@ struct DeviceInfoAppTests {
         #expect(!text.contains("XMOS"))
         #expect(!text.contains("Device Model"))
         #expect(!text.contains("Mode:"))
+    }
+
+    /// Copy gives the device, the software and the Apogee-driver line only.
+    /// The saved mixer state and USB launch log stay in the Diagnostics
+    /// report, which still has everything Copy has.
+    @Test func copyLeavesDiagnosisDetailToDiagnostics() {
+        let state = AppState()
+        state.device = SimulatedDevice.symphonyIO32ch()
+        state.connectionMode = .hardware
+        state.transportType = .usb
+        state.unitAIdentity = 0xABC
+        let copy = state.copyText
+        let full = state.diagnosticsText
+        for detail in ["Saved mixer state", "Storage key:", "Migration owner:", "Control-only first connect"] {
+            #expect(!copy.contains(detail), "\(detail)")
+            #expect(full.contains(detail), "\(detail)")
+        }
+        for line in copy.split(separator: "\n") where !line.isEmpty {
+            #expect(full.contains(line), "\(line)")
+        }
+        #expect(copy.contains("Device Name:") && copy.contains("Maestro:") && copy.contains("App path:"))
     }
 
     @Test func snapshotGetsTheIdentityToo() {
