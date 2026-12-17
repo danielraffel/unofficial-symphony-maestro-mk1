@@ -1943,7 +1943,7 @@ struct OutputChannelStripView: View {
                 .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.primary.opacity(0.08))
+                        .fill(RackPalette.well)
                 )
                 .maestroHelp("\(label) — analog output, D/A conversion channel")
 
@@ -1998,7 +1998,7 @@ struct OutputChannelStripView: View {
                         showScale: true,
                         externalReadout: true,
                         onDragStateChange: { dragChanged($0) },
-                        thumbHeight: 20,
+                        thumbHeight: 14,
                         thumbWidth: 18
                     )
                     .onDisappear { stripKnob.end() }
@@ -2054,12 +2054,12 @@ struct OutputChannelStripView: View {
                     // are monospaced, so the width never changes.
                     if showsSignalMeter {
                         Text(String(format: "%.1f", resolvedMeterLevel))
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(ReadoutType.meter)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                            .padding(.vertical, 1.5)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
                             .maestroHelp("Meter Level Readout: \(String(format: "%.1f", resolvedMeterLevel)) dBfs. "
                                   + "This reading is pre-Trim, so moving the Trim fader does not "
                                   + "change it — calibrate with an external voltmeter.")

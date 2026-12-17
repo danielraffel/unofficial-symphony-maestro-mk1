@@ -60,18 +60,16 @@ struct PillMenu: View {
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color(.controlBackgroundColor))
+                        .fill(isHovered ? RackPalette.wellHover : RackPalette.well)
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(highlight
-                            ? highlightColor.opacity(isHovered ? 0.22 : 0.15)
-                            : Color.primary.opacity(isHovered ? 0.12 : 0.06))
+                        .fill(highlight ? highlightColor.opacity(isHovered ? 0.22 : 0.15) : .clear)
                 }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
                     .strokeBorder(highlight
                         ? highlightColor.opacity(isHovered ? 0.6 : 0.5)
-                        : Color.primary.opacity(isHovered ? 0.35 : 0.2), lineWidth: 1)
+                        : RackPalette.wellEdge.opacity(isHovered ? 1 : 0.6), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -184,20 +182,99 @@ enum ControlFace {
     /// Deliberately derived from the same scheme as the face rather than from
     /// `Color.primary`, so the pointer can never end up the same tone as the
     /// face it is drawn on -- it stays legible even if the scheme is wrong.
+    /// The knob face is a light grey in both modes (`RackPalette`), so the
+    /// pointer is dark in both.
     static func pointer(_ scheme: ColorScheme) -> Color {
-        (scheme == .dark ? Color.white : Color.black).opacity(0.75)
+        Color.black.opacity(scheme == .dark ? 0.8 : 0.75)
     }
 
     static func knobBody(_ scheme: ColorScheme) -> [Color] {
+        // Nearly flat, as in current mixers: a light face, no heavy shading.
         scheme == .dark
-            ? [Color(white: 0.34), Color(white: 0.22)]
-            : [Color(white: 1.00), Color(white: 0.86)]
+            ? [Color(white: 0.62), Color(white: 0.55)]
+            : [Color(white: 0.99), Color(white: 0.93)]
     }
 
+    /// Fader cap: lit from above, a little lighter than the strip in both modes.
     static func faderThumb(_ scheme: ColorScheme) -> [Color] {
         scheme == .dark
-            ? [Color(white: 0.34), Color(white: 0.24), Color(white: 0.34)]
-            : [Color(white: 1.00), Color(white: 0.88), Color(white: 1.00)]
+            ? [Color(white: 0.56), Color(white: 0.40), Color(white: 0.34)]
+            : [Color(white: 0.99), Color(white: 0.88), Color(white: 0.80)]
+    }
+
+    /// The line across the fader cap.
+    static func faderLine(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.55) : Color.black.opacity(0.35)
+    }
+}
+
+// MARK: - Readout type
+
+/// The readouts' type: the system face with equal-width digits, as current
+/// mixers use, in place of a small monospaced face whose slashed zero and grey
+/// read as dated (owner, 2026-12-17, after Logic).
+enum ReadoutType {
+    static let value = Font.system(size: 11).monospacedDigit()
+    static let meter = Font.system(size: 10).monospacedDigit()
+}
+
+// MARK: - Rack palette
+
+/// One set of colours for the channel strips and the page behind them, with
+/// a dark and a light value for each role, made the same way in both modes:
+/// strips lighter than the page, controls (level boxes, names, Mute/Solo, menus)
+/// set into the strip as darker wells, and unlit meter segments a quiet neutral
+/// with a trace of their zone colour (owner, 2026-12-17: "make them feel good
+/// across light/dark", after Logic's dark mixer and Ableton Live's light theme).
+/// Mute stays red and Solo yellow in both modes. Dynamic colours, so plain
+/// fills follow the view's appearance; gradients use `ControlFace`.
+enum RackPalette {
+    static let page = dynamic(dark: 0x1E1E1F, light: 0xCFCFCF)
+    /// The status bar band: a shade off the page.
+    static let band = dynamic(dark: 0x262628, light: 0xC6C6C6)
+    static let strip = dynamic(dark: 0x313133, light: 0xDEDEDE)
+    static let divider = dynamic(dark: 0x242426, light: 0xC4C4C4)
+    /// Outline round the sections between strips, which sit on the page.
+    static let outline = dynamic(dark: 0x3A3A3D, light: 0xB4B4B4)
+    static let well = dynamic(dark: 0x1C1C1E, light: 0xC6C6C6)
+    static let wellHover = dynamic(dark: 0x232326, light: 0xBDBDBD)
+    static let wellEdge = dynamic(dark: 0x3A3A3D, light: 0xACACAC)
+    /// An empty slot (under Master, a lane with no setting): an outline only.
+    static let slotEdge = dynamic(dark: 0x2C2C2F, light: 0xBDBDBD)
+    static let faderTrack = dynamic(dark: 0x151516, light: 0xADADAD)
+    /// Routing grid: one stripe that runs straight across each row, labels a
+    /// step stronger than the cells, the same in both modes (owner,
+    /// 2026-12-17: the stripes flipped where the labels met the grid).
+    static let gridRow = dynamic(dark: 0x2A2A2C, light: 0xE2E2E2)
+    static let gridRowAlt = dynamic(dark: 0x313133, light: 0xD8D8D8)
+    static let gridLabel = dynamic(dark: 0x313133, light: 0xD6D6D6)
+    static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xCCCCCC)
+    static let gridLine = dynamic(dark: 0x1E1E1F, light: 0xC2C2C2)
+    static let gridHeader = dynamic(dark: 0x48484B, light: 0xBBBBBB)
+    /// The ring a knob's value arc runs in.
+    static let knobTrack = dynamic(dark: 0x151516, light: 0xB2B2B2)
+    static let unlit = dynamic(dark: 0x18181A, light: 0xBEBEBE)
+    /// Master's name: the well with a little warmth, in both modes.
+    static let masterName = dynamic(dark: 0x3A2E24, light: 0xD9B994)
+
+    /// Unlit meter segment for a zone colour: the neutral with a trace of the zone.
+    static func unlit(zone: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let base = rgb(dark ? 0x18181A : 0xBEBEBE)
+            return base.blended(withFraction: dark ? 0.10 : 0.16, of: zone) ?? base
+        })
+    }
+
+    static func dynamic(dark: UInt32, light: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? rgb(dark) : rgb(light)
+        })
+    }
+
+    static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
     }
 }
 
@@ -253,6 +330,12 @@ struct RotaryKnobView: View {
     var bipolar: Bool = false
     /// When true, the built-in value readout is hidden (managed externally by parent view).
     var externalReadout: Bool = false
+    /// Text drawn inside the knob face in place of the pointer: the Mixer's
+    /// pan value, sign included, as in Logic (owner, 2026-12-17).
+    var faceText: String? = nil
+    /// Double-click action replacing the reset to `defaultValue` (the Mixer's
+    /// pan knob opens its value for typing instead).
+    var onDoubleClick: (() -> Void)? = nil
     /// When true, the label starts at the knob's left edge and does not
     /// widen the column: labels of different lengths then start at the same
     /// place (the Output page's Speaker and Headphone knobs; owner, 2026-12-16).
@@ -310,7 +393,7 @@ struct RotaryKnobView: View {
             ZStack {
                 // Background track (gray arc)
                 ArcShape(startAngle: -225, endAngle: 45, lineWidth: 3)
-                    .stroke(Color.gray.opacity(0.3), lineWidth: 3)
+                    .stroke(RackPalette.knobTrack, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                     .frame(width: size, height: size)
 
                 // Value arc (colored)
@@ -338,12 +421,13 @@ struct RotaryKnobView: View {
                     .frame(width: size, height: size)
                 }
 
-                // Center detent mark (bipolar/pan knobs only) — a notch on the
-                // track at 12 o'clock so "centered" is unmistakable at a glance.
-                if bipolar {
+                // Centre mark (pan knobs only): a thin tick in the arc colour on
+                // the track at 12 o'clock, shown only when centred, as in Logic.
+                // Off centre the coloured arc already starts there.
+                if bipolar, abs(valueAngle - centerAngle) <= 0.5 {
                     Capsule()
-                        .fill(Color.gray.opacity(0.6))
-                        .frame(width: 2, height: 5)
+                        .fill(arcColor)
+                        .frame(width: 1.5, height: 4.5)
                         .offset(y: -(size / 2 - 1.5))
                 }
 
@@ -357,18 +441,30 @@ struct RotaryKnobView: View {
                             endRadius: size * 0.4
                         )
                     )
-                    .frame(width: size * 0.6, height: size * 0.6)
-                    .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                    .frame(width: faceDiameter, height: faceDiameter)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
 
                 // Position indicator — a short pointer from the knob body toward
                 // the current value. Driven by the same resolved scheme as the
                 // face, so it always contrasts against it. Points straight up
                 // at center.
-                Capsule()
-                    .fill(ControlFace.pointer(faceScheme))
-                    .frame(width: 2.5, height: size * 0.22)
-                    .offset(y: -(size * 0.19))
-                    .rotationEffect(.degrees(-135 + normalizedValue * 270))
+                if let faceText {
+                    // Sized so the widest value ("-64", "+63") fits inside the face.
+                    Text(faceText)
+                        .font(.system(size: faceDiameter * 0.34, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(ControlFace.pointer(faceScheme))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .frame(width: faceDiameter * 0.86)
+                        .allowsHitTesting(false)
+                } else {
+                    Capsule()
+                        .fill(ControlFace.pointer(faceScheme))
+                        .frame(width: 1.5, height: size * 0.17)
+                        .offset(y: -(size * 0.2))
+                        .rotationEffect(.degrees(-135 + normalizedValue * 270))
+                }
             }
             // Without this the knob is hit-tested against its drawn pixels, so
             // the transparent gap between the arc and the knob face ignored
@@ -407,6 +503,7 @@ struct RotaryKnobView: View {
                     }
             )
             .onTapGesture(count: 2) {
+                if let onDoubleClick { onDoubleClick(); return }
                 // Double-tap knob to reset to default
                 if let def = defaultValue {
                     let oldValue = value
@@ -463,6 +560,9 @@ struct RotaryKnobView: View {
         .frame(width: size + 16)
         .resolvingFaceScheme(into: $faceScheme)
     }
+
+    /// The face is larger when it carries a value, so the number fits.
+    private var faceDiameter: CGFloat { size * (faceText == nil ? 0.6 : 0.68) }
 
     private func formatValue() -> String {
         let numStr = step >= 1 ? String(format: "%.0f", value) : String(format: "%.1f", value)
@@ -556,7 +656,8 @@ struct FaderView: View {
     @State private var dragStartY: CGFloat = 0
 
     private let trackWidth: CGFloat = 5
-    var thumbHeight: CGFloat = 24
+    /// A slim cap, after the owner's mockup (2026-12-17); it was 24 pt tall.
+    var thumbHeight: CGFloat = 16
     var thumbWidth: CGFloat = 28
 
     private var normalizedValue: Double {
@@ -569,8 +670,10 @@ struct FaderView: View {
     var dragging: Bool { isDragging }
 
     /// Extra travel beyond the normal range so the thumb center reaches
-    /// the very top and bottom of the adjacent LED meter.
-    private let overTravel: CGFloat = 11.5
+    /// the very top and bottom of the adjacent LED meter. Half the cap less
+    /// half a point: 11.5 for the old 24 pt cap, so the centre line lands
+    /// where it always did whatever the cap's height.
+    private var overTravel: CGFloat { thumbHeight / 2 - 0.5 }
 
     private func reportUserChange(oldValue: Double, newValue: Double) {
         onUserChange?(newValue)
@@ -609,7 +712,7 @@ struct FaderView: View {
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.06))
+                                .fill(RackPalette.well)
                         )
                         .onTapGesture(count: 2) {
                             editText = String(format: step >= 1 ? "%.0f" : "%.1f", value)
@@ -635,22 +738,14 @@ struct FaderView: View {
                     ZStack(alignment: .top) {
                         // Track groove — adaptive
                         RoundedRectangle(cornerRadius: 2)
-                            .fill(Color(.separatorColor))
+                            .fill(RackPalette.faderTrack)
                             .frame(width: trackWidth, height: geo.size.height)
                             .frame(maxWidth: .infinity)
 
-                        // Filled portion (below thumb)
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.3, green: 0.6, blue: 1.0), Color(red: 0.2, green: 0.4, blue: 0.8)],
-                                    startPoint: .bottom,
-                                    endPoint: .top
-                                )
-                            )
-                            .frame(width: trackWidth, height: geo.size.height - thumbY - thumbHeight / 2)
-                            .offset(y: thumbY + thumbHeight / 2)
-                            .frame(maxWidth: .infinity)
+                        // No fill below the cap: a plain groove, as Apogee's
+                        // fader (`og_source/maestro2/App/Views/APFaderCell.m`
+                        // draws only its groove images) and current mixers
+                        // (owner, 2026-12-17).
 
                         // Thumb / Cap — adaptive
                         RoundedRectangle(cornerRadius: 3)
@@ -665,9 +760,11 @@ struct FaderView: View {
                             .overlay(
                                 // Center line on thumb
                                 Rectangle()
-                                    .fill(Color.white.opacity(0.4))
+                                    .fill(ControlFace.faderLine(faceScheme))
                                     .frame(width: thumbWidth - 8, height: 1)
                             )
+                            .overlay(RoundedRectangle(cornerRadius: 3)
+                                .strokeBorder(Color.black.opacity(0.25), lineWidth: 0.5))
                             .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
                             .offset(y: thumbY)
                             .frame(maxWidth: .infinity)
@@ -924,8 +1021,8 @@ struct LEDMeterView: View {
                                 // off, bright red when lit (owner, 2026-11-23).
                                 RoundedRectangle(cornerRadius: 1)
                                     .fill(isOver ? colorForSegment(segmentCount - 1)
-                                          : (showZoneColoring ? colorForSegment(segmentCount - 1).opacity(0.15)
-                                             : Color(.separatorColor).opacity(0.5)))
+                                          : (showZoneColoring ? unlitColorForSegment(segmentCount - 1)
+                                             : RackPalette.unlit))
                                     .frame(width: width, height: Self.overHeight)
                             }
                             .padding(.bottom, Self.overGap - Self.segmentGap)
@@ -943,8 +1040,8 @@ struct LEDMeterView: View {
                                 .fill(isLit || isPeak
                                     ? colorForSegment(i)
                                     : (showZoneColoring
-                                        ? colorForSegment(i).opacity(0.15)
-                                        : Color(.separatorColor).opacity(0.5)))
+                                        ? unlitColorForSegment(i)
+                                        : RackPalette.unlit))
                                 .frame(width: width, height: segmentHeight)
                                 .opacity(isPeak && !isLit ? 0.7 : 1.0)
                         }
@@ -1001,6 +1098,20 @@ struct LEDMeterView: View {
 
     private func dBForSegment(_ index: Int) -> Double {
         scale.dBForSegment(index)
+    }
+
+    private static let unlitZones: [Color] = [
+        RackPalette.unlit(zone: .systemRed), RackPalette.unlit(zone: .systemOrange),
+        RackPalette.unlit(zone: .systemYellow), RackPalette.unlit(zone: NSColor(red: 0.2, green: 0.8, blue: 0.3, alpha: 1)),
+    ]
+
+    /// Built once per zone, so a meter update does no colour work.
+    private func unlitColorForSegment(_ index: Int) -> Color {
+        let db = dBForSegment(index)
+        if db >= -1 { return Self.unlitZones[0] }
+        if db >= -6 { return Self.unlitZones[1] }
+        if db >= -12 { return Self.unlitZones[2] }
+        return Self.unlitZones[3]
     }
 
     private func colorForSegment(_ index: Int) -> Color {
@@ -1141,6 +1252,9 @@ struct EditableLevelReadout<ID: Hashable>: View {
     var displayText: ((Double) -> String)? = nil
     /// Fixed height of the pill, or nil to hug the text with a little padding.
     var height: CGFloat? = 22
+    /// When true, nothing is drawn until editing starts, and the field then
+    /// sits on its own small pill (the Mixer's pan, typed inside the knob).
+    var fieldOnly = false
     @State private var editText = ""
     @Environment(\.isEnabled) private var isEnabled
 
@@ -1166,7 +1280,7 @@ struct EditableLevelReadout<ID: Hashable>: View {
 
     private var field: some View {
         TextField("", text: $editText)
-            .font(.system(size: 9, weight: .medium, design: .monospaced))
+            .font(ReadoutType.value)
             .multilineTextAlignment(.center)
             .textFieldStyle(.plain)
             .focused(entry.focus, equals: entry.id)
@@ -1193,18 +1307,47 @@ struct EditableLevelReadout<ID: Hashable>: View {
     }
 
     var body: some View {
+        if fieldOnly {
+            Color.clear
+                .overlay {
+                    if isEditing {
+                        field
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.accentColor, lineWidth: 1))
+                    }
+                }
+                .allowsHitTesting(isEditing)
+                .onChange(of: entry.focus.wrappedValue) { old, new in
+                    if old == entry.id, new != entry.id, isEditing {
+                        entry.editing.wrappedValue = nil
+                    }
+                }
+                .onChange(of: isEnabled) { _, enabled in
+                    if !enabled, isEditing { entry.editing.wrappedValue = nil }
+                }
+                .onDisappear {
+                    if isEditing { entry.editing.wrappedValue = nil }
+                }
+        } else {
+            pill
+        }
+    }
+
+    private var pill: some View {
         // The value text stays in the layout while editing, so the pill keeps
         // its size and the strip does not move when the field appears.
         Text(displayText?(value) ?? LevelEntry.text(for: value, step: step))
-            .font(.system(size: 9, weight: .medium, design: .monospaced))
-            .foregroundStyle(.secondary)
+            .font(ReadoutType.value)
+            .foregroundStyle(.primary.opacity(0.88))
             .lineLimit(1)
             .opacity(isEditing ? 0 : 1)
             .frame(maxWidth: .infinity)
             .frame(height: height)
-            .padding(.vertical, height == nil ? 2 : 0)
+            // The larger type keeps the pill's old height (15 pt) when it hugs its text.
+            .padding(.vertical, height == nil ? 1 : 0)
             .overlay { if isEditing { field } }
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
             .contentShape(Rectangle())
             .onTapGesture {
                 if !isEditing { entry.editing.wrappedValue = entry.id }
@@ -1263,7 +1406,7 @@ struct DigitalCoaxColumn<Menus: View>: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
             menus()
         }
         .frame(width: isInput ? 96 : 110)
@@ -1394,12 +1537,8 @@ struct ChannelRackCardFill: View {
         let trailing: CGFloat = rounding.trailing ? ChannelRackStyle.cornerRadius : 0
         UnevenRoundedRectangle(topLeadingRadius: leading, bottomLeadingRadius: leading,
                                bottomTrailingRadius: trailing, topTrailingRadius: trailing)
-            // Dark: a light lift over the page. The system control colour
-            // matches the page in the macOS 26 style, which left the strips
-            // and the sections between them the same flat colour (owner,
-            // 2026-12-16).
-            .fill(colorScheme == .light ? Color(.controlBackgroundColor)
-                                        : Color.white.opacity(0.045))
+            // Lighter than the page in both modes (`RackPalette`).
+            .fill(RackPalette.strip)
     }
 }
 
@@ -1411,7 +1550,7 @@ struct RackDivider: View {
     @Environment(\.colorScheme) private var colorScheme
 
     static func color(_ scheme: ColorScheme) -> Color {
-        Color(nsColor: .separatorColor).opacity(scheme == .dark ? 1 : 0.4)
+        RackPalette.divider
     }
 
     var body: some View {
@@ -1431,7 +1570,7 @@ private struct RackSectionOutline: ViewModifier {
         content
             .frame(maxHeight: .infinity, alignment: .top)
             .overlay(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)
-                .strokeBorder(RackDivider.color(colorScheme), lineWidth: 1))
+                .strokeBorder(RackPalette.outline, lineWidth: 1))
             // A gap to the strip groups on either side, so the outline does
             // not touch them (owner, 2026-12-17).
             .padding(.horizontal, ChannelRackStyle.groupGap)

@@ -7,6 +7,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 ### Changes that may affect your setup
 
 - **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, and the sidebar's selection is a quiet grey instead of bold blue.
+- **Mixer: the pan value is inside the knob, and double-clicking a pan knob opens it for typing** instead of centring it. The box under the knob is gone. To centre one strip, double-click and type 0 or C; Option-click still centres every strip.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 
 ### Changed
@@ -16,6 +17,14 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Mixer: moving a fader or pan knob redraws only that strip,** so it follows the mouse more closely.
 - **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window size changes.
 - **Mixer: the dB scales beside the meters are redrawn only when their size changes,** not at every meter update, so the Mixer does less work all the time and zooming it is smoother.
+
+**Look**
+
+- **Calmer colours in dark and light,** the same on every page: one page colour, channel strips a little lighter than the page, and value boxes, labels and buttons in a matching darker shade. Light mode is less bright. Mute stays red and solo yellow in both.
+- **Faders are slimmer and no longer fill blue below the cap,** as on Apogee's original Maestro. Knobs are flatter, with a thinner pointer.
+- **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch.
+- **Values (levels, trims, meter peaks) use the system font** with even-width digits instead of a typewriter font.
+- **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid is one panel with all four corners rounded, the Software header filling the top-left corner. A route is marked with a check mark instead of an X.
 
 **Channel strips**
 
@@ -32,8 +41,8 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 - **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
-- **Input Routing and Output Routing: slightly larger text and cells,** the grid at the same height on both pages, and the Software and Hardware headers with rounded outer corners. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
-- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly different shade from the toolbar and the page, as in the original (in dark mode only just different), and its sample rate has a plain waveform icon.
+- **Input Routing and Output Routing: slightly larger text and cells,** and the grid at the same height on both pages. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly darker shade than the page, as in the original, and its sample rate has a plain waveform icon.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 - **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline,** at launch as well as later.
 - **The up and down arrow keys still move between pages** in the sidebar.

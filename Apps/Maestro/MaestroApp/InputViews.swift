@@ -1240,7 +1240,7 @@ struct ADATStereoPairView: View {
                 .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.primary.opacity(0.08))
+                        .fill(RackPalette.well)
                 )
                 .maestroHelp(label)
 
@@ -1412,18 +1412,16 @@ struct DisablablePillMenu: View {
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color(.controlBackgroundColor))
+                        .fill(isHovered ? RackPalette.wellHover : RackPalette.well)
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(highlight
-                            ? highlightColor.opacity(isHovered ? 0.22 : 0.15)
-                            : Color.primary.opacity(isHovered ? 0.12 : 0.06))
+                        .fill(highlight ? highlightColor.opacity(isHovered ? 0.22 : 0.15) : .clear)
                 }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
                     .strokeBorder(highlight
                         ? highlightColor.opacity(isHovered ? 0.6 : 0.5)
-                        : Color.primary.opacity(isHovered ? 0.35 : 0.2), lineWidth: 1)
+                        : RackPalette.wellEdge.opacity(isHovered ? 1 : 0.6), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -1623,7 +1621,7 @@ struct InputChannelStripView: View {
                 .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.primary.opacity(0.08))
+                        .fill(RackPalette.well)
                 )
 
             // Stacked dropdown labels — fixed-width pills, chevron on hover only
@@ -1671,7 +1669,7 @@ struct InputChannelStripView: View {
                     // lane reads as an empty slot and not a gap (owner,
                     // 2026-12-16). Not a control.
                     RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(RackPalette.slotEdge, lineWidth: 1)
                         .frame(maxWidth: .infinity)
                         .frame(height: 18)
                         .accessibilityHidden(true)
@@ -1753,7 +1751,7 @@ struct InputChannelStripView: View {
                         showScale: true,
                         externalReadout: true,
                         onDragStateChange: { dragChanged($0) },
-                        thumbHeight: 20,
+                        thumbHeight: 14,
                         thumbWidth: 18
                     )
                     .onDisappear { stripKnob.end() }
@@ -1809,12 +1807,12 @@ struct InputChannelStripView: View {
                     // digits are monospaced, so the width never changes.
                     if showsSignalMeter {
                         Text(String(format: "%.1f", resolvedMeterLevel))
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(ReadoutType.meter)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
+                            .padding(.vertical, 1.5)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
                             .maestroHelp("Meter Level: \(String(format: "%.1f", resolvedMeterLevel)) dBFS")
                     }
                 }

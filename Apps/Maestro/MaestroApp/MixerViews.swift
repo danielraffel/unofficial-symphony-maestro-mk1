@@ -33,6 +33,14 @@ private struct MixerStripFramePreferenceKey: PreferenceKey {
 ///
 /// Evidence: `og_source/maestro2/App/Controllers/Mixer/`
 /// Evidence: `og_source/maestrolink/Software/SymphonyIO/SymphonyIOVendorSpecific.h`
+/// The pan area above every Mixer strip's fader, Master and Software Return
+/// included so their faders stay level. The pan value is shown inside the knob,
+/// as in Logic, so the area no longer holds a value box (owner, 2026-12-17).
+enum MixerPanLane {
+    static let knobSize: CGFloat = 40
+    static let height: CGFloat = 62
+}
+
 struct MixerView: View {
     private let appState: AppState
     @State private var selectedMixer: Int = 0
@@ -1248,12 +1256,12 @@ struct MixerView: View {
             .background(
                 RoundedRectangle(cornerRadius: 4)
                     .fill(selectedChannels.contains(MixerSelection.master)
-                          ? Color.accentColor.opacity(0.7) : Color.orange.opacity(0.15))
+                          ? Color.accentColor.opacity(0.7) : RackPalette.masterName)
             )
             .foregroundStyle(selectedChannels.contains(MixerSelection.master) ? .white : .primary)
 
         // Spacer matching pan knob(36) + 3 + panPill(~22) + 3 + breathingRoom(14) + alignment(9)
-        Spacer().frame(height: 87)
+        Spacer().frame(height: MixerPanLane.height)
 
         HStack(alignment: .top, spacing: 4) {
             FaderView(
@@ -1398,7 +1406,7 @@ struct MixerView: View {
             // Faint, so it reads as an empty slot rather than a control
             // (owner, 2026-11-22). Apogee's Master had nothing here either.
             RoundedRectangle(cornerRadius: 3)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(RackPalette.slotEdge, lineWidth: 1)
                 .frame(maxWidth: .infinity)
                 .frame(height: mixerControlRowHeight)
                 .accessibilityHidden(true)
@@ -1410,8 +1418,8 @@ struct MixerView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 22)
                 .padding(.horizontal, 4)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color(.controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(0.2), lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(RackPalette.wellEdge.opacity(0.6), lineWidth: 1))
                 .maestroHelp("The output Mixer \(selectedMixer + 1) is routed to in Output Routing. None: Mixer \(selectedMixer + 1) is not routed to an output.")
         }
         // No optical offset: Master's fader row now has the same fixed
@@ -1855,7 +1863,7 @@ struct MixerChannelStripView: View {
                 .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(isSelected ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.08))
+                        .fill(isSelected ? Color.accentColor.opacity(0.7) : RackPalette.well)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
@@ -1866,31 +1874,29 @@ struct MixerChannelStripView: View {
                 }
 
             if showPan {
-                // Same 87 pt lane as the strips without pan, so every strip
-                // keeps one baseline (the typed pan box is taller than the old pill).
-                VStack(spacing: 3) {
-                    // Pan knob — larger, no built-in readout
-                    RotaryKnobView(
-                        value: $channel.pan,
-                        range: -1...1,
-                        step: MixerValueConversion.panStep,
-                        label: "",
-                        unit: "",
-                        size: 36,
-                        defaultValue: 0,
-                        arcColor: .orange,
-                        bipolar: true,
-                        externalReadout: true,
-                        onUserChange: { newPan in if onPanChangeWithOld == nil { onPanChange?(newPan) } },
-                        onUserChangeWithOld: { old, new in onPanChangeWithOld?(old, new) },
-                        onBatchDrag: onBatchPanChange,
-                        onBatchDragStart: onBatchPanDragStart,
-                        onBatchDragEnd: onBatchPanDragEnd,
-                        onOptionClick: onPanOptionClick
-                    )
-                    .maestroHelp("Pan: \(panText) — Shift-click the name to select strips, double-click to center, Option+click center all, Option+drag all")
-
-                    // Pan value — pill readout
+                // Every strip keeps the same pan lane, so faders stay level. The
+                // value sits inside the knob (Logic style); double-click types it.
+                RotaryKnobView(
+                    value: $channel.pan,
+                    range: -1...1,
+                    step: MixerValueConversion.panStep,
+                    label: "",
+                    unit: "",
+                    size: MixerPanLane.knobSize,
+                    defaultValue: 0,
+                    arcColor: .orange,
+                    bipolar: true,
+                    externalReadout: true,
+                    faceText: channel.pan == 0 ? nil : panText,
+                    onDoubleClick: panReadoutEntry.map { entry in { entry.editing.wrappedValue = entry.id } },
+                    onUserChange: { newPan in if onPanChangeWithOld == nil { onPanChange?(newPan) } },
+                    onUserChangeWithOld: { old, new in onPanChangeWithOld?(old, new) },
+                    onBatchDrag: onBatchPanChange,
+                    onBatchDragStart: onBatchPanDragStart,
+                    onBatchDragEnd: onBatchPanDragEnd,
+                    onOptionClick: onPanOptionClick
+                )
+                .overlay {
                     if let panReadoutEntry {
                         EditableLevelReadout(
                             value: Binding(get: { channel.pan }, set: { newPan in
@@ -1904,17 +1910,19 @@ struct MixerChannelStripView: View {
                             step: MixerValueConversion.panStep,
                             entry: panReadoutEntry,
                             parseTypedValue: { MixerValueConversion.panValue(typed: $0) },
-                            displayText: MixerValueConversion.panReadout)
-                        .maestroHelp("Pan value: type 0, -13, +20, L13, R20 or C; Tab moves to the next visible strip")
+                            displayText: MixerValueConversion.panReadout,
+                            height: nil,
+                            fieldOnly: true)
+                        .frame(width: MixerPanLane.knobSize)
                     }
-
                 }
-                .frame(height: 87, alignment: .top)
+                .maestroHelp("Pan: \(panText). Double-click to type a value (0, -13, +20, L13, R20 or C); Return sets it, Tab moves to the next strip. Option+click centres all strips, Option+drag moves all.")
+                .frame(height: MixerPanLane.height, alignment: .top)
             } else {
                 // SW Return has no pan control, but it occupies the same
                 // vertical pan lane so its stereo faders align with Master
                 // and the ordinary mixer strips.
-                Color.clear.frame(height: 87)
+                Color.clear.frame(height: MixerPanLane.height)
             }
 
             // Fader + Scale + Meter side by side — scale between fader and meter.
@@ -1939,7 +1947,7 @@ struct MixerChannelStripView: View {
                             if stereoLeftLevel != nil { onStereoLevelChangeWithOld?(old, new) }
                             else { onLevelChangeWithOld?(old, new) }
                         },
-                        thumbWidth: stereoFader ? 22 : 28
+                        thumbWidth: stereoFader ? 22 : 24
                     )
                 if stereoFader {
                     FaderView(
@@ -2058,7 +2066,7 @@ struct MixerChannelStripView: View {
                         .font(.system(size: 9, weight: .bold))
                         .frame(maxWidth: .infinity)
                                     .frame(height: mixerControlRowHeight)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isMuted ? Color.red.opacity(0.8) : Color.gray.opacity(0.2)))
+                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isMuted ? Color.red.opacity(0.8) : RackPalette.well))
                         .foregroundStyle(channel.isMuted ? .white : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -2073,7 +2081,7 @@ struct MixerChannelStripView: View {
                         .font(.system(size: 9, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .frame(height: mixerControlRowHeight)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isSoloed ? Color.yellow.opacity(0.8) : Color.gray.opacity(0.2)))
+                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isSoloed ? Color.yellow.opacity(0.8) : RackPalette.well))
                         .foregroundStyle(channel.isSoloed ? .black : .secondary)
                 }
                 .buttonStyle(.plain)
@@ -2126,9 +2134,9 @@ struct MixerChannelStripView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 22)
                 .padding(.horizontal, 4)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color(.controlBackgroundColor)))
+                .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
                 .overlay(RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1))
+                    .strokeBorder(RackPalette.wellEdge.opacity(0.6), lineWidth: 1))
                 .onSubmit {
                     NSApp.keyWindow?.endEditing(for: nil)
                     NSApp.keyWindow?.makeFirstResponder(nil)
@@ -2154,7 +2162,7 @@ struct MixerChannelStripView: View {
         .channelRackCard()
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.4))
+                .fill(RackPalette.divider)
                 .frame(width: 1)
         }
     }

@@ -318,7 +318,7 @@ extension HelpSection {
     private static var controls: HelpSection {
         HelpSection(id: .controls, title: "What Maestro controls", items: [
             HelpItem(blocks: [
-                .text("Volume, mute, clock source, sample rate, optical format (ADAT/S-PDIF), Input Routing and Output Routing, the two **low-latency mixers** (input strips with level, pan, mute and solo; Software Return with level, mute and solo; Master), and **hardware metering**. On Mixer, click a pan value to type 0, -13, +20, L13, R20 or C. Double-click a fader to reset it to 0 dB."),
+                .text("Volume, mute, clock source, sample rate, optical format (ADAT/S-PDIF), Input Routing and Output Routing, the two **low-latency mixers** (input strips with level, pan, mute and solo; Software Return with level, mute and solo; Master), and **hardware metering**. On Mixer, double-click a pan knob to type 0, -13, +20, L13, R20 or C. Double-click a fader to reset it to 0 dB."),
                 .text("**Output Routing** sends any software output pair or mixer to any hardware output. The page shows what Maestro last set."),
             ]),
         ])
@@ -498,7 +498,7 @@ extension HelpSection {
             ]),
             HelpItem(title: "How do I move several strips at once?", blocks: [
                 .text("Shift-click a strip (its name or anywhere on it) to select it. Shift-click another strip to add everything between the two; Shift-Command-click removes one, and Shift-Command-Option-click removes a range. Option-drag from an empty spot, above or below the strips, draws a box around them. Edit › Select All (Command-A) selects every visible strip. Edit › Deselect All (Shift-Command-A), Shift-D, Escape, a click on an empty spot or a plain click on a strip that is not selected clears the selection. Typing a value into a selected strip sets every selected strip to it; dragging moves them together."),
-                .text("Move or type on one selected fader or pan value to move them all while keeping their spacing. Software Return and Master can join the selection. Mute and Solo apply to every selected strip. Option with a selection applies to that selection; with no selection it applies to every strip. Double-click a fader for 0 dB or a pan knob for centre. Click a fader or pan number to type, then press Tab for the next strip."),
+                .text("Move or type on one selected fader or pan value to move them all while keeping their spacing. Software Return and Master can join the selection. Mute and Solo apply to every selected strip. Option with a selection applies to that selection; with no selection it applies to every strip. Double-click a fader for 0 dB. Click a fader's number, or double-click a pan knob, to type a value, then press Tab for the next strip; type 0 or C to centre a pan."),
             ]),
             HelpItem(title: "How do I record while hearing myself with no delay?", blocks: [
                 .text("Monitor the input through a Symphony mixer instead of through your DAW. As in Apogee's guide:"),

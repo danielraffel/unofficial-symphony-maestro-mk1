@@ -158,11 +158,9 @@ struct ContentView: View {
             // in the macOS 26 style the window colour is pure white (light)
             // and the same as the strips' (dark), which flattened every page,
             // and the settings forms drew their own grey (owner, 2026-12-16).
-            .background(Color(.underPageBackgroundColor).overlay(
-                colorScheme == .light
-                    ? Color(red: 1.0, green: 0.97, blue: 0.94).opacity(0.05)
-                    : Color.black.opacity(0.02)
-            ))
+            // One page colour for every page, from `RackPalette` (owner,
+            // 2026-12-17: the strips' look across light and dark).
+            .background(RackPalette.page)
             .modifier(DiagnosticsAlerts())
             .toolbar {
                 if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMonitor == true {
