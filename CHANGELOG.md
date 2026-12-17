@@ -2,41 +2,47 @@
 
 ## 0.9.52 (beta)
 
-Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+
+### Changes that may affect your setup
+
+- **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, and the sidebar's selection is a quiet grey instead of bold blue.
+- **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 
 ### Changed
+
+**Speed**
+
+- **Mixer: moving a fader or pan knob redraws only that strip,** so it follows the mouse more closely.
+- **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window size changes.
+
+**Channel strips**
 
 - **Channel strip names are the same size on every page.** Names on the digital pair columns (ADAT, S/PDIF) and on Mixer strips were drawn smaller than those on the analog strips beside them.
 - **Meters are the same width on the Input, Output and Mixer pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, the digital pairs' bars were narrower again, and the Mixer's were narrower than both. Mixer strips with two meters are a little wider to fit them.
 - **Input page with an 8 Mic Pre: less empty space under the meters,** and a faint empty box where a Mic or Instrument input has no digital reference setting, as under the Mixer's Master.
-- **The strips of a page are drawn as one panel,** with dividers between them from top to bottom. Beside the Speaker and headphone section and the DIGITAL column the strips end with rounded corners and no divider, and there is none after the Mixer's Master.
-- **Input Routing and Output Routing: slightly larger text and cells.** The grid is at the same height on both pages; Output Routing's sat a point lower.
-- **A long Mixer channel label is cut short with an ellipsis at full size.** It was drawn smaller, which also made that strip a different height from its neighbours.
-- **The Mixer has the same margin after Master as before the first strip, and lighter dividers,** as on the Input and Output pages.
-- **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs. Each was centred, so the longer names started further left.
-- **A Mixer strip's own label is centred in its box and ends in "…" when too long.** It no longer moves when you click into it to edit.
-- **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
-- **The sidebar's selection is a quiet grey,** as in Finder and Photos, instead of bold blue. The up and down arrow keys still move between pages.
-- **Input and Output: the lines between channel strips are visible again,** as on the Mixer, in dark as well as light.
-- **The sidebar button no longer shows a capsule outline at launch.**
-- **The status bar (Ready, sample rate, clock) is its own band again,** a little darker than the toolbar and the page, as in the original.
-- **"Open the most recent setup file at launch" has an info button** that says what a setup file is. Show Trims on the Input page, and Reset Routing on the Symphony 64 card's Input Routing page, now have tooltips.
-- **Mixer: the mix shown is marked in grey,** like the sidebar selection, instead of a bold blue button.
+- **The strips of a page are drawn as one panel,** with a line between strips from top to bottom, in dark as well as light. There is none after the Mixer's Master.
+- **The Speaker, Headphone and DIGITAL controls between the strips have a thin outline,** in the strips' line colour, with a small gap to the strips on either side, so they no longer float on the page.
+- **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs.
+- **Mixer: a strip's own label is centred in its box and ends in "…" when too long,** at full size. It no longer moves when you click into it to edit.
+- **Mixer: the same margin after Master as before the first strip,** and the mix shown (Mix 1 or Mix 2) is marked in grey instead of a bold blue button.
+
+**Page layout**
+
+- **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
-- **The row of buttons above the strips or grid is the same height on every page,** so the content below no longer moves up or down between pages. **Reset Routing and the preset menus no longer flash** when you switch between the routing pages.
-- **Input, Output and Mixer: the buttons above the strips line up with the edge of the strips,** as on the routing pages.
-- **Mixer: moving a fader or pan knob redraws only that strip,** so it follows the mouse more closely.
-- **Input Routing and Output Routing: the Software and Hardware headers have rounded outer corners,** like the channel strips.
-- **The status bar's sample rate has a plain waveform icon,** without the microphone: the rate applies to inputs and outputs alike.
-- **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** instead of "HP 1" and "HP 2" in some places.
-- **The Speaker, Headphone and DIGITAL controls between the strips have a thin outline,** in the strips' divider colour, so they no longer float on the page.
-- **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing.
-- **The app is built against the macOS 27 SDK.** It still runs on macOS 26.
-- **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window width changes.
-- **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
-- **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
-- **Maestro now uses the macOS 26 look** for its window, sidebar and controls. Every page has the same grey background, with the channel strips lighter than the page, and the Speaker and headphone controls in the toolbar no longer show a capsule behind them.
+- **Input Routing and Output Routing: slightly larger text and cells,** the grid at the same height on both pages, and the Software and Hardware headers with rounded outer corners. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a little darker than the toolbar and the page, as in the original, and its sample rate has a plain waveform icon.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
+- **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline.**
+- **The up and down arrow keys still move between pages** in the sidebar.
+
+**Fixes and text**
+
+- **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
+- **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
+- **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing, and **"Open the most recent setup file at launch"** has an info button that links there.
+- **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** and Show Trims on the Input page and Reset Routing on the Symphony 64 card's Input Routing page have tooltips.
 
 ### Please test
 

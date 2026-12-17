@@ -1403,6 +1403,9 @@ private struct RackSectionOutline: ViewModifier {
             .frame(maxHeight: .infinity, alignment: .top)
             .overlay(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)
                 .strokeBorder(RackDivider.color(colorScheme), lineWidth: 1))
+            // A gap to the strip groups on either side, so the outline does
+            // not touch them (owner, 2026-12-17).
+            .padding(.horizontal, ChannelRackStyle.groupGap)
     }
 }
 
@@ -1473,4 +1476,7 @@ extension EnvironmentValues {
 /// corners of the routing grid headers (owner, 2026-12-17).
 enum ChannelRackStyle {
     static let cornerRadius: CGFloat = 6
+    /// The space between groups of strips and the outlined sections: the
+    /// strips' own inner horizontal padding.
+    static let groupGap: CGFloat = 5
 }

@@ -121,6 +121,14 @@ struct ContentView: View {
         @Bindable var state = appState
         NavigationSplitView {
             SidebarView()
+                // The system's own sidebar button, declared here only to turn
+                // off its glass background: it showed a circle at launch until
+                // clicked, which the AppKit pass below did not reliably remove
+                // (owner, 2026-12-17). It replaces the default item in place.
+                .toolbar {
+                    DefaultToolbarItem(kind: .sidebarToggle)
+                        .sharedBackgroundVisibility(.hidden)
+                }
         } detail: {
             VStack(spacing: 0) {
                 if diagnostics.isRecording || diagnostics.isSaving {
