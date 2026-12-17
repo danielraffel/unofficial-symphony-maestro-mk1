@@ -193,7 +193,9 @@ struct RestoreOwnershipTests {
         let result = await RestoreOwnershipLock.acquireForApp(at: url, handOver: seams)
         #expect(result.lock != nil)
         #expect(agent == nil)
-        #expect(ContinuousClock.now - started < .seconds(1))
+        // Well under the 20 s finish wait, which is what this rules out. A
+        // 1 s bound failed now and then when the Mac was busy.
+        #expect(ContinuousClock.now - started < .seconds(5))
         #expect(recorder.signals.map(\.1) == [SIGTERM])
     }
 
