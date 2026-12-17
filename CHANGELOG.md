@@ -7,7 +7,7 @@ Two more small changes to how Maestro looks. Only the Maestro app changes. The T
 ### Changed
 
 - **The speaker and headphone mute buttons in the toolbar are now the same width.** The speaker button was wider than the two headphone buttons.
-- **The Controls list in the sidebar no longer collapses.** Clicking the arrow next to "Controls" hid every page, App Settings included.
+- **The Controls list in the sidebar no longer collapses.** Clicking beside "Controls" hid every page, App Settings included.
 
 ### Please test
 
