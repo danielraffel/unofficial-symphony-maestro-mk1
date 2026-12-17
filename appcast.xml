@@ -7,6 +7,36 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.51</title>
+      <pubDate>Thu, 17 Dec 2026 02:55:01 GMT</pubDate>
+      <sparkle:version>0.9.51</sparkle:version>
+      <sparkle:shortVersionString>0.9.51</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.51</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+## 0.9.51 (beta)
+
+A fix for Pro Tools HD and Standalone modes, and more detail in Diagnostics. The Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **Pro Tools HD and Standalone modes: the Input and Output pages no longer stay empty after the Symphony is switched off and on.** A Symphony that has just powered on can take a few seconds to answer. Maestro's helper stopped waiting after 150 ms, and the Symphony then refused every request, in one report until the Mac was restarted. For the first 30 seconds after the Symphony appears, the helper now waits for each answer, as Apogee's software did.
+
+### Changed
+
+- **Diagnostics record more about saved mixer levels over USB.** A report now says whether macOS accepted each mixer save, and notes when the saved levels were missing at launch and an older copy replaced them. This is to find why one tester's Software Return goes back to an old level each time Maestro opens. It is not fixed yet.
+- **The helper log names the first request the Symphony did not answer** in Pro Tools HD and Standalone modes, and any answer slower than 100 ms just after power-on.
+
+### Please test
+
+- **Pro Tools HD or Standalone mode:** with Maestro open, switch the Symphony off, wait ten seconds and switch it on. The Input and Output pages should come back within about half a minute. If they stay empty, save a Diagnostics report before restarting anything.
+- **USB with a Software Return that will not stay where you set it:** set it, quit Maestro, open it again and save a Diagnostics report.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.51/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="FkD5Pi8jUNz7JAOhNVxQR9a88rmm/zUwrjxC69p5oxJCWahNLNr22mXrVBWtWF2VajP1G3XJGkbewJuRP8gLBA==" length="7520287" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.50</title>
       <pubDate>Thu, 17 Dec 2026 01:26:31 GMT</pubDate>
       <sparkle:version>0.9.50</sparkle:version>
@@ -2444,6 +2474,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 8AkSMtjGSDSkUf06VJYA64Fl8CYL+6qjAx9RJlIsRxEiGHZdcFYiNR+8UirT26H20032xj95nBqXGAeaBn6eBw==
-length: 255301
+edSignature: 6asB9d0XdGJ/loTuQrMIw2tRGDvcNT+63k6ia3EKlYkaebvPfGhBj6F25iAKLmNBgZKGl1/pv72Mj2K5MmdFBA==
+length: 257901
 -->
