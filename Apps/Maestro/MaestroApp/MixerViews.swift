@@ -1744,6 +1744,9 @@ private struct MixerMasterMetersView: View {
 /// Evidence: `og_source/maestro2/App/Controllers/Mixer/`
 struct MixerChannelStripView: View {
     @Binding var channel: MixerChannelState
+    /// True while the custom label is being edited; otherwise a plain,
+    /// truncating Text is shown in the field's place.
+    @FocusState private var editingCustomLabel: Bool
     let label: String
     /// Meter inputs are read inside this child view rather than in MixerView.
     /// AppState is Observation-based, so keeping the read here prevents a
@@ -2089,17 +2092,30 @@ struct MixerChannelStripView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 22, alignment: .center)
             } else if let onCustomLabelChange {
-                TextField("", text: Binding(
-                    get: { customLabel },
-                    set: { onCustomLabelChange($0) }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .multilineTextAlignment(.center)
-                .lineLimit(1)
-                // AppKit draws a plain field's text a point low in its
-                // frame; Master's label beside it is a centred Text.
-                .offset(y: -1)
+                // Read-only, a centred Text that ends in "…" when too long; the
+                // field takes over only while editing, so the text no longer
+                // jumps between the two states (owner, 2026-12-16).
+                ZStack {
+                    TextField("", text: Binding(
+                        get: { customLabel },
+                        set: { onCustomLabelChange($0) }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .focused($editingCustomLabel)
+                    .opacity(editingCustomLabel ? 1 : 0)
+                    if !editingCustomLabel {
+                        Text(customLabel)
+                            .font(.system(size: 9, weight: .medium, design: .rounded))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture { editingCustomLabel = true }
+                    }
+                }
                 .frame(maxWidth: .infinity)
                 .frame(height: 22)
                 .padding(.horizontal, 4)

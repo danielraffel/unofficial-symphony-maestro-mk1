@@ -325,6 +325,8 @@ struct DeviceSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        // The page colour behind every page (`ContentView`), not the form's own.
+        .scrollContentBackground(.hidden)
         .navigationTitle("Device Settings")
     }
 
@@ -2388,6 +2390,8 @@ struct AppSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        // The page colour behind every page (`ContentView`), not the form's own.
+        .scrollContentBackground(.hidden)
         .navigationTitle("App Settings")
     }
 }

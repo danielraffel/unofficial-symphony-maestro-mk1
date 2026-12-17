@@ -1365,6 +1365,11 @@ struct ChannelRackCardFill: View {
         let trailing: CGFloat = rounding.trailing ? 6 : 0
         UnevenRoundedRectangle(topLeadingRadius: leading, bottomLeadingRadius: leading,
                                bottomTrailingRadius: trailing, topTrailingRadius: trailing)
-            .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
+            // Dark: a light lift over the page. The system control colour
+            // matches the page in the macOS 26 style, which left the strips
+            // and the sections between them the same flat colour (owner,
+            // 2026-12-16).
+            .fill(colorScheme == .light ? Color(.controlBackgroundColor)
+                                        : Color.white.opacity(0.045))
     }
 }

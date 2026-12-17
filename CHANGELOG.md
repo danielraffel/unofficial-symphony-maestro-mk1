@@ -14,7 +14,8 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 - **A long Mixer channel label is cut short with an ellipsis at full size.** It was drawn smaller, which also made that strip a different height from its neighbours.
 - **The Mixer has the same margin after Master as before the first strip, and lighter dividers,** as on the Input and Output pages.
 - **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs. Each was centred, so the longer names started further left.
-- **A Mixer strip's own label is centred in its box.** The text sat a little low.
+- **A Mixer strip's own label is centred in its box and ends in "…" when too long.** It no longer moves when you click into it to edit.
+- **Maestro now uses the macOS 26 look** for its window, sidebar and controls. Every page has the same grey background, with the channel strips lighter than the page, and the Speaker and headphone controls in the toolbar no longer show a capsule behind them.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 
 ### Please test

@@ -152,7 +152,11 @@ struct ContentView: View {
                     .frame(maxHeight: .infinity)
             }
             // P3F-44: warm cream overlay in light mode; neutral in dark mode.
-            .background(Color(.windowBackgroundColor).overlay(
+            // The page is the system's under-page grey, not the window colour:
+            // in the macOS 26 style the window colour is pure white (light)
+            // and the same as the strips' (dark), which flattened every page,
+            // and the settings forms drew their own grey (owner, 2026-12-16).
+            .background(Color(.underPageBackgroundColor).overlay(
                 colorScheme == .light
                     ? Color(red: 1.0, green: 0.97, blue: 0.94).opacity(0.05)
                     : Color.black.opacity(0.02)
@@ -163,6 +167,11 @@ struct ContentView: View {
                     ToolbarItemGroup(placement: .primaryAction) {
                         MonitorToolbarView()
                     }
+                    // No glass capsule round the monitor controls. The AppKit
+                    // pass below missed items built after launch, so the
+                    // capsule showed until the sidebar was toggled (owner,
+                    // 2026-12-16).
+                    .sharedBackgroundVisibility(.hidden)
                 }
             }
             // Keep the shared title bar independent of the selected page's
@@ -397,19 +406,39 @@ struct ThunderBridgeActionBanner: View {
 private struct UnborderedToolbarApplicator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
-        scheduleApplication(from: view)
+        scheduleApplication(from: view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        scheduleApplication(from: nsView)
+        scheduleApplication(from: nsView, coordinator: context.coordinator)
     }
 
-    private func scheduleApplication(from view: NSView) {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// Watches the window's toolbar so items SwiftUI adds after launch (the
+    /// sidebar button among them) lose their capsule too, not only those
+    /// present in the first 0.2 s.
+    final class Coordinator {
+        var observer: NSObjectProtocol?
+        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    }
+
+    private func scheduleApplication(from view: NSView, coordinator: Coordinator? = nil) {
         // Apply on next runloop (after SwiftUI creates toolbar items),
         // and again after a brief delay (SwiftUI may rebuild items).
         DispatchQueue.main.async { self.removeGlassBacking(from: view) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.removeGlassBacking(from: view) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard let coordinator, coordinator.observer == nil,
+                  let toolbar = view.window?.toolbar else { return }
+            coordinator.observer = NotificationCenter.default.addObserver(
+                forName: NSToolbar.willAddItemNotification, object: toolbar, queue: .main
+            ) { [weak view] _ in
+                guard let view else { return }
+                DispatchQueue.main.async { self.removeGlassBacking(from: view) }
+            }
+        }
     }
 
     private func removeGlassBacking(from view: NSView) {
