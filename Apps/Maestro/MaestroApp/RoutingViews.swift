@@ -269,6 +269,9 @@ struct InputRoutingView: View {
                 )
             }
             .disabled(isLoadingRoutes || !canWrite)
+            // One height for this row on both routing pages: Output's
+            // Identify button made its row, and so its grid, a point lower.
+            .frame(height: 22)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
 
@@ -833,6 +836,9 @@ struct OutputRoutingView: View {
                 )
             }
             .disabled(isLoadingRoutes)
+            // One height for this row on both routing pages: Output's
+            // Identify button made its row, and so its grid, a point lower.
+            .frame(height: 22)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
 

@@ -7,10 +7,10 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 ### Changed
 
 - **Channel strip names are the same size on every page.** Names on the digital pair columns (ADAT, S/PDIF) and on Mixer strips were drawn smaller than those on the analog strips beside them.
-- **Meters are the same width on the Input and Output pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, and the digital pairs' bars were narrower again.
+- **Meters are the same width on the Input, Output and Mixer pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, the digital pairs' bars were narrower again, and the Mixer's were narrower than both. Mixer strips with two meters are a little wider to fit them.
 - **Input page with an 8 Mic Pre: less empty space under the meters,** and a faint empty box where a Mic or Instrument input has no digital reference setting, as under the Mixer's Master.
-- **The strips of a page are drawn as one panel,** with dividers between them from top to bottom. There is no divider after the last analog strip, before the first digital pair, or after the Mixer's Master.
-- **Input Routing and Output Routing: slightly larger text and cells.**
+- **The strips of a page are drawn as one panel,** with dividers between them from top to bottom. Beside the Speaker and headphone section and the DIGITAL column the strips end with rounded corners and no divider, and there is none after the Mixer's Master.
+- **Input Routing and Output Routing: slightly larger text and cells.** The grid is at the same height on both pages; Output Routing's sat a point lower.
 - **A long Mixer channel label is cut short with an ellipsis at full size.** It was drawn smaller, which also made that strip a different height from its neighbours.
 - **The Mixer has the same margin after Master as before the first strip, and lighter dividers,** as on the Input and Output pages.
 - **A Mixer strip's own label is centred in its box.** The text sat a little low.

@@ -409,7 +409,7 @@ struct MixerView: View {
                     })
                     // Stereo master needs room for two faders, the scale, and
                     // both meters without painting into the next strip.
-                    .frame(width: 116)
+                    .frame(width: 124)
                     .padding(.vertical, 4)
                     .padding(.horizontal, 5)
                     // Master is the last strip: the strips' card, as tall as
@@ -1714,7 +1714,7 @@ private struct MixerMasterMetersView: View {
                 peak: leftPeak,
                 label: "L",
                 height: 200,
-                width: 8,
+                width: ChannelStripStandard.meterBarWidth,
                 showScale: true,
                 scaleOnLeft: true,
                 rangeDB: 48,
@@ -1728,7 +1728,7 @@ private struct MixerMasterMetersView: View {
                 peak: rightPeak,
                 label: "R",
                 height: 200,
-                width: 8,
+                width: ChannelStripStandard.meterBarWidth,
                 rangeDB: 48,
                 showZoneColoring: appState.showMeterZoneColoring,
                 isOver: appState.meterIsOver(.mixer, baseIndex, offset: 1),
@@ -1960,7 +1960,7 @@ struct MixerChannelStripView: View {
                         peak: resolvedMeters.leftPeak,
                         label: "L",
                         height: faderHeight,
-                        width: 8,
+                        width: ChannelStripStandard.meterBarWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -1974,7 +1974,7 @@ struct MixerChannelStripView: View {
                         peak: resolvedMeters.rightPeak,
                         label: "R",
                         height: faderHeight,
-                        width: 8,
+                        width: ChannelStripStandard.meterBarWidth,
                         rangeDB: 48,
                         showZoneColoring: showZoneColoring,
                         isOver: resolvedMeters.rightOver,
@@ -1987,7 +1987,7 @@ struct MixerChannelStripView: View {
                         peak: resolvedMeters.leftPeak,
                         label: "",
                         height: faderHeight,
-                        width: 10,
+                        width: ChannelStripStandard.meterBarWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -2120,7 +2120,10 @@ struct MixerChannelStripView: View {
         }
         // Stereo Software Return needs a wider cell than mono input strips;
         // otherwise its second thumb and the paired meters overlap neighbors.
-        .frame(width: stereoFader ? 116 : 80)
+        // Widths measured with the 14 pt meter bars of the Input and Output
+        // pages (owner, 2026-12-16): one fader, scale and one bar are 80 pt;
+        // one fader and two bars 98; two faders and two bars 122.
+        .frame(width: stereoFader ? 124 : (resolvedMeters.right != nil ? 100 : 80))
         .padding(.vertical, 4)
         .padding(.horizontal, 5)
         // The same square card and the same divider as the Input and Output

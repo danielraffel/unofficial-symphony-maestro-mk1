@@ -228,8 +228,12 @@ struct ControlOnlyRack: View {
     }
 
     private func rack(_ strips: [ControlOnlyStrip], height: CGFloat) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            AnalogChannelStrips(indices: strips, before: { _ in EmptyView() }) { strip in
+        let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
+        let monitorShown = area == .output
+            && (page.unit.supportsMonitor || page.monitorRows.contains { $0.edit != nil })
+        return HStack(alignment: .top, spacing: 0) {
+            AnalogChannelStrips(indices: strips, sectionFollows: monitorShown || !coax.isEmpty,
+                                before: { _ in EmptyView() }) { strip in
                 let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: $focus) { current, forward in
                     LevelEntry.neighbour(of: current, in: strips.map(\.id), forward: forward) { index in
                         page.settings[.channel(area, index, .gain)] != nil ||
@@ -256,9 +260,8 @@ struct ControlOnlyRack: View {
                     AudioOutputControlsView(appState: page.state, monitorFor: page)
                 } else { monitorColumn }
             }
-            let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
             if !coax.isEmpty {
-                Divider().opacity(0.4)
+                if monitorShown { Divider().opacity(0.4) }
                 DigitalCoaxColumn(isInput: area == .input) {
                     ForEach(coax) { row in coaxMenu(row) }
                 }
@@ -268,8 +271,9 @@ struct ControlOnlyRack: View {
                 let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
                 ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
                     // As the Output page: none before the first digital pair.
-                    if index > 0 || area == .input || coax.isEmpty { Divider().opacity(0.4) }
+                    if index > 0 || coax.isEmpty { Divider().opacity(0.4) }
                     ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
+                        .rackCardRounding(leading: index == 0 && !coax.isEmpty)
                         .opacity(page.state.controlOnlyMetersUnavailable ? 0 : 1)
                 }
             }
@@ -279,7 +283,6 @@ struct ControlOnlyRack: View {
     @ViewBuilder private var monitorColumn: some View {
         let rows = page.monitorRows.filter { $0.edit != nil }
         if !rows.isEmpty {
-            Divider().opacity(0.4)
             VStack(spacing: 6) { ForEach(rows) { row in menu(row) } }
                 .frame(width: 128).padding(.horizontal, 8).padding(.vertical, 6)
                 .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)

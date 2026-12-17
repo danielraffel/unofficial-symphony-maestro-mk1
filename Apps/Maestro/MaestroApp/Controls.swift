@@ -1201,6 +1201,9 @@ enum StripRackSizing {
 /// Analog strips and the intervening unit labels share one grid on both I/O pages.
 struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View {
     let indices: [Item]
+    /// True when a section without the strip fill (monitor, DIGITAL) follows
+    /// the last strip, whose outer corners are then rounded.
+    var sectionFollows = false
     @ViewBuilder var before: (Item) -> Before
     @ViewBuilder var strip: (Item) -> Strip
 
@@ -1209,6 +1212,7 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
             before(item)
             if item.id != indices.first?.id { Divider().opacity(0.4) }
             strip(item)
+                .rackCardRounding(trailing: sectionFollows && item.id == indices.last?.id)
         }
     }
 }
@@ -1314,7 +1318,14 @@ extension View {
     /// column a card, the dividers between them all read the same, and no
     /// divider doubles as the edge of one card beside a bare column (owner,
     /// 2026-12-16).
-    func channelRackCard() -> some View { modifier(ChannelRackCard()) }
+    func channelRackCard() -> some View { background(ChannelRackCardFill()) }
+
+    /// Rounds a strip card's corners on the side that faces a section drawn
+    /// without the strip fill, as the rack's own first and last corners are
+    /// (owner, 2026-12-16). No divider goes on that side.
+    func rackCardRounding(leading: Bool = false, trailing: Bool = false) -> some View {
+        environment(\.rackCardRounding, RackCardRounding(leading: leading, trailing: trailing))
+    }
 
     /// A row of rack columns as one shape: square cards sliced by full-height
     /// dividers, rounded only at the rack's four outer corners (owner,
@@ -1323,12 +1334,32 @@ extension View {
     func channelRack() -> some View { clipShape(RoundedRectangle(cornerRadius: 6)) }
 }
 
-private struct ChannelRackCard: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
+struct RackCardRounding: Equatable {
+    var leading = false
+    var trailing = false
+}
 
-    func body(content: Content) -> some View {
-        content.background(
-            Rectangle()
-                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3)))
+private struct RackCardRoundingKey: EnvironmentKey {
+    static let defaultValue = RackCardRounding()
+}
+
+extension EnvironmentValues {
+    var rackCardRounding: RackCardRounding {
+        get { self[RackCardRoundingKey.self] }
+        set { self[RackCardRoundingKey.self] = newValue }
+    }
+}
+
+/// The fill behind one rack column.
+struct ChannelRackCardFill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.rackCardRounding) private var rounding
+
+    var body: some View {
+        let leading: CGFloat = rounding.leading ? 6 : 0
+        let trailing: CGFloat = rounding.trailing ? 6 : 0
+        UnevenRoundedRectangle(topLeadingRadius: leading, bottomLeadingRadius: leading,
+                               bottomTrailingRadius: trailing, topTrailingRadius: trailing)
+            .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
     }
 }

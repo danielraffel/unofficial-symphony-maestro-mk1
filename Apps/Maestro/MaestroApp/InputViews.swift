@@ -333,7 +333,8 @@ private struct AudioInputControlsView: View {
                     if !captions.isEmpty {
                         Color.clear.frame(width: rowCaptionWidth, height: 0)
                     }
-                    AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init)) { item in
+                    AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init),
+                                        sectionFollows: hasDigitalIO && didInitializeChannels) { item in
                         let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: true).first(where: { $0.first == i + 1 }) {
@@ -447,9 +448,9 @@ private struct AudioInputControlsView: View {
                     // Gate on didInitializeChannels so digital/ADAT don't flash
                     // before the analog strips render.
                     if hasDigitalIO && didInitializeChannels {
-                        Divider()
-                            .opacity(0.4)
-
+                        // As the Output page: no divider on either side of
+                        // DIGITAL. The strip fill ends there, with rounded
+                        // corners (owner, 2026-12-16).
                         // SPDIF Coax + DIGITAL label column
                         DigitalCoaxColumn(isInput: true) {
 
@@ -481,8 +482,7 @@ private struct AudioInputControlsView: View {
                         // not end in a line.
                         let digPairs = digitalInputPairs
                         ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
-                            Divider()
-                                .opacity(0.4)
+                            if index > 0 { Divider().opacity(0.4) }
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),
@@ -496,6 +496,7 @@ private struct AudioInputControlsView: View {
                                 rightOver: appState.inputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
                                 onClear: appState.clearMeters
                             )
+                            .rackCardRounding(leading: index == 0)
                         }
                     }
                     if let section = appState.port2ConverterSection {
@@ -1284,9 +1285,9 @@ struct ADATStereoPairView: View {
         .opacity(isNotApplicable ? Self.notApplicableOpacity : 1)
         .frame(height: matchHeight, alignment: .top)
         .background(
-            // Square: the rack rounds its own outer corners (`channelRack`).
-            Rectangle()
-                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
+            // Square, except beside a section (`rackCardRounding`); the rack
+            // rounds its own outer corners (`channelRack`).
+            ChannelRackCardFill()
         )
     }
 
@@ -1843,9 +1844,9 @@ struct InputChannelStripView: View {
         .padding(.horizontal, 5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
-            // Square: the rack rounds its own outer corners (`channelRack`).
-            Rectangle()
-                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
+            // Square, except beside a section (`rackCardRounding`); the rack
+            // rounds its own outer corners (`channelRack`).
+            ChannelRackCardFill()
         )
         .animation(.easeInOut(duration: 0.15), value: showTrims)
     }

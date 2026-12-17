@@ -414,7 +414,8 @@ struct AudioOutputControlsView: View {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
                     // Analog output strips
-                    AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init)) { item in
+                    AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init),
+                                        sectionFollows: true) { item in
                         let i = item.strip
                         if let system = layout.converterLayout,
                            let range = system.channelRanges(input: false).first(where: { $0.first == i + 1 }) {
@@ -490,6 +491,7 @@ struct AudioOutputControlsView: View {
                                 rightOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
                                 onClear: appState.clearMeters
                             )
+                            .rackCardRounding(leading: index == 0)
                         }
                     }
                     if let section = appState.port2ConverterSection {
@@ -2060,9 +2062,9 @@ struct OutputChannelStripView: View {
         .padding(.horizontal, 5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
-            // Square: the rack rounds its own outer corners (`channelRack`).
-            Rectangle()
-                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
+            // Square, except beside a section (`rackCardRounding`); the rack
+            // rounds its own outer corners (`channelRack`).
+            ChannelRackCardFill()
         )
         .animation(.easeInOut(duration: 0.15), value: showTrims)
     }
