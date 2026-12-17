@@ -497,7 +497,9 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         .modifier(SidebarScrollBehavior())
         .navigationTitle("Maestro")
-        .frame(minWidth: 158, idealWidth: 158)
+        // Wide enough by default for the longest badge, "ThunderBridge
+        // Connected"; it can still be dragged down to the minimum.
+        .frame(minWidth: 158, idealWidth: 182)
     }
 }
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.49 (beta)
+
+Two small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48.
+
+### Changed
+
+- **A muted headphone output now shows a crossed-out headphones icon** in the toolbar and in the level display, instead of the crossed-out speaker. Speakers are shown as before.
+- **The sidebar is a little wider when Maestro is first opened,** so that "ThunderBridge Connected" fits. You can still drag it narrower, and a width you have already set is kept.
+
+### Please test
+
+- The same as 0.9.48, below.
+
 ## 0.9.48 (beta)
 
 Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software, and your ThunderBridge and PCIe routing and mixers come back after a restart, or after the Symphony is switched off and on, without opening Maestro. The Maestro app and the ThunderBridge and PCIe driver change in this beta. The USB helper is the same as in 0.9.47.
