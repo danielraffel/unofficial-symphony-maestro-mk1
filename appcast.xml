@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.50</title>
+      <pubDate>Thu, 17 Dec 2026 01:26:31 GMT</pubDate>
+      <sparkle:version>0.9.50</sparkle:version>
+      <sparkle:shortVersionString>0.9.50</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.50</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+## 0.9.50 (beta)
+
+Two more small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48 and 0.9.49.
+
+### Changed
+
+- **The speaker and headphone mute buttons in the toolbar are now the same width.** The speaker button was wider than the two headphone buttons.
+- **The Controls list in the sidebar no longer collapses.** Clicking beside "Controls" hid every page, App Settings included.
+
+### Please test
+
+- The same as 0.9.48, below.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.50/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="zRnF9VLb2iryuKCOOt4CJLJD/nKjzKVg1S2csVBD53RYCkrZQky2kOcWj26qFaixCfhewgkcf4cpVxabz+gpCA==" length="7519287" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.49</title>
       <pubDate>Thu, 17 Dec 2026 00:30:42 GMT</pubDate>
       <sparkle:version>0.9.49</sparkle:version>
@@ -2419,6 +2444,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: RsLLw44RqhQd1cpPwcONrMqsW7sj7hE8LbwcEkABrFXJPiLjyOMsArcXVo33bO1U1wyKTuJJ0PoA+e3ElZ5wAg==
-length: 253780
+edSignature: 8AkSMtjGSDSkUf06VJYA64Fl8CYL+6qjAx9RJlIsRxEiGHZdcFYiNR+8UirT26H20032xj95nBqXGAeaBn6eBw==
+length: 255301
 -->
