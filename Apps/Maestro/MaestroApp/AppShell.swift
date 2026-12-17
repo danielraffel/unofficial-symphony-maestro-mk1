@@ -536,6 +536,13 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .modifier(SidebarScrollBehavior())
+        // The selection is the quiet grey of Finder and Photos, not the
+        // accent blue: macOS draws blue while the sidebar holds keyboard
+        // focus, and Maestro's pages never take it. Pages have their keyboard
+        // shortcuts; the arrow keys no longer move between them (owner,
+        // 2026-12-16).
+        .onChange(of: appState.selectedArea) { _, _ in SidebarFocus.release() }
+        .onAppear { SidebarFocus.release(after: 0.3) }
         .navigationTitle("Maestro")
         // Wide enough by default for the longest badge, "ThunderBridge
         // Connected"; it can still be dragged down to the minimum.
@@ -721,6 +728,19 @@ struct DetailView: View {
         case .outputRouting:  OutputRoutingView(appState: appState)
         case .deviceSettings: DeviceSettingsView()
         case .appSettings:    AppSettingsView()
+        }
+    }
+}
+
+/// Hands keyboard focus back from the sidebar's list, so its selection is
+/// drawn grey. Only the list's own focus is released, never a text field's.
+@MainActor
+enum SidebarFocus {
+    static func release(after delay: TimeInterval = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
+                  window.firstResponder is NSTableView else { return }
+            window.makeFirstResponder(nil)
         }
     }
 }

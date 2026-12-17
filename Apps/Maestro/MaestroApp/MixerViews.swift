@@ -193,10 +193,13 @@ struct MixerView: View {
         VStack(spacing: 0) {
             // Toolbar row — Mixer selector + channel visibility (matches Input/Output toolbar style)
             HStack {
-                // The mix being shown is filled in; the other is outlined. A
-                // tinted outline alone was easy to miss.
-                ForEach(0..<2, id: \.self) { index in
-                    let button = Button("Mix \(index + 1)") {
+                // A standard segmented control: the mix being shown is the
+                // raised segment, as in App Settings › Appearance, not a bold
+                // blue button (owner, 2026-12-16).
+                Picker("Mix", selection: Binding(
+                    get: { selectedMixer },
+                    set: { index in
+                        guard index != selectedMixer else { return }
                         selectedMixer = index
                         appState.lastSelectedMixer = index
                         selectedChannels.removeAll()
@@ -206,16 +209,15 @@ struct MixerView: View {
                         initializeChannels()
                         Task { await syncMixerToHardware(recalling: true) }
                     }
-                    .controlSize(.small)
-                    .maestroHelp(selectedMixer == index
-                          ? "Showing Mix \(index + 1)" : "Show Mix \(index + 1)")
-                    .accessibilityAddTraits(selectedMixer == index ? .isSelected : [])
-                    if selectedMixer == index {
-                        button.buttonStyle(.borderedProminent)
-                    } else {
-                        button.buttonStyle(.bordered)
-                    }
+                )) {
+                    Text("Mix 1").tag(0)
+                    Text("Mix 2").tag(1)
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                .maestroHelp("Mix \(selectedMixer + 1) is shown; choose the mix to show and edit")
 
                 Menu {
                     ForEach(0..<channelCount, id: \.self) { i in
