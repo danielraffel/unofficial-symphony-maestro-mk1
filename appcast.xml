@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.49</title>
+      <pubDate>Thu, 17 Dec 2026 00:30:42 GMT</pubDate>
+      <sparkle:version>0.9.49</sparkle:version>
+      <sparkle:shortVersionString>0.9.49</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.49</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+## 0.9.49 (beta)
+
+Two small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48.
+
+### Changed
+
+- **A muted headphone output now shows a crossed-out headphones icon** in the toolbar and in the level display, instead of the crossed-out speaker. Speakers are shown as before.
+- **The sidebar is a little wider when Maestro is first opened,** so that "ThunderBridge Connected" fits. You can still drag it narrower, and a width you have already set is kept.
+
+### Please test
+
+- The same as 0.9.48, below.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.49/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="umexMr0I/rJM/ZLUDch6w/p36nkgyBU9+168CVeo1n6C07e8gebuHhZnJF0khJGyI5Dn+dSAZCm2H2x/TimbDQ==" length="7517242" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.48</title>
       <pubDate>Mon, 14 Dec 2026 16:56:42 GMT</pubDate>
       <sparkle:version>0.9.48</sparkle:version>
@@ -2394,6 +2419,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: kwH3zR0lugGY8Ccs5YilFYQB42iAT2ZiTyd4BL/hua3nIb5YHkM/rmOGgSu13UFJBvSPkg1wex2q90pWoMzeCw==
-length: 252188
+edSignature: RsLLw44RqhQd1cpPwcONrMqsW7sj7hE8LbwcEkABrFXJPiLjyOMsArcXVo33bO1U1wyKTuJJ0PoA+e3ElZ5wAg==
+length: 253780
 -->
