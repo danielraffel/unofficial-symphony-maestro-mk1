@@ -4,7 +4,10 @@ import PackageDescription
 let package = Package(
     name: "Maestro",
     platforms: [
-        .macOS(.v15)  // macOS 26 (Tahoe) — will bump to v16 when SDK ships
+        // The app's real minimum (Info.plist, README). With .v15 here the
+        // build was stamped as a macOS 15 SDK app, so macOS drew it with the
+        // older window, sidebar and control styles (trial, 2026-12-16).
+        .macOS("26.0")
     ],
     products: [
         .executable(name: "MaestroApp", targets: ["MaestroApp"]),
