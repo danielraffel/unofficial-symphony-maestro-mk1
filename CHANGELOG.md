@@ -29,6 +29,7 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 - **Input Routing and Output Routing: the Software and Hardware headers have rounded outer corners,** like the channel strips.
 - **The status bar's sample rate has a plain waveform icon,** without the microphone: the rate applies to inputs and outputs alike.
 - **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** instead of "HP 1" and "HP 2" in some places.
+- **The Speaker, Headphone and DIGITAL controls between the strips have a thin outline,** in the strips' divider colour, so they no longer float on the page.
 - **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing.
 - **The app is built against the macOS 27 SDK.** It still runs on macOS 26.
 - **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window width changes.

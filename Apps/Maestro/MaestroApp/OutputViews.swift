@@ -462,20 +462,26 @@ struct AudioOutputControlsView: View {
                     // analog strip, none before the first digital pair
                     // (owner, 2026-12-16, to try). Dividers stay between like
                     // columns, and between the monitor and DIGITAL columns.
+                    // The monitor and DIGITAL columns share one outline, with
+                    // the usual divider between them (owner, 2026-12-17).
                     if !channels.isEmpty {
-                        outputMonitorSection
+                        HStack(alignment: .top, spacing: 0) {
+                            outputMonitorSection
+                            if hasDigitalIO {
+                                RackDivider()
+                                DigitalCoaxColumn(isInput: false) {
+                                    if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
+                                    if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
+                                }
+                                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .rackSectionOutline()
                     }
 
-                    // DIGITAL section — SPDIF Coax Mirrors + ADAT output pair meters
+                    // DIGITAL section — ADAT output pair meters
                     if hasDigitalIO && !channels.isEmpty {
-                        RackDivider()
-
-                        DigitalCoaxColumn(isInput: false) {
-
-                            if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
-                            if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
-                        }
-                        .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
 
                         // Digital output pair meters in board order. Each has
                         // its divider before it, so a rack with no pairs does

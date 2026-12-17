@@ -1381,12 +1381,33 @@ struct ChannelRackCardFill: View {
 struct RackDivider: View {
     @Environment(\.colorScheme) private var colorScheme
 
+    static func color(_ scheme: ColorScheme) -> Color {
+        Color(nsColor: .separatorColor).opacity(scheme == .dark ? 1 : 0.4)
+    }
+
     var body: some View {
         Divider().hidden()
-            .overlay(Rectangle().fill(Color(nsColor: .separatorColor)
-                .opacity(colorScheme == .dark ? 1 : 0.4)))
+            .overlay(Rectangle().fill(Self.color(colorScheme)))
             .accessibilityHidden(true)
     }
+}
+
+/// The outline of a section between strips (the monitor and DIGITAL columns):
+/// the rack's corner radius and the dividers' colour and weight, so those
+/// controls do not float on the page (owner, 2026-12-17).
+private struct RackSectionOutline: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxHeight: .infinity, alignment: .top)
+            .overlay(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)
+                .strokeBorder(RackDivider.color(colorScheme), lineWidth: 1))
+    }
+}
+
+extension View {
+    func rackSectionOutline() -> some View { modifier(RackSectionOutline()) }
 }
 
 /// "Show Trims" / "Hide Trims" at the width of the wider of the two, so the
