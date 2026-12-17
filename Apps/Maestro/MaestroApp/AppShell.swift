@@ -493,6 +493,9 @@ struct SidebarView: View {
                         .tag(area)
                 }
             }
+            // The only navigation there is: collapsing it would hide every
+            // page, App Settings included.
+            .collapsible(false)
         }
         .listStyle(.sidebar)
         .modifier(SidebarScrollBehavior())
