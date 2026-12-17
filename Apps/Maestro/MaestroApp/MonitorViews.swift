@@ -330,7 +330,7 @@ struct MonitorToolbarView: View {
             let speaker = output == .speakers
             let label = speaker ? "Speaker" : output.label(speakerMode: 0)
             HStack(spacing: 4) {
-                muteButton(icon: muted ? "speaker.slash.fill" : (speaker ? "speaker.wave.2.fill" : "headphones"),
+                muteButton(icon: speaker ? (muted ? "speaker.slash.fill" : "speaker.wave.2.fill") : (muted ? "headphones.slash" : "headphones"),
                            muted: muted, wide: speaker) {
                     page.toggleToolbarMute(output)
                 }
@@ -429,7 +429,7 @@ struct MonitorToolbarView: View {
             // HP1: mute icon + knob
             HStack(spacing: 4) {
                 muteButton(
-                    icon: appState.hp1Muted ? "speaker.slash.fill" : "headphones",
+                    icon: appState.hp1Muted ? "headphones.slash" : "headphones",
                     muted: appState.hp1Muted
                 ) {
                     guard !appState.hardwareWritesSuspended else { return }
@@ -483,7 +483,7 @@ struct MonitorToolbarView: View {
             // HP2: mute icon + knob
             HStack(spacing: 4) {
                 muteButton(
-                    icon: appState.hp2Muted ? "speaker.slash.fill" : "headphones",
+                    icon: appState.hp2Muted ? "headphones.slash" : "headphones",
                     muted: appState.hp2Muted
                 ) {
                     guard !appState.hardwareWritesSuspended else { return }

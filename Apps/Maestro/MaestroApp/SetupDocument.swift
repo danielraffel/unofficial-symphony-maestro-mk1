@@ -120,7 +120,7 @@ struct LevelOverlayContent: View {
     private var symbol: String {
         switch source {
         case .speaker: return muted ? "speaker.slash.fill" : "speaker.wave.2.fill"
-        case .headphone1, .headphone2: return "headphones"
+        case .headphone1, .headphone2: return muted ? "headphones.slash" : "headphones"
         case .micPre(_, _, let level): return level == .instrument ? "guitars.fill" : "mic.fill"
         }
     }
