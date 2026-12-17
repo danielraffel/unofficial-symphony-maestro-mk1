@@ -53,6 +53,12 @@ public struct MixerPreferences: @unchecked Sendable {
                 destination: destination + ".snapshot", owner: scope, data: data),
            let values = try? PropertyListSerialization.propertyList(from: snapshot, options: [], format: nil) as? [String: Any] {
             defaults.set(values, forKey: destination)
+            // Expected once per unit and card layout. Seen again at a later
+            // launch, the levels saved since were lost and this older copy
+            // has replaced them (a tester's Software Return, 2026-12-17).
+            let level = (values["mixerSWReturnLeftLevel_0"] as? NSNumber)?.stringValue ?? "unset"
+            Self.record("Mixer state \(destination) was missing: filled from the copy made when this unit was "
+                + "first seen (Mix 1 Software Return \(level) dB)", restore: true)
         }
     }
 
@@ -96,8 +102,10 @@ public struct MixerPreferences: @unchecked Sendable {
     }
 
     public func logMixerSave(mixer: Int) {
+        // Whether macOS accepted the write for storing, then what it holds.
+        let stored = defaults.synchronize() ? "stored" : "NOT stored"
         let saved = (object(forKey: "mixerSWReturnLeftLevel_\(mixer)") as? NSNumber)?.stringValue ?? "unset"
-        Self.record("Mixer save \(storageKey ?? "legacy global keys") Mix \(mixer + 1) Software Return \(saved) dB", restore: false)
+        Self.record("Mixer save \(storageKey ?? "legacy global keys") Mix \(mixer + 1) Software Return \(saved) dB (\(stored))", restore: false)
     }
 
     func logUSBRestore(_ state: USBMixerSavedState) {

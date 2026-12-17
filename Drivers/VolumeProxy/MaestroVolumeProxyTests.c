@@ -1038,6 +1038,12 @@ static uint8_t echoControlCommand;
 static uint8_t controlHeadphones, controlInsert[8], controlReturn[8];
 static bool controlFirmwareFixture, controlNeverAnswers, controlWedged, metadataOffline;
 static uint64_t controlBootEnd;
+/* A unit that has just powered on can hold a request made after its first
+   answer (two tester reports, 2026-12-17: the first read answered in 1 ms and
+   a request 0.4 s and 1.5 s later was held past 150 ms). Cutting a held
+   request short leaves the control endpoint refusing everything. */
+static uint64_t controlHoldStart, controlHoldEnd;
+static bool controlEndpointDead;
 static unsigned bootRequests;
 static uint32_t transferTimeout;
 static EndpointResult (^endpointFault)(IOUSBDevRequest *);
@@ -1113,6 +1119,16 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
+    if (controlEndpointDead) return kIOReturnNotResponding;
+    if (controlHoldEnd && scriptedNowNs >= controlHoldStart && scriptedNowNs < controlHoldEnd) {
+        uint64_t deadline = scriptedNowNs + (uint64_t)transferTimeout * NSEC_PER_MSEC;
+        if (transferTimeout && deadline < controlHoldEnd) {
+            controlEndpointDead = true;
+            scriptedNowNs = deadline;
+            return kIOReturnTimeout;
+        }
+        scriptedNowNs = controlHoldEnd;
+    }
     if (controlBootEnd && (scriptedNowNs < controlBootEnd || controlNeverAnswers || controlWedged)) {
         ++bootRequests;
         CHECK(request->bmRequestType == 0xc0 && request->bRequest == 0xa1 && !request->wIndex &&
@@ -1180,11 +1196,14 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
               ((request->bRequest == 0xc0 && request->wLength == 8) ||
                (request->bRequest == 0xa0 && request->wLength == 3)),
               "only identity and firmware reads lie between the answered GET and the token");
-        CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
-              "metadata reads use the 150 ms bound");
+        CHECK(request->noDataTimeout == 30000 && request->completionTimeout == 30000,
+              "metadata reads follow the first answer at once, so they are patient too");
     } else {
-        CHECK(request->noDataTimeout == 150 && request->completionTimeout == 150,
-              "headphone and ready control-only transfers use the 150 ms bound");
+        /* Patient for 30 s after opening, the 150 ms bound afterwards. */
+        const uint32_t bound = self == (void *)gControlDev &&
+            test_monotonic_clock(CLOCK_MONOTONIC) - gControlOpenedNs < 30 * NSEC_PER_SEC ? 30000 : 150;
+        CHECK(request->noDataTimeout == bound && request->completionTimeout == bound,
+              "ready control-only transfers are patient just after opening and bounded afterwards");
     }
     IOUSBDevRequest untimed = {
         .bmRequestType = request->bmRequestType, .bRequest = request->bRequest,
@@ -2559,6 +2578,55 @@ static unsigned occurrences(const char *text, const char *needle)
     return n;
 }
 
+/* One power-on in Pro Tools HD mode: the first read is answered at once, and
+   a request `holdAfterMS` later is held for two seconds. */
+static void check_control_only_hold_after_first_answer(unsigned holdAfterMS, const char *what)
+{
+    scriptedUSBEnvironment = true;
+    scriptedRegistryID = 131 + holdAfterMS;
+    scriptedProductID = 15;
+    endpoint = &(RestoreEndpoint){.unit = 42, .cards = {3, 7}};
+    scriptedNowNs = 500 * NSEC_PER_SEC;
+    controlEndpointDead = false;
+    controlHoldStart = controlHoldEnd = 0;
+    reconcile_control_only_usb(false);
+    CHECK(gControlDev && gControlToken, "the unit is opened and published");
+    scriptedNowNs += (uint64_t)holdAfterMS * NSEC_PER_MSEC;
+    controlHoldStart = scriptedNowNs;
+    controlHoldEnd = scriptedNowNs + 2 * NSEC_PER_SEC;
+    uint8_t card = 0xff;
+    capture_log();
+    bool ok = control_read(0xa1, 0, 0, &card, 1);
+    const char *log = captured_log();
+    CHECK(ok && card == 3 && !controlEndpointDead, what);
+    CHECK(strstr(log, "answered after 2000 ms"), "a slow answer soon after power-on is kept in the log");
+    /* Past the grace period the short bound is back, and a failure is named once. */
+    scriptedNowNs += 31 * NSEC_PER_SEC;
+    controlHoldStart = scriptedNowNs;
+    controlHoldEnd = scriptedNowNs + 2 * NSEC_PER_SEC;
+    capture_log();
+    ok = control_read(0xa1, 0, 0, &card, 1);
+    bool again = control_read(0xa1, 0, 0, &card, 1);
+    log = captured_log();
+    CHECK(!ok && !again && controlEndpointDead, "after the grace period a request is bounded as before");
+    CHECK(occurrences(log, "Control-only request 0xA1 index 0 failed") == 1,
+          "the first failed request on an attachment is named, once");
+    controlEndpointDead = false;
+    controlHoldStart = controlHoldEnd = 0;
+    scriptedUSBMissing = true;
+    reconcile_control_only_usb(false);
+    scriptedUSBMissing = scriptedUSBEnvironment = false;
+    scriptedProductID = 0;
+    scriptedNowNs = 0;
+    endpoint = NULL;
+}
+
+static void test_control_only_hold_after_first_answer(void)
+{
+    check_control_only_hold_after_first_answer(1300, "a request held 1.3 s after opening is waited for");
+    check_control_only_hold_after_first_answer(300, "a request held 0.3 s after opening is waited for");
+}
+
 /* Leaves the fake bus as test_control_only_boot_and_matching leaves it. */
 static void end_control_discovery_test(void)
 {
@@ -3464,6 +3532,7 @@ int main(void)
     check_digital_write_held();
     check_reset_output_once();
     test_control_only_boot_and_matching();
+    test_control_only_hold_after_first_answer();
     test_control_open_retry_next_tick();
     test_control_open_failure_logged_once();
     test_control_discovery_kept_log();

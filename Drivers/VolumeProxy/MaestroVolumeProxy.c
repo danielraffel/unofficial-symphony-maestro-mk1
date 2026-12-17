@@ -3039,10 +3039,28 @@ static void close_usb_device(void)
 
 enum { ControlRequestMS = 150, ControlBootMS = 30000 };
 
+/* A unit that has just powered on can hold a request for seconds, and not
+   only its first: in Pro Tools HD mode the first read was answered in 1 ms
+   and a request 0.4 s and 1.5 s later was held past 150 ms (two reports,
+   2026-12-17). Cutting a held request short left the control endpoint
+   refusing every request until the Mac restarted, so Maestro stayed connected
+   with empty Input and Output pages. For this long after opening the unit,
+   every request therefore gets the patient deadline. The original set no
+   short deadline at all. Evidence: og_source/symphonymk1/ext/maestro2/
+   generic/USB/ApoUSB.cpp:580 (DeviceRequest). */
+#define CONTROL_GRACE_NS (30 * NSEC_PER_SEC)
+static uint64_t gControlOpenedNs;
+static bool gControlFailureLogged;
+static unsigned gControlSlowLogged;
+
 static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_t index,
                              void *data, uint16_t length, uint32_t timeoutMS)
 {
     if (!gControlDev) return false;
+    const uint64_t began = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    const bool settling = began - gControlOpenedNs < CONTROL_GRACE_NS;
+    const bool firstRead = timeoutMS == ControlBootMS;   /* logs its own outcome */
+    if (settling && timeoutMS < ControlBootMS) timeoutMS = ControlBootMS;
     IOUSBDevRequestTO req = {
         .bmRequestType = USBmakebmRequestType(read ? kUSBIn : kUSBOut, kUSBVendor, kUSBDevice),
         .bRequest = command, .wValue = value, .wIndex = index, .wLength = length,
@@ -3050,8 +3068,21 @@ static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_
     };
     /* A write that reports success with fewer bytes than sent did not land:
        a sequence such as "clear Dim, clear Mute, change format" must stop there. */
-    bool ok = (*gControlDev)->DeviceRequestTO(gControlDev, &req) == kIOReturnSuccess &&
-              req.wLenDone == length;
+    const IOReturn result = (*gControlDev)->DeviceRequestTO(gControlDev, &req);
+    bool ok = result == kIOReturnSuccess && req.wLenDone == length;
+    const uint64_t tookMS = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - began) / NSEC_PER_MSEC;
+    const uint64_t sinceOpenMS = (began - gControlOpenedNs) / NSEC_PER_MSEC;
+    if (firstRead) {
+    } else if (!ok && !gControlFailureLogged) {
+        /* Once per attachment: the report then names the request that failed first. */
+        gControlFailureLogged = true;
+        LOG_KEEP("Control-only request 0x%02X index %u failed (0x%08X) after %llu ms, %llu ms after opening; "
+                 "later failures on this connection are not logged", command, index, result, tookMS, sinceOpenMS);
+    } else if (ok && settling && tookMS >= 100 && gControlSlowLogged < 8) {
+        ++gControlSlowLogged;
+        LOG_KEEP("Control-only request 0x%02X index %u answered after %llu ms, %llu ms after opening",
+                 command, index, tookMS, sinceOpenMS);
+    }
     if (read || !ok) {
         gControlLastReplyWasHP = false;
         gControlLastReplyByte = ok && length ? *(uint8_t *)data : -1;
@@ -3247,6 +3278,8 @@ static bool reconcile_control_only_usb(bool periodicTick)
         gControlRetryAt = gControlMetadataRetryAt = 0;
         gControlOpenFailures = gControlReadAttempts = 0;
         gControlOpenFailureLogged = gControlOpenLogged = gControlOpenRecoveryLogged = false;
+        gControlFailureLogged = false;
+        gControlSlowLogged = 0;
     }
     if (gControlToken) LOG_KEEP("Control-only unit: detached PID 0x%02X", (unsigned)gControlPID);
     if (pid && (pid != gControlPID || registry != gControlRegistryID)) {
@@ -3294,6 +3327,7 @@ static bool reconcile_control_only_usb(bool periodicTick)
     }
     gControlOpenLogged = true;
     gControlOpenFailures = 0;
+    gControlOpenedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint8_t card;
     LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
              pid, ++gControlReadAttempts);
