@@ -1661,7 +1661,14 @@ struct InputChannelStripView: View {
                 } else {
                     // Keep the row height stable so neighbouring strips (and the
                     // ADAT columns that match their height) stay aligned.
-                    Color.clear.frame(height: 18)
+                    // A faint empty box, as under the mixer's Master, so the
+                    // lane reads as an empty slot and not a gap (owner,
+                    // 2026-12-16). Not a control.
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 18)
+                        .accessibilityHidden(true)
                         .inputCaptionAnchor(.digitalRef, enabled: providesCaptionAnchors)
                 }
 
