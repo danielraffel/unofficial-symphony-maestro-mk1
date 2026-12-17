@@ -13,6 +13,7 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 - **Input Routing and Output Routing: slightly larger text and cells.** The grid is at the same height on both pages; Output Routing's sat a point lower.
 - **A long Mixer channel label is cut short with an ellipsis at full size.** It was drawn smaller, which also made that strip a different height from its neighbours.
 - **The Mixer has the same margin after Master as before the first strip, and lighter dividers,** as on the Input and Output pages.
+- **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs. Each was centred, so the longer names started further left.
 - **A Mixer strip's own label is centred in its box.** The text sat a little low.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 

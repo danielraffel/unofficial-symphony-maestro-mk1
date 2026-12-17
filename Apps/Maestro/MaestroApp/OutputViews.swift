@@ -867,6 +867,7 @@ struct AudioOutputControlsView: View {
                         size: 32,
                         defaultValue: -20,
                         arcColor: monitorRingColor(muted: hp1Muted, dimmed: hp1Dim, summed: hp1Mono),
+                        leadingLabel: true,
                         onUserChange: { level in
                             guard controlPage == nil, !isMonitorLoading else { return }
                             appState.showLevelOverlay(source: .headphone1, level: level, muted: hp1Muted)
@@ -933,6 +934,7 @@ struct AudioOutputControlsView: View {
                         size: 32,
                         defaultValue: -20,
                         arcColor: monitorRingColor(muted: hp2Muted, dimmed: hp2Dim, summed: hp2Mono),
+                        leadingLabel: true,
                         onUserChange: { level in
                             guard controlPage == nil, !isMonitorLoading else { return }
                             appState.showLevelOverlay(source: .headphone2, level: level, muted: hp2Muted)
@@ -1006,6 +1008,7 @@ struct AudioOutputControlsView: View {
                     size: 32,
                     defaultValue: -20,
                     arcColor: monitorRingColor(muted: speakerMuted, dimmed: speakerDim, summed: speakerMono && speakerSumEnabled),
+                    leadingLabel: true,
                     onUserChange: { level in
                         guard controlPage == nil, !isMonitorLoading else { return }
                         appState.showLevelOverlay(source: .speaker, level: level, muted: speakerMuted)

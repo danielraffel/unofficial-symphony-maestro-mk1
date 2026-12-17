@@ -253,6 +253,10 @@ struct RotaryKnobView: View {
     var bipolar: Bool = false
     /// When true, the built-in value readout is hidden (managed externally by parent view).
     var externalReadout: Bool = false
+    /// When true, the label starts at the knob's left edge and does not
+    /// widen the column: labels of different lengths then start at the same
+    /// place (the Output page's Speaker and Headphone knobs; owner, 2026-12-16).
+    var leadingLabel: Bool = false
     /// Called only when the USER moves the knob (not on external binding updates).
     /// Use this instead of onChange(of: value) to avoid double-writes when the binding
     /// is updated externally (e.g. volume keys changing speakerLevel during a drag).
@@ -301,6 +305,7 @@ struct RotaryKnobView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .frame(width: leadingLabel ? size : nil, alignment: .leading)
 
             ZStack {
                 // Background track (gray arc)
