@@ -39,12 +39,14 @@ struct ViewValueTypeTests {
         }
     }
 
-    /// The level overlay (a HUD) is off until the user turns it on (owner, 2026-11-22).
-    @Test func levelOverlayIsOffByDefault() throws {
+    /// The level overlay is removed from App Settings and never shows, even
+    /// for someone who had turned it on (owner, 2026-12-16).
+    @Test func levelOverlayIsRemoved() throws {
         let settings = try String(contentsOf: Self.appDir.appendingPathComponent("SettingsViews.swift"), encoding: .utf8)
         let document = try String(contentsOf: Self.appDir.appendingPathComponent("SetupDocument.swift"), encoding: .utf8)
-        #expect(settings.contains(#"@AppStorage("showLevelOverlay") private var showLevelOverlay = false"#))
-        #expect(document.contains(#"forKey: "showLevelOverlay") as? Bool ?? false"#))
+        #expect(!settings.contains("showLevelOverlay"))
+        #expect(document.contains("static let isAvailable = false"))
+        #expect(document.contains("guard Self.isAvailable else { return }"))
     }
 
     /// Software Return and Master are selected as -1 and -2: a bounds check of

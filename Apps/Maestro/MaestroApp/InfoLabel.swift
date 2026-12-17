@@ -55,10 +55,6 @@ enum SettingsInfoText {
         "**Ready**: the unit is running on its clock source. On **Internal** it is always Ready.",
         "**Clock Mismatch**: the source it should follow (Word Clock, a digital input, or Loop Sync from the other unit) has no usable signal, or runs at another sample rate. Check the cable and that both ends are set to the same rate.",
     ]
-    static let levelOverlay = [
-        "A HUD, like the one macOS shows for its volume keys: when a speaker or headphone level, a mute or an 8MicPre gain changes, Maestro shows the new level on screen for a moment.",
-        "It also shows changes made with the Symphony's front-panel knob, which macOS does not show. As in Apogee's software (its Display pop-ups).",
-    ]
     static let autoSwitch = [
         "When you plug the Symphony in or turn it on, Maestro makes it your Mac's sound output, so you don't have to pick it in the Sound menu. The input is left as it is.",
         "**ThunderBridge or PCIe**: the Symphony's device, once the unit answers. **USB**: the device chosen in **Preferred USB output** below.",

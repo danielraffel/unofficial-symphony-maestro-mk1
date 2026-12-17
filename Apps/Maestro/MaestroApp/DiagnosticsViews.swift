@@ -236,7 +236,12 @@ struct DiagnosticsSendSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            // Room for the focus ring of the fields on the edges: the scroll
+            // view clips it, which cut off the bottom of the GitHub field's
+            // ring (owner, 2026-12-16).
+            .padding(4)
         }
+        .padding(-4)
         .frame(maxHeight: 420)
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: noteFocus) { _, focused in

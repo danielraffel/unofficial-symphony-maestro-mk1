@@ -307,6 +307,11 @@ struct MonitorToolbarView: View {
     @State private var controlKnobs = ControlOnlyKnobEdit()
 
     var body: some View {
+        // Quick clicks on these buttons are not a title-bar double-click.
+        toolbarContent.background(TitleBarDoubleClick.ExcludedArea())
+    }
+
+    @ViewBuilder private var toolbarContent: some View {
         if let page = ControlOnlyPage(appState) {
             HStack(spacing: 12) {
                 ForEach(page.toolbarOutputs, id: \.self) { output in

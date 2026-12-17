@@ -162,7 +162,14 @@ final class LevelOverlayController {
     private var hideTask: Task<Void, Never>?
     private var generation = 0
 
+    /// Removed from App Settings (owner, 2026-12-16): over USB it showed
+    /// mutes but not the volume keys, whose levels macOS shows itself, and
+    /// two overlays at once were odd. The code stays so it can come back:
+    /// set this to true and restore the App Settings toggle.
+    static let isAvailable = false
+
     func show(source: LevelOverlaySource, level: Double, muted: Bool) {
+        guard Self.isAvailable else { return }
         guard UserDefaults.standard.object(forKey: "showLevelOverlay") as? Bool ?? false else { return }  // off unless turned on
         hideTask?.cancel()
         generation &+= 1

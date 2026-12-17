@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Double-clicking the title bar zooms the window (or minimizes it), as in
 /// other Mac apps. The toolbar's title and controls cover the title bar, and
@@ -15,10 +16,33 @@ enum TitleBarDoubleClick {
         monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
             guard event.clickCount == 2, let window = event.window,
                   isInTitleBar(event.locationInWindow, of: window),
+                  !inExcludedArea(event.locationInWindow, of: window),
                   !hitsControl(event.locationInWindow, in: window) else { return event }
             perform(on: window)
             return nil
         }
+    }
+
+    /// Views whose area never counts as title bar: the monitor buttons and
+    /// knobs in the toolbar. In the macOS 26 style their SwiftUI views are no
+    /// longer found by `hitsControl`, so two quick clicks on a mute button
+    /// zoomed the window (owner, 2026-12-16).
+    private static let excluded = NSHashTable<NSView>.weakObjects()
+
+    static func inExcludedArea(_ point: NSPoint, of window: NSWindow) -> Bool {
+        excluded.allObjects.contains { view in
+            view.window === window && view.convert(view.bounds, to: nil).contains(point)
+        }
+    }
+
+    /// Marks the area of the view it is the background of.
+    struct ExcludedArea: NSViewRepresentable {
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            TitleBarDoubleClick.excluded.add(view)
+            return view
+        }
+        func updateNSView(_ nsView: NSView, context: Context) {}
     }
 
     /// Above the content layout rect: the title bar and the toolbar that

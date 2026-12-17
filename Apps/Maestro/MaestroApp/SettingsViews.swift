@@ -2243,7 +2243,6 @@ struct AppSettingsView: View {
     @AppStorage("autoSwitchToSymphony") private var autoSwitchToSymphony = true
     @AppStorage("preferredUSBOutput") private var preferredUSBOutput = 0  // 0=Maestro USB, 1=USB Audio (Apple)
     @AppStorage("openMostRecentSetupAtLaunch") private var openMostRecentSetupAtLaunch = false
-    @AppStorage("showLevelOverlay") private var showLevelOverlay = false
     /// Separate from Device Settings › Info's Copy so the two buttons never flash
     /// each other's checkmark.
     @State private var showSoftwareCopied: Bool = false
@@ -2273,11 +2272,6 @@ struct AppSettingsView: View {
                 Toggle("Open the most recent setup file at launch", isOn: $openMostRecentSetupAtLaunch)
                     .maestroHelp("Recall the setup file remembered by Save Preset or Open Preset after the unit finishes restoring. Speaker and headphone level and mute are left as they are; File › Open applies them")
 
-                Toggle(isOn: $showLevelOverlay) {
-                    InfoLabel(title: "Show level overlay", paragraphs: SettingsInfoText.levelOverlay,
-                              helpSection: .settings, appState: appState)
-                }
-                    .maestroHelp("Show a HUD on screen when a speaker or headphone level, mute or 8MicPre gain changes")
             }
 
             Section("When a Device Connects") {
