@@ -278,7 +278,7 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    and digital format across app restores and reports replay gate failures.
    14: signed HD clients can read the clock source in parameter updates.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 14u
+#define MAESTRO_HELPER_VERSION 15u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */

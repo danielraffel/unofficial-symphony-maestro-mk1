@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.51 (beta)
+
+A fix for Pro Tools HD and Standalone modes, and more detail in Diagnostics. The Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **Pro Tools HD and Standalone modes: the Input and Output pages no longer stay empty after the Symphony is switched off and on.** A Symphony that has just powered on can take a few seconds to answer. Maestro's helper stopped waiting after 150 ms, and the Symphony then refused every request, in one report until the Mac was restarted. For the first 30 seconds after the Symphony appears, the helper now waits for each answer, as Apogee's software did.
+
+### Changed
+
+- **Diagnostics record more about saved mixer levels over USB.** A report now says whether macOS accepted each mixer save, and notes when the saved levels were missing at launch and an older copy replaced them. This is to find why one tester's Software Return goes back to an old level each time Maestro opens. It is not fixed yet.
+- **The helper log names the first request the Symphony did not answer** in Pro Tools HD and Standalone modes, and any answer slower than 100 ms just after power-on.
+
+### Please test
+
+- **Pro Tools HD or Standalone mode:** with Maestro open, switch the Symphony off, wait ten seconds and switch it on. The Input and Output pages should come back within about half a minute. If they stay empty, save a Diagnostics report before restarting anything.
+- **USB with a Software Return that will not stay where you set it:** set it, quit Maestro, open it again and save a Diagnostics report.
+
 ## 0.9.50 (beta)
 
 Two more small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48 and 0.9.49.

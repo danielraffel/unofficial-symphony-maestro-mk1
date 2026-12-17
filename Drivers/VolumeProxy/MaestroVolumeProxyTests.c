@@ -2970,7 +2970,7 @@ static void test_control_discovery_kept_log(void)
     CHECK(scriptedApogeeListings <= 10 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
           "at most ten registry listings after start, all released");
     const char *log = captured_log();
-    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 14)") &&
+    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 15)") &&
           strstr(log, "[proxy] no Apogee USB device in the registry") &&
           strstr(log, "[proxy] Control-only PID 0x0F: seen 12 s after helper start") &&
           strstr(log, "[proxy] Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s") &&

@@ -926,7 +926,7 @@ struct ControlOnlyTests {
                      "enumerated at port 3", "enumerated 0x0c60 Symphony"] { let found = report.contains(item); #expect(found, "\(item)") }
         #expect(!report.contains("enumerated unrelated") && !report.contains("proxy row 100\n"))
         if connected {
-            for item in ["Pro Tools HD", "0x0F", "Helper version: 14", "token: non-zero", "first connect",
+            for item in ["Pro Tools HD", "0x0F", "Helper version: 15", "token: non-zero", "first connect",
                          "0x51:", "0x28: source", "unit reported at connect:", "last set in Maestro:",
                          "headphone source re-write: 4 of 4", "Control-only meter reads", "attempted=", "completed=",
                          "failed=", "mean=", "max=", "skipped="] { let found = report.contains(item); #expect(found, "\(item)") }

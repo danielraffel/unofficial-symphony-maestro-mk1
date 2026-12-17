@@ -67,7 +67,7 @@ actor SimulatedControlOnlyTransport: XPCTransport {
         let outputBank = SymphonyIOMonitorDefaults.meterSourceBank2(hasAnalogOutputs: pair.analogOutputChannels > 0)
         preferences = [inputBank.rawValue, outputBank.rawValue, 2, 1]
         cards = [pair.slot1.rawValue, pair.slot2.rawValue]
-        report = XPCHelperVersionReply(version: 14, followFrontPanel: false,
+        report = XPCHelperVersionReply(version: 15, followFrontPanel: false,
             controlOnlyProductID: simulation.mode.productID, controlOnlyMode: simulation.mode,
             controlOnlyIdentity: 0x1234, controlOnlyHeadphonesAndInserts: true,
             controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
