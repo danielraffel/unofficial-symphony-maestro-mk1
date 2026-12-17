@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.50 (beta)
+
+Two more small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48 and 0.9.49.
+
+### Changed
+
+- **The speaker and headphone mute buttons in the toolbar are now the same width.** The speaker button was wider than the two headphone buttons.
+- **The Controls list in the sidebar no longer collapses.** Clicking the arrow next to "Controls" hid every page, App Settings included.
+
+### Please test
+
+- The same as 0.9.48, below.
+
 ## 0.9.49 (beta)
 
 Two small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48.
