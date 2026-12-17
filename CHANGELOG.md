@@ -15,6 +15,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 - **Mixer: moving a fader or pan knob redraws only that strip,** so it follows the mouse more closely.
 - **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window size changes.
+- **Mixer: the dB scales beside the meters are redrawn only when their size changes,** not at every meter update, so the Mixer does less work all the time and zooming it is smoother.
 
 **Channel strips**
 
@@ -32,9 +33,9 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
 - **Input Routing and Output Routing: slightly larger text and cells,** the grid at the same height on both pages, and the Software and Hardware headers with rounded outer corners. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
-- **The status bar (Ready, sample rate, clock) is its own band again,** a little darker than the toolbar and the page, as in the original, and its sample rate has a plain waveform icon.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly different shade from the toolbar and the page, as in the original (in dark mode only just different), and its sample rate has a plain waveform icon.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
-- **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline.**
+- **The Speaker and headphone controls in the toolbar no longer show a capsule outline.** The sidebar button keeps its standard round background at all times; it showed it at launch and lost it after the first click.
 - **The up and down arrow keys still move between pages** in the sidebar.
 
 **Fixes and text**

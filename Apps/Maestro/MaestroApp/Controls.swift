@@ -982,13 +982,61 @@ struct LEDMeterView: View {
             .accessibilityHidden(true)
     }
 
-    @ViewBuilder
     private func meterScaleCanvas(leftSide: Bool) -> some View {
+        // Its own view so the scale redraws only when the meter's size or range
+        // changes, not at every meter level update (15 text labels per scale,
+        // two scales per strip on the Mixer).
+        MeterScaleMarks(leftSide: leftSide, height: height, indicatorSpace: indicatorSpace,
+                        segmentHeight: segmentHeight, rangeDB: rangeDB,
+                        majorMarks: majorMarks, minorMarks: minorMarks,
+                        scale: scale, scalePad: Self.scalePad)
+            .equatable()
+            .frame(width: Self.scaleWidth, height: height + Self.scalePad * 2)
+            .offset(y: -Self.scalePad)  // center the padded canvas on the meter
+    }
+
+    private var segmentHeight: CGFloat {
+        return (height - indicatorSpace - CGFloat(segmentCount - 1) * Self.segmentGap) / CGFloat(segmentCount)
+    }
+
+    private func dBForSegment(_ index: Int) -> Double {
+        scale.dBForSegment(index)
+    }
+
+    private func colorForSegment(_ index: Int) -> Color {
+        let db = dBForSegment(index)
+        if db >= -1 { return .red }           // Clip / Over
+        if db >= -6 { return .orange }         // Hot
+        if db >= -12 { return .yellow }        // Warm
+        return Color(red: 0.2, green: 0.8, blue: 0.3) // Normal (green)
+    }
+
+}
+
+/// The dB marks beside an `LEDMeterView`. Equatable on its inputs, so the
+/// Canvas is not redrawn when only the meter level changes.
+private struct MeterScaleMarks: View, Equatable {
+    let leftSide: Bool
+    let height: CGFloat
+    let indicatorSpace: CGFloat
+    let segmentHeight: CGFloat
+    let rangeDB: Double
+    let majorMarks: [Int]
+    let minorMarks: [Int]
+    let scale: MeterScale
+    let scalePad: CGFloat
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.leftSide == b.leftSide && a.height == b.height && a.indicatorSpace == b.indicatorSpace
+            && a.rangeDB == b.rangeDB && a.majorMarks == b.majorMarks && a.minorMarks == b.minorMarks
+    }
+
+    var body: some View {
         Canvas { context, size in
             let h = size.height
             // Inset by scalePad so labels at 0 dB (top) and -rangeDB (bottom) aren't clipped
-            let topY: CGFloat = Self.scalePad + indicatorSpace + segmentHeight / 2
-            let bottomY: CGFloat = h - Self.scalePad - segmentHeight / 2
+            let topY: CGFloat = scalePad + indicatorSpace + segmentHeight / 2
+            let bottomY: CGFloat = h - scalePad - segmentHeight / 2
 
             // Major marks — labeled
             for db in majorMarks {
@@ -1045,26 +1093,7 @@ struct LEDMeterView: View {
                 }
             }
         }
-        .frame(width: Self.scaleWidth, height: height + Self.scalePad * 2)
-        .offset(y: -Self.scalePad)  // center the padded canvas on the meter
     }
-
-    private var segmentHeight: CGFloat {
-        return (height - indicatorSpace - CGFloat(segmentCount - 1) * Self.segmentGap) / CGFloat(segmentCount)
-    }
-
-    private func dBForSegment(_ index: Int) -> Double {
-        scale.dBForSegment(index)
-    }
-
-    private func colorForSegment(_ index: Int) -> Color {
-        let db = dBForSegment(index)
-        if db >= -1 { return .red }           // Clip / Over
-        if db >= -6 { return .orange }         // Hot
-        if db >= -12 { return .yellow }        // Warm
-        return Color(red: 0.2, green: 0.8, blue: 0.3) // Normal (green)
-    }
-
 }
 
 // MARK: - Editable level readout (Mixer fader level, Input/Output trim)

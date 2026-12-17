@@ -120,15 +120,9 @@ struct ContentView: View {
     var body: some View {
         @Bindable var state = appState
         NavigationSplitView {
+            // The sidebar button keeps the system's glass circle at all times
+            // (see `UnborderedToolbarApplicator.keepsGlass`).
             SidebarView()
-                // The system's own sidebar button, declared here only to turn
-                // off its glass background: it showed a circle at launch until
-                // clicked, which the AppKit pass below did not reliably remove
-                // (owner, 2026-12-17). It replaces the default item in place.
-                .toolbar {
-                    DefaultToolbarItem(kind: .sidebarToggle)
-                        .sharedBackgroundVisibility(.hidden)
-                }
         } detail: {
             VStack(spacing: 0) {
                 if diagnostics.isRecording || diagnostics.isSaving {
@@ -455,6 +449,15 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         }
     }
 
+    /// The system sidebar button keeps its glass circle. Unbordering it took
+    /// effect only when it was next redrawn, so it showed the circle at launch
+    /// and lost it on the first click (owner, 2026-12-17: "either keep it
+    /// without glass always OR always glassy"). Left alone, it is always glass.
+    static func keepsGlass(_ item: NSToolbarItem) -> Bool {
+        item.itemIdentifier == .toggleSidebar
+            || item.itemIdentifier.rawValue.localizedCaseInsensitiveContains("sidebar")
+    }
+
     private func removeGlassBacking(from view: NSView) {
         guard let window = view.window else { return }
         // The automatic sidebar titlebar separator can appear through the window
@@ -463,6 +466,7 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         guard let toolbar = window.toolbar else { return }
         for item in toolbar.items {
+            if Self.keepsGlass(item) { continue }
             if item.isBordered { item.isBordered = false; item.view?.needsDisplay = true }
             if let group = item as? NSToolbarItemGroup {
                 for subItem in group.subitems {

@@ -181,7 +181,10 @@ struct StatusBarView: View {
         // Set apart by tone alone, as in the original: a band a little darker
         // than both the toolbar and the page, with no lines, which drew too
         // much attention (owner, 2026-12-17).
-        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor).mix(with: .black, by: 0.3)
+        // Dark: #252525, a shade off the toolbar and the page so the band
+        // is there without standing out; the darker band was too stark
+        // (owner, 2026-12-17).
+        .background(colorScheme == .dark ? Color(red: 0x25 / 255.0, green: 0x25 / 255.0, blue: 0x25 / 255.0)
                                          : Color(nsColor: .underPageBackgroundColor).mix(with: .black, by: 0.04))
         .task(id: statusSourceID) {
             if !appState.isControlOnlyUnit { await observeStatus() }
