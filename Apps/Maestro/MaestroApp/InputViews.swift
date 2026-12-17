@@ -1816,12 +1816,15 @@ struct InputChannelStripView: View {
                 .padding(.top, 4)
                 .transition(.opacity)
                 .animation(.easeInOut(duration: 0.15), value: showTrims)
-            } else if rackHasMicPre {
-                // Reserve the readout row so every strip's Group / Insert /
-                // Ø-48-HPF rows sit at the same height across the rack, even
-                // with trims hidden on the line strips. Without an 8MicPre
-                // there are no such rows, and the strip ends under its meter,
-                // as on the Output page (owner, 2026-11-22).
+            } else if rackHasMicPre && showTrims {
+                // With trims shown the line strips have a readout row here, so
+                // a Mic / Instrument strip reserves it too and every strip's
+                // Group / Insert / Ø-48-HPF rows sit at the same height. With
+                // trims hidden no strip has the row, and Group follows the
+                // meter with the same gap as above it (owner, 2026-12-16: the
+                // reserved row left twice the space under the meter). Without
+                // an 8MicPre there are no such rows, and the strip ends under
+                // its meter, as on the Output page (owner, 2026-11-22).
                 Color.clear.frame(height: Self.readoutRowHeight)
             }
 
