@@ -503,6 +503,7 @@ struct AudioOutputControlsView: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
+                .channelRack()
                 .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
@@ -1998,7 +1999,7 @@ struct OutputChannelStripView: View {
                         peak: resolvedMeterPeakHold,
                         label: "",
                         height: 200,
-                        width: ChannelStripStandard.monoMeterWidth,
+                        width: ChannelStripStandard.meterBarWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -2009,7 +2010,7 @@ struct OutputChannelStripView: View {
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
                           + "-48 to 0 dBfs. It does not show the analog output level.")
                 } else {
-                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.monoMeterWidth)
+                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.meterBarWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -2057,7 +2058,8 @@ struct OutputChannelStripView: View {
         .padding(.horizontal, 5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
-            RoundedRectangle(cornerRadius: 4)
+            // Square: the rack rounds its own outer corners (`channelRack`).
+            Rectangle()
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
         )
         .animation(.easeInOut(duration: 0.15), value: showTrims)

@@ -525,6 +525,7 @@ private struct AudioInputControlsView: View {
                     .allowsHitTesting(false)
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
+                .channelRack()
                 .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
                 // 34 = 16 pt of padding + room for an always-visible scroll bar
                 // (mouse users); filling the whole view hid the bar on this page.
@@ -1253,7 +1254,7 @@ struct ADATStereoPairView: View {
                     peak: leftPeak,
                     label: "",
                     height: 200,
-                    width: 10,
+                    width: ChannelStripStandard.meterBarWidth,
                     rangeDB: 48,
                     showZoneColoring: showZoneColoring,
                     isOver: leftOver,
@@ -1267,7 +1268,7 @@ struct ADATStereoPairView: View {
                     peak: rightPeak,
                     label: "",
                     height: 200,
-                    width: 10,
+                    width: ChannelStripStandard.meterBarWidth,
                     rangeDB: 48,
                     showZoneColoring: showZoneColoring,
                     isOver: rightOver,
@@ -1284,7 +1285,8 @@ struct ADATStereoPairView: View {
         .opacity(isNotApplicable ? Self.notApplicableOpacity : 1)
         .frame(height: matchHeight, alignment: .top)
         .background(
-            RoundedRectangle(cornerRadius: 4)
+            // Square: the rack rounds its own outer corners (`channelRack`).
+            Rectangle()
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
         )
     }
@@ -1757,7 +1759,7 @@ struct InputChannelStripView: View {
                         peak: resolvedMeterPeakHold,
                         label: "",
                         height: 200,
-                        width: ChannelStripStandard.monoMeterWidth,
+                        width: ChannelStripStandard.meterBarWidth,
                         showScale: true,
                         scaleOnLeft: true,
                         rangeDB: 48,
@@ -1766,7 +1768,7 @@ struct InputChannelStripView: View {
                         onClear: appState.map { state in { state.clearMeters() } }
                     )
                 } else {
-                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.monoMeterWidth)
+                    LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.meterBarWidth)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -1842,7 +1844,8 @@ struct InputChannelStripView: View {
         .padding(.horizontal, 5)
         .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
         .background(
-            RoundedRectangle(cornerRadius: 4)
+            // Square: the rack rounds its own outer corners (`channelRack`).
+            Rectangle()
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3))
         )
         .animation(.easeInOut(duration: 0.15), value: showTrims)

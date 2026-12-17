@@ -1275,9 +1275,9 @@ extension View {
 enum ChannelStripStandard {
     /// Strip title: 11 pt bold rounded.
     static let titleFont = Font.system(size: 11, weight: .bold, design: .rounded)
-    /// One meter bar for one channel, with or without a trim fader or gain
-    /// knob beside it.
-    static let monoMeterWidth: CGFloat = 10
+    /// One meter bar: a channel's own, with or without a trim fader or gain
+    /// knob beside it, and each bar of a digital pair.
+    static let meterBarWidth: CGFloat = 14
 }
 
 /// A strip's title at the standard size. It is only made smaller when the
@@ -1308,6 +1308,12 @@ extension View {
     /// divider doubles as the edge of one card beside a bare column (owner,
     /// 2026-12-16).
     func channelRackCard() -> some View { modifier(ChannelRackCard()) }
+
+    /// A row of rack columns as one shape: square cards sliced by full-height
+    /// dividers, rounded only at the rack's four outer corners (owner,
+    /// 2026-12-16: each card's own rounded corners left notches beside every
+    /// divider). Apply where the row is exactly as tall as its columns.
+    func channelRack() -> some View { clipShape(RoundedRectangle(cornerRadius: 6)) }
 }
 
 private struct ChannelRackCard: ViewModifier {
@@ -1315,7 +1321,7 @@ private struct ChannelRackCard: ViewModifier {
 
     func body(content: Content) -> some View {
         content.background(
-            RoundedRectangle(cornerRadius: 4)
+            Rectangle()
                 .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3)))
     }
 }

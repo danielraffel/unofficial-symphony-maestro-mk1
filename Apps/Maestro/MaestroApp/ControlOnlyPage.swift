@@ -178,6 +178,7 @@ struct ControlOnlyRack: View {
                         // bar sits flush at the bottom.
                         rack(strips, height: StripRackSizing.height(in: viewport.size.height))
                             .fixedSize(horizontal: false, vertical: true)
+                            .channelRack()
                             .frame(maxHeight: .infinity, alignment: .top)
                             .frame(minHeight: StripRackSizing.height(in: viewport.size.height), alignment: .top)
                             .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
