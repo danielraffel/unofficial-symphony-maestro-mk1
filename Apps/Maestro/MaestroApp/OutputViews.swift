@@ -470,7 +470,6 @@ struct AudioOutputControlsView: View {
                             if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
                         }
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
-                        .channelRackCard()
 
                         // Digital output pair meters in board order. Each has
                         // its divider before it, so a rack with no pairs does
@@ -987,8 +986,9 @@ struct AudioOutputControlsView: View {
         .onDisappear { controlKnobs.end() }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+        // No strip fill: this is a section, not a channel strip, and has to
+        // read differently from the strips beside it (owner, 2026-12-16).
         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
-        .channelRackCard()
     }
 
     private var speakerMonitorSection: some View {

@@ -475,7 +475,6 @@ private struct AudioInputControlsView: View {
                             }
                         }
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
-                        .channelRackCard()
 
                         // Digital input pair meters in board order. Each has
                         // its divider before it, so a rack with no pairs does

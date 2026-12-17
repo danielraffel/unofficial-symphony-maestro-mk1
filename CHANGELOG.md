@@ -2,18 +2,18 @@
 
 ## 0.9.52 (beta)
 
-Tidying of the Input, Output, Mixer, routing and settings pages. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
 
 ### Changed
 
 - **Channel strip names are the same size on every page.** Names on the digital pair columns (ADAT, S/PDIF) and on Mixer strips were drawn smaller than those on the analog strips beside them.
 - **Meters are the same width on the Input and Output pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, and the digital pairs' bars were narrower again.
 - **Input page with an 8 Mic Pre: less empty space under the meters,** and a faint empty box where a Mic or Instrument input has no digital reference setting, as under the Mixer's Master.
-- **The strips of a page are drawn as one panel,** with dividers between them from top to bottom. The Speaker and headphone section and the DIGITAL column now sit on the same panel as the strips. There is no divider after the last analog strip, before the first digital pair, or after the Mixer's Master.
+- **The strips of a page are drawn as one panel,** with dividers between them from top to bottom. There is no divider after the last analog strip, before the first digital pair, or after the Mixer's Master.
 - **Input Routing and Output Routing: slightly larger text and cells.**
 - **A long Mixer channel label is cut short with an ellipsis at full size.** It was drawn smaller, which also made that strip a different height from its neighbours.
 - **The Mixer has the same margin after Master as before the first strip, and lighter dividers,** as on the Input and Output pages.
-- **Device Settings and App Settings start at the left edge,** under the clock name in the status bar, like the other pages. They were centred.
+- **A Mixer strip's own label is centred in its box.** The text sat a little low.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 
 ### Please test

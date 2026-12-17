@@ -2097,6 +2097,9 @@ struct MixerChannelStripView: View {
                 .font(.system(size: 9, weight: .medium, design: .rounded))
                 .multilineTextAlignment(.center)
                 .lineLimit(1)
+                // AppKit draws a plain field's text a point low in its
+                // frame; Master's label beside it is a centred Text.
+                .offset(y: -1)
                 .frame(maxWidth: .infinity)
                 .frame(height: 22)
                 .padding(.horizontal, 4)
