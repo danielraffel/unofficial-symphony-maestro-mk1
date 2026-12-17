@@ -468,15 +468,14 @@ struct AudioOutputControlsView: View {
                             if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
                         }
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                        .channelRackCard()
 
-                        Divider().opacity(0.4)
-
-                        // Digital output pair meters in board order.
+                        // Digital output pair meters in board order. Each has
+                        // its divider before it, so a rack with no pairs does
+                        // not end in a line.
                         let digOutPairs = digitalOutputPairs
                         ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 {
-                                Divider().opacity(0.4)
-                            }
+                            Divider().opacity(0.4)
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
@@ -986,6 +985,7 @@ struct AudioOutputControlsView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+        .channelRackCard()
     }
 
     private var speakerMonitorSection: some View {

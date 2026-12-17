@@ -475,17 +475,15 @@ private struct AudioInputControlsView: View {
                             }
                         }
                         .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                        .channelRackCard()
 
-                        Divider()
-                            .opacity(0.4)
-
-                        // Digital input pair meters in board order.
+                        // Digital input pair meters in board order. Each has
+                        // its divider before it, so a rack with no pairs does
+                        // not end in a line.
                         let digPairs = digitalInputPairs
                         ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 {
-                                Divider()
-                                    .opacity(0.4)
-                            }
+                            Divider()
+                                .opacity(0.4)
                             ADATStereoPairView(
                                 label: digPair.label,
                                 leftLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),

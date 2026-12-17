@@ -1300,3 +1300,22 @@ struct ChannelStripTitle: View {
         Text(text).font(ChannelStripStandard.titleFont).lineLimit(1)
     }
 }
+
+extension View {
+    /// The faint card every column of a channel rack sits on: strips, digital
+    /// pairs, the monitor section and the DIGITAL column alike. With every
+    /// column a card, the dividers between them all read the same, and no
+    /// divider doubles as the edge of one card beside a bare column (owner,
+    /// 2026-12-16).
+    func channelRackCard() -> some View { modifier(ChannelRackCard()) }
+}
+
+private struct ChannelRackCard: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content.background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color(.controlBackgroundColor).opacity(colorScheme == .light ? 0.6 : 0.3)))
+    }
+}

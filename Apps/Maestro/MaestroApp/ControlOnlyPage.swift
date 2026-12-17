@@ -261,6 +261,8 @@ struct ControlOnlyRack: View {
                 DigitalCoaxColumn(isInput: area == .input) {
                     ForEach(coax) { row in coaxMenu(row) }
                 }
+                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                .channelRackCard()
             }
             if page.unit.supportsMeters, let layout = page.layout {
                 let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
@@ -279,6 +281,8 @@ struct ControlOnlyRack: View {
             Divider().opacity(0.4)
             VStack(spacing: 6) { ForEach(rows) { row in menu(row) } }
                 .frame(width: 128).padding(.horizontal, 8).padding(.vertical, 6)
+                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                .channelRackCard()
         }
     }
 
