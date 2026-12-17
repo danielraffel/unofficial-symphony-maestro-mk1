@@ -19,6 +19,10 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
     /// so Identify OFF and the other quit-time cleanup still happen.
     private var terminationSignal: DispatchSourceSignal?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        ToolbarItemsUnbordered.install()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         TitleBarDoubleClick.install()
         signal(SIGTERM, SIG_IGN)

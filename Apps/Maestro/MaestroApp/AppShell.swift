@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 import AppKit
 import ApplicationServices
 import CoreAudio
@@ -120,8 +121,7 @@ struct ContentView: View {
     var body: some View {
         @Bindable var state = appState
         NavigationSplitView {
-            // The sidebar button keeps the system's glass circle at all times
-            // (see `UnborderedToolbarApplicator.keepsGlass`).
+            // The sidebar button has no glass circle: see `ToolbarItemsUnbordered`.
             SidebarView()
         } detail: {
             VStack(spacing: 0) {
@@ -449,15 +449,6 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         }
     }
 
-    /// The system sidebar button keeps its glass circle. Unbordering it took
-    /// effect only when it was next redrawn, so it showed the circle at launch
-    /// and lost it on the first click (owner, 2026-12-17: "either keep it
-    /// without glass always OR always glassy"). Left alone, it is always glass.
-    static func keepsGlass(_ item: NSToolbarItem) -> Bool {
-        item.itemIdentifier == .toggleSidebar
-            || item.itemIdentifier.rawValue.localizedCaseInsensitiveContains("sidebar")
-    }
-
     private func removeGlassBacking(from view: NSView) {
         guard let window = view.window else { return }
         // The automatic sidebar titlebar separator can appear through the window
@@ -465,15 +456,78 @@ private struct UnborderedToolbarApplicator: NSViewRepresentable {
         // detail toolbar from its content, so no additional titlebar line is needed.
         if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
         guard let toolbar = window.toolbar else { return }
+        var changedViewless = false
         for item in toolbar.items {
-            if Self.keepsGlass(item) { continue }
-            if item.isBordered { item.isBordered = false; item.view?.needsDisplay = true }
+            if item.isBordered {
+                ToolbarItemsUnbordered.unborder(item)
+                if item.view is NSButton { changedViewless = true }
+                item.view?.needsDisplay = true
+            }
             if let group = item as? NSToolbarItemGroup {
                 for subItem in group.subitems {
                     if subItem.isBordered { subItem.isBordered = false }
                 }
             }
         }
+        ToolbarItemsUnbordered.logOnce(toolbar)
+        // A system item such as the sidebar button: redraw the title bar so the
+        // change shows now, not at its next click.
+        if changedViewless, let frameView = window.contentView?.superview {
+            ToolbarItemsUnbordered.redraw(frameView)
+        }
+    }
+}
+
+/// Takes the glass circle off every toolbar item as it is added, before the
+/// toolbar first draws it. Apple's documented way is
+/// `NSToolbarItem.isBordered = false` (WWDC25 "Build an AppKit app with the new
+/// design"), but the system sidebar button (`NSToolbarToggleSidebarItem`)
+/// ignores that setter and takes its border from its button, so the button is
+/// unbordered too (ToolbarItemsUnborderedTests). Before this the sidebar button
+/// kept its circle (owner, 2026-12-17: never show it). Installed before launch
+/// finishes, so it sees the first window's items as they are added.
+@MainActor
+enum ToolbarItemsUnbordered {
+    private static var observer: NSObjectProtocol?
+
+    static func install() {
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(
+            forName: NSToolbar.willAddItemNotification, object: nil, queue: nil
+        ) { note in
+            guard let item = note.userInfo?["item"] as? NSToolbarItem else { return }
+            MainActor.assumeIsolated { unborder(item) }
+        }
+    }
+
+    private static var logged = false
+    private static let log = Logger(subsystem: "com.danielraffel.maestro", category: "toolbar")
+
+    /// Once per launch, which toolbar items remain bordered, so a circle seen
+    /// on screen can be matched to its item.
+    static func logOnce(_ toolbar: NSToolbar) {
+        guard !logged, !toolbar.items.isEmpty else { return }
+        logged = true
+        let summary = toolbar.items.map { "\($0.itemIdentifier.rawValue) \(type(of: $0)) bordered=\($0.isBordered)" }
+            .joined(separator: "; ")
+        log.notice("toolbar items: \(summary, privacy: .public)")
+    }
+
+    /// For tests.
+    static func uninstall() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+    }
+
+    static func unborder(_ item: NSToolbarItem) {
+        item.isBordered = false
+        if item.isBordered, let button = item.view as? NSButton { button.isBordered = false }
+    }
+
+    static func redraw(_ view: NSView) {
+        view.needsLayout = true
+        view.needsDisplay = true
+        for subview in view.subviews { redraw(subview) }
     }
 }
 

@@ -35,7 +35,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Input Routing and Output Routing: slightly larger text and cells,** the grid at the same height on both pages, and the Software and Hardware headers with rounded outer corners. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
 - **The status bar (Ready, sample rate, clock) is its own band again,** a slightly different shade from the toolbar and the page, as in the original (in dark mode only just different), and its sample rate has a plain waveform icon.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
-- **The Speaker and headphone controls in the toolbar no longer show a capsule outline.** The sidebar button keeps its standard round background at all times; it showed it at launch and lost it after the first click.
+- **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline,** at launch as well as later.
 - **The up and down arrow keys still move between pages** in the sidebar.
 
 **Fixes and text**
