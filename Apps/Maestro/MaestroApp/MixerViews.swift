@@ -36,7 +36,6 @@ private struct MixerStripFramePreferenceKey: PreferenceKey {
 struct MixerView: View {
     private let appState: AppState
     @State private var selectedMixer: Int = 0
-    @State private var viewportHeight: CGFloat = 0
     /// Restored together before the first body evaluation; tied to a physical scope.
     @State private var editor: MixerEditorState
     @State private var errorMessage: String?
@@ -267,7 +266,12 @@ struct MixerView: View {
 
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .frame(height: PageToolbarRow.height)
+            // Starts where the strip rack's outer edge does (the rack's 7 pt padding plus the scroll content's 4),
+            // not 16 pt in, which lined it up with the controls inside the
+            // strips instead (owner, 2026-12-17).
+            .padding(.leading, 11)
+            .padding(.trailing, 16)
             .padding(.vertical, 6)
             // The empty part of this row takes clicks too, so a click clears
             // the selection and an Option-drag can start a selection box above
@@ -297,14 +301,10 @@ struct MixerView: View {
             // Channel strips — left-aligned horizontal scroll matching Input/Output tab layout.
             // Give the scroll container the available window height so its
             // indicator stays bottom-aligned while strips remain top-aligned.
-            // Only the height is read, from a layer the strips cannot size: a
-            // GeometryReader here rebuilt every strip on each frame of a width
-            // change (the sidebar sliding, the window zooming), which made both
-            // sluggish (owner, 2026-12-17).
-            Color.clear
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
-            .overlay(alignment: .topLeading) {
+            // The height reaches only the one frame that uses it (see
+            // ViewportReader), so the strips are not rebuilt while the window
+            // resizes (owner, 2026-12-17).
+            ViewportReader {
             ScrollViewReader { scrollProxy in
             ZStack(alignment: .topLeading) {
             ScrollView(.horizontal) {
@@ -379,6 +379,10 @@ struct MixerView: View {
                                 onLevelTyped: { typedLevel(i, $0) },
                                 onPanTyped: { typedPan(i, $0) }
                             )
+                            // Redrawn only when this strip's own values change:
+                            // moving one fader or pan rebuilt all 32 strips on
+                            // every drag step (owner, 2026-12-17).
+                            .equatable()
                             .simultaneousGesture(DragGesture(minimumDistance: 0)
                                 .onEnded { stripClicked(i, value: $0) })
                             .background(GeometryReader { proxy in
@@ -437,7 +441,7 @@ struct MixerView: View {
                 // "Show scroll bars: Always"; issue 68). Mixer has no vertical
                 // content padding, so 18 here equals Input's 34 - 16.
                 .frame(maxHeight: .infinity, alignment: .top)
-                .frame(minHeight: max(0, viewportHeight - 18), alignment: .top)
+                .modifier(ViewportMinHeight { max(0, $0 - 18) })
                 // A plain click on empty space clears the selection; it has to
                 // be inside the scroll view, which takes clicks first.
                 .background(Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -2185,6 +2189,9 @@ final class ControlWriteThrottle {
 /// A segmented choice whose selected segment is the quiet grey of the sidebar
 /// selection rather than the accent colour (owner, 2026-12-16).
 struct QuietSegmentedPicker: View {
+    /// With the 2 pt inset, 20 pt in all: the height of the small bordered
+    /// buttons on the other pages (measured, macOS 26 look; owner, 2026-12-17).
+    static let segmentHeight: CGFloat = 16
     let title: String
     let labels: [String]
     @Binding var selection: Int
@@ -2198,7 +2205,7 @@ struct QuietSegmentedPicker: View {
                         .font(.system(size: 12))
                         .foregroundStyle(selected ? .primary : .secondary)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
+                        .frame(height: QuietSegmentedPicker.segmentHeight)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(selected ? Color.primary.opacity(0.13) : .clear))
                         .contentShape(Rectangle())
@@ -2214,5 +2221,38 @@ struct QuietSegmentedPicker: View {
         .fixedSize()
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
+    }
+}
+
+/// What a Mixer strip draws from. The action closures are left out: they are
+/// rebuilt with every page body but read the page's current state when they
+/// run, so a strip whose values are unchanged keeps its old ones safely.
+extension MixerChannelStripView: Equatable {
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        MainActor.assumeIsolated {
+            a.channel == b.channel && a.label == b.label
+                && a.appState === b.appState
+                && a.inputMeterIndex == b.inputMeterIndex
+                && a.mixerMeterBaseIndex == b.mixerMeterBaseIndex
+                && a.preMuteMetering == b.preMuteMetering
+                && a.meterLevel == b.meterLevel && a.meterLevelR == b.meterLevelR
+                && a.isSelected == b.isSelected && a.customLabel == b.customLabel
+                && a.softwareReturnSource?.wrappedValue == b.softwareReturnSource?.wrappedValue
+                && a.softwareReturnPairCount == b.softwareReturnPairCount
+                && a.showZoneColoring == b.showZoneColoring
+                && a.stereoFader == b.stereoFader && a.showPan == b.showPan
+                && a.stereoLeftLevel?.wrappedValue == b.stereoLeftLevel?.wrappedValue
+                && a.stereoRightLevel?.wrappedValue == b.stereoRightLevel?.wrappedValue
+                && a.readoutEntry.id == b.readoutEntry.id
+                && a.readoutEntry.editing.wrappedValue == b.readoutEntry.editing.wrappedValue
+                && a.panReadoutEntry?.id == b.panReadoutEntry?.id
+                && a.panReadoutEntry?.editing.wrappedValue == b.panReadoutEntry?.editing.wrappedValue
+                && (a.onPanChange == nil) == (b.onPanChange == nil)
+                && (a.onBatchLevelChange == nil) == (b.onBatchLevelChange == nil)
+                && (a.onSelect == nil) == (b.onSelect == nil)
+                && (a.onCustomLabelChange == nil) == (b.onCustomLabelChange == nil)
+                && (a.onLevelTyped == nil) == (b.onLevelTyped == nil)
+                && (a.onPanTyped == nil) == (b.onPanTyped == nil)
+        }
     }
 }

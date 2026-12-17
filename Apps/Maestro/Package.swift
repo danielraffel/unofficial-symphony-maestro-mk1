@@ -28,6 +28,14 @@ let package = Package(
                 .copy("Resources/Terms.html"),
                 .copy("Resources/Privacy.html"),
                 .copy("Resources/Acknowledgements.html"),
+            ],
+            // SwiftPM stamps the app with its minimum as the SDK version (26.0).
+            // Stamp the SDK it is built with, macOS 27, as the helper, plug-in
+            // and driver are, while it still runs on macOS 26 (owner,
+            // 2026-12-17). Update the second number with the Xcode SDK.
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-platform_version", "-Xlinker", "macos",
+                              "-Xlinker", "26.0", "-Xlinker", "27.3"]),
             ]
         ),
 

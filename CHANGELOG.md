@@ -19,10 +19,18 @@ Tidying of the Input, Output, Mixer and routing pages. Only the Maestro app chan
 - **The sidebar's selection is a quiet grey,** as in Finder and Photos, instead of bold blue. The up and down arrow keys still move between pages.
 - **Input and Output: the lines between channel strips are visible again,** as on the Mixer, in dark as well as light.
 - **The sidebar button no longer shows a capsule outline at launch.**
-- **The status bar (Ready, sample rate, clock) is its own band again,** between the toolbar and the page, with a line above and below it. In dark it is a lighter grey than the toolbar.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a little darker than the toolbar and the page, as in the original.
 - **"Open the most recent setup file at launch" has an info button** that says what a setup file is. Show Trims on the Input page, and Reset Routing on the Symphony 64 card's Input Routing page, now have tooltips.
 - **Mixer: the mix shown is marked in grey,** like the sidebar selection, instead of a bold blue button.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
+- **The row of buttons above the strips or grid is the same height on every page,** so the content below no longer moves up or down between pages. **Reset Routing and the preset menus no longer flash** when you switch between the routing pages.
+- **Input, Output and Mixer: the buttons above the strips line up with the edge of the strips,** as on the routing pages.
+- **Mixer: moving a fader or pan knob redraws only that strip,** so it follows the mouse more closely.
+- **Input Routing and Output Routing: the Software and Hardware headers have rounded outer corners,** like the channel strips.
+- **The status bar's sample rate has a plain waveform icon,** without the microphone: the rate applies to inputs and outputs alike.
+- **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** instead of "HP 1" and "HP 2" in some places.
+- **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing.
+- **The app is built against the macOS 27 SDK.** It still runs on macOS 26.
 - **Opening and closing the sidebar, and zooming the window, are quicker on the Mixer, Input and Output pages.** Those pages no longer rebuild every channel strip on each frame while the window width changes.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 - **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.

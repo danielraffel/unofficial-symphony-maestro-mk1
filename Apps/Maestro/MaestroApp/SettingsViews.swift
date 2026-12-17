@@ -2272,7 +2272,8 @@ struct AppSettingsView: View {
                 Toggle(isOn: $openMostRecentSetupAtLaunch) {
                     InfoLabel(title: "Open the most recent setup file at launch",
                               paragraphs: SettingsInfoText.openRecentSetup,
-                              helpSection: .settings, appState: appState)
+                              // Help's presets and setup files answer is under Routing.
+                              helpSection: .routing, appState: appState)
                 }
 
             }

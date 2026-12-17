@@ -164,7 +164,7 @@ struct ControlOnlyRack: View {
                         .maestroHelp("Reset Trims — sets every trim on this page to 0.0 dB and changes nothing else.")
                 }
                 .buttonStyle(.bordered).controlSize(.small)
-                .padding(.horizontal, 16).padding(.vertical, 6)
+                .frame(height: PageToolbarRow.height).padding(.horizontal, 16).padding(.vertical, 6)
                 .alert("Reset All \(area.rawValue) Trims?", isPresented: $confirmReset) {
                     Button("Cancel", role: .cancel) {}
                     Button("Reset All Trims", role: .destructive) {

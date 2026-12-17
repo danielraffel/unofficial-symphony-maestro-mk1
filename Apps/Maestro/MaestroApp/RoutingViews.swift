@@ -268,10 +268,15 @@ struct InputRoutingView: View {
                     canLoad: appState.routingHardwareAvailable
                 )
             }
-            .disabled(isLoadingRoutes || !canWrite)
-            // One height for this row on both routing pages: Output's
-            // Identify button made its row, and so its grid, a point lower.
-            .frame(height: 22)
+            // Dimmed only once loading is slow enough to show the indicator:
+            // dimming at once made the row flash on every switch between the
+            // routing pages (owner, 2026-12-17). Clicks are still ignored
+            // while it loads.
+            .disabled((isLoadingRoutes && showLoadingIndicator) || !canWrite)
+            .allowsHitTesting(!isLoadingRoutes)
+            // One height for this row on every page: Output's Identify
+            // button made its row, and so its grid, a point lower.
+            .frame(height: PageToolbarRow.height)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
 
@@ -835,10 +840,13 @@ struct OutputRoutingView: View {
                     canLoad: appState.routingHardwareAvailable
                 )
             }
-            .disabled(isLoadingRoutes)
-            // One height for this row on both routing pages: Output's
-            // Identify button made its row, and so its grid, a point lower.
-            .frame(height: 22)
+            // Dimmed only once loading is slow enough to show the indicator,
+            // so the row does not flash on every switch (owner, 2026-12-17).
+            .disabled(isLoadingRoutes && showLoadingIndicator)
+            .allowsHitTesting(!isLoadingRoutes)
+            // One height for this row on every page: Output's Identify
+            // button made its row, and so its grid, a point lower.
+            .frame(height: PageToolbarRow.height)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
 
@@ -1563,6 +1571,12 @@ struct RoutingGridView: View {
 
     var labelWidth: CGFloat { numWidth + nameWidth }
 
+    /// A header cell with its top outer corners rounded like the strip racks.
+    static func headerShape(leading: Bool, trailing: Bool) -> UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: leading ? ChannelRackStyle.cornerRadius : 0,
+                               topTrailingRadius: trailing ? ChannelRackStyle.cornerRadius : 0)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // ── Row 1: blank left | "Hardware Inputs/Outputs" ───────────────
@@ -1575,7 +1589,9 @@ struct RoutingGridView: View {
                         .foregroundStyle(.white)
                         .padding(.leading, 6)
                         .frame(width: CGFloat(columnCount) * cellSize, height: colHeaderHeight, alignment: .leading)
-                        .background(Color.gray.opacity(0.35))
+                        // Rounded on its outer corners only, as the strip
+                        // racks; the edges that meet the grid stay square.
+                        .background(Color.gray.opacity(0.35), in: Self.headerShape(leading: true, trailing: true))
                 } else {
                     // As the original's routing card: "Hardware Outputs" once,
                     // over the first device's block, and each device's own
@@ -1591,8 +1607,10 @@ struct RoutingGridView: View {
                         .minimumScaleFactor(0.7)
                         .padding(.leading, 6)
                         .frame(width: CGFloat(group.count) * cellSize, height: colHeaderHeight, alignment: .leading)
-                        .background(Color.gray.opacity(0.35))
-                        .border(Color.gray.opacity(0.5), width: 0.5)
+                        .background(Color.gray.opacity(0.35), in: Self.headerShape(
+                            leading: index == 0, trailing: index == columnGroups.count - 1))
+                        .overlay(Self.headerShape(leading: index == 0, trailing: index == columnGroups.count - 1)
+                            .stroke(Color.gray.opacity(0.5), lineWidth: 0.5))
                     }
                 }
             }
@@ -1606,7 +1624,7 @@ struct RoutingGridView: View {
                     .foregroundStyle(.white)
                     .padding(.leading, 6)
                     .frame(width: labelWidth, height: colHeaderHeight, alignment: .leading)
-                    .background(Color.gray.opacity(0.45))
+                    .background(Color.gray.opacity(0.45), in: Self.headerShape(leading: true, trailing: false))
 
                 ForEach(0..<columnCount, id: \.self) { col in
                     VStack(spacing: 1) {

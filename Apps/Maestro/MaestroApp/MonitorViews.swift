@@ -72,7 +72,7 @@ struct StatusBarView: View {
 
             // Sample rate, then clock source: the order of Device Settings > Clock
             HStack(spacing: 4) {
-                Image(systemName: "waveform.badge.microphone")
+                Image(systemName: "waveform")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Text(clock.rateText)
@@ -178,17 +178,11 @@ struct StatusBarView: View {
         // page in dark, as before; in light a grey between the white toolbar
         // and the page, which the system bar material no longer gave in the
         // macOS 26 style (owner, 2026-12-16).
-        // Dark: a lighter band than the toolbar, as the bar material gave
-        // before; it had blended into the toolbar (owner, 2026-12-16). Both
-        // schemes get a line above and below.
-        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor).mix(with: .white, by: 0.07)
+        // Set apart by tone alone, as in the original: a band a little darker
+        // than both the toolbar and the page, with no lines, which drew too
+        // much attention (owner, 2026-12-17).
+        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor).mix(with: .black, by: 0.3)
                                          : Color(nsColor: .underPageBackgroundColor).mix(with: .black, by: 0.04))
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
-        }
         .task(id: statusSourceID) {
             if !appState.isControlOnlyUnit { await observeStatus() }
         }
@@ -468,7 +462,7 @@ struct MonitorToolbarView: View {
                     Task { await appState.writeMonitorPanelHeadphoneMute(.headphone1, muted: muted) }
                     appState.writeASPMute(muted, output: .headphone1)
                 }
-                .maestroHelp(appState.hp1Muted ? "HP 1: Unmute" : "HP 1: Mute")
+                .maestroHelp(appState.hp1Muted ? "Headphone 1: Unmute" : "Headphone 1: Mute")
 
                 toolbarKnob(
                     value: $state.hp1Level, muted: appState.hp1Muted,
@@ -522,7 +516,7 @@ struct MonitorToolbarView: View {
                     Task { await appState.writeMonitorPanelHeadphoneMute(.headphone2, muted: muted) }
                     appState.writeASPMute(muted, output: .headphone2)
                 }
-                .maestroHelp(appState.hp2Muted ? "HP 2: Unmute" : "HP 2: Mute")
+                .maestroHelp(appState.hp2Muted ? "Headphone 2: Unmute" : "Headphone 2: Mute")
 
                 toolbarKnob(
                     value: $state.hp2Level, muted: appState.hp2Muted,

@@ -34,6 +34,7 @@ struct HelpSearchTests {
         // "documentation" is in one title.
         #expect(titles("documentation") == ["Where do I find Apogee's own documentation and software?"])
         #expect(titles("Identify") == ["What do Reset Routing and Identify do?"])
+        #expect(titles("setup file").contains("What is the difference between routing presets, the Presets menu and setup files?"))
     }
 
     @Test("A word only in an answer finds the whole question")
@@ -113,7 +114,7 @@ struct HelpSearchTests {
     @Test("Every question has an answer, and titles are not repeated")
     func content() {
         let questions = all.flatMap(\.items).compactMap(\.title)
-        #expect(questions.count == 54)
+        #expect(questions.count == 55)
         #expect(Set(questions).count == questions.count)
         #expect(Set(all.map(\.title)).count == all.count)
         for item in all.flatMap(\.items) {

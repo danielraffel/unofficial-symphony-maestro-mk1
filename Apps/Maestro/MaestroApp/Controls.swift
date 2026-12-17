@@ -1336,7 +1336,7 @@ extension View {
     /// dividers, rounded only at the rack's four outer corners (owner,
     /// 2026-12-16: each card's own rounded corners left notches beside every
     /// divider). Apply where the row is exactly as tall as its columns.
-    func channelRack() -> some View { clipShape(RoundedRectangle(cornerRadius: 6)) }
+    func channelRack() -> some View { clipShape(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)) }
 }
 
 struct RackCardRounding: Equatable {
@@ -1361,8 +1361,8 @@ struct ChannelRackCardFill: View {
     @Environment(\.rackCardRounding) private var rounding
 
     var body: some View {
-        let leading: CGFloat = rounding.leading ? 6 : 0
-        let trailing: CGFloat = rounding.trailing ? 6 : 0
+        let leading: CGFloat = rounding.leading ? ChannelRackStyle.cornerRadius : 0
+        let trailing: CGFloat = rounding.trailing ? ChannelRackStyle.cornerRadius : 0
         UnevenRoundedRectangle(topLeadingRadius: leading, bottomLeadingRadius: leading,
                                bottomTrailingRadius: trailing, topTrailingRadius: trailing)
             // Dark: a light lift over the page. The system control colour
@@ -1404,4 +1404,52 @@ struct TrimsToggleLabel: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(shown ? "Hide Trims" : "Show Trims")
     }
+}
+
+/// The row of buttons above the strips or grid on Input, Output, Mixer and
+/// both routing pages: one height, so the content below starts at the same
+/// place on each page (the Mix 1/Mix 2 control was taller than the buttons;
+/// owner, 2026-12-17).
+enum PageToolbarRow {
+    static let height: CGFloat = 24
+}
+
+/// The height of the page area below the toolbar row, for a rack that fills
+/// it. Measured from a layer the strips cannot size, and handed down through
+/// the environment so only `ViewportMinHeight` reads it: a GeometryReader, or
+/// page state, rebuilt every strip on each frame of a window resize (the
+/// sidebar sliding, a title-bar zoom), which made both sluggish on the Mixer,
+/// Input and Output pages (owner, 2026-12-17).
+struct ViewportReader<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .overlay(alignment: .topLeading) {
+                content().environment(\.viewportHeight, height)
+            }
+    }
+}
+
+/// A minimum height worked out from the `ViewportReader` height.
+struct ViewportMinHeight: ViewModifier {
+    @Environment(\.viewportHeight) private var height
+    let minHeight: (CGFloat) -> CGFloat
+
+    func body(content: Content) -> some View {
+        content.frame(minHeight: minHeight(height), alignment: .top)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var viewportHeight: CGFloat = 0
+}
+
+/// The corner radius of the channel strip racks, also used for the outer
+/// corners of the routing grid headers (owner, 2026-12-17).
+enum ChannelRackStyle {
+    static let cornerRadius: CGFloat = 6
 }

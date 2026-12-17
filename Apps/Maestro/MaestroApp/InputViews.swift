@@ -67,7 +67,6 @@ struct InputControlsView: View {
 private struct AudioInputControlsView: View {
     private let appState: AppState
     @State private var loadedScope: PreferenceViewScope
-    @State private var viewportHeight: CGFloat = 0
     private var canEditPreferences: Bool {
         loadedScope.isWritable && loadedScope == appState.preferenceViewScope(for: appState.activeUnit)
     }
@@ -293,7 +292,12 @@ private struct AudioInputControlsView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .frame(height: PageToolbarRow.height)
+            // Starts where the strip rack's outer edge does (the rack's .padding(.horizontal, 9)),
+            // not 16 pt in, which lined it up with the controls inside the
+            // strips instead (owner, 2026-12-17).
+            .padding(.leading, 9)
+            .padding(.trailing, 16)
             .padding(.vertical, 6)
             .alert("Reset All Input Trims?", isPresented: $showResetAlert) {
                 Button("Cancel", role: .cancel) { }
@@ -327,14 +331,10 @@ private struct AudioInputControlsView: View {
             // Mic Pre controls can be taller than the available window. Let the
             // rack scroll vertically instead of imposing its intrinsic height
             // on the NavigationSplitView and displacing the sidebar bottom.
-            // Only the height is read, from a layer the strips cannot size: a
-            // GeometryReader here rebuilt every strip on each frame of a width
-            // change (the sidebar sliding, the window zooming), which made both
-            // sluggish (owner, 2026-12-17).
-            Color.clear
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
-            .overlay(alignment: .topLeading) {
+            // The height reaches only the one frame that uses it (see
+            // ViewportReader), so the strips are not rebuilt while the window
+            // resizes (owner, 2026-12-17).
+            ViewportReader {
             ScrollViewReader { scrollProxy in
             ScrollView(.horizontal) {
                 let captions = visibleRowCaptions
@@ -538,7 +538,7 @@ private struct AudioInputControlsView: View {
                 .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
                 // 34 = 16 pt of padding + room for an always-visible scroll bar
                 // (mouse users); filling the whole view hid the bar on this page.
-                .frame(minHeight: StripRackSizing.height(in: viewportHeight), alignment: .top)
+                .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
                 .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }

@@ -379,7 +379,12 @@ struct AudioOutputControlsView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .frame(height: PageToolbarRow.height)
+            // Starts where the strip rack's outer edge does (the rack's .padding(.horizontal, 9)),
+            // not 16 pt in, which lined it up with the controls inside the
+            // strips instead (owner, 2026-12-17).
+            .padding(.leading, 9)
+            .padding(.trailing, 16)
             .padding(.vertical, 6)
             .alert("Reset All Output Trims?", isPresented: $showResetAlert) {
                 Button("Cancel", role: .cancel) { }
@@ -904,7 +909,7 @@ struct AudioOutputControlsView: View {
                         text: controlPage?.settings[.headphone(1)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp1Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
                         fontSize: 8,
                         pillHeight: 18,
-                        toolTip: "HP 1 Routing — selects the software outputs routed to "
+                        toolTip: "Headphone 1 Routing — selects the software outputs routed to "
                                + "Headphone Out 1.",
                         options: hpSourceOptions.map { val, name in
                             (name, {
@@ -971,7 +976,7 @@ struct AudioOutputControlsView: View {
                         text: controlPage?.settings[.headphone(2)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp2Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
                         fontSize: 8,
                         pillHeight: 18,
-                        toolTip: "HP 2 Routing — selects the software outputs routed to "
+                        toolTip: "Headphone 2 Routing — selects the software outputs routed to "
                                + "Headphone Out 2.",
                         options: hpSourceOptions.map { val, name in
                             (name, {
