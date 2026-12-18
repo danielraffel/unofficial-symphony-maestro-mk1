@@ -1574,7 +1574,7 @@ struct RoutingGridView: View {
     /// is 186.5 pt from the window's edge when the status reads "Ready" (its
     /// sample rate has a slot of fixed width; measured from a render). With
     /// the pages' 16 pt margin that leaves 170.5 pt (owner, 2026-12-17).
-    static let labelColumnWidth: CGFloat = 170.5
+    static let labelColumnWidth: CGFloat = 164
 
     var labelWidth: CGFloat { Self.labelColumnWidth }
 
@@ -1743,7 +1743,7 @@ struct RoutingGridView: View {
 
     private func cellBackground(isActive: Bool, isHovered: Bool, row: Int, col: Int) -> Color {
         if isActive { return Color.gray.opacity(0.7) }
-        if isHovered { return Color.purple.opacity(0.15) }
+        if isHovered { return RackPalette.accent.opacity(0.3) }
         // The same phase as the labels, so a row reads straight across
         // (owner, 2026-12-17: the stripes flipped where the labels met the grid).
         return row % 2 == 0 ? RackPalette.gridRow : RackPalette.gridRowAlt

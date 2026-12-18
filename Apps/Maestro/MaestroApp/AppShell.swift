@@ -174,9 +174,9 @@ struct ContentView: View {
                     .sharedBackgroundVisibility(.hidden)
                 }
             }
-            // Keep the shared title bar independent of the selected page's
-            // scroll/form material while respecting the app's appearance.
-            .toolbarBackground(Color(.windowBackgroundColor), for: .windowToolbar)
+            // The frame colour from `RackPalette`, as the sidebar and status
+            // bar, so the window's surround is one colour (owner, 2026-12-17).
+            .toolbarBackground(RackPalette.band, for: .windowToolbar)
             .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
             .background(UnborderedToolbarApplicator())
             .background(WindowDocumentBridge())
@@ -605,6 +605,10 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        // The frame colour, as the toolbar and status bar: the window's
+        // surround is one colour in both modes (owner, 2026-12-17).
+        .scrollContentBackground(.hidden)
+        .background(RackPalette.band)
         .modifier(SidebarScrollBehavior())
         // The selection is the quiet grey of Finder and Photos, not the
         // accent blue: macOS draws blue while the sidebar holds keyboard

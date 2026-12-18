@@ -192,7 +192,7 @@ enum ControlFace {
         // Nearly flat, as in current mixers: a light face, no heavy shading.
         scheme == .dark
             ? [Color(white: 0.62), Color(white: 0.55)]
-            : [Color(white: 0.99), Color(white: 0.93)]
+            : [Color(white: 0.95), Color(white: 0.89)]
     }
 
     /// Fader cap: lit from above, a little lighter than the strip in both modes.
@@ -229,47 +229,113 @@ enum ReadoutType {
 /// Mute stays red and Solo yellow in both modes. Dynamic colours, so plain
 /// fills follow the view's appearance; gradients use `ControlFace`.
 enum RackPalette {
-    static let page = dynamic(dark: 0x1E1E1F, light: 0xCFCFCF)
-    /// The status bar band: a shade off the page.
-    static let band = dynamic(dark: 0x262628, light: 0xC6C6C6)
-    /// The Speaker/Headphone and DIGITAL panel between the strip groups: a
-    /// shade set back from the strips, so it does not read as another strip.
-    static let controlPanel = dynamic(dark: 0x262628, light: 0xC8C8C8)
-    /// Lines inside that panel: as clear against it as the strip dividers
-    /// are against the strips.
-    static let panelDivider = dynamic(dark: 0x323235, light: 0xBBBBBB)
-    static let strip = dynamic(dark: 0x313133, light: 0xDEDEDE)
-    static let divider = dynamic(dark: 0x242426, light: 0xC4C4C4)
+    // One grey ramp per mode, every surface a step on it (owner, 2026-12-17:
+    // design the window as a whole, chrome included, so nothing competes).
+    // Dark follows Logic, light Ableton Live's light theme. The frame (toolbar,
+    // sidebar, status bar, the panels between strip groups) always sits between
+    // the page and the strips, so it reads as one surround in both modes.
+    //
+    //            dark      light
+    //  deepest   141415    B4B4B4   meter unlit, knob and fader tracks
+    //  well      1C1C1E    C2C2C2   level boxes, names, menus
+    //  page      1E1E1E    C8C8C8
+    //  frame     262628    D1D1D1   toolbar, sidebar, status bar, panels
+    //  strip     333335    DADADA
+    static let page = dynamic(dark: 0x1E1E1E, light: 0xC8C8C8)
+    /// The frame: toolbar, sidebar and status bar.
+    static let band = dynamic(dark: 0x262628, light: 0xD1D1D1)
+    /// The status bar: a half step from the frame toward the page, so it
+    /// reads as its own bar under the toolbar (owner, 2026-12-17).
+    static let statusBar = dynamic(dark: 0x222224, light: 0xCCCCCC)
+    /// The Speaker/Headphone and Digital panel between the strip groups: the
+    /// frame colour, so it does not read as another strip.
+    static let controlPanel = band
+    /// Lines inside that panel.
+    static let panelDivider = dynamic(dark: 0x333335, light: 0xC2C2C2)
+    static let strip = dynamic(dark: 0x333335, light: 0xDADADA)
+    static let divider = dynamic(dark: 0x28282A, light: 0xC2C2C2)
     /// Outline round the sections between strips, which sit on the page.
     static let outline = dynamic(dark: 0x3A3A3D, light: 0xB4B4B4)
-    static let well = dynamic(dark: 0x1C1C1E, light: 0xC6C6C6)
-    static let wellHover = dynamic(dark: 0x232326, light: 0xBDBDBD)
+    static let well = dynamic(dark: 0x1C1C1E, light: 0xC2C2C2)
+    static let wellHover = dynamic(dark: 0x232326, light: 0xBABABA)
     static let wellEdge = dynamic(dark: 0x3A3A3D, light: 0xACACAC)
+    /// Buttons (M, S, D, Σ) when off: a step above the well.
+    static let button = dynamic(dark: 0x262628, light: 0xC6C6C6)
+    /// Buttons when off on the frame (toolbar, Speaker/Headphone panel): a
+    /// step lighter than the frame in dark, as Logic's toolbar, and darker in
+    /// light. `button` there would be the frame's own colour in dark.
+    static let frameButton = dynamic(dark: 0x38383B, light: 0xC2C2C2)
     /// An empty slot (under Master, a lane with no setting): an outline only.
     static let slotEdge = dynamic(dark: 0x2C2C2F, light: 0xBDBDBD)
-    static let faderTrack = dynamic(dark: 0x151516, light: 0xADADAD)
+    static let faderTrack = dynamic(dark: 0x151516, light: 0xB4B4B4)
     /// Routing grid: one stripe that runs straight across each row, labels a
-    /// step stronger than the cells, the same in both modes (owner,
-    /// 2026-12-17: the stripes flipped where the labels met the grid).
-    static let gridRow = dynamic(dark: 0x2A2A2C, light: 0xE2E2E2)
-    static let gridRowAlt = dynamic(dark: 0x313133, light: 0xD8D8D8)
-    static let gridLabel = dynamic(dark: 0x313133, light: 0xD6D6D6)
-    static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xCCCCCC)
-    static let gridLine = dynamic(dark: 0x1E1E1F, light: 0xC2C2C2)
-    static let gridHeader = dynamic(dark: 0x48484B, light: 0xBBBBBB)
+    /// step stronger than the cells.
+    static let gridRow = dynamic(dark: 0x2A2A2C, light: 0xDADADA)
+    static let gridRowAlt = dynamic(dark: 0x313133, light: 0xD1D1D1)
+    static let gridLabel = dynamic(dark: 0x313133, light: 0xD1D1D1)
+    static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xC8C8C8)
+    static let gridLine = dynamic(dark: 0x1E1E1E, light: 0xC2C2C2)
+    static let gridHeader = dynamic(dark: 0x48484B, light: 0xB4B4B4)
     /// The ring a knob's value arc runs in.
-    static let knobTrack = dynamic(dark: 0x151516, light: 0xB2B2B2)
-    static let unlit = dynamic(dark: 0x18181A, light: 0xBEBEBE)
-    /// Master's name: the well with a little warmth, in both modes.
-    static let masterName = dynamic(dark: 0x3A2E24, light: 0xD9B994)
+    static let knobTrack = dynamic(dark: 0x151516, light: 0xB4B4B4)
+    /// Unlit meter segments: the deepest step, with a trace of the zone.
+    static let unlit = dynamic(dark: 0x141415, light: 0xB9B9B9)
+    /// Master's name: dark keeps the well with orange text (as Logic), light a
+    /// warm fill with dark text (as Live).
+    static let masterName = dynamic(dark: 0x1C1C1E, light: 0xE3B98A)
+    static let masterNameText = dynamic(dark: 0xF0B46C, light: 0x2A1A08)
+    /// The one accent: the routing grid's hover. A deeper blue in light so
+    /// it holds on grey.
+    static let accent = dynamic(dark: 0x4A82EA, light: 0x2F6BD6)
+    /// Buttons when on: Logic's deep fills with a white letter (owner,
+    /// 2026-12-17, sampled from Logic: blue 0068B5, mustard A18200, orange C1650A, green
+    /// 007E2E). Mute blue, as the original Maestro's art; Solo Logic's
+    /// mustard; Dim Logic's orange; Sum to Mono a purple of the same depth;
+    /// which their knob rings share.
+    static let mute = Color(nsColor: rgb(0x0068B5))
+    static let solo = Color(nsColor: rgb(0xA18200))
+    static let dim = Color(nsColor: rgb(0xC1650A))
+    static let sum = Color(nsColor: rgb(0x7445B8))
+    /// Logic's red and green, for recording (diagnostics) and going ahead
+    /// (Agree and Send).
+    static let record = Color(nsColor: rgb(0xC5212E))
+    static let go = Color(nsColor: rgb(0x007E2E))
+    /// Text in those colours: a step lighter in dark so it reads on grey.
+    static let recordText = dynamic(dark: 0xE5483A, light: 0xC5212E)
+    static let goText = dynamic(dark: 0x3CC85A, light: 0x007E2E)
+    static let warningText = dynamic(dark: 0xE8964A, light: 0xC05C00)
+    /// A note to read (the diagnostics consent): solid, in Logic's mustard
+    /// family, fill, edge and icon one hue (owner, 2026-12-17).
+    static let noteFill = dynamic(dark: 0x3A3318, light: 0xF3E6B5)
+    static let noteEdge = dynamic(dark: 0xA18200, light: 0xD4B12A)
+    static let noteIcon = dynamic(dark: 0xE0B82E, light: 0x8A6D00)
+    /// A level knob's ring when nothing is engaged: neutral, as the knobs in
+    /// the chosen mockups. With Mute, Dim or Sum on, the ring takes that
+    /// button's colour, so a colour on a ring always names a lit button
+    /// (owner, 2026-12-17: blue meant both muted and normal).
+    static let knobRing = dynamic(dark: 0xC4C4C8, light: 0x5A5A5E)
+    /// Scale numbers and other secondary text on the strips.
+    static let scaleText = dynamic(dark: 0xA9A9AD, light: 0x4F4F4F)
+    /// Lit meter zones: one set for both modes.
+    static let meterClip = Color(nsColor: rgb(0xE5483A))
+    static let meterHot = Color(nsColor: rgb(0xF0952E))
+    static let meterWarm = Color(nsColor: rgb(0xE8CF3A))
+    static let meterNormal = Color(nsColor: rgb(0x3CC85A))
 
-    /// Unlit meter segment for a zone colour: the neutral with a trace of the zone.
-    static func unlit(zone: NSColor) -> Color {
+    /// Unlit segment for a zone: the unlit grey with 4% (dark) or 8% (light)
+    /// of the zone, as in the chosen mockups.
+    static func unlit(zone hex: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let base = rgb(dark ? 0x18181A : 0xBEBEBE)
-            return base.blended(withFraction: dark ? 0.10 : 0.16, of: zone) ?? base
+            return mix(hex, into: dark ? 0x141415 : 0xB9B9B9, amount: dark ? 0.04 : 0.08)
         })
+    }
+
+    static func mix(_ a: UInt32, into b: UInt32, amount t: CGFloat) -> NSColor {
+        func c(_ h: UInt32, _ shift: UInt32) -> CGFloat { CGFloat((h >> shift) & 0xFF) / 255 }
+        return NSColor(srgbRed: c(b, 16) + (c(a, 16) - c(b, 16)) * t,
+                       green: c(b, 8) + (c(a, 8) - c(b, 8)) * t,
+                       blue: c(b, 0) + (c(a, 0) - c(b, 0)) * t, alpha: 1)
     }
 
     static func dynamic(dark: UInt32, light: UInt32) -> Color {
@@ -471,6 +537,15 @@ struct RotaryKnobView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                         .frame(width: faceDiameter * 0.86)
+                        .allowsHitTesting(false)
+                    // A short tick at the face's edge still shows the
+                    // position, as Logic keeps one when panned (owner,
+                    // 2026-12-17).
+                    Capsule()
+                        .fill(ControlFace.pointer(faceScheme))
+                        .frame(width: 1.5, height: faceDiameter * 0.14)
+                        .offset(y: -(faceDiameter / 2 - faceDiameter * 0.1))
+                        .rotationEffect(.degrees(-135 + normalizedValue * 270))
                         .allowsHitTesting(false)
                 } else {
                     Capsule()
@@ -1047,8 +1122,7 @@ struct LEDMeterView: View {
                                 // off, bright red when lit (owner, 2026-11-23).
                                 RoundedRectangle(cornerRadius: 1)
                                     .fill(isOver ? colorForSegment(segmentCount - 1)
-                                          : (showZoneColoring ? unlitColorForSegment(segmentCount - 1)
-                                             : RackPalette.unlit))
+                                          : unlitForSegment(segmentCount - 1))
                                     .frame(width: width, height: Self.overHeight)
                             }
                             .padding(.bottom, Self.overGap - Self.segmentGap)
@@ -1065,9 +1139,7 @@ struct LEDMeterView: View {
                             RoundedRectangle(cornerRadius: 1)
                                 .fill(isLit || isPeak
                                     ? colorForSegment(i)
-                                    : (showZoneColoring
-                                        ? unlitColorForSegment(i)
-                                        : RackPalette.unlit))
+                                    : unlitForSegment(i))
                                 .frame(width: width, height: segmentHeight)
                                 .opacity(isPeak && !isLit ? 0.7 : 1.0)
                         }
@@ -1126,26 +1198,26 @@ struct LEDMeterView: View {
         scale.dBForSegment(index)
     }
 
-    private static let unlitZones: [Color] = [
-        RackPalette.unlit(zone: .systemRed), RackPalette.unlit(zone: .systemOrange),
-        RackPalette.unlit(zone: .systemYellow), RackPalette.unlit(zone: NSColor(red: 0.2, green: 0.8, blue: 0.3, alpha: 1)),
-    ]
+    private func colorForSegment(_ index: Int) -> Color {
+        let db = dBForSegment(index)
+        if db >= -1 { return RackPalette.meterClip }
+        if db >= -6 { return RackPalette.meterHot }
+        if db >= -12 { return RackPalette.meterWarm }
+        return RackPalette.meterNormal
+    }
 
-    /// Built once per zone, so a meter update does no colour work.
-    private func unlitColorForSegment(_ index: Int) -> Color {
+    /// Built once, so a meter update does no colour work.
+    private static let unlitZones: [Color] = [0xE5483A, 0xF0952E, 0xE8CF3A, 0x3CC85A].map(RackPalette.unlit(zone:))
+
+    /// Meter Zone Coloring on: the unlit grey with a trace of the zone;
+    /// off: the plain unlit grey.
+    private func unlitForSegment(_ index: Int) -> Color {
+        guard showZoneColoring else { return RackPalette.unlit }
         let db = dBForSegment(index)
         if db >= -1 { return Self.unlitZones[0] }
         if db >= -6 { return Self.unlitZones[1] }
         if db >= -12 { return Self.unlitZones[2] }
         return Self.unlitZones[3]
-    }
-
-    private func colorForSegment(_ index: Int) -> Color {
-        let db = dBForSegment(index)
-        if db >= -1 { return .red }           // Clip / Over
-        if db >= -6 { return .orange }         // Hot
-        if db >= -12 { return .yellow }        // Warm
-        return Color(red: 0.2, green: 0.8, blue: 0.3) // Normal (green)
     }
 
 }
@@ -1194,7 +1266,7 @@ private struct MeterScaleMarks: View, Equatable {
                         : "\(db)"
                     let text = Text(label)
                         .font(.system(size: 8, design: .monospaced))
-                        .foregroundColor(.gray)
+                        .foregroundColor(RackPalette.scaleText)
                     context.draw(text, at: CGPoint(x: size.width - 7, y: y), anchor: .trailing)
                 } else {
                     // Tick on left edge (near meter)
@@ -1209,7 +1281,7 @@ private struct MeterScaleMarks: View, Equatable {
                         : "\(db)"
                     let text = Text(label)
                         .font(.system(size: 8, design: .monospaced))
-                        .foregroundColor(.gray)
+                        .foregroundColor(RackPalette.scaleText)
                     context.draw(text, at: CGPoint(x: 7, y: y), anchor: .leading)
                 }
             }
@@ -1486,7 +1558,7 @@ enum ChannelStripStandard {
     static let titleFont = Font.system(size: 11, weight: .bold, design: .rounded)
     /// One meter bar: a channel's own, with or without a trim fader or gain
     /// knob beside it, and each bar of a digital pair.
-    static let meterBarWidth: CGFloat = 14
+    static let meterBarWidth: CGFloat = 10
 }
 
 /// A strip's title at the standard size. It is only made smaller when the

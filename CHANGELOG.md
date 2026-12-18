@@ -6,7 +6,8 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 ### Changes that may affect your setup
 
-- **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, and the sidebar's selection is a quiet grey instead of bold blue.
+- **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, the toolbar and sidebar share one frame colour instead of white, and the sidebar's selection is a quiet grey instead of bold blue.
+- **Mute is blue when on, not red,** as on Apogee's original Maestro and in Logic, and Solo is mustard. A Speaker or Headphone knob's ring takes the colour of the button that is on (blue for Mute, orange for Dim, purple for Sum to Mono) and is grey otherwise; it used to be blue normally and dull red when muted.
 - **Mixer: the pan value is inside the knob, and double-clicking a pan knob opens it for typing** instead of centring it. The box under the knob is gone. To centre one strip, double-click and type 0 or C; Option-click still centres every strip.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 
@@ -20,9 +21,10 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 **Look**
 
-- **Calmer colours in dark and light,** the same on every page: one page colour, channel strips a little lighter than the page, and value boxes, labels and buttons in a matching darker shade. Light mode is less bright. Mute stays red and solo yellow in both.
+- **Calmer colours in dark and light,** after Logic in dark and Ableton Live's light theme in light: one scale of greys per mode for the toolbar, sidebar, status bar, page, strips, value boxes and buttons, so nothing competes. Light mode is a mid grey instead of white.
+- **Buttons that are on are a solid colour with a white letter** (Mute, Solo, Dim, Sum to Mono), in Logic's shades, and the meters' green, yellow, orange and red match them.
 - **Faders are slimmer and no longer fill blue below the cap,** as on Apogee's original Maestro. Knobs are flatter, with a thinner pointer.
-- **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch.
+- **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch, and a panned one keeps a short pointer at the edge of its face. While you type a pan value, the field sits on the knob and the number inside is hidden.
 - **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with more room on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.
 - **Channel strips have the same inset on all four sides.**
 - **Values (levels, trims, meter peaks, the Speaker and Headphone levels) use the system font** with even-width digits instead of a typewriter font.
@@ -31,7 +33,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 **Channel strips**
 
 - **Channel strip names are the same size on every page.** Names on the digital pair columns (ADAT, S/PDIF) and on Mixer strips were drawn smaller than those on the analog strips beside them.
-- **Meters are the same width on the Input, Output and Mixer pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, the digital pairs' bars were narrower again, and the Mixer's were narrower than both. Mixer strips with two meters are a little wider to fit them.
+- **Meters are the same width on the Input, Output and Mixer pages.** A strip with a gain knob or a trim fader had a narrower meter than the strip next to it, the digital pairs' bars were narrower again, and the Mixer's were narrower than both. Mixer strips with two meters are a little wider to fit them. Meters are also a little narrower than before. With Meter Zone Coloring on, idle segments show only a faint trace of their zone.
 - **Input page with an 8 Mic Pre: less empty space under the meters,** and a faint empty box where a Mic or Instrument input has no digital reference setting, as under the Mixer's Master.
 - **The strips of a page are drawn as one panel,** with a line between strips from top to bottom, in dark as well as light. There is none after the Mixer's Master.
 - **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs.
@@ -43,7 +45,8 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
 - **Input Routing and Output Routing: slightly larger text and cells,** and the grid at the same height on both pages. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
-- **The status bar (Ready, sample rate, clock) is its own band again,** a slightly darker shade than the page, as in the original, and its sample rate has a plain waveform icon. The sample rate keeps the same space at every rate, so the clock source no longer shifts when the rate changes.
+- **The status bar (Ready, sample rate, clock) is its own band again,** a shade between the toolbar and the page, and its sample rate has a plain waveform icon. The sample rate keeps the same space at every rate, centred in it, so the clock source no longer shifts when the rate changes and the gaps stay even.
+- **Diagnostics: the bar across the top is grey with "Diagnostics on" outlined in red,** and its timer counts as 00:00 so the outline never changes size. The note above Agree and Send is a solid pale yellow, Agree and Send is green, and the send window uses the app's colours.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 - **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline,** at launch as well as later.
 - **The Speaker and headphone knobs in the toolbar are level with the buttons beside them.** They sat a little low.

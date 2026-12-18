@@ -1250,7 +1250,6 @@ struct MixerView: View {
     private var masterStripBody: some View {
     VStack(spacing: 3) {
         ChannelStripTitle(text: "Master")
-            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
             .background(
@@ -1258,7 +1257,7 @@ struct MixerView: View {
                     .fill(selectedChannels.contains(MixerSelection.master)
                           ? Color.accentColor.opacity(0.7) : RackPalette.masterName)
             )
-            .foregroundStyle(selectedChannels.contains(MixerSelection.master) ? .white : .primary)
+            .foregroundStyle(selectedChannels.contains(MixerSelection.master) ? Color.white : RackPalette.masterNameText)
 
         // Spacer matching pan knob(36) + 3 + panPill(~22) + 3 + breathingRoom(14) + alignment(9)
         Spacer().frame(height: MixerPanLane.height)
@@ -1846,6 +1845,10 @@ struct MixerChannelStripView: View {
     }
 
     private var panText: String { MixerValueConversion.panReadout(channel.pan) }
+    private var isTypingPan: Bool {
+        guard let panReadoutEntry else { return false }
+        return panReadoutEntry.editing.wrappedValue == panReadoutEntry.id
+    }
 
     var body: some View {
         let resolvedMeters = resolvedMeterLevels
@@ -1887,7 +1890,9 @@ struct MixerChannelStripView: View {
                     arcColor: .orange,
                     bipolar: true,
                     externalReadout: true,
-                    faceText: channel.pan == 0 ? nil : panText,
+                    // While typing, an empty face (only the edge tick): the
+                    // field takes the number's place.
+                    faceText: isTypingPan ? "" : (channel.pan == 0 ? nil : panText),
                     onDoubleClick: panReadoutEntry.map { entry in { entry.editing.wrappedValue = entry.id } },
                     onUserChange: { newPan in if onPanChangeWithOld == nil { onPanChange?(newPan) } },
                     onUserChangeWithOld: { old, new in onPanChangeWithOld?(old, new) },
@@ -1896,7 +1901,9 @@ struct MixerChannelStripView: View {
                     onBatchDragEnd: onBatchPanDragEnd,
                     onOptionClick: onPanOptionClick
                 )
-                .overlay {
+                // Bottom-aligned at the knob's own height, so the field sits on
+                // the face and not on the knob's empty title line.
+                .overlay(alignment: .bottom) {
                     if let panReadoutEntry {
                         EditableLevelReadout(
                             value: Binding(get: { channel.pan }, set: { newPan in
@@ -1913,7 +1920,7 @@ struct MixerChannelStripView: View {
                             displayText: MixerValueConversion.panReadout,
                             height: nil,
                             fieldOnly: true)
-                        .frame(width: MixerPanLane.knobSize)
+                        .frame(width: MixerPanLane.knobSize, height: MixerPanLane.knobSize)
                     }
                 }
                 .maestroHelp("Pan: \(panText). Double-click to type a value (0, -13, +20, L13, R20 or C); Return sets it, Tab moves to the next strip. Option+click centres all strips, Option+drag moves all.")
@@ -2066,8 +2073,8 @@ struct MixerChannelStripView: View {
                         .font(.system(size: 9, weight: .bold))
                         .frame(maxWidth: .infinity)
                                     .frame(height: mixerControlRowHeight)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isMuted ? Color.red.opacity(0.8) : RackPalette.well))
-                        .foregroundStyle(channel.isMuted ? .white : .secondary)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isMuted ? RackPalette.mute : RackPalette.button))
+                        .foregroundStyle(channel.isMuted ? .white : RackPalette.scaleText)
                 }
                 .buttonStyle(.plain)
                 .maestroHelp("Mute (Option+Click: all channels)")
@@ -2081,8 +2088,8 @@ struct MixerChannelStripView: View {
                         .font(.system(size: 9, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .frame(height: mixerControlRowHeight)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isSoloed ? Color.yellow.opacity(0.8) : RackPalette.well))
-                        .foregroundStyle(channel.isSoloed ? .black : .secondary)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(channel.isSoloed ? RackPalette.solo : RackPalette.button))
+                        .foregroundStyle(channel.isSoloed ? .white : RackPalette.scaleText)
                 }
                 .buttonStyle(.plain)
                 .maestroHelp("Solo (Option+Click: clear all solos)")

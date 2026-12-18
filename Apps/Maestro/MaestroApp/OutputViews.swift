@@ -8,10 +8,10 @@ import MaestroDevice
 
 private func monitorRingColor(muted: Bool, dimmed: Bool, summed: Bool) -> Color {
     switch MonitorKnobRing.forState(muted: muted, dimmed: dimmed, summed: summed) {
-    case .mute: return .red.opacity(0.4)
-    case .dim: return .orange.opacity(0.6)
-    case .sum: return .purple
-    case .normal: return Color(red: 0.52, green: 0.69, blue: 0.98)
+    case .mute: return RackPalette.mute
+    case .dim: return RackPalette.dim
+    case .sum: return RackPalette.sum
+    case .normal: return RackPalette.knobRing
     }
 }
 
@@ -891,18 +891,18 @@ struct AudioOutputControlsView: View {
                     .maestroHelp("Headphone Level — controls the output level of Headphone 1. "
                           + "Drag to adjust, double-tap to reset.")
 
-                    outputToggle("M", isOn: hp1MutedBinding, tint: .red,
+                    outputToggle("M", isOn: hp1MutedBinding, tint: RackPalette.mute,
                                  tooltip: "Mute — silences Headphone 1.") {
                         if controlPage == nil { appState.showLevelOverlay(source: .headphone1, level: hp1Level, muted: hp1Muted) }
                         applyMonitorToggle(.mute, clicked: .headphone1, value: hp1Muted)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1Mute)))
-                    outputToggle("D", isOn: hp1DimBinding, tint: .orange,
+                    outputToggle("D", isOn: hp1DimBinding, tint: RackPalette.dim,
                                  tooltip: Self.dimTooltip("Headphone 1")) {
                         applyMonitorToggle(.dim, clicked: .headphone1, value: hp1Dim)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1Dim)))
-                    outputToggle("Σ", isOn: hp1MonoBinding, tint: .purple,
+                    outputToggle("Σ", isOn: hp1MonoBinding, tint: RackPalette.sum,
                                  tooltip: Self.sumTooltip("Headphone 1")) {
                         applyMonitorToggle(.sum, clicked: .headphone1, value: hp1Mono)
                     }
@@ -958,18 +958,18 @@ struct AudioOutputControlsView: View {
                     .maestroHelp("Headphone Level — controls the output level of Headphone 2. "
                           + "Drag to adjust, double-tap to reset.")
 
-                    outputToggle("M", isOn: hp2MutedBinding, tint: .red,
+                    outputToggle("M", isOn: hp2MutedBinding, tint: RackPalette.mute,
                                  tooltip: "Mute — silences Headphone 2.") {
                         if controlPage == nil { appState.showLevelOverlay(source: .headphone2, level: hp2Level, muted: hp2Muted) }
                         applyMonitorToggle(.mute, clicked: .headphone2, value: hp2Muted)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2Mute)))
-                    outputToggle("D", isOn: hp2DimBinding, tint: .orange,
+                    outputToggle("D", isOn: hp2DimBinding, tint: RackPalette.dim,
                                  tooltip: Self.dimTooltip("Headphone 2")) {
                         applyMonitorToggle(.dim, clicked: .headphone2, value: hp2Dim)
                     }
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2Dim)))
-                    outputToggle("Σ", isOn: hp2MonoBinding, tint: .purple,
+                    outputToggle("Σ", isOn: hp2MonoBinding, tint: RackPalette.sum,
                                  tooltip: Self.sumTooltip("Headphone 2")) {
                         applyMonitorToggle(.sum, clicked: .headphone2, value: hp2Mono)
                     }
@@ -1043,7 +1043,7 @@ struct AudioOutputControlsView: View {
                 // Sum to Mono "M", which reads as Mute and is what a public
                 // bug report called out. Art: `Mute_Medium_On.png` renders
                 // "M", `Dim_Medium_On.png` "D", `Sum_Medium_On.png` "Σ".
-                outputToggle("M", isOn: speakerMutedBinding, tint: .red,
+                outputToggle("M", isOn: speakerMutedBinding, tint: RackPalette.mute,
                              tooltip: converterVolumeKeys ? ConverterMonitorText.mute
                                  : "Mute — silences the speaker output.",
                              enabled: speakerControlsEnabled) {
@@ -1051,14 +1051,14 @@ struct AudioOutputControlsView: View {
                     applyMonitorToggle(.mute, clicked: .speaker, value: speakerMuted)
                 }
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputMute)))
-                outputToggle("D", isOn: speakerDimBinding, tint: .orange,
+                outputToggle("D", isOn: speakerDimBinding, tint: RackPalette.dim,
                              tooltip: Self.dimTooltip("speaker"),
                              enabled: speakerControlsEnabled) {
                     applyMonitorToggle(.dim, clicked: .speaker, value: speakerDim)
                 }
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputDim)))
                 .symphonyOnly(converterVolumeKeys)
-                outputToggle("Σ", isOn: speakerMonoBinding, tint: .purple,
+                outputToggle("Σ", isOn: speakerMonoBinding, tint: RackPalette.sum,
                              tooltip: Self.sumTooltip("speaker"),
                              enabled: speakerSumEnabled) {
                     applyMonitorToggle(.sum, clicked: .speaker, value: speakerMono)
@@ -1322,16 +1322,18 @@ struct AudioOutputControlsView: View {
                 Image(systemName: isOn.wrappedValue ? label : (altIcon ?? label))
                     .font(.system(size: 11))
                     .frame(width: 24, height: 20)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(isOn.wrappedValue ? tint.opacity(0.25) : Color.gray.opacity(0.15)))
+                    .background(RoundedRectangle(cornerRadius: 4).fill(isOn.wrappedValue ? tint : RackPalette.frameButton))
             } else {
                 Text(label)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10, weight: .bold))
                     .frame(minWidth: 28, minHeight: 20)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(isOn.wrappedValue ? tint.opacity(0.25) : Color.gray.opacity(0.15)))
+                    // A solid fill with a white letter when on, as the
+                    // original's Mute/Dim/Sum art (owner, 2026-12-17).
+                    .background(RoundedRectangle(cornerRadius: 4).fill(isOn.wrappedValue ? tint : RackPalette.frameButton))
             }
         }
         .buttonStyle(.plain)
-        .foregroundStyle(isOn.wrappedValue ? tint : .secondary)
+        .foregroundStyle(isOn.wrappedValue ? Color.white : RackPalette.scaleText)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
         .maestroHelp(tooltip)

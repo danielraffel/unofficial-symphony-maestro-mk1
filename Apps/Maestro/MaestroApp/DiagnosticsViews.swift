@@ -69,24 +69,37 @@ struct DiagnosticsBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Circle().fill(.red).frame(width: 8, height: 8)
             if diagnostics.isSaving {
+                Circle().fill(RackPalette.record).frame(width: 8, height: 8)
                 Text("Saving diagnostics…").font(.callout.weight(.semibold))
                 ProgressView().controlSize(.small)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 10) {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text("Diagnostics on · \(elapsed(at: context.date))")
+                            // Outlined in record red: the bar is neutral, this
+                            // says it's running, without shouting (owner,
+                            // 2026-12-17).
+                            // Two-digit minutes, as a recorder, and sized for
+                            // "60:00" (where recording stops itself), with
+                            // even digits: the outline never resizes.
+                            ZStack(alignment: .leading) {
+                                Text("Diagnostics on · 60:00").hidden()
+                                Text("Diagnostics on · \(elapsed(at: context.date))")
+                            }
                                 .font(.callout.weight(.semibold))
                                 .monospacedDigit()
+                                .foregroundStyle(RackPalette.recordText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .overlay(Capsule().strokeBorder(RackPalette.record, lineWidth: 1))
                         }
                         Text(DiagnosticsCopy.bar).font(.callout).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.tail)
                     }
                     Text(DiagnosticsCopy.connectionHint)
                         .font(.callout.weight(.medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(RackPalette.warningText)
                         .lineLimit(1).truncationMode(.tail)
                 }
             }
@@ -99,13 +112,15 @@ struct DiagnosticsBar: View {
         .controlSize(.small)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Color.red.opacity(0.08))
+        // A neutral bar, as Logic: colour only in the dot and the button,
+        // never a tint over the grey (owner, 2026-12-17).
+        .background(RackPalette.statusBar)
         .overlay(alignment: .bottom) { Divider() }
     }
 
     private func elapsed(at date: Date) -> String {
         let s = max(0, Int(date.timeIntervalSince(diagnostics.startedAt ?? date)))
-        return String(format: "%d:%02d", s / 60, s % 60)
+        return String(format: "%02d:%02d", s / 60, s % 60)
     }
 }
 
@@ -145,7 +160,7 @@ struct DiagnosticsSendSheet: View {
             switch state {
             case .sent(let reference):
                 Label("Sent to the developer", systemImage: "checkmark.circle.fill")
-                    .font(.headline).foregroundStyle(.green)
+                    .font(.headline).foregroundStyle(RackPalette.goText)
                 Text("Thank you. Your reference is **\(reference)**; mention it if you write to us about this. A copy is on your Desktop as \(file.lastPathComponent).")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
@@ -250,19 +265,21 @@ struct DiagnosticsSendSheet: View {
 
         // What pressing the button means, where it can't be missed.
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "envelope.badge").foregroundStyle(.orange)
+            Image(systemName: "envelope.badge").foregroundStyle(RackPalette.noteIcon)
             Text("By pressing **Agree and Send**, you agree that Maestro emails this diagnostics file (attached) and anything you entered above to the developer, to help diagnose the problem. Nothing is sent until you press it. It is never posted publicly, and a copy stays on your Desktop.")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.yellow.opacity(0.55)))
+        // A solid note in one mustard hue: hard to miss, reads as "read
+        // this", not as a warning, and is not a tint over the grey.
+        .background(RackPalette.noteFill, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(RackPalette.noteEdge, lineWidth: 1))
 
         if case .failed(let message) = state {
             Text("\(message) The file is still on your Desktop; you can also email it to \(DiagnosticsRecorder.sendTo).")
-                .font(.callout).foregroundStyle(.red)
+                .font(.callout).foregroundStyle(RackPalette.recordText)
                 .fixedSize(horizontal: false, vertical: true)
         }
 
@@ -275,7 +292,7 @@ struct DiagnosticsSendSheet: View {
                 .disabled(state == .sending)
             Button(state.isFailed ? "Try Again" : "Agree and Send") { Task { await send() } }
                 .buttonStyle(.borderedProminent)
-                .tint(.green)
+                .tint(RackPalette.go)
                 .keyboardShortcut(.defaultAction)
                 .disabled(state == .sending)
         }
@@ -371,6 +388,9 @@ struct DiagnosticsAlerts: ViewModifier {
             .sheet(item: Binding(get: { canSend ? d.lastSaved.map(SavedFile.init) : nil },
                                  set: { if $0 == nil { d.lastSaved = nil } })) { saved in
                 DiagnosticsSendSheet(file: saved.url)
+                    // The strip step of the app's palette, not the system's
+                    // white or black sheet (owner, 2026-12-17).
+                    .presentationBackground(RackPalette.strip)
             }
             .alert("Diagnostics saved to your Desktop",
                    isPresented: Binding(get: { !canSend && d.lastSaved != nil }, set: { if !$0 { d.lastSaved = nil } }),

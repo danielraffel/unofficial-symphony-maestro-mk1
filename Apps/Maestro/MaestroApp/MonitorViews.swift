@@ -71,18 +71,15 @@ struct StatusBarView: View {
             Divider().frame(height: 14)
 
             // Sample rate, then clock source: the order of Device Settings > Clock
-            HStack(spacing: 4) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                // A slot as wide as the widest rate, so the divider after it
-                // stays put at every rate and the routing pages' Hardware
-                // column can start under it (owner, 2026-12-17).
-                ZStack(alignment: .leading) {
-                    Text("176.4 kHz").hidden()
-                    Text(clock.rateText)
-                }
-                .font(.system(size: 11, design: .monospaced))
+            // A slot as wide as the widest rate, so the divider after it stays
+            // put at every rate and the routing pages' Hardware column can
+            // start under it; the icon and rate are centred in it, so a
+            // shorter rate leaves the same space on both sides (owner,
+            // 2026-12-17). The text face with even-width digits: a monospaced
+            // face's space is a digit wide ("48  kHz").
+            ZStack {
+                rateLabel("176.4 kHz").hidden()
+                rateLabel(clock.rateText)
             }
             .contentShape(Rectangle())
             .maestroHelp(appState.isControlOnlyUnit ? "Sample rate measured by the Symphony I/O." : "Sample Rate. Change it in Device Settings > Clock.")
@@ -154,7 +151,7 @@ struct StatusBarView: View {
                     }
                     Text(appState.endpointStatusMessage)
                         .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -190,8 +187,8 @@ struct StatusBarView: View {
         // Dark: #252525, a shade off the toolbar and the page so the band
         // is there without standing out; the darker band was too stark
         // (owner, 2026-12-17).
-        // A shade off the page in both modes (`RackPalette.band`).
-        .background(RackPalette.band)
+        // Its own half step between the toolbar and the page (`RackPalette.statusBar`).
+        .background(RackPalette.statusBar)
         .task(id: statusSourceID) {
             if !appState.isControlOnlyUnit { await observeStatus() }
         }
@@ -222,6 +219,15 @@ struct StatusBarView: View {
                        ready: appState.isHardwareInitialized,
                        disconnected: appState.connectionMode == .disconnected,
                        reload: appState.viewReloadToken)
+    }
+
+    private func rateLabel(_ text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "waveform")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text(text).font(.system(size: 11).monospacedDigit())
+        }
     }
 
     private func clockHelp(locked: Bool?) -> String {
@@ -568,7 +574,7 @@ struct MonitorToolbarView: View {
                              onDragStateChange: ((Bool) -> Void)? = nil) -> some View {
         RotaryKnobView(value: value, range: -64...0, step: 1, label: "", unit: "dB",
                        size: 28, defaultValue: -20,
-                       arcColor: muted ? .red.opacity(0.4) : Color(red: 0.52, green: 0.69, blue: 0.98),
+                       arcColor: muted ? RackPalette.mute : RackPalette.knobRing,
                        externalReadout: true, omitsEmptyLabel: true,
                        onUserChange: onUserChange, onDragStateChange: onDragStateChange)
     }
@@ -582,10 +588,10 @@ struct MonitorToolbarView: View {
                 // One width for the speaker and both headphones, so the row
                 // lines up; the widest icon (the speaker with waves) is 18.
                 .frame(width: 28, height: 22)
-                .background(RoundedRectangle(cornerRadius: 4).fill(muted ? Color.red.opacity(0.25) : Color.gray.opacity(0.15)))
+                .background(RoundedRectangle(cornerRadius: 4).fill(muted ? RackPalette.mute : RackPalette.frameButton))
         }
         .buttonStyle(.plain)
-        .foregroundStyle(muted ? .red : .secondary)
+        .foregroundStyle(muted ? Color.white : RackPalette.scaleText)
     }
 
     // MARK: - Hardware I/O
