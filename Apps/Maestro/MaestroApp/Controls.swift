@@ -272,8 +272,11 @@ enum RackPalette {
     /// step stronger than the cells.
     static let gridRow = dynamic(dark: 0x2A2A2C, light: 0xDADADA)
     static let gridRowAlt = dynamic(dark: 0x313133, light: 0xD1D1D1)
-    static let gridLabel = dynamic(dark: 0x313133, light: 0xD1D1D1)
-    static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xC8C8C8)
+    // In light the labels are a step lighter than their rows: one step
+    // darker put the alternate label on the page colour, and the grid's
+    // bottom edge vanished (owner, 2026-12-17).
+    static let gridLabel = dynamic(dark: 0x313133, light: 0xE2E2E2)
+    static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xD8D8D8)
     static let gridLine = dynamic(dark: 0x1E1E1E, light: 0xC2C2C2)
     static let gridHeader = dynamic(dark: 0x48484B, light: 0xB4B4B4)
     /// The ring a knob's value arc runs in.
