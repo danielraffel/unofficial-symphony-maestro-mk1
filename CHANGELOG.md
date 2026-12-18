@@ -2,7 +2,7 @@
 
 ## 0.9.52 (beta)
 
-Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+Getting ready for version 1.0, after which changes are likely to be frozen. This beta is a coat of new paint: calmer colours in dark and light, with tidier Input, Output, Mixer and routing pages, and a faster Mixer. Maestro is now built with the latest macOS SDK (macOS 27) and still runs on macOS 26 and later. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
 
 ### Changes that may affect your setup
 
