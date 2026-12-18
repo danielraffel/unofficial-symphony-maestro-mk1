@@ -7,6 +7,28 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.54</title>
+      <pubDate>Fri, 18 Dec 2026 10:01:31 GMT</pubDate>
+      <sparkle:version>0.9.54</sparkle:version>
+      <sparkle:shortVersionString>0.9.54</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.54</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A fix for Maestro USB at 88.2 and 96 kHz, and clearer column lines in the routing grids. The ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **Maestro USB could go silent after switching the Symphony to 88.2 or 96 kHz,** until the rate went back to 44.1 or 48 kHz. After a rate change the USB helper restarts its audio, and at the higher rates that restart could start while macOS was still setting up the Symphony's USB device, then never receive any audio from it. The helper now notices when a restart gets no audio within a second and starts it again, up to three times, waiting a little longer each time. Symphony I/O : USB Audio itself was not affected.
+
+### Changed
+
+- **Input Routing and Output Routing: the column headers have visible lines between them,** continuing the grid's columns. In dark mode they matched the page and could not be seen; in light mode they were faint.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.54/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="S/BSucdSlQglxB048S5PIktDqyeyrsmBX9p+Q0oW38p4Cx/FlvU5CBxHceUV+8KHefy3AkLyczXHPiujio2lDw==" length="7648334" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.53</title>
       <pubDate>Fri, 18 Dec 2026 06:24:46 GMT</pubDate>
       <sparkle:version>0.9.53</sparkle:version>
@@ -2573,6 +2595,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: rnlPSlh/F0Js8s8SUMDI0Sqoit981mEAbPGMVtvzzGJ+EbthzTmpjOymteNvqT5I3EEnKPPO0los9gP1kCt3Cw==
-length: 270819
+edSignature: 5IofLW2zfLyx47bWE70kfiAO5RKhVKq3bs+6prY8OmQn/O1TsqWCS2SQeHhGck1uEvx5PqQpQGpee58PLRV2AA==
+length: 272732
 -->
