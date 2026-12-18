@@ -278,6 +278,9 @@ enum RackPalette {
     static let gridLabel = dynamic(dark: 0x313133, light: 0xE2E2E2)
     static let gridLabelAlt = dynamic(dark: 0x38383B, light: 0xD8D8D8)
     static let gridLine = dynamic(dark: 0x1E1E1E, light: 0xC2C2C2)
+    /// The column headers sit on the page, where gridLine (the page's own
+    /// colour in dark) cannot show: a line that stands off the page instead.
+    static let gridHeaderLine = dynamic(dark: 0x38383B, light: 0xADADAD)
     static let gridHeader = dynamic(dark: 0x48484B, light: 0xB4B4B4)
     /// The ring a knob's value arc runs in.
     static let knobTrack = dynamic(dark: 0x151516, light: 0xB4B4B4)

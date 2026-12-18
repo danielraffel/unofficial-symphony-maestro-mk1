@@ -1663,7 +1663,7 @@ struct RoutingGridView: View {
                     // original's did, but reads as inactive.
                     .opacity(Self.isNotApplicable(columnLabels, col) ? Self.notApplicableOpacity : 1)
                     .frame(width: cellSize, height: colHeaderHeight)
-                    .border(RackPalette.gridLine, width: 0.5)
+                    .border(RackPalette.gridHeaderLine, width: 0.5)
                 }
             }
 

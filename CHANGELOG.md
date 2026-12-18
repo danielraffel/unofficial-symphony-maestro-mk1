@@ -2,11 +2,15 @@
 
 ## 0.9.54 (beta)
 
-A fix for Maestro USB at 88.2 and 96 kHz. Only the USB helper changes. The Maestro app is the same as in 0.9.53, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+A fix for Maestro USB at 88.2 and 96 kHz, and clearer column lines in the routing grids. The ThunderBridge and PCIe driver is the same as in 0.9.48.
 
 ### Fixed
 
 - **Maestro USB could go silent after switching the Symphony to 88.2 or 96 kHz,** until the rate went back to 44.1 or 48 kHz. After a rate change the USB helper restarts its audio, and at the higher rates that restart could start while macOS was still setting up the Symphony's USB device, then never receive any audio from it. The helper now notices when a restart gets no audio within a second and starts it again, up to three times, waiting a little longer each time. Symphony I/O : USB Audio itself was not affected.
+
+### Changed
+
+- **Input Routing and Output Routing: the column headers have visible lines between them,** continuing the grid's columns. In dark mode they matched the page and could not be seen; in light mode they were faint.
 
 ## 0.9.53 (beta)
 
