@@ -2,7 +2,7 @@
 
 ## 0.9.53 (beta)
 
-A small follow-up to 0.9.52. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+A small follow-up to 0.9.52, the new paint and the move to the macOS 27 SDK on the way to version 1.0. If you are updating from 0.9.51 or earlier, see [what 0.9.52 changed](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.52). Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
 
 ### Changed
 
