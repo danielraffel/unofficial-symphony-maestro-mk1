@@ -284,15 +284,16 @@ enum RackPalette {
     /// warm fill with dark text (as Live).
     static let masterName = dynamic(dark: 0x1C1C1E, light: 0xE3B98A)
     static let masterNameText = dynamic(dark: 0xF0B46C, light: 0x2A1A08)
-    /// The one accent: the routing grid's hover. A deeper blue in light so
-    /// it holds on grey.
-    static let accent = dynamic(dark: 0x4A82EA, light: 0x2F6BD6)
+    /// The routing grid's hover row and column: the Sum to Mono purple mixed
+    /// into the row grey (35% dark, 30% light), a nod to Apogee's logo; a
+    /// routed cell on it keeps its grey over this purple (owner, 2026-12-17).
+    static let routeHover = dynamic(dark: 0x463660, light: 0xB9AACD)
     /// Buttons when on: Logic's deep fills with a white letter (owner,
-    /// 2026-12-17, sampled from Logic: blue 0068B5, mustard A18200, orange C1650A, green
-    /// 007E2E). Mute blue, as the original Maestro's art; Solo Logic's
-    /// mustard; Dim Logic's orange; Sum to Mono a purple of the same depth;
-    /// which their knob rings share.
-    static let mute = Color(nsColor: rgb(0x0068B5))
+    /// 2026-12-17, sampled from Logic: red C5212E, mustard A18200, orange
+    /// C1650A, green 007E2E). Mute red, as people expect (the owner chose it
+    /// over the original art's blue); Solo Logic's mustard; Dim Logic's
+    /// orange; Sum to Mono a purple of the same depth. Knob rings share them.
+    static let mute = Color(nsColor: rgb(0xC5212E))
     static let solo = Color(nsColor: rgb(0xA18200))
     static let dim = Color(nsColor: rgb(0xC1650A))
     static let sum = Color(nsColor: rgb(0x7445B8))
@@ -313,7 +314,7 @@ enum RackPalette {
     /// the chosen mockups. With Mute, Dim or Sum on, the ring takes that
     /// button's colour, so a colour on a ring always names a lit button
     /// (owner, 2026-12-17: blue meant both muted and normal).
-    static let knobRing = dynamic(dark: 0xC4C4C8, light: 0x5A5A5E)
+    static let knobRing = dynamic(dark: 0x77777C, light: 0x5A5A5E)
     /// Scale numbers and other secondary text on the strips.
     static let scaleText = dynamic(dark: 0xA9A9AD, light: 0x4F4F4F)
     /// Lit meter zones: one set for both modes.
@@ -457,6 +458,11 @@ struct RotaryKnobView: View {
     /// The center angle of the arc (12 o'clock) = -90°.
     private var centerAngle: Double { -90 }
 
+    /// Flat ends on the track and value arcs, as Logic: a rounded end ran
+    /// half the line width past 12 o'clock and past the value (owner,
+    /// 2026-12-17).
+    static let arcCap: CGLineCap = .butt
+
     var body: some View {
         VStack(alignment: leadingLabel ? .leading : .center, spacing: 2) {
             if !(omitsEmptyLabel && label.isEmpty) {
@@ -473,7 +479,7 @@ struct RotaryKnobView: View {
             ZStack {
                 // Background track (gray arc)
                 ArcShape(startAngle: -225, endAngle: 45, lineWidth: 3)
-                    .stroke(RackPalette.knobTrack, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                    .stroke(RackPalette.knobTrack, style: StrokeStyle(lineWidth: 3.5, lineCap: Self.arcCap))
                     .frame(width: size, height: size)
 
                 // Value arc (colored)
@@ -487,7 +493,7 @@ struct RotaryKnobView: View {
                             endAngle: arcEnd,
                             lineWidth: 3
                         )
-                        .stroke(arcColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .stroke(arcColor, style: StrokeStyle(lineWidth: 3, lineCap: Self.arcCap))
                         .frame(width: size, height: size)
                     }
                 } else {
@@ -497,7 +503,7 @@ struct RotaryKnobView: View {
                         endAngle: valueAngle,
                         lineWidth: 3
                     )
-                    .stroke(arcColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .stroke(arcColor, style: StrokeStyle(lineWidth: 3, lineCap: Self.arcCap))
                     .frame(width: size, height: size)
                 }
 
@@ -505,9 +511,11 @@ struct RotaryKnobView: View {
                 // the track at 12 o'clock, shown only when centred, as in Logic.
                 // Off centre the coloured arc already starts there.
                 if bipolar, abs(valueAngle - centerAngle) <= 0.5 {
-                    Capsule()
+                    // 1 pt, flat, and as long as the track is thick, so it
+                    // sits in the track as a notch (owner, 2026-12-17).
+                    Rectangle()
                         .fill(arcColor)
-                        .frame(width: 1.5, height: 4.5)
+                        .frame(width: 1, height: 3.5)
                         .offset(y: -(size / 2 - 1.5))
                 }
 

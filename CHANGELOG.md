@@ -7,7 +7,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 ### Changes that may affect your setup
 
 - **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, the toolbar and sidebar share one frame colour instead of white, and the sidebar's selection is a quiet grey instead of bold blue.
-- **Mute is blue when on, not red,** as on Apogee's original Maestro and in Logic, and Solo is mustard. A Speaker or Headphone knob's ring takes the colour of the button that is on (blue for Mute, orange for Dim, purple for Sum to Mono) and is grey otherwise; it used to be blue normally and dull red when muted.
+- **A Speaker or Headphone knob's ring is grey when nothing is on,** instead of blue, and takes the colour of the button that is on: red for Mute, orange for Dim, purple for Sum to Mono.
 - **Mixer: the pan value is inside the knob, and double-clicking a pan knob opens it for typing** instead of centring it. The box under the knob is gone. To centre one strip, double-click and type 0 or C; Option-click still centres every strip.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 
@@ -23,6 +23,8 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 - **Calmer colours in dark and light,** after Logic in dark and Ableton Live's light theme in light: one scale of greys per mode for the toolbar, sidebar, status bar, page, strips, value boxes and buttons, so nothing competes. Light mode is a mid grey instead of white.
 - **Buttons that are on are a solid colour with a white letter** (Mute, Solo, Dim, Sum to Mono), in Logic's shades, and the meters' green, yellow, orange and red match them.
+- **Knob arcs have flat ends,** as in Logic, so a pan arc stops exactly at the centre and at its value, and the centre mark is a thin notch in the track.
+- **Input Routing and Output Routing: the row and column under the pointer are a soft purple,** a nod to Apogee's logo, and the line shows faintly through routed cells.
 - **Faders are slimmer and no longer fill blue below the cap,** as on Apogee's original Maestro. Knobs are flatter, with a thinner pointer.
 - **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch, and a panned one keeps a short pointer at the edge of its face. While you type a pan value, the field sits on the knob and the number inside is hidden.
 - **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with more room on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.

@@ -1707,6 +1707,10 @@ struct RoutingGridView: View {
                             ZStack {
                                 Rectangle()
                                     .fill(cellBackground(isActive: isActive, isHovered: isHovered, row: row, col: col))
+                                    // A routed cell on the hover line: its grey
+                                    // over the line's purple, so the line runs
+                                    // through faintly (owner, 2026-12-17).
+                                    .background(isActive && isHovered ? RackPalette.routeHover : .clear)
                                     .frame(width: cellSize, height: cellHeight)
                                     .border(RackPalette.gridLine, width: 0.5)
 
@@ -1743,7 +1747,7 @@ struct RoutingGridView: View {
 
     private func cellBackground(isActive: Bool, isHovered: Bool, row: Int, col: Int) -> Color {
         if isActive { return Color.gray.opacity(0.7) }
-        if isHovered { return RackPalette.accent.opacity(0.3) }
+        if isHovered { return RackPalette.routeHover }
         // The same phase as the labels, so a row reads straight across
         // (owner, 2026-12-17: the stripes flipped where the labels met the grid).
         return row % 2 == 0 ? RackPalette.gridRow : RackPalette.gridRowAlt
