@@ -275,10 +275,10 @@ struct MixerView: View {
                 Spacer()
             }
             .frame(height: PageToolbarRow.height)
-            // Starts where the strip rack's outer edge does (the rack's 7 pt padding plus the scroll content's 4),
+            // Starts where the strip rack's outer edge does (the rack's 9 pt padding, as on Input and Output),
             // not 16 pt in, which lined it up with the controls inside the
             // strips instead (owner, 2026-12-17).
-            .padding(.leading, 11)
+            .padding(.leading, 9)
             .padding(.trailing, 16)
             .padding(.vertical, 6)
             // The empty part of this row takes clicks too, so a click clears
@@ -441,7 +441,10 @@ struct MixerView: View {
                 // One rounded panel, with the same margin after the last
                 // strip as before the first.
                 .channelRack()
-                .padding(.horizontal, 7)
+                // 9 on both sides, as the Input and Output pages (owner,
+                // 2026-12-17: the Mixer was 11 before the first strip and 7
+                // after Master).
+                .padding(.horizontal, 9)
                 // Same sizing as the Input page, so the scroll bar sits flush
                 // with the bottom of the window as it does there: fill the
                 // page (the scroll view then spans the full height), with
@@ -456,7 +459,6 @@ struct MixerView: View {
                     selectedChannels.removeAll()
                     lastSelectedChannel = nil
                 })
-                .padding(.leading, 4)
                 .background {
                     ControlTabScrollObserver(
                         tab: "Mixer",
@@ -646,9 +648,7 @@ struct MixerView: View {
     private func installOutsideClickMonitor() {
         guard outsideClickMonitor == nil else { return }
         outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
-            guard let window = event.window,
-                  let responder = window.firstResponder,
-                  responder is NSTextField || responder is NSTextView else { return event }
+            guard let window = event.window else { return event }
             let hit = window.contentView?.hitTest(event.locationInWindow)
             var view: NSView? = hit
             var clickedField = false
@@ -659,7 +659,14 @@ struct MixerView: View {
                 }
                 view = current.superview
             }
-            if !clickedField {
+            guard !clickedField else { return event }
+            // A level or pan field that is open but never got the cursor (a
+            // double-click can lose it) closes on a click elsewhere too,
+            // keeping the value, as Escape does (owner, 2026-12-17).
+            if editingPanReadout != nil { editingPanReadout = nil }
+            if editingReadout != nil { editingReadout = nil }
+            if let responder = window.firstResponder,
+               responder is NSTextField || responder is NSTextView {
                 window.endEditing(for: nil)
                 window.makeFirstResponder(nil)
             }

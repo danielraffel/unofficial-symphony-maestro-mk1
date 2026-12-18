@@ -236,7 +236,7 @@ enum RackPalette {
     // the page and the strips, so it reads as one surround in both modes.
     //
     //            dark      light
-    //  deepest   141415    B4B4B4   meter unlit, knob and fader tracks
+    //  deepest   141415    B4B4B4   knob and fader tracks (meter unlit C9C9C9 in light)
     //  well      1C1C1E    C2C2C2   level boxes, names, menus
     //  page      1E1E1E    C8C8C8
     //  frame     262628    D1D1D1   toolbar, sidebar, status bar, panels
@@ -281,11 +281,15 @@ enum RackPalette {
     static let gridHeader = dynamic(dark: 0x48484B, light: 0xB4B4B4)
     /// The ring a knob's value arc runs in.
     static let knobTrack = dynamic(dark: 0x151516, light: 0xB4B4B4)
-    /// Unlit meter segments: the deepest step, with a trace of the zone.
-    static let unlit = dynamic(dark: 0x141415, light: 0xB9B9B9)
+    /// Unlit meter segments, with a trace of the zone. Dark: the deepest step.
+    /// Light: a shade under the strip, so lit segments stand out by brightness
+    /// as well as colour; at the deepest step they were nearly as dark as the
+    /// lit green, and an idle meter read as a muddy column (owner, 2026-12-17).
+    static let unlit = dynamic(dark: 0x141415, light: 0xC9C9C9)
     /// Master's name: dark keeps the well with orange text (as Logic), light a
-    /// warm fill with dark text (as Live).
-    static let masterName = dynamic(dark: 0x1C1C1E, light: 0xE3B98A)
+    /// warm fill with dark text (as Live). The light fill is a golden amber
+    /// beside the light Solo (owner, 2026-12-17; it was a peach).
+    static let masterName = dynamic(dark: 0x1C1C1E, light: 0xE8BD78)
     static let masterNameText = dynamic(dark: 0xF0B46C, light: 0x2A1A08)
     /// The routing grid's hover row and column: the Sum to Mono purple mixed
     /// into the row grey (35% dark, 30% light), a nod to Apogee's logo; a
@@ -297,7 +301,9 @@ enum RackPalette {
     /// over the original art's blue); Solo Logic's mustard; Dim Logic's
     /// orange; Sum to Mono a purple of the same depth. Knob rings share them.
     static let mute = Color(nsColor: rgb(0xC5212E))
-    static let solo = Color(nsColor: rgb(0xA18200))
+    /// Light: a clearer amber than Logic's mustard, which looked olive on
+    /// the light strips (owner, 2026-12-17, white letter kept).
+    static let solo = dynamic(dark: 0xA18200, light: 0xD9A21B)
     static let dim = Color(nsColor: rgb(0xC1650A))
     static let sum = Color(nsColor: rgb(0x7445B8))
     /// Logic's red and green, for recording (diagnostics) and going ahead
@@ -320,18 +326,19 @@ enum RackPalette {
     static let knobRing = dynamic(dark: 0x77777C, light: 0x5A5A5E)
     /// Scale numbers and other secondary text on the strips.
     static let scaleText = dynamic(dark: 0xA9A9AD, light: 0x4F4F4F)
-    /// Lit meter zones: one set for both modes.
-    static let meterClip = Color(nsColor: rgb(0xE5483A))
-    static let meterHot = Color(nsColor: rgb(0xF0952E))
-    static let meterWarm = Color(nsColor: rgb(0xE8CF3A))
-    static let meterNormal = Color(nsColor: rgb(0x3CC85A))
+    /// Lit meter zones. Light uses a step deeper of each, which holds up on
+    /// a light grey where the dark set's bright yellow and green fade.
+    static let meterClip = dynamic(dark: 0xE5483A, light: 0xDE3A2C)
+    static let meterHot = dynamic(dark: 0xF0952E, light: 0xEB8420)
+    static let meterWarm = dynamic(dark: 0xE8CF3A, light: 0xDDB923)
+    static let meterNormal = dynamic(dark: 0x3CC85A, light: 0x2FB24C)
 
-    /// Unlit segment for a zone: the unlit grey with 4% (dark) or 8% (light)
-    /// of the zone, as in the chosen mockups.
+    /// Unlit segment for a zone: the unlit grey with 4% of the zone, in both
+    /// modes (owner chose the quieter light trace, 2026-12-17).
     static func unlit(zone hex: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return mix(hex, into: dark ? 0x141415 : 0xB9B9B9, amount: dark ? 0.04 : 0.08)
+            return mix(hex, into: dark ? 0x141415 : 0xC9C9C9, amount: 0.04)
         })
     }
 
@@ -444,6 +451,10 @@ struct RotaryKnobView: View {
     @State private var isDragging = false
     @State private var isEditing = false
     @State private var editText = ""
+    @FocusState private var editFocused: Bool
+    /// Tells the other knobs this one opened its field, so one is open at a time.
+    @State private var editIdentity = UUID()
+    @State private var editOpenedAt = Date.distantPast
     @State private var dragStartValue: Double = 0
 
     private var normalizedValue: Double {
@@ -604,6 +615,10 @@ struct RotaryKnobView: View {
             )
             .onTapGesture(count: 2) {
                 if let onDoubleClick { onDoubleClick(); return }
+                // A knob with its own value and no reset: a double-click opens
+                // the value for typing, as the Mixer's pan does (owner,
+                // 2026-12-17: the Speaker and Headphone knobs jumped to -20).
+                if defaultValue == nil, !externalReadout { beginEditing(); return }
                 // Double-tap knob to reset to default
                 if let def = defaultValue {
                     let oldValue = value
@@ -627,14 +642,17 @@ struct RotaryKnobView: View {
 
             // Value readout — double-click to edit, text pre-selected
             if !externalReadout {
-                if isEditing {
-                    editField.frame(width: size + 8)
-                } else {
-                    Text(formatValue())
-                        .font(ReadoutType.value)
-                        .foregroundStyle(isDragging ? .primary : .secondary)
-                        .onTapGesture(count: 2) { beginEditing() }
-                }
+                // The value stays in the layout while typing and the field
+                // sits over it, so nothing below moves (owner, 2026-12-17:
+                // the taller bordered field pushed the panel down).
+                Text(formatValue())
+                    .font(ReadoutType.value)
+                    .foregroundStyle(isDragging ? .primary : .secondary)
+                    .opacity(isEditing ? 0 : 1)
+                    .overlay(alignment: leadingLabel ? .leading : .center) {
+                        if isEditing { editField.frame(width: size + 16) }
+                    }
+                    .onTapGesture(count: 2) { beginEditing() }
             }
         }
         // With a leading label the label, knob and value all start at the
@@ -649,13 +667,25 @@ struct RotaryKnobView: View {
     private func beginEditing() {
         editText = String(format: step >= 1 ? "%.0f" : "%.1f", value)
         isEditing = true
+        editOpenedAt = Date()
+        NotificationCenter.default.post(name: .rotaryKnobBeganEditing, object: editIdentity)
     }
 
     private var editField: some View {
         TextField("", text: $editText)
             .font(ReadoutType.value)
             .multilineTextAlignment(.center)
-            .textFieldStyle(.roundedBorder)
+            .textFieldStyle(.plain)
+            .focused($editFocused)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.accentColor, lineWidth: 1))
+            // Focus leaving the field (a click elsewhere) cancels, as Escape.
+            // The first moments are left out: the end of the double-click
+            // that opened the field can take the focus, and it is given back.
+            .onChange(of: editFocused) { _, focused in
+                if !focused, Date().timeIntervalSince(editOpenedAt) > 0.3 { isEditing = false }
+            }
             .onSubmit {
                 // A typed value goes to the unit like a drag does; before,
                 // it only changed the knob (owner, 2026-12-17).
@@ -669,9 +699,24 @@ struct RotaryKnobView: View {
                 isEditing = false
             }
             .onExitCommand { isEditing = false }
+            .onReceive(NotificationCenter.default.publisher(for: .rotaryKnobBeganEditing)) { note in
+                if (note.object as? UUID) != editIdentity { isEditing = false }
+            }
             .onAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                DispatchQueue.main.async {
+                    editFocused = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                    }
+                }
+                // The end of a double-click can take the focus back as the
+                // field appears; give it the focus again once that has passed.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    guard isEditing, !editFocused else { return }
+                    editFocused = true
+                    DispatchQueue.main.async {
+                        NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                    }
                 }
             }
     }
@@ -1412,6 +1457,16 @@ struct EditableLevelReadout<ID: Hashable>: View {
                         NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
                     }
                 }
+                // The end of a double-click can take the focus back as the
+                // field appears, leaving it open with no cursor (owner,
+                // 2026-12-17). Give it the focus again once that has passed.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    guard isEditing, entry.focus.wrappedValue != entry.id else { return }
+                    entry.focus.wrappedValue = entry.id
+                    DispatchQueue.main.async {
+                        NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+                    }
+                }
             }
     }
 
@@ -1794,6 +1849,13 @@ enum ChannelRackStyle {
     /// The space between groups of strips and the outlined sections: the
     /// strips' own inner horizontal padding.
     static let groupGap: CGFloat = 5
-    /// Space on either side of the Speaker/Headphone and DIGITAL panel.
-    static let sectionGap: CGFloat = 12
+    /// Space on either side of the Speaker/Headphone and DIGITAL panel: the
+    /// page's edge margin and the panel's own inner margin, so the page has
+    /// one spacing (owner, 2026-12-17: 12 looked wide).
+    static let sectionGap: CGFloat = 9
+}
+
+extension Notification.Name {
+    /// A knob opened its value for typing; any other knob's field closes.
+    static let rotaryKnobBeganEditing = Notification.Name("RotaryKnobBeganEditing")
 }

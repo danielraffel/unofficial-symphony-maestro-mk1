@@ -371,7 +371,7 @@ struct MonitorToolbarView: View {
                                 if dragging { controlKnobs.begin(level, page: page) }
                                 else { controlKnobs.end() }
                             })
-                    .maestroHelp("\(label) level — drag to adjust, double-tap to reset")
+                    .maestroHelp("\(label) level — drag to adjust")
                     .modifier(MonitorReadingAvailability(unknown: page.reading(level) == nil))
             }
             .disabled(speaker && !page.speakerControlsEnabled)
@@ -447,7 +447,7 @@ struct MonitorToolbarView: View {
                     }
                 )
                 .maestroHelp(convertersOnly ? ConverterMonitorText.volume
-                      : "Speaker level — drag to adjust, double-tap to reset")
+                      : "Speaker level — drag to adjust")
                 .disabled(!speakerControlsEnabled)
                 .opacity(speakerControlsEnabled ? 1 : 0.4)
             }
@@ -502,7 +502,7 @@ struct MonitorToolbarView: View {
                         appState.writeASPVolume(level, output: .headphone1)
                     }
                 )
-                .maestroHelp("Headphone 1 level — drag to adjust, double-tap to reset")
+                .maestroHelp("Headphone 1 level — drag to adjust")
             }
             .symphonyOnly(convertersOnly)
 
@@ -556,7 +556,7 @@ struct MonitorToolbarView: View {
                         appState.writeASPVolume(level, output: .headphone2)
                     }
                 )
-                .maestroHelp("Headphone 2 level — drag to adjust, double-tap to reset")
+                .maestroHelp("Headphone 2 level — drag to adjust")
             }
             .symphonyOnly(convertersOnly)
         }
@@ -573,7 +573,7 @@ struct MonitorToolbarView: View {
                              onUserChange: ((Double) -> Void)? = nil,
                              onDragStateChange: ((Bool) -> Void)? = nil) -> some View {
         RotaryKnobView(value: value, range: -64...0, step: 1, label: "", unit: "dB",
-                       size: 28, defaultValue: -20,
+                       size: 28, defaultValue: nil,
                        arcColor: muted ? RackPalette.mute : RackPalette.knobRing,
                        externalReadout: true, omitsEmptyLabel: true,
                        onUserChange: onUserChange, onDragStateChange: onDragStateChange)

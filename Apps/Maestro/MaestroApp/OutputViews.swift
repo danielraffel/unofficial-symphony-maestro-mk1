@@ -876,7 +876,7 @@ struct AudioOutputControlsView: View {
                         label: "Headphone 1",
                         unit: "dB",
                         size: 32,
-                        defaultValue: -20,
+                        defaultValue: nil,
                         arcColor: monitorRingColor(muted: hp1Muted, dimmed: hp1Dim, summed: hp1Mono),
                         leadingLabel: true,
                         onUserChange: { level in
@@ -889,7 +889,7 @@ struct AudioOutputControlsView: View {
                     )
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone1Level)))
                     .maestroHelp("Headphone Level — controls the output level of Headphone 1. "
-                          + "Drag to adjust, double-tap to reset.")
+                          + "Drag to adjust, or double-click the knob or its value to type a level.")
 
                     outputToggle("M", isOn: hp1MutedBinding, tint: RackPalette.mute,
                                  tooltip: "Mute — silences Headphone 1.") {
@@ -943,7 +943,7 @@ struct AudioOutputControlsView: View {
                         label: "Headphone 2",
                         unit: "dB",
                         size: 32,
-                        defaultValue: -20,
+                        defaultValue: nil,
                         arcColor: monitorRingColor(muted: hp2Muted, dimmed: hp2Dim, summed: hp2Mono),
                         leadingLabel: true,
                         onUserChange: { level in
@@ -956,7 +956,7 @@ struct AudioOutputControlsView: View {
                     )
                     .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.headphone2Level)))
                     .maestroHelp("Headphone Level — controls the output level of Headphone 2. "
-                          + "Drag to adjust, double-tap to reset.")
+                          + "Drag to adjust, or double-click the knob or its value to type a level.")
 
                     outputToggle("M", isOn: hp2MutedBinding, tint: RackPalette.mute,
                                  tooltip: "Mute — silences Headphone 2.") {
@@ -1019,7 +1019,7 @@ struct AudioOutputControlsView: View {
                     label: converterVolumeKeys ? "Volume" : "Speaker",
                     unit: "dB",
                     size: 32,
-                    defaultValue: -20,
+                    defaultValue: nil,
                     arcColor: monitorRingColor(muted: speakerMuted, dimmed: speakerDim, summed: speakerMono && speakerSumEnabled),
                     leadingLabel: true,
                     onUserChange: { level in
@@ -1034,7 +1034,7 @@ struct AudioOutputControlsView: View {
                 .maestroHelp(converterVolumeKeys ? ConverterMonitorText.volume
                       : "Speaker Level — controls the speaker output level. In 2 or 3 "
                       + "Speaker Sets mode every active set is adjusted together. "
-                      + "Drag to adjust, double-tap to reset.")
+                      + "Drag to adjust, or double-click the knob or its value to type a level.")
                 .disabled(!speakerControlsEnabled)
                 .opacity(speakerControlsEnabled ? 1 : 0.4)
 

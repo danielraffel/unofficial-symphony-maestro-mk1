@@ -9,6 +9,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **Maestro now uses the current macOS look** for its window, sidebar and controls (it is built with the macOS 27 SDK and still runs on macOS 26). Every page has the same grey background, the channel strips are lighter than the page, the toolbar and sidebar share one frame colour instead of white, and the sidebar's selection is a quiet grey instead of bold blue.
 - **A Speaker or Headphone knob's ring is grey when nothing is on,** instead of blue, and takes the colour of the button that is on: red for Mute, orange for Dim, purple for Sum to Mono.
 - **Mixer: the pan value is inside the knob, and double-clicking a pan knob opens it for typing** instead of centring it. The box under the knob is gone. To centre one strip, double-click and type 0 or C; Option-click still centres every strip.
+- **Double-clicking or Option-clicking a Speaker or Headphone knob no longer sets it to −20 dB.** From a low level that was a sudden jump up. On the Output page a double-click on the knob now opens its level for typing, as on the Mixer's pan; in the toolbar it does nothing.
 - **The level overlay is removed** from App Settings. Over USB it showed mutes but not volume changes, which macOS shows itself, and two overlays at once were confusing. If you had turned it on, it no longer appears.
 
 ### Changed
@@ -22,12 +23,13 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 **Look**
 
 - **Calmer colours in dark and light,** after Logic in dark and Ableton Live's light theme in light: one scale of greys per mode for the toolbar, sidebar, status bar, page, strips, value boxes and buttons, so nothing competes. Light mode is a mid grey instead of white.
-- **Buttons that are on are a solid colour with a white letter** (Mute, Solo, Dim, Sum to Mono), in Logic's shades, and the meters' green, yellow, orange and red match them.
+- **Buttons that are on are a solid colour with a white letter** (Mute, Solo, Dim, Sum to Mono), in Logic's shades, and the meters' green, yellow, orange and red match them. In light mode Solo is a clearer amber, and Master's name a golden amber beside it instead of peach.
+- **Light mode: meters are easier to read.** Unlit segments are a light grey just under the strip, and lit ones a little deeper, so the level stands out at a glance instead of an idle meter reading as a grey column.
 - **Knob arcs have flat ends,** as in Logic, so a pan arc stops exactly at the centre and at its value, and the centre mark is a thin notch in the track.
 - **Input Routing and Output Routing: the row and column under the pointer are a soft purple,** a nod to Apogee's logo, and the line shows faintly through routed cells.
 - **Faders are slimmer and no longer fill blue below the cap,** as on Apogee's original Maestro. Knobs are flatter, with a thinner pointer.
 - **Mixer: the pan value is shown inside the knob,** with its sign, as in Logic, and the pan area above the faders is shorter. A centred knob shows a thin orange mark at the top instead of the grey notch, and a panned one keeps a short pointer at the edge of its face. While you type a pan value, the field sits on the knob and the number inside is hidden.
-- **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with more room on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.
+- **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with the page's own margin on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.
 - **Channel strips have the same inset on all four sides.**
 - **Values (levels, trims, meter peaks, the Speaker and Headphone levels) use the system font** with even-width digits instead of a typewriter font.
 - **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid's bottom corners are rounded like its top ones. The Software column is a little wider, so the Hardware column starts under the status bar's line before the clock source. In light mode the names are a step lighter than their rows, so the last name stands out from the page. A route is marked with a check mark instead of an X, and Identify is a plain text button like Reset Routing, coloured while the lights are on.
@@ -40,7 +42,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **The strips of a page are drawn as one panel,** with a line between strips from top to bottom, in dark as well as light. There is none after the Mixer's Master.
 - **Output page: the Speaker, Headphone 1 and Headphone 2 labels start at the same place,** above the left edge of their knobs.
 - **Mixer: a strip's own label is centred in its box and ends in "…" when too long,** at full size. It no longer moves when you click into it to edit.
-- **Mixer: the same margin after Master as before the first strip,** and the mix shown (Mix 1 or Mix 2) is marked in grey instead of a bold blue button.
+- **Mixer: the same margin after Master as before the first strip, and the same as on the Input and Output pages,** and the mix shown (Mix 1 or Mix 2) is marked in grey instead of a bold blue button.
 
 **Page layout**
 
@@ -57,9 +59,10 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 **Fixes and text**
 
-- **Output page: a Speaker or Headphone level typed under its knob is now sent to the Symphony.** Before, it changed only the number on screen.
+- **Output page: a Speaker or Headphone level typed under its knob is now sent to the Symphony.** Before, it changed only the number on screen. The field now opens over the number instead of pushing the panel down, only one is open at a time, and a click elsewhere closes it, leaving the level as it was.
+- **Mixer: a pan or level field that is open for typing closes on a click elsewhere, leaving the value as it was, as Escape does,** and it always has the text cursor. A double-click could open it without the cursor, and then a click elsewhere left it open.
 - **Two quick clicks on a mute button in the toolbar no longer resize the window.** They counted as a double-click on the title bar.
-- **Diagnostics: the GitHub issue field's focus ring is no longer cut off at the bottom.**
+- **Help explains the Mac's volume display under Volume keys:** with a headphone chosen under Volume Keys › Audio Output, the on-screen level and the menu bar's Sound slider show that headphone, with macOS's speaker icon, while the speaker stays at its own level.
 - **Help explains the three kinds of preset** (routing presets, the Presets menu and setup files), under Routing, and **"Open the most recent setup file at launch"** has an info button that links there.
 - **Copy (Device Settings › Info, and the About box) copies a shorter report again:** the device, the software and whether Apogee's original drivers are installed. The saved mixer state and the USB start-up log it gained in 0.9.46 are only in Diagnostics recordings now.
 - **Tooltips say "Headphone 1" and "Headphone 2" everywhere,** and Show Trims on the Input page and Reset Routing on the Symphony 64 card's Input Routing page have tooltips.
