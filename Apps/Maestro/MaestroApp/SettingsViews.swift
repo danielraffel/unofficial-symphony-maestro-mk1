@@ -470,13 +470,30 @@ struct DeviceSettingsView: View {
                     if appState.loopSyncState?.settings.effectiveMaster == .b {
                         LabeledContent("Clock Source", value: "Loop Sync")
                     } else {
-                        Picker("Clock Source", selection: $clockSource) {
-                            ForEach(clockSourceChoices) { choice in
-                                Text(choice.name).tag(choice.id)
+                        // The info button is the label, outside the menu, so it
+                        // works while the menu is disabled (Pro Tools HD mode).
+                        // With one source (USB: Internal only) there is nothing
+                        // to choose, so it is plain text, not a menu of one
+                        // (owner, 2026-12-18).
+                        LabeledContent {
+                            if clockSourceChoices.count == 1, let only = clockSourceChoices.first {
+                                Text(only.name)
+                                    .foregroundStyle(.secondary)
+                                    .maestroHelp("Over USB the Symphony runs on its internal clock.")
+                            } else {
+                                Picker("Clock Source", selection: $clockSource) {
+                                    ForEach(clockSourceChoices) { choice in
+                                        Text(choice.name).tag(choice.id)
+                                    }
+                                }
+                                .labelsHidden()
+                                .disabled(isProToolsMode)
+                                .maestroHelp("Where the Symphony takes its clock from: Internal (its own crystal), Word Clock (the rear-panel BNC input), or a card's digital input.")
                             }
+                        } label: {
+                            InfoLabel(title: "Clock Source", paragraphs: SettingsInfoText.clockSource,
+                                      helpSection: .clock, appState: appState)
                         }
-                        .disabled(isProToolsMode)
-                        .maestroHelp("Where the Symphony takes its clock from: Internal (its own crystal), Word Clock (the rear-panel BNC input), or a card's digital input.")
                         .onChange(of: clockSource) { _, newSource in
                             guard !isLoading else { return }
                             // A readback, not a selection: do not send the device the

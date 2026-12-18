@@ -17,6 +17,8 @@ static bool testingDeviceChange;
 static bool scriptedUSBEnvironment, scriptedUSBMissing;
 static bool scriptedJAM;
 static bool scriptedRateUnreadable;
+/* The scripted Symphony as macOS leaves it before it has selected a configuration. */
+static bool scriptedUnconfigured;
 static uint16_t scriptedProductID, scriptedSecondProductID;
 static uint64_t scriptedNowNs;
 static unsigned scriptedSleeps;
@@ -232,6 +234,12 @@ static io_object_t test_iterator_next(io_iterator_t iterator)
 static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef key,
                                         CFAllocatorRef allocator, IOOptionBits options)
 {
+    if (entry == 1 && (scriptedAudioDevice || scriptedUSBEnvironment) &&
+        CFEqual(key, CFSTR("kUSBCurrentConfiguration"))) {
+        if (scriptedUnconfigured) return NULL;
+        int configuration = 1;
+        return CFNumberCreate(NULL, kCFNumberIntType, &configuration);
+    }
     if (!scripted_entry(entry)) return IORegistryEntryCreateCFProperty(entry, key, allocator, options);
     unsigned i = entry - ScriptedEntry;
     int value;
@@ -3528,6 +3536,29 @@ static void test_control_only_lifecycle_and_handlers(void)
     useFixtureRequirement = false;
 }
 
+/* A Symphony macOS has not configured yet is not opened: the exclusive open
+   would stop macOS configuring it (start with the Mac, tester 2026-12-19). */
+static void test_unconfigured_symphony_not_opened(void)
+{
+    scriptedAudioDevice = 249;
+    scriptedRegistryID = 31;
+    scriptedOpens = scriptedCloses = 0;
+    gUSBDev = NULL;
+    scriptedUnconfigured = true;
+    const size_t kept = keptLength;
+    CHECK(open_usb_device() != 0 && scriptedOpens == 0 && !gUSBDev,
+          "a Symphony without a USB configuration is not opened");
+    CHECK(strstr(keptLog + kept, "has not finished setting it up") != NULL, "the wait is in the kept log");
+    const size_t once = keptLength;
+    CHECK(open_usb_device() != 0 && keptLength == once, "the wait is logged once per enumeration");
+    scriptedUnconfigured = false;
+    CHECK(open_usb_device() == 0 && scriptedOpens == 1 && gUSBDev,
+          "once macOS has configured it, it opens");
+    close_usb_device();
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedRegistryID = 0;
+}
+
 /* A unit that starts and never renders is rebuilt, with backoff and a cap;
    one that renders is left alone (88.2/96 kHz rate switch, 2026-12-18). */
 static void test_silent_start_rebuild(void)
@@ -3643,6 +3674,7 @@ int main(void)
     check_transport_filter();
     test_recovery_rebind();
     test_silent_start_rebuild();
+    test_unconfigured_symphony_not_opened();
     /* As started: the software stage is out of the path (no mixer on USB 1-2
        feeds an output until Maestro says so), and all 16 channels pass. */
     CHECK(gSwReturnSoftwareProcessing == 0, "the software stage starts out of the path");

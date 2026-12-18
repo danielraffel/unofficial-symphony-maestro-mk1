@@ -1372,6 +1372,14 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         return (cachedPeakHoldMode, cachedOversHoldMode)
     }
 
+    /// What the unit's headphone selector register (0x54) holds, as read:
+    /// both nibbles become the last-written values a later write of one
+    /// headphone keeps for the other. Without this the first write of one
+    /// headphone's source set the other's selector to 0 (Line 1-2).
+    public func noteUnitHeadphoneAssignments(_ byte: UInt8) {
+        _ = SymphonyIOPropertyMapper.headphoneRegister.request(settingHP1: byte & 15, settingHP2: byte >> 4)
+    }
+
     /// A normal settings restore updates the display caches on this connection.
     /// Replay ran those writes on the recording connection instead.
     public func seedDisplaySettings(after plan: USBRecordedRestorePlan) {

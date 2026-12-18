@@ -236,6 +236,10 @@ final class AppState: @unchecked Sendable {
     /// The USB restore did not finish (a mixer or a route is still owed):
     /// tried again by the meter loop, with a growing pause.
     @ObservationIgnored var usbRestoreOwed = false
+    /// Headphone source IDs read from the unit for headphones with no Output
+    /// Source saved on this Mac, for the connection (unit A generation) they
+    /// were read on. Never saved (`followUnitHeadphoneSources`).
+    @ObservationIgnored var usbUnitHeadphoneSources: (generation: UUID, ids: [Int: UInt32])?
     /// The installed USB helper is older than this app (a custom install
     /// that left the USB support out): no mixer is written under it.
     @ObservationIgnored var usbHelperOutdated = false

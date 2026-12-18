@@ -512,6 +512,12 @@ extension AppState {
                revision == usbPlanEditRevision, currentUSBPlanRow?.isDirty == false, !usbRestoreOwed {
                 applied = true
                 HeadphoneCrosspoint.seedAfterReplay(plan, device: connection, state: self)
+                // The plan holds only what is saved on this Mac; a headphone
+                // with nothing saved is still on the helper's USB 1-2.
+                let followed = await followUnitHeadphoneSources(connection)
+                if !followed.isEmpty, isCurrent() {
+                    _ = await syncUSBHeadphoneCrosspoints(connection, only: followed)
+                }
                 connection.seedDisplaySettings(after: plan)
                 if let configure = connection.restoreHelperConfigures {
                     let hex = digest.map { String(format: "%02x", $0) }.joined()
@@ -589,6 +595,7 @@ extension AppState {
         //    written (`usbPointRoutesAwayFromMixers`).
         var away = true
         if symphony {
+            if recorder == nil { await followUnitHeadphoneSources(connection) }
             away = await usbPointRoutesAwayFromMixers(connection, keeping: kept, recordingTo: recorder)
             guard isCurrent() else { return nil }
             phase("routes before the mixers")

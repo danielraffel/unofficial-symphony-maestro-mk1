@@ -3051,6 +3051,30 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
     return dev;
 }
 
+static bool registry_number(io_registry_entry_t entry, CFStringRef key, uint32_t *value);
+
+/* Whether macOS has finished setting the Symphony up: its USB driver selects
+   a configuration (the registry's kUSBCurrentConfiguration), and only then do
+   the audio interfaces and "Symphony I/O : USB Audio" exist.
+
+   USBDeviceOpen is an exclusive open of the device. Opened before that point,
+   macOS cannot select the configuration, so the audio device never appears
+   and Maestro shows the Symphony as disconnected until it is switched off and
+   on. That is what a start with the Mac happens to do: this helper starts with
+   the Mac and finds the Symphony mid-way through its enumeration (tester's
+   diagnostics, 0.9.54, 2026-12-19: opened at 09:06:38.92, enumerated at
+   09:06:39.22, no kUSBCurrentConfiguration two minutes later; after an off and
+   on, configuration 1 and connected). A Symphony switched on later was never
+   affected: then the helper opens it when its audio device appears, which is
+   after the configuration. So the helper waits for the configuration before it
+   opens the device; the device-list listener opens it once the audio device
+   appears. */
+static bool usb_device_configured(io_service_t svc)
+{
+    uint32_t configuration = 0;
+    return registry_number(svc, CFSTR("kUSBCurrentConfiguration"), &configuration) && configuration != 0;
+}
+
 /* Open the Symphony IO USB device by VID/PID.  Returns 0 on success. */
 static int open_usb_device(void)
 {
@@ -3069,6 +3093,14 @@ static int open_usb_device(void)
     }
 
     const uint64_t registryID = usb_registry_entry_id(svc);
+    if (!usb_device_configured(svc)) {
+        static uint64_t sLoggedRegistryID = UINT64_MAX;
+        if (sLoggedRegistryID != registryID && !gUnlockOwed)
+            LOG_KEEP("Symphony on USB: macOS has not finished setting it up; opening it once its audio device appears");
+        sLoggedRegistryID = registryID;
+        IOObjectRelease(svc);
+        return -1;
+    }
     IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false);
     if (!dev) return -1;
     gReplayAudioDevice = find_usb_device();

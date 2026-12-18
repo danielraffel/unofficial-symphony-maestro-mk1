@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.55 (beta)
+
+Two USB fixes from testing, and a note on the clock. Both the Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **USB: a Symphony that was on while the Mac started could show as disconnected** until it was switched off and on. The USB helper starts with the Mac and could open the Symphony while macOS was still setting it up, which stopped macOS from finishing, so the Symphony's audio device never appeared. The helper now waits until macOS has set the Symphony up before opening it.
+- **USB: a headphone could play the wrong source, or nothing, until its Output Source was chosen again.** When this Mac had no Output Source saved for a headphone (after a new installation of macOS, for example), Maestro left the headphone on USB 1-2 while the Output page showed the source stored in the Symphony. Maestro now follows the source stored in the Symphony in that case, at every connection, as Apogee's software did. Choosing a source on the Output page still saves it on this Mac.
+
+### Changed
+
+- **Device Settings › Clock: an info button beside Clock Source** says which clock sources each connection offers. Over USB it is Internal only, as in Apogee's software, so Clock Source now shows Internal as text instead of a menu with one entry. Help › Clock says the same, and that an audio application with a session open, such as Logic, keeps the Symphony at its session's sample rate.
+
 ## 0.9.54 (beta)
 
 A fix for Maestro USB at 88.2 and 96 kHz, and clearer column lines in the routing grids. The ThunderBridge and PCIe driver is the same as in 0.9.48.

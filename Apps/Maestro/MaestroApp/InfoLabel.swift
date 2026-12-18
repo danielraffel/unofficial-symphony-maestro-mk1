@@ -55,6 +55,15 @@ enum SettingsInfoText {
         "**Ready**: the unit is running on its clock source. On **Internal** it is always Ready.",
         "**Clock Mismatch**: the source it should follow (Word Clock, a digital input, or Loop Sync from the other unit) has no usable signal, or runs at another sample rate. Check the cable and that both ends are set to the same rate.",
     ]
+    /// Also Help › Clock. Which sources each connection offers matches
+    /// Apogee's daemon (og_source/maestrolink/Software/SymphonyIO.cpp:1727-1766:
+    /// USB Audio mode, Internal only) and `ClockSourceMenu`.
+    static let clockSource = [
+        "Where the Symphony takes its clock from. What you can choose depends on how it is connected:",
+        "**USB**: **Internal** only, as in Apogee's own software. The Symphony is the clock master; its Word Clock and digital outputs pass its clock on to other equipment.",
+        "**ThunderBridge or PCIe**: **Internal**, **Word Clock**, or a card's digital input (S/PDIF coax, AES or optical), and **Loop Sync** with two units. With converters only: **Internal** or **External**.",
+        "**Pro Tools HD mode**: Pro Tools sets the clock.",
+    ]
     static let openRecentSetup = [
         "A setup file holds the whole unit: mixer, routing, inputs, outputs and names. You make one with **File › Save** or **Save As**, and load one with **File › Open Preset**.",
         "With this on, Maestro reopens the last setup file you saved or opened when it starts, once the unit is ready. Speaker and headphone level and mute stay as they are.",

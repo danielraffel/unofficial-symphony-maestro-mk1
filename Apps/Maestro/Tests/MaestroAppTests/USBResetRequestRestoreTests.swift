@@ -134,6 +134,11 @@ private final class HoldingUnit: XPCTransport, @unchecked Sendable {
                 return reply([bank0, bank1, over, peak])
             case 0xB0, 0xB1:
                 return reply(held[Key(request: bRequest, value: wValue, index: wIndex)] ?? [bRequest == 0xB0 ? 48 : 64])
+            case 0x54:
+                // The headphone selectors: not answered here, so these tests
+                // see the output routes alone. Following the unit's
+                // selectors is covered in USBRestoreOrderTests.
+                throw DeviceConnectionError.transportError("unanswered")
             default:
                 if var queue = scripted[bRequest], !queue.isEmpty {
                     let next = queue.removeFirst()

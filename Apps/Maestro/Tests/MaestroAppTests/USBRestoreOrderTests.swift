@@ -42,6 +42,8 @@ final class RecordingUnit: XPCTransport, @unchecked Sendable {
     /// Reply to strip reads from the last write, or the simulated power-on image.
     var initialReturnByte: UInt8?
     var reportReturningUnit = false
+    /// What the unit answers for its headphone selectors (0x54); nil: no answer.
+    var headphoneAssignments: UInt8?
     var refusesProtection = false
     var pauseProtection: (@Sendable () async -> Void)?
     struct Publication: Equatable {
@@ -229,6 +231,9 @@ final class RecordingUnit: XPCTransport, @unchecked Sendable {
             default: initial = 0
             }
             return XPCPropertyReply(status: 0, data: Data(last(bRequest, mixer: wValue, strip: wIndex) ?? [initial]))
+        }
+        if bRequest == 0x54, let headphoneAssignments {
+            return XPCPropertyReply(status: 0, data: Data([headphoneAssignments]))
         }
         // The fixture represents a unit with both headphones unmuted.
         // Answer the reset request as a distinct decoy for those reads.
@@ -851,6 +856,58 @@ struct USBRestoreOrderTests {
         #expect(unit.writes.contains { $0.isHeadphoneRoute && $0.data == [225,199] })
         try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(2))
         #expect(unit.writes.last { $0.request == 0x54 }?.data == [0x32])
+    }
+
+    /// A Mac with no Output Source saved follows the unit's selectors, as the
+    /// original did (tester, 0.9.54: silent headphones until reselected).
+    @Test("With nothing saved on this Mac, the headphones follow the unit's Output Source",
+          arguments: [(UInt8(0x10), true), (UInt8(0xFF), false), (nil, false)])
+    func headphonesFollowUnitSelector(register byte: UInt8?, adopted: Bool) async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "hp-follow-\(byte.map { String($0) } ?? "none")",
+                                               identity: 0xF2A0_0091)
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        unit.headphoneAssignments = byte
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        let hp1 = usb.settingsStore.value(for: PropertyAddress(selector: .headphone1RoutingID))?.asUInt32
+        let hp2 = usb.settingsStore.value(for: PropertyAddress(selector: .headphone2RoutingID))?.asUInt32
+        let last224 = unit.writes.last { $0.isHeadphoneRoute && $0.data.first == 224 }?.data
+        let last226 = unit.writes.last { $0.isHeadphoneRoute && $0.data.first == 226 }?.data
+        // Followed for this connection, never saved as this Mac's choice.
+        #expect(hp1 == nil && hp2 == nil)
+        if adopted {
+            // Headphone 1 on Line 1-2 (Mixer 1 here), headphone 2 on Line 3-4.
+            #expect(state.usbHeadphoneSourceID(.headphone1, device: usb) == 0)
+            #expect(state.usbHeadphoneSourceID(.headphone2, device: usb) == 1)
+            #expect(last224 == [224, 64])
+            #expect(last226.map { $0[1] } != SymphonyIORoutingAddress.p2pBase)
+            #expect(!unit.writes.contains { $0.request == 0x54 })
+            // Choosing headphone 1 keeps headphone 2 on the unit's Line 3-4.
+            try await usb.setProperty(PropertyAddress(selector: .headphone1RoutingID), value: .uint32(2))
+            #expect(unit.writes.last { $0.request == 0x54 }?.data == [0x12])
+        } else {
+            #expect(!unit.writes.contains { $0.isMixerFedHeadphone })
+        }
+    }
+
+    @Test("A headphone source saved on this Mac wins over the unit's")
+    func savedHeadphoneSourceWins() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let (state, usb, unit) = try makeState(uid: "hp-saved-wins", identity: 0xF2A0_0092)
+        let register = SymphonyIOPropertyMapper.headphoneRegister
+        let previous = try #require(register.request().data.first)
+        defer { _ = register.request(settingHP1: previous & 15, settingHP2: previous >> 4) }
+        saveHeadphone1Source(1, usb)
+        unit.headphoneAssignments = 0x10
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        #expect(state.usbHeadphoneSourceID(.headphone1, device: usb) == 1)
+        #expect(state.usbHeadphoneSourceID(.headphone2, device: usb) == 1)
+        // Headphone 1 follows Line 3-4 (helper direct, not Mixer 1).
+        #expect(unit.writes.last { $0.isHeadphoneRoute && $0.data.first == 224 }?.data.last != 64)
     }
 
     @Test("Skipping a recording without a selector write preserves the live selector cache")

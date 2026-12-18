@@ -350,7 +350,9 @@ extension HelpSection {
             HelpItem(title: "What is Use Loop Sync?", blocks: (LoopSyncInfo.paragraphs + [LoopSyncInfo.availability]).map { .text($0) }),
             HelpItem(title: "How do I set the sample rate and the clock source?", blocks: [
                 .text("Both are in **Device Settings › Clock**. **Sample Rate** sets the rate of the Symphony's audio device, and the Symphony changes to it when it is set, from here, from Audio MIDI Setup or from an audio application."),
-                .text("**Clock Source** is where the Symphony takes its clock from. Over USB it is **Internal** only. Over ThunderBridge and PCIe it is **Internal**, **Word Clock**, or a digital input of a card that has one (S/PDIF coax, AES or optical). With converters only it is **Internal** or **External**."),
+                .text("An audio application with a session open, such as Logic or Pro Tools, keeps the Symphony at its session's rate and changes it back if you pick another one here. Change the rate in that application, or quit it first."),
+                .text("**Clock Source** is where the Symphony takes its clock from. What you can choose depends on how it is connected:"),
+            ] + SettingsInfoText.clockSource.dropFirst().map { .text($0) } + [
                 .text("The Symphony does not follow an external clock's rate by itself: set **Sample Rate** to the rate the external source runs at."),
             ]),
             HelpItem(title: "What do Ready and Clock Mismatch mean?",

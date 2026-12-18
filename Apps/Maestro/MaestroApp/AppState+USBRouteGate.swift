@@ -138,6 +138,62 @@ extension AppState {
         return failed == 0
     }
 
+    /// A headphone with no Output Source saved on this Mac follows the one
+    /// the Symphony holds (0x54, kept by the unit across power cycles, and
+    /// what the Output page shows), as Apogee's software did at every connect
+    /// (og_source/symphonymk1/ext/maestrolink/Software/SymphonyIO_Stream.cpp:103-117,
+    /// RecallSettingsFromHardware routes each headphone from it). It is read
+    /// at each connect and not saved, so a choice made on the unit or another
+    /// Mac is followed too; choosing a source on the Output page saves it, as
+    /// before.
+    ///
+    /// Without this, a Mac with nothing saved (a new install, a fresh macOS)
+    /// left both headphones where the helper's configure puts them, on USB
+    /// 1-2, while the page showed the unit's choice, say Line 1-2 fed by
+    /// Mixer 1: the headphones played the wrong thing, or nothing, until that
+    /// Output Source was chosen again (tester, 0.9.54, 2026-12-19).
+    ///
+    /// One read, checked against an echo of the transfer before it. A failed
+    /// read, or 0xFF (both nibbles 15, what a read that did not reach the unit
+    /// returns), leaves the headphones as before. Returns the headphones that
+    /// now follow the unit.
+    @MainActor
+    @discardableResult
+    func followUnitHeadphoneSources(_ device: XPCDeviceConnection) async -> [SymphonyIOHeadphoneRouting.Headphone] {
+        usbUnitHeadphoneSources = nil
+        let missing = SymphonyIOHeadphoneRouting.Headphone.allCases.filter {
+            device.settingsStore.value(for: PropertyAddress(selector: Self.usbHeadphoneSelector($0))) == nil
+        }
+        guard !missing.isEmpty, self.device === device, !hardwareWritesSuspended,
+              let byte = await device.restoreReadBelievedByte(PropertyAddress(selector: .headphone1RoutingID),
+                                                              independently: true),
+              byte != 0xFF, self.device === device else { return [] }
+        device.noteUnitHeadphoneAssignments(byte)
+        var ids: [Int: UInt32] = [:]
+        for headphone in missing {
+            let id = UInt32(headphone == .headphone1 ? byte & 15 : byte >> 4)
+            ids[headphone.rawValue] = id
+            print("[Maestro] USB restore: Headphone \(headphone.rawValue + 1) Output Source not saved on this Mac; following the unit's (source ID \(id))")
+        }
+        usbUnitHeadphoneSources = (unitAGeneration, ids)
+        return missing
+    }
+
+    static func usbHeadphoneSelector(_ headphone: SymphonyIOHeadphoneRouting.Headphone) -> AudioPropertySelector {
+        headphone == .headphone1 ? .headphone1RoutingID : .headphone2RoutingID
+    }
+
+    /// The Output Source a headphone is restored to: saved on this Mac, or
+    /// else followed from the unit on this connection.
+    @MainActor
+    func usbHeadphoneSourceID(_ headphone: SymphonyIOHeadphoneRouting.Headphone, device: XPCDeviceConnection) -> UInt32? {
+        if let saved = device.settingsStore.value(for: PropertyAddress(selector: Self.usbHeadphoneSelector(headphone)))?.asUInt32 {
+            return saved
+        }
+        guard let followed = usbUnitHeadphoneSources, followed.generation == unitAGeneration else { return nil }
+        return followed.ids[headphone.rawValue]
+    }
+
     /// The crosspoint sources of a headphone whose Output Source is saved:
     /// what Output Routing feeds the pair it follows. Nil when no source is
     /// saved or none can be determined (nothing is then written).
@@ -145,8 +201,7 @@ extension AppState {
     func usbHeadphoneSources(_ headphone: SymphonyIOHeadphoneRouting.Headphone,
                              cachedRoutes: [UInt8: UInt8]) -> (left: UInt8, right: UInt8)? {
         guard let usb = device as? XPCDeviceConnection else { return nil }
-        let selector: AudioPropertySelector = headphone == .headphone1 ? .headphone1RoutingID : .headphone2RoutingID
-        guard let id = usb.settingsStore.value(for: PropertyAddress(selector: selector))?.asUInt32,
+        guard let id = usbHeadphoneSourceID(headphone, device: usb),
               let pair = SymphonyIOHeadphoneRouting.outputPairDestinations(sourceID: id),
               let left = SymphonyIOHeadphoneRouting.inheritedSource(
                 forDestination: pair.left, cachedRoutes: cachedRoutes, transport: .usb),
@@ -158,13 +213,15 @@ extension AppState {
     /// The last step of the USB restore: both headphones' saved sources,
     /// through the gate. Returns whether nothing failed or is still owed.
     @MainActor
-    func syncUSBHeadphoneCrosspoints(_ device: XPCDeviceConnection, recordingTo recorder: XPCDeviceConnection? = nil) async -> Bool {
+    func syncUSBHeadphoneCrosspoints(_ device: XPCDeviceConnection, recordingTo recorder: XPCDeviceConnection? = nil,
+                                     only: [SymphonyIOHeadphoneRouting.Headphone] = SymphonyIOHeadphoneRouting.Headphone.allCases) async -> Bool {
         var done = true
-        for (headphone, selector) in [(SymphonyIOHeadphoneRouting.Headphone.headphone1, AudioPropertySelector.headphone1RoutingID),
-                                      (.headphone2, .headphone2RoutingID)] {
+        for headphone in only {
             guard self.device === device, !hardwareWritesSuspended else { return false }
-            guard let id = device.settingsStore.value(for: PropertyAddress(selector: selector))?.asUInt32,
-                  SymphonyIOHeadphoneRouting.isValidSourceID(id) else { continue }
+            // A recording holds only what is saved on this Mac.
+            let id = recorder == nil ? usbHeadphoneSourceID(headphone, device: device)
+                : device.settingsStore.value(for: PropertyAddress(selector: Self.usbHeadphoneSelector(headphone)))?.asUInt32
+            guard let id, SymphonyIOHeadphoneRouting.isValidSourceID(id) else { continue }
             // No source for the pair it follows: nothing is written (as a
             // user's own choice would do), and nothing is owed.
             guard usbHeadphoneSources(headphone, cachedRoutes: cachedOutputRouteMap()) != nil else { continue }
