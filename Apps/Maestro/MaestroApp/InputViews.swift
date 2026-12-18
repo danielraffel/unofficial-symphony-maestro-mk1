@@ -274,9 +274,9 @@ private struct AudioInputControlsView: View {
                         pendingResetScope = .all
                     }
                 } label: {
-                    DropdownLabel { Text("Reset Defaults") }
+                    BorderedDropdownLabel(title: "Reset Defaults")
                 }
-                .dropdownMenuStyle()
+                .borderedDropdownMenuStyle()
                 .maestroHelp("Restore the input channel settings to the factory defaults. "
                       + "Routing is not touched.")
                 .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)

@@ -1557,6 +1557,30 @@ extension View {
     func dropdownMenuStyle() -> some View {
         menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
     }
+
+    /// A menu that sits in a row of small bordered buttons (Reset Defaults
+    /// beside Show Trims and Reset Trims): the same small bordered button,
+    /// its text at the buttons' size and weight, with a small arrow (owner,
+    /// 2026-12-17: it was larger and heavier than its neighbours).
+    func borderedDropdownMenuStyle() -> some View {
+        menuStyle(.button).buttonStyle(.bordered).controlSize(.small).menuIndicator(.hidden).fixedSize()
+    }
+}
+
+/// The label for `borderedDropdownMenuStyle`: the text as the button draws
+/// it, and a small arrow.
+struct BorderedDropdownLabel: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+    }
 }
 
 // MARK: - Channel strip standard

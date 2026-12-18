@@ -30,7 +30,7 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 - **The Speaker, Headphone and DIGITAL controls sit on their own panel,** a shade set back from the strips with more room on either side, so they no longer look like another channel strip. Its titles (Speaker, Headphone 1 and 2, Digital) are plain headings instead of a name box, everything starts at one left edge, and the space around the panel's lines is even.
 - **Channel strips have the same inset on all four sides.**
 - **Values (levels, trims, meter peaks, the Speaker and Headphone levels) use the system font** with even-width digits instead of a typewriter font.
-- **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid's bottom corners are rounded like its top ones. The Software column is a little wider, so the Hardware column starts under the status bar's line before the clock source. A route is marked with a check mark instead of an X, and Identify is a plain text button like Reset Routing, coloured while the lights are on.
+- **Input Routing and Output Routing: the stripes run straight across** from the names into the grid (they were swapped at the edge of the grid), and the grid's bottom corners are rounded like its top ones. The Software column is a little wider, so the Hardware column starts under the status bar's line before the clock source. In light mode the names are a step lighter than their rows, so the last name stands out from the page. A route is marked with a check mark instead of an X, and Identify is a plain text button like Reset Routing, coloured while the lights are on.
 
 **Channel strips**
 
@@ -46,9 +46,10 @@ Tidying of the Input, Output, Mixer and routing pages, and a faster Mixer. Only 
 
 - **The row of buttons above the strips or grid is the same height on every page** and lines up with the edge of the strips, so the content below no longer moves between pages.
 - **Show Trims / Hide Trims keeps its width,** so the buttons beside it no longer move when you click it.
+- **Reset Defaults on the Input and Output pages is a small button like Reset Trims beside it,** in the same size and weight, with its menu arrow inside.
 - **Input Routing and Output Routing: slightly larger text and cells,** and the grid at the same height on both pages. **Reset Routing and the preset menu no longer flash** when you switch between the two pages.
 - **The status bar (Ready, sample rate, clock) is its own band again,** a shade between the toolbar and the page, and its sample rate has a plain waveform icon. The sample rate keeps the same space at every rate, centred in it, so the clock source no longer shifts when the rate changes and the gaps stay even.
-- **Diagnostics: the bar across the top is grey with "Diagnostics on" outlined in red,** and its timer counts as 00:00 so the outline never changes size. The note above Agree and Send is a solid pale yellow, Agree and Send is green, and the send window uses the app's colours.
+- **Diagnostics: the bar across the top is grey with "Diagnostics on" outlined in red,** and its timer counts as 00:00 so the outline never changes size. The note above Agree and Send is a solid pale yellow, Agree and Send is green, and the send window uses the app's colours. Its five text boxes look alike, and the one you type in has a thin edge in your accent colour, shown at once, instead of the thick ring that grew in around only the email and GitHub fields. "ThunderBridge" no longer wraps onto two lines.
 - **Menus opened from an icon or a label show one small arrow beside it** (channel visibility on the Mixer, presets on the routing pages, Reset Defaults). On the icon menus the arrow was drawn over the icon.
 - **The sidebar button and the Speaker and headphone controls in the toolbar no longer show a capsule outline,** at launch as well as later.
 - **The Speaker and headphone knobs in the toolbar are level with the buttons beside them.** They sat a little low.

@@ -173,7 +173,7 @@ struct DiagnosticsSendSheet: View {
         .interactiveDismissDisabled(state == .sending)
     }
 
-    private enum NoteBox { case notWorking, working, doing }
+    private enum NoteBox { case email, notWorking, working, doing, issue }
     @FocusState private var noteFocus: NoteBox?
     /// The last note box typed in; the first one until another is clicked.
     @State private var tallNote: NoteBox = .notWorking
@@ -199,8 +199,9 @@ struct DiagnosticsSendSheet: View {
                 // Left: how to reach them, and the setup, by ticking.
                 VStack(alignment: .leading, spacing: 12) {
                     Field("Your email, so we can get back to you") {
-                        TextField("name@example.com", text: $contact)
-                            .textFieldStyle(.roundedBorder)
+                        FormTextField(placeholder: "name@example.com", text: $contact,
+                                      focused: noteFocus == .email)
+                            .focused($noteFocus, equals: .email)
                             .textContentType(.emailAddress)
                     }
                     Field("How are your devices connected?") {
@@ -231,22 +232,23 @@ struct DiagnosticsSendSheet: View {
                     // and nothing needs scrolling to be found. Together they
                     // take the height the three fixed boxes took before.
                     Field("What isn't working?") {
-                        NoteEditor(text: $note, height: noteHeight(.notWorking))
+                        NoteEditor(text: $note, height: noteHeight(.notWorking), focused: noteFocus == .notWorking)
                             .focused($noteFocus, equals: .notWorking)
                             .accessibilityLabel("What isn't working?")
                     }
                     Field("What is working?") {
-                        NoteEditor(text: $working, height: noteHeight(.working))
+                        NoteEditor(text: $working, height: noteHeight(.working), focused: noteFocus == .working)
                             .focused($noteFocus, equals: .working)
                             .accessibilityLabel("What is working?")
                     }
                     Field("What were you doing? (DAW, sample rate…)") {
-                        NoteEditor(text: $doing, height: noteHeight(.doing))
+                        NoteEditor(text: $doing, height: noteHeight(.doing), focused: noteFocus == .doing)
                             .focused($noteFocus, equals: .doing)
                             .accessibilityLabel("What were you doing?")
                     }
-                    TextField("GitHub issue link, if you already reported this", text: $issue)
-                        .textFieldStyle(.roundedBorder)
+                    FormTextField(placeholder: "GitHub issue link, if you already reported this",
+                                  text: $issue, focused: noteFocus == .issue)
+                        .focused($noteFocus, equals: .issue)
                         .accessibilityLabel("Existing GitHub issue")
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -260,7 +262,7 @@ struct DiagnosticsSendSheet: View {
         .frame(maxHeight: 420)
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: noteFocus) { _, focused in
-            if let focused { tallNote = focused }
+            if let focused, focused != .email, focused != .issue { tallNote = focused }
         }
 
         // What pressing the button means, where it can't be missed.
@@ -352,8 +354,45 @@ private struct CheckboxGrid: View {
                     get: { picked.contains(option) },
                     set: { if $0 { picked.insert(option) } else { picked.remove(option) } }))
                     .toggleStyle(.checkbox)
+                    // One line each: "ThunderBridge" wrapped to two in its column.
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
+    }
+}
+
+/// The box every field of the form sits in, one-line or multi-line, so all
+/// five look and focus alike: the field being typed in gets a thin accent
+/// edge, at once, instead of the system's thick ring that grows in, which only
+/// the one-line fields had (owner, 2026-12-17).
+private struct FormBox: ViewModifier {
+    var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focusEffectDisabled()
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.35),
+                              lineWidth: focused ? 1.5 : 1))
+            .transaction { $0.animation = nil }
+    }
+}
+
+/// A bordered one-line text field.
+private struct FormTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var focused: Bool
+
+    var body: some View {
+        TextField(placeholder, text: $text)
+            .textFieldStyle(.plain)
+            .font(.body)
+            .padding(.horizontal, 6)
+            .frame(height: 24)
+            .modifier(FormBox(focused: focused))
     }
 }
 
@@ -361,6 +400,7 @@ private struct CheckboxGrid: View {
 private struct NoteEditor: View {
     @Binding var text: String
     var height: CGFloat
+    var focused: Bool
 
     var body: some View {
         TextEditor(text: $text)
@@ -369,8 +409,7 @@ private struct NoteEditor: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .frame(height: height)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.35)))
+            .modifier(FormBox(focused: focused))
     }
 }
 

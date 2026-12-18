@@ -358,9 +358,9 @@ struct AudioOutputControlsView: View {
                         pendingResetScope = .all
                     }
                 } label: {
-                    DropdownLabel { Text("Reset Defaults") }
+                    BorderedDropdownLabel(title: "Reset Defaults")
                 }
-                .dropdownMenuStyle()
+                .borderedDropdownMenuStyle()
                 .maestroHelp("Restore speaker/headphone levels, mute, dim, sum and speaker mode "
                       + "to the factory defaults. Headphone sources and outputs freed from speaker sets "
                       + "also return to their defaults.")
