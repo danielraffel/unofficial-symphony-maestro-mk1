@@ -7,6 +7,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.53</title>
+      <pubDate>Fri, 18 Dec 2026 06:24:46 GMT</pubDate>
+      <sparkle:version>0.9.53</sparkle:version>
+      <sparkle:shortVersionString>0.9.53</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.53</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A small follow-up to 0.9.52, the new paint and the move to the macOS 27 SDK on the way to version 1.0. If you are updating from 0.9.51 or earlier, see [what 0.9.52 changed](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.52). Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+
+### Changed
+
+- **Device Settings › Clock: the Clock Status info button is beside its label,** as on the other rows, instead of after Ready.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.53/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="uP4gXsm+gL4Bn931fFsAPT7uL51zb1ZpEU8NmJaoYOavd3+OTDdTPht/Lp4UMGEHuSUfhZfQfOQh+bVmHdWtAg==" length="7647682" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.52</title>
       <pubDate>Fri, 18 Dec 2026 06:05:11 GMT</pubDate>
       <sparkle:version>0.9.52</sparkle:version>
@@ -2555,6 +2573,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: vONE6kZxzGAo2ZZIeOsGHzRK9q1EZyYEXsQUjbIk/6+OB6xB5rHMJ2fBf3W8r6CAByta+DW4KKJs5gHXP3+dAw==
-length: 269279
+edSignature: rnlPSlh/F0Js8s8SUMDI0Sqoit981mEAbPGMVtvzzGJ+EbthzTmpjOymteNvqT5I3EEnKPPO0los9gP1kCt3Cw==
+length: 270819
 -->
