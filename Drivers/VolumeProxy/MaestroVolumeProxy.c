@@ -1377,6 +1377,40 @@ static _Atomic uint64_t gRenderStatRateBits = 0;   /* double rateScalar, as bits
 static _Atomic uint32_t gRenderStatGen = 0;
 static _Atomic uint64_t gRenderStatDataCallbacks = 0;
 static _Atomic uint64_t gRenderStatSeq = 0;        /* bumped after each snapshot */
+
+/* Every render callback, verbose or not. A started AudioUnit that never calls
+   back is silence with nothing else to show for it: after a switch to 88.2 or
+   96 kHz the rebuild the rate listener makes can land while the USB device is
+   still reconfiguring, report running=1, and then never render (seen
+   2026-12-18 at 01:11:54 and 01:13:06; a second rebuild five seconds later
+   played). render_monitor_tick watches for that and rebuilds again. */
+static _Atomic uint64_t gRenderCallbacks = 0;
+static uint64_t gAudioStartedNs = 0;           /* 0 while no unit is started */
+static uint64_t gRenderCallbacksAtStart = 0;
+/* Rebuilds of a unit that never rendered, cleared once one renders or when
+   something other than this watchdog starts the unit. gSilentStartRebuilding
+   stays set until a start succeeds, so a watchdog rebuild that fails and is
+   then completed by reconcile still counts toward the cap. */
+static unsigned gSilentStartRebuilds = 0;
+static bool gSilentStartRebuilding = false;
+enum { SILENT_START_MAX_REBUILDS = 3 };
+
+/* How long a started unit may go without a render before it is rebuilt: 1 s,
+   then 2 s and 4 s, because a rebuild too soon can land in the same
+   reconfiguration. */
+static uint64_t silent_start_grace_ns(unsigned rebuildsSoFar)
+{
+    return (uint64_t)NSEC_PER_SEC << (rebuildsSoFar < 2 ? rebuildsSoFar : 2);
+}
+
+/* Whether a started unit that has not rendered since it started should be
+   rebuilt now. */
+static bool silent_start_needs_rebuild(uint64_t startedNs, uint64_t nowNs,
+                                       uint64_t rendersSinceStart, unsigned rebuildsSoFar)
+{
+    return startedNs && rendersSinceStart == 0 && rebuildsSoFar < SILENT_START_MAX_REBUILDS &&
+           nowNs - startedNs >= silent_start_grace_ns(rebuildsSoFar);
+}
 static void start_audio_output(MaestroAudioShm* shm);
 static void stop_audio_output(void);
 
@@ -1474,6 +1508,7 @@ static OSStatus render_callback(
     static uint64_t sNonZeroCount = 0;   /* cycles where the plugin had written */
     static int64_t  sPrevLastWrite = 0;
     ++sRenderCount;
+    atomic_fetch_add_explicit(&gRenderCallbacks, 1, memory_order_relaxed);
 
     if (shm && stampOK) {
         const double rateScalar = (inTimeStamp->mFlags & kAudioTimeStampRateScalarValid)
@@ -1997,11 +2032,15 @@ static void start_audio_output(MaestroAudioShm* shm)
         AudioComponentInstanceDispose(gOutputUnit); gOutputUnit = NULL; return;
     }
 
+    gRenderCallbacksAtStart = atomic_load_explicit(&gRenderCallbacks, memory_order_relaxed);
     err = AudioOutputUnitStart(gOutputUnit);
     if (err) {
         LOG_ERR("AudioOutputUnitStart %d", (int)err);
         AudioComponentInstanceDispose(gOutputUnit); gOutputUnit = NULL; return;
     }
+    gAudioStartedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (!gSilentStartRebuilding) gSilentStartRebuilds = 0;
+    gSilentStartRebuilding = false;
 
     /* Check if the USB device is actually streaming */
     UInt32 isRunning = 0;
@@ -2031,6 +2070,7 @@ static void stop_audio_output(void)
     AudioOutputUnitStop(gOutputUnit);
     AudioComponentInstanceDispose(gOutputUnit);
     gOutputUnit = NULL;
+    gAudioStartedNs = 0;
     LOG("Audio output STOPPED");
 }
 
@@ -2249,6 +2289,30 @@ static void render_monitor_tick(void)
         }
         atomic_store_explicit(&gProducerRecoveryPending, 0, memory_order_release);
     }
+
+    if (!gOutputUnit || !gAudioRing || !gAudioStartedNs) return;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    /* Around sleep the device stops on purpose: start the wait again. */
+    if (gPowerLockRequested || gLockedForPower) { gAudioStartedNs = nowNs; return; }
+    const uint64_t renders =
+        atomic_load_explicit(&gRenderCallbacks, memory_order_relaxed) - gRenderCallbacksAtStart;
+    if (renders) {
+        if (gSilentStartRebuilds)
+            LOG_KEEP("Audio callbacks resumed after %u rebuild(s)", gSilentStartRebuilds);
+        gSilentStartRebuilds = 0;
+        return;
+    }
+    if (!silent_start_needs_rebuild(gAudioStartedNs, nowNs, renders, gSilentStartRebuilds)) return;
+    const unsigned attempt = ++gSilentStartRebuilds;
+    LOG_KEEP("No audio callbacks %llu ms after starting at %.0f Hz — rebuilding AudioUnit (%u of %u)",
+             (unsigned long long)((nowNs - gAudioStartedNs) / NSEC_PER_MSEC), gHwNominalRate,
+             attempt, (unsigned)SILENT_START_MAX_REBUILDS);
+    gSilentStartRebuilding = true;
+    stop_audio_output();
+    start_audio_output(gAudioRing);
+    if (attempt == SILENT_START_MAX_REBUILDS)
+        LOG_KEEP("Last rebuild for a unit that does not render; Maestro USB stays silent until the "
+                 "rate, the device or the helper changes");
 }
 
 static dispatch_source_t gRenderMonitorTimer = NULL;

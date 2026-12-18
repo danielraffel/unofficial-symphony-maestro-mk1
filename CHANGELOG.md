@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.54 (beta)
+
+A fix for Maestro USB at 88.2 and 96 kHz. Only the USB helper changes. The Maestro app is the same as in 0.9.53, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Fixed
+
+- **Maestro USB could go silent after switching the Symphony to 88.2 or 96 kHz,** until the rate went back to 44.1 or 48 kHz. After a rate change the USB helper restarts its audio, and at the higher rates that restart could start while macOS was still setting up the Symphony's USB device, then never receive any audio from it. The helper now notices when a restart gets no audio within a second and starts it again, up to three times, waiting a little longer each time. Symphony I/O : USB Audio itself was not affected.
+
 ## 0.9.53 (beta)
 
 A small follow-up to 0.9.52, the new paint and the move to the macOS 27 SDK on the way to version 1.0. If you are updating from 0.9.51 or earlier, see [what 0.9.52 changed](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.52). Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.

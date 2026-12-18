@@ -16,6 +16,7 @@ static unsigned scriptedOpens, scriptedCloses, scriptedAudioStops, scriptedAudio
 static bool testingDeviceChange;
 static bool scriptedUSBEnvironment, scriptedUSBMissing;
 static bool scriptedJAM;
+static bool scriptedRateUnreadable;
 static uint16_t scriptedProductID, scriptedSecondProductID;
 static uint64_t scriptedNowNs;
 static unsigned scriptedSleeps;
@@ -76,7 +77,9 @@ static OSStatus test_audio_property(AudioObjectID device, const AudioObjectPrope
     case kAudioHardwarePropertyDevices: *(AudioObjectID *)out = scriptedAudioDevice; return noErr;
     case kAudioObjectPropertyName: *(CFStringRef *)out = CFRetain(CFSTR("Symphony I/O")); return noErr;
     case kAudioDevicePropertyTransportType: *(UInt32 *)out = kAudioDeviceTransportTypeUSB; return noErr;
-    case kAudioDevicePropertyNominalSampleRate: *(Float64 *)out = 48000; return noErr;
+    case kAudioDevicePropertyNominalSampleRate:
+        if (scriptedRateUnreadable) return kAudioHardwareNotRunningError;
+        *(Float64 *)out = 48000; return noErr;
     case kAudioDevicePropertyDeviceIsRunning: *(UInt32 *)out = 1; return noErr;
     default: return kAudioHardwareUnknownPropertyError;
     }
@@ -3525,6 +3528,88 @@ static void test_control_only_lifecycle_and_handlers(void)
     useFixtureRequirement = false;
 }
 
+/* A unit that starts and never renders is rebuilt, with backoff and a cap;
+   one that renders is left alone (88.2/96 kHz rate switch, 2026-12-18). */
+static void test_silent_start_rebuild(void)
+{
+    MaestroAudioShm *savedRing = gAudioRing;
+    gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+    scriptedAudioDevice = 249;
+    scriptedNowNs = 1000 * NSEC_PER_SEC;
+    scriptedAudioStops = scriptedAudioStarts = 0;
+    gOutputUnit = NULL;
+    gSilentStartRebuilds = 0;
+    gQueue = dispatch_queue_create("maestro.silent-start-test", DISPATCH_QUEUE_SERIAL);
+    dispatch_sync(gQueue, ^{
+        start_audio_output(gAudioRing);
+        CHECK(gOutputUnit && scriptedAudioStarts == 1, "scripted unit starts");
+        scriptedNowNs += 900 * NSEC_PER_MSEC;
+        render_monitor_tick();
+        CHECK(scriptedAudioStarts == 1, "a just-started unit gets a second to render");
+        scriptedNowNs += 200 * NSEC_PER_MSEC;
+        render_monitor_tick();
+        CHECK(scriptedAudioStops == 1 && scriptedAudioStarts == 2 && gOutputUnit,
+              "a started unit with no render callback is rebuilt");
+        scriptedNowNs += 1500 * NSEC_PER_MSEC;
+        render_monitor_tick();
+        CHECK(scriptedAudioStarts == 2, "the second wait is longer");
+        atomic_fetch_add_explicit(&gRenderCallbacks, 1, memory_order_relaxed);
+        for (int i = 0; i < 20; ++i) { scriptedNowNs += NSEC_PER_SEC; render_monitor_tick(); }
+        CHECK(scriptedAudioStarts == 2 && gSilentStartRebuilds == 0,
+              "a unit that renders is left alone and the count clears");
+
+        /* Never renders: three rebuilds, then it stops trying. */
+        stop_audio_output();
+        start_audio_output(gAudioRing);
+        const unsigned starts = scriptedAudioStarts;
+        for (int i = 0; i < 60; ++i) { scriptedNowNs += 500 * NSEC_PER_MSEC; render_monitor_tick(); }
+        CHECK(scriptedAudioStarts == starts + SILENT_START_MAX_REBUILDS,
+              "rebuilds of a unit that never renders are capped");
+        CHECK(strstr(keptLog, "No audio callbacks") != NULL, "each rebuild is in the kept log");
+        /* A later rate change starts afresh and is watched again. */
+        stop_audio_output();
+        start_audio_output(gAudioRing);
+        const unsigned later = scriptedAudioStarts;
+        scriptedNowNs += 1100 * NSEC_PER_MSEC;
+        render_monitor_tick();
+        CHECK(scriptedAudioStarts == later + 1, "a start after the cap is watched again");
+
+        /* A watchdog rebuild that fails, finished later by reconcile, still
+           counts toward the cap. */
+        stop_audio_output();
+        start_audio_output(gAudioRing);
+        CHECK(gSilentStartRebuilds == 0, "a fresh start clears the count");
+        scriptedNowNs += 1100 * NSEC_PER_MSEC;
+        scriptedRateUnreadable = true;
+        render_monitor_tick();
+        CHECK(!gOutputUnit && gSilentStartRebuilds == 1, "the rebuild could not read the rate");
+        scriptedRateUnreadable = false;
+        start_audio_output(gAudioRing);
+        CHECK(gOutputUnit && gSilentStartRebuilds == 1 && !gSilentStartRebuilding,
+              "the start that completes a failed rebuild keeps the count");
+
+        /* Asleep: the device stops on purpose, so no rebuild. */
+        stop_audio_output();
+        start_audio_output(gAudioRing);
+        const unsigned asleep = scriptedAudioStarts;
+        gPowerLockRequested = true;
+        for (int i = 0; i < 20; ++i) { scriptedNowNs += NSEC_PER_SEC; render_monitor_tick(); }
+        CHECK(scriptedAudioStarts == asleep, "no rebuild while the Mac goes to sleep");
+        gPowerLockRequested = false;
+        unregister_rate_listener();
+        stop_audio_output();
+    });
+    dispatch_release(gQueue);
+    gQueue = NULL;
+    gSilentStartRebuilds = 0;
+    gBoundDeviceID = kAudioObjectUnknown;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedNowNs = 0;
+    free(gAudioRing);
+    gAudioRing = savedRing;
+}
+
 int main(void)
 {
     test_protected_pairs();
@@ -3557,6 +3642,7 @@ int main(void)
     check_reconfigure_holdoff();
     check_transport_filter();
     test_recovery_rebind();
+    test_silent_start_rebuild();
     /* As started: the software stage is out of the path (no mixer on USB 1-2
        feeds an output until Maestro says so), and all 16 channels pass. */
     CHECK(gSwReturnSoftwareProcessing == 0, "the software stage starts out of the path");
