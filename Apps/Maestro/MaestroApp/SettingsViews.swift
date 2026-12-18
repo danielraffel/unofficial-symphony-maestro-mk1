@@ -525,14 +525,10 @@ struct DeviceSettingsView: View {
                     // Single-unit status keeps its existing read path.
                     if !appState.loopSyncVisible {
                         HStack {
-                            Text("Clock Status")
-                            Spacer()
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(!appState.routingHardwareAvailable ? Color.gray : shownClockLocked ? .green : .red)
-                                    .frame(width: 8, height: 8)
-                                Text(!appState.routingHardwareAvailable ? "—" : PortStatusMessage.clock(locked: shownClockLocked))   // Apogee's wording (SymphonyIO.cpp:2961-2968)
-                                    .foregroundStyle(.secondary)
+                            // The info button beside its label, as on every
+                            // other row (owner, 2026-12-17).
+                            HStack(spacing: 6) {
+                                Text("Clock Status")
                                 Button { showClockStatusInfo.toggle() } label: {
                                     Image(systemName: "info.circle")
                                         .foregroundStyle(.secondary)
@@ -557,6 +553,14 @@ struct DeviceSettingsView: View {
                                     .frame(width: 340, alignment: .leading)
                                     .padding(14)
                                 }
+                            }
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(!appState.routingHardwareAvailable ? Color.gray : shownClockLocked ? .green : .red)
+                                    .frame(width: 8, height: 8)
+                                Text(!appState.routingHardwareAvailable ? "—" : PortStatusMessage.clock(locked: shownClockLocked))   // Apogee's wording (SymphonyIO.cpp:2961-2968)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }

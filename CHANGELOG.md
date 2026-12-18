@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.53 (beta)
+
+A small follow-up to 0.9.52. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
+
+### Changed
+
+- **Device Settings › Clock: the Clock Status info button is beside its label,** as on the other rows, instead of after Ready.
+
 ## 0.9.52 (beta)
 
 Getting ready for version 1.0, after which changes are likely to be frozen. This beta is a coat of new paint: calmer colours in dark and light, with tidier Input, Output, Mixer and routing pages, and a faster Mixer. Maestro is now built with the latest macOS SDK (macOS 27) and still runs on macOS 26 and later. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
