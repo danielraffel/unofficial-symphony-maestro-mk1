@@ -7,7 +7,10 @@ import Foundation
 struct AnalogChannelSettingsReplayTests {
     final class RecordingDevice: MicPreReplayConnection, RestoreValueWitness, @unchecked Sendable {
         var found: [(PropertyAddress, PropertyValue)] = []
-        func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async { found.append((address, value)) }
+        var confirms = true
+        func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async -> Bool {
+            found.append((address, value)); return confirms
+        }
         let identifier = USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 0x12, deviceUID: "replay")!
         let isConnected = true
         var writes: [(PropertyAddress, PropertyValue)] = []
@@ -92,6 +95,20 @@ struct AnalogChannelSettingsReplayTests {
         // What was not sent because the unit had it counts as on the unit.
         #expect(device.found.map(\.0) == [typeIn, refIn])
         #expect(device.found.map(\.1) == [.uint32(1), .uint32(4)])
+    }
+
+    @Test("a match the connection's checked read does not confirm is written after all")
+    func unconfirmedMatchIsWritten() async {
+        let device = RecordingDevice()
+        let typeIn = PropertyAddress(selector: .analogIOType, scope: .input, element: 0)
+        let refIn = PropertyAddress(selector: .digitalRefLevel, scope: .input, element: 0)
+        device.reads = [typeIn: 1, refIn: 4]
+        device.confirms = false
+        let result = await AnalogChannelSettingsReplay.apply(
+            inputs: [InputChannelState(softLimit: 2, inputType: 1, trim: 0, digitalRefLevel: 4)],
+            outputs: [], layout: CardLayout(slot1: .analogADDA16, slot2: .none), device: device)
+        #expect(device.writes.map(\.0) == [typeIn, refIn, PropertyAddress(selector: .softLimit, scope: .input, element: 0)])
+        #expect(result.skipped == 0)
     }
 
     @Test func aTrimIsAlwaysSentAndFailedReadsStillWrite() async {

@@ -69,6 +69,13 @@ public enum AnalogChannelSettingsReplay {
             }
         }
 
+        /// A connection that checks what the unit holds has the last word: a
+        /// value its checked read does not confirm is written after all.
+        func witnessed(_ address: PropertyAddress, _ value: PropertyValue) async -> Bool {
+            guard let witness = device as? RestoreValueWitness else { return true }
+            return await witness.noteRestoreValueOnUnit(address, value: value)
+        }
+
         func unitHas(_ address: PropertyAddress, _ value: UInt32) async -> Bool {
             guard let current = (try? await device.getProperty(address))?.asUInt32 else { return false }
             return current == value
@@ -77,18 +84,17 @@ public enum AnalogChannelSettingsReplay {
         /// Write the packed type and trim unless the unit has that type and
         /// the trim is 0. Inputs only can be read.
         func writeType(_ address: PropertyAddress, type: UInt32, packed: UInt32) async {
-            if address.scope == .input, (packed >> 8) & 0xFF == 0, await unitHas(address, type) {
+            if address.scope == .input, (packed >> 8) & 0xFF == 0, await unitHas(address, type),
+               await witnessed(address, .uint32(packed)) {
                 result.skipped += 1
-                await (device as? RestoreValueWitness)?.noteRestoreValueOnUnit(address, value: .uint32(packed))
                 return
             }
             await write(address, .uint32(packed))
         }
 
         func writeIfDifferent(_ address: PropertyAddress, _ value: UInt32) async {
-            if await unitHas(address, value) {
+            if await unitHas(address, value), await witnessed(address, .uint32(value)) {
                 result.skipped += 1
-                await (device as? RestoreValueWitness)?.noteRestoreValueOnUnit(address, value: .uint32(value))
                 return
             }
             await write(address, .uint32(value))
@@ -141,5 +147,6 @@ public enum AnalogChannelSettingsReplay {
 /// plan, so every later launch restored again, and over USB took mixer-fed
 /// outputs off their mixer for the seconds that took (owner, 2026-12-18).
 public protocol RestoreValueWitness {
-    func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async
+    /// Whether the value counts as on the unit; false: write it.
+    func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async -> Bool
 }

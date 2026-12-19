@@ -260,12 +260,15 @@ final class RecordingUnit: XPCTransport, @unchecked Sendable {
     /// type (0x60) and the type question (0x20) from the type writes, any
     /// other from the last write to the same address, zeros before one.
     var holdsAnalogSettings = false
+    /// The type question (0x20) answers "not current" whatever was written.
+    var typeQuestionRefuses = false
     private func analogSettingReply(_ request: UInt8, _ value: UInt16, _ index: UInt16) -> [UInt8]? {
         let written = writes
         switch request {
         case 0x60:
             return written.last { $0.request == 0x20 && $0.value == value && $0.index == index }.map { [$0.data[0]] }
         case 0x20:
+            if typeQuestionRefuses { return [0, 0] }
             let type = UInt8(value & 0xFF)
             guard let last = written.last(where: { $0.request == 0x20 && $0.value == value & 0xFF00 && $0.index == index })
             else { return nil }
@@ -654,6 +657,78 @@ struct USBRestoreOrderTests {
         await third.usbPairPublication?.value
         #expect(unit.writes.count == before)
         #expect(unit.skipped?.1 == 7)
+    }
+
+    @Test("A headphone following the unit's source: the next launch skips, and a routing edit still re-points it")
+    func followedHeadphoneSkipsAndTracksRouting() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0094
+        let unit = RecordingUnit()
+        // Both headphones on Line 1-2 in the unit, nothing saved on this Mac.
+        // (A plan holds only mixer-fed or default direct routes, so a
+        // headphone on a direct Line 3-4 is never in one, saved or not.)
+        unit.headphoneAssignments = 0x00
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        let (first, usb, _) = try makeState(uid: "followed-skip", identity: identity, unit: unit)
+        await first.restoreUSBUnit(usb, helperMixer: 0)
+        await first.usbPairPublication?.value
+        #expect(unit.heldReports.last == true)
+        // Headphone 1 follows Line 1-2, which Mixer 1 feeds.
+        #expect(unit.writes.last { $0.isHeadphoneRoute && $0.data.first == 224 }?.data.last == 64)
+        let before = unit.writes.count
+        let (second, reopened, _) = try makeState(uid: "followed-skip", identity: identity, unit: unit)
+        await second.restoreUSBUnit(reopened, helperMixer: 0)
+        await second.usbPairPublication?.value
+        #expect(unit.writes.count == before)
+        #expect(unit.skipped?.1 == 7)
+        // Line 1-2 now plays Input 1-2 directly: the following headphone goes with it.
+        second.peripheralRoutingCache(direction: "output").save([0: Set([0])])
+        let routes = second.cachedOutputRouteMap()
+        #expect(await HeadphoneCrosspoint.reapplyAll(device: reopened, cachedRoutes: routes, state: second))
+        let hp1 = unit.writes.dropFirst(before).last { $0.isHeadphoneRoute && $0.data.first == 224 }
+        #expect(hp1 != nil && hp1?.data.last == routes[32])
+    }
+
+    @Test("A setting the checked read does not confirm is written; if that fails, the plan is not confirmed")
+    func unconfirmedSettingKeepsRestoring() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0095
+        let unit = RecordingUnit()
+        let (first, usb, _) = try makeState(uid: "unconfirmed", identity: identity, analogIn: true, unit: unit)
+        saveHeadphone1Source(0, usb)
+        first.channelStateStore.save(Array(repeating: InputChannelState(inputType: 1, trim: 0, digitalRefLevel: 4), count: 16),
+                                     for: ChannelStateStore.inputKey)
+        unit.holdsAnalogSettings = true
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        await first.restoreUSBUnit(usb, helperMixer: 0)
+        await first.usbPairPublication?.value
+        unit.shadow?.appliedPlanDigest = nil
+        unit.shadow?.appliedPlanConfigure = nil
+        // The plain type read says "Line" but the checked type question says no.
+        unit.typeQuestionRefuses = true
+        let (second, warm, _) = try makeState(uid: "unconfirmed", identity: identity, analogIn: true, unit: unit)
+        saveHeadphone1Source(0, warm)
+        let typeWrites = unit.writes.filter { $0.request == 0x20 }.count
+        // Written after all; the unit refuses it.
+        unit.shouldFail = { $0.request == 0x20 }
+        await second.restoreUSBUnit(warm, helperMixer: 0)
+        await second.usbPairPublication?.value
+        unit.shouldFail = nil
+        #expect(unit.writes.filter { $0.request == 0x20 }.count == typeWrites)
+        #expect(unit.heldReports.last == false)
+        // Once a type write lands, it counts.
+        let (third, again, _) = try makeState(uid: "unconfirmed", identity: identity, analogIn: true, unit: unit)
+        saveHeadphone1Source(0, again)
+        await third.restoreUSBUnit(again, helperMixer: 0)
+        await third.usbPairPublication?.value
+        #expect(unit.writes.filter { $0.request == 0x20 }.count > typeWrites)
+        #expect(unit.heldReports.last == true)
     }
 
     @Test("Only acknowledged edits on the restored configure may attest to the saved plan",

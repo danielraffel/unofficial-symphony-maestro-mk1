@@ -2899,14 +2899,16 @@ extension XPCDeviceConnection: RestoreValueWitness {
     /// send counts as on the unit, as one sent does, once the restore's own
     /// checked read (`unitHolds`, the one that skips a write) agrees. The
     /// replay's plain read alone never vouches for the plan.
-    public func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async {
-        guard lock.withLock({ restoreActive }),
-              let request = try? SymphonyIOPropertyMapper.buildWriteRequest(
+    /// Outside a restore the replay's own read decides, as before.
+    public func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async -> Bool {
+        guard lock.withLock({ restoreActive }) else { return true }
+        guard let request = try? SymphonyIOPropertyMapper.buildWriteRequest(
                 for: try USBMixerAddressing.usbAddress(for: address), value: value),
-              await unitHolds(request, address: address) else { return }
-        lock.withLock {
-            guard restoreActive else { return }
+              await unitHolds(request, address: address) else { return false }
+        return lock.withLock {
+            guard restoreActive else { return false }
             confirmedPlanValues.note(request)
+            return true
         }
     }
 }

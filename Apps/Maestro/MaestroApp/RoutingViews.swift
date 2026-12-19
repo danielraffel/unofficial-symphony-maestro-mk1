@@ -1862,9 +1862,14 @@ enum HeadphoneCrosspoint {
         let routes = state.cachedOutputRouteMap()
         for hp in SymphonyIOHeadphoneRouting.Headphone.allCases {
             let selector: AudioPropertySelector = hp == .headphone1 ? .headphone1RoutingID : .headphone2RoutingID
-            if let packed, let saved = device.settingsStore.value(for: PropertyAddress(selector: selector))?.asUInt32,
-               UInt32((packed >> (4 * hp.rawValue)) & 15) == saved, state.usbHeadphoneSources(hp, cachedRoutes: routes) != nil {
-                followed[hp.rawValue] = saved
+            guard state.usbHeadphoneSources(hp, cachedRoutes: routes) != nil else { continue }
+            if let saved = device.settingsStore.value(for: PropertyAddress(selector: selector))?.asUInt32 {
+                if let packed, UInt32((packed >> (4 * hp.rawValue)) & 15) == saved { followed[hp.rawValue] = saved }
+            } else if let unit = state.usbHeadphoneSourceID(hp, device: device) {
+                // Nothing saved: the plan put it on the unit's own source
+                // (followed before the plan was recorded), so routing edits
+                // re-point it from here as they would a saved one.
+                followed[hp.rawValue] = unit
             }
         }
         lock.withLock { lastApplied = followed }
