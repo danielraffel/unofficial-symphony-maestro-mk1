@@ -3448,25 +3448,25 @@ final class AppState: @unchecked Sendable {
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
 
-    /// False from launch until the connection has settled. Until then the
-    /// connection badge says "Connecting…" and the status bar holds back its
-    /// values (it says it is looking); then both show in one short fade,
-    /// instead of "Disconnected" and dashes that are about to be wrong. The
-    /// page and the toolbar are not held back (owner, 2026-12-18).
+    /// False from launch until the pages are ready: the Symphony is found and
+    /// its saved settings are loaded, so the pages can edit. Until then the
+    /// connection badge says "Connecting…", the status bar holds back its
+    /// values (it says it is looking) and the pages take no clicks without
+    /// being drawn greyed out. Then all of it shows in one short fade, instead
+    /// of "Disconnected", dashes and a grey page that are about to change.
+    /// It does not wait for the mixer restore: waiting for it put the status
+    /// a second after the page, two changes instead of one (owner, 2026-12-18).
     var launchRevealed = true
     @ObservationIgnored var launchRevealTask: Task<Void, Never>?
     /// The longest the window waits before showing everything anyway.
     static let launchRevealLimit: Duration = .seconds(4)
-    /// How long the connection must stay settled before the reveal.
-    static let launchRevealSettle: Duration = .milliseconds(250)
 
-    /// Connected and nothing being restored or validated.
+    /// Connected, awake, and the unit's saved settings are loaded.
     var launchConnectionSettled: Bool {
-        connectionMode == .hardware && !hardwareWritesSuspended && restoreStatusNote == nil
-            && usbRestoreTask == nil && !usbRestoreOwed
+        connectionMode == .hardware && !hardwareWritesSuspended && mixerPreferences.isWritable
     }
 
-    /// Wait for discovery and the connection to settle (or the limit), then
+    /// Wait for discovery and the pages to be ready (or the limit), then
     /// show the held-back parts in one fade.
     @MainActor
     func beginLaunchReveal() {
@@ -3478,11 +3478,7 @@ final class AppState: @unchecked Sendable {
                 if !self.launchDiscoveryPending, !self.launchDiscoveryInProgress {
                     // Nothing found: show the window as it is (Disconnected).
                     if self.connectionMode != .hardware { break }
-                    if self.launchConnectionSettled {
-                        try? await Task.sleep(for: Self.launchRevealSettle)
-                        if self.launchConnectionSettled { break }
-                        continue
-                    }
+                    if self.launchConnectionSettled { break }
                 }
                 try? await Task.sleep(for: .milliseconds(50))
             }

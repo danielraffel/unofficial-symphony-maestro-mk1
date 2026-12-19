@@ -36,28 +36,46 @@ struct LaunchRevealTests {
         #expect(state.launchRevealed)
     }
 
-    @Test("Connected: shown once nothing is being restored, not before")
-    func waitsForRestoreToSettle() async {
+    private func setPreferences(_ state: AppState, writable: Bool) {
+        state.cachedMixerPreferences = (state.mixerPreferencesCacheKey,
+            MixerPreferences(legacyDefaults: .standard, readOnly: !writable))
+    }
+
+    @Test("Connected: shown once the saved settings are loaded, not before")
+    func waitsForSavedSettings() async {
         let state = AppState()
         state.launchRevealed = false
         state.launchDiscoveryPending = false
         state.connectionMode = .hardware
-        state.restoreStatusNote = PortStatusMessage.restoringMixerAndRouting
+        setPreferences(state, writable: false)
         state.beginLaunchReveal()
         try? await Task.sleep(for: .milliseconds(400))
         #expect(!state.launchRevealed)
-        state.restoreStatusNote = nil
+        setPreferences(state, writable: true)
         await waitUntil { state.launchRevealed }
         #expect(state.launchRevealed)
     }
 
-    @Test("A restore that never settles does not hold the window back past the limit")
+    @Test("A mixer restore still running does not hold the status back")
+    func doesNotWaitForRestore() async {
+        let state = AppState()
+        state.launchRevealed = false
+        state.launchDiscoveryPending = false
+        state.connectionMode = .hardware
+        setPreferences(state, writable: true)
+        state.restoreStatusNote = PortStatusMessage.restoringMixerAndRouting
+        state.beginLaunchReveal()
+        await waitUntil({ state.launchRevealed }, limit: .seconds(1))
+        #expect(state.launchRevealed)
+    }
+
+    @Test("Settings that never load do not hold the window back past the limit")
     func limitRevealsAnyway() async {
         let state = AppState()
         state.launchRevealed = false
         state.launchDiscoveryPending = false
         state.connectionMode = .hardware
-        state.restoreStatusNote = PortStatusMessage.restoringMixerAndRouting
+        setPreferences(state, writable: false)
         state.beginLaunchReveal()
         await waitUntil({ state.launchRevealed }, limit: AppState.launchRevealLimit + .seconds(1))
         #expect(state.launchRevealed)
