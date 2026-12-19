@@ -797,12 +797,13 @@ struct AnalogStripCoaxNameTests {
 
 @Suite("Routing header lines")
 struct RoutingHeaderLinesTests {
-    @Test("A pair of one kind splits before its numbers; a mixed pair splits at the slash")
+    @Test("The kind on top, the numbers below, for a mixed pair too")
     func split() {
         #expect(CardLayout.headerLines("Line 3/4") == ("Line", "3/4"))
         #expect(CardLayout.headerLines("AES 1/2") == ("AES", "1/2"))
         #expect(CardLayout.headerLines("SPDIF Cx 1/2") == ("SPDIF Cx", "1/2"))
-        #expect(CardLayout.headerLines("Mic 1/Line 2") == ("Mic 1/", "Line 2"))
+        #expect(CardLayout.headerLines("Mic 1/Line 2") == ("Mic/Line", "1/2"))
+        #expect(CardLayout.headerLines("Inst 1/Mic 2") == ("Inst/Mic", "1/2"))
         #expect(CardLayout.headerLines("Mic 1/N.A.") == ("Mic", "1/N.A."))
         #expect(CardLayout.headerLines("N.A.") == ("N.A.", ""))
     }

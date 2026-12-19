@@ -370,13 +370,19 @@ public struct CardLayout: Sendable, Equatable {
         return Self.softwarePairName(hardwarePair: Self.stereoName(left: l, right: r), prefix: prefix)
     }
 
-    /// A stereo name split into the routing header's two lines. A pair whose
-    /// two channels have different names ("Mic 1/Line 2", `stereoName`)
-    /// splits at the slash, one channel a line, not before its last number.
+    /// A stereo name split into the routing header's two lines: the kind on
+    /// top, the numbers below. A pair whose two channels have different names
+    /// ("Mic 1/Line 2", `stereoName`) keeps that shape as "Mic/Line" over
+    /// "1/2" (owner, 2026-12-19), not "Mic 1/Line" over a lone "2".
     static func headerLines(_ stereo: String) -> (type: String, channels: String) {
         if let slash = stereo.firstIndex(of: "/"),
            stereo[stereo.index(after: slash)...].contains(" ") {
-            return (String(stereo[...slash]), String(stereo[stereo.index(after: slash)...]))
+            let left = stereo[..<slash], right = stereo[stereo.index(after: slash)...]
+            if let l = left.lastIndex(of: " "), let r = right.lastIndex(of: " ") {
+                return ("\(left[..<l])/\(right[..<r])",
+                        "\(left[left.index(after: l)...])/\(right[right.index(after: r)...])")
+            }
+            return (String(stereo[...slash]), String(right))
         }
         guard let space = stereo.lastIndex(of: " ") else { return (stereo, "") }
         return (String(stereo[..<space]), String(stereo[stereo.index(after: space)...]))
