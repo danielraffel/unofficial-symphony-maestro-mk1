@@ -7,6 +7,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.57</title>
+      <pubDate>Sat, 19 Dec 2026 05:14:59 GMT</pubDate>
+      <sparkle:version>0.9.57</sparkle:version>
+      <sparkle:shortVersionString>0.9.57</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.57</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+Small display fixes. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Changed
+
+- With no device connected, the sidebar now says "No device", in sentence case like Maestro's other labels.
+- The Speaker format menu is a little wider (the Speaker Select 1, 2 and 3 buttons are slightly narrower), so its arrows no longer overlap "Stereo (Out 1-2)" when the pointer is over it.
+- With tooltips turned off in Preferences, controls no longer carry an empty tooltip. Double-clicking a knob to type a level could briefly flash an empty tooltip box.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.57/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="/fCrFrQnah+Xfqjo0uaPp9nS72p8soKMa+RUTu6Pn/D38jYOrV2u1yNWxDOElU9sUlj0CaUqoHsT011w8kluCw==" length="7682927" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.56</title>
       <pubDate>Sat, 19 Dec 2026 04:34:43 GMT</pubDate>
       <sparkle:version>0.9.56</sparkle:version>
@@ -2638,6 +2658,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: AvjoAnLJKDIRhhGMX+4VKR7Pz0xT6CkS7xr38+wY9b32NjHg2EzcPnfI4PlwWnmR4Tdv4VaxSFaC9Cj6DSWNDA==
-length: 278034
+edSignature: Pw/ikavVfFYQ70cBLQ7OrOY/CGr30AlUNkOXzgOxIWXC7GGOpIgVXe7P8Ja7ev+vRNwt8zovPpGbIX+eHqCiDg==
+length: 279668
 -->
