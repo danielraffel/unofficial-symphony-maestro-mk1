@@ -5,7 +5,9 @@ import Foundation
 
 @Suite("Analog channel settings replay")
 struct AnalogChannelSettingsReplayTests {
-    final class RecordingDevice: MicPreReplayConnection, @unchecked Sendable {
+    final class RecordingDevice: MicPreReplayConnection, RestoreValueWitness, @unchecked Sendable {
+        var found: [(PropertyAddress, PropertyValue)] = []
+        func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async { found.append((address, value)) }
         let identifier = USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 0x12, deviceUID: "replay")!
         let isConnected = true
         var writes: [(PropertyAddress, PropertyValue)] = []
@@ -87,6 +89,9 @@ struct AnalogChannelSettingsReplayTests {
         #expect(device.writes.map(\.0) == [
             PropertyAddress(selector: .softLimit, scope: .input, element: 0), typeOut, refOut])
         #expect(result.skipped == 2)
+        // What was not sent because the unit had it counts as on the unit.
+        #expect(device.found.map(\.0) == [typeIn, refIn])
+        #expect(device.found.map(\.1) == [.uint32(1), .uint32(4)])
     }
 
     @Test func aTrimIsAlwaysSentAndFailedReadsStillWrite() async {

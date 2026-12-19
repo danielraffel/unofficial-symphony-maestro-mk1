@@ -218,10 +218,11 @@ extension AppState {
         var done = true
         for headphone in only {
             guard self.device === device, !hardwareWritesSuspended else { return false }
-            // A recording holds only what is saved on this Mac.
-            let id = recorder == nil ? usbHeadphoneSourceID(headphone, device: device)
-                : device.settingsStore.value(for: PropertyAddress(selector: Self.usbHeadphoneSelector(headphone)))?.asUInt32
-            guard let id, SymphonyIOHeadphoneRouting.isValidSourceID(id) else { continue }
+            // A recording holds what the restore writes: the saved source, or
+            // the unit's when none is saved (read before the plan is recorded,
+            // so the plan is the same at every launch).
+            guard let id = usbHeadphoneSourceID(headphone, device: device),
+                  SymphonyIOHeadphoneRouting.isValidSourceID(id) else { continue }
             // No source for the pair it follows: nothing is written (as a
             // user's own choice would do), and nothing is owed.
             guard usbHeadphoneSources(headphone, cachedRoutes: cachedOutputRouteMap()) != nil else { continue }

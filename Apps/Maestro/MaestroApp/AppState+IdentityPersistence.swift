@@ -504,6 +504,9 @@ extension AppState {
            currentUSBPlanRow?.isDirty == false, usbRestoredHelperEpoch == nil || usbRestoredHelperEpoch == helperEpoch {
             let cards = [primaryBoardType.rawValue, secondaryBoardType.rawValue]
             let revision = usbPlanEditRevision
+            // The plan follows the unit's headphone source where none is
+            // saved; read it before the plan is recorded.
+            await followUnitHeadphoneSources(connection)
             if let digest = await connection.appliedRestoreDigest(identity: identity, cards: cards, refresh: false),
                let plan = await recordedUSBRestorePlan(on: connection), plan.digest == digest,
                await connection.appliedRestoreDigest(identity: identity, cards: cards, refresh: true) == digest,
@@ -512,12 +515,8 @@ extension AppState {
                revision == usbPlanEditRevision, currentUSBPlanRow?.isDirty == false, !usbRestoreOwed {
                 applied = true
                 HeadphoneCrosspoint.seedAfterReplay(plan, device: connection, state: self)
-                // The plan holds only what is saved on this Mac; a headphone
-                // with nothing saved is still on the helper's USB 1-2.
-                let followed = await followUnitHeadphoneSources(connection)
-                if !followed.isEmpty, isCurrent() {
-                    _ = await syncUSBHeadphoneCrosspoints(connection, only: followed)
-                }
+                // The plan already put a headphone with no saved source on the
+                // unit's (followed above, before the plan was recorded).
                 connection.seedDisplaySettings(after: plan)
                 if let configure = connection.restoreHelperConfigures {
                     let hex = digest.map { String(format: "%02x", $0) }.joined()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.56 (beta)
+
+One USB fix: opening Maestro could briefly silence an output fed by a mixer. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Fixed
+
+- **USB: opening Maestro could silence Line 1/2 (or any output or headphone fed by a mixer) for a few seconds.** When the Symphony already holds this Mac's settings, Maestro leaves it alone at launch. It could only tell that after the USB helper had restored the settings itself, at the Mac's start; after Maestro restored them (after an update, or a reconnection), it never could, because analog channel settings it found already on the Symphony were not counted. So every later launch restored again, and took mixer-fed outputs off their mixer while it did. Those settings now count, and a headphone that follows the Symphony's own Output Source no longer makes the saved settings look different at each launch.
+
 ## 0.9.55 (beta)
 
 Two USB fixes from testing, a note on the clock, and a clearer Master label in the Mixer. Both the Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.

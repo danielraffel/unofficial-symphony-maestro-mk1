@@ -79,6 +79,7 @@ public enum AnalogChannelSettingsReplay {
         func writeType(_ address: PropertyAddress, type: UInt32, packed: UInt32) async {
             if address.scope == .input, (packed >> 8) & 0xFF == 0, await unitHas(address, type) {
                 result.skipped += 1
+                await (device as? RestoreValueWitness)?.noteRestoreValueOnUnit(address, value: .uint32(packed))
                 return
             }
             await write(address, .uint32(packed))
@@ -87,6 +88,7 @@ public enum AnalogChannelSettingsReplay {
         func writeIfDifferent(_ address: PropertyAddress, _ value: UInt32) async {
             if await unitHas(address, value) {
                 result.skipped += 1
+                await (device as? RestoreValueWitness)?.noteRestoreValueOnUnit(address, value: .uint32(value))
                 return
             }
             await write(address, .uint32(value))
@@ -129,4 +131,15 @@ public enum AnalogChannelSettingsReplay {
         } catch { result.failed += 1 }
         return result
     }
+}
+
+/// A connection that keeps track of which saved values a restore left on the
+/// unit. A value the replay does not send because the unit already has it
+/// counts as on the unit, as a write would, once the connection's own
+/// checked read agrees. Without this, a restore that
+/// found any of these settings already set could never confirm the saved
+/// plan, so every later launch restored again, and over USB took mixer-fed
+/// outputs off their mixer for the seconds that took (owner, 2026-12-18).
+public protocol RestoreValueWitness {
+    func noteRestoreValueOnUnit(_ address: PropertyAddress, value: PropertyValue) async
 }
