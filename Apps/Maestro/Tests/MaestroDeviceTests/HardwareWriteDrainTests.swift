@@ -57,6 +57,29 @@ struct HardwareWriteDrainTests {
         for _ in 0..<200 where !finished.value { try await Task.sleep(for: .milliseconds(5)) }
         #expect(finished.value)
     }
+
+    @Test("a closing gate admits only clean-up writes (a stopped replay's unlock); retired, nothing")
+    func closingAdmitsOnlyCleanup() throws {
+        let gate = HardwareWriteGate()
+        gate.close()
+        #expect(!gate.allowsWrites)
+        #expect(!gate.beginWrite())
+        #expect(throws: DeviceConnectionError.self) { try gate.admitted { Issue.record("ran while closing") } }
+        HardwareWriteGate.$isCleanup.withValue(true) {
+            #expect(gate.allowsWrites)
+            #expect(gate.beginWrite())
+            gate.endWrite()
+        }
+        // Validation after sleep never reopens a closing gate.
+        gate.openAfterValidation()
+        #expect(!gate.allowsWrites)
+        gate.retire()
+        HardwareWriteGate.$isCleanup.withValue(true) {
+            #expect(!gate.allowsWrites)
+            #expect(!gate.beginWrite())
+        }
+        #expect(gate.inFlightWrites == 0)
+    }
 }
 
 /// A thread-safe one-shot flag for the tests above.

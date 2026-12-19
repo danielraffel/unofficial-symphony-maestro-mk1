@@ -30,7 +30,7 @@ extension AppState {
     }
 
     @MainActor
-    func refreshLoopSync(restoring: Bool = false) async {
+    func refreshLoopSync(restoring: Bool = false, expectedUnitBGeneration: UInt32? = nil) async {
         guard !hardwareWritesSuspended, loopSyncVisible, !loopSyncBusy, let tb = device as? ThunderboltDeviceConnection else { return }
         loopSyncBusy = true
         defer { loopSyncBusy = false }
@@ -59,6 +59,12 @@ extension AppState {
         let wanted = LoopSyncSettings.saved(in: .standard) ?? (loopSyncOneUnit ? LoopSyncSettings() : nil)
         if (restoring || loopSyncNeedsRestore || loopSyncOneUnit), let wanted,
            wanted.enabled != state.settings.enabled || (!loopSyncOneUnit && wanted != state.settings) {
+            // The restore agent's restore is for the unit B it matched: not
+            // written once the driver has set unit B up again (issue 70).
+            if let expectedUnitBGeneration, tb.readUnitBState()?.generation != expectedUnitBGeneration {
+                print("[Maestro] Loop Sync: not restored; unit B was set up again since it was matched")
+                return
+            }
             do {
                 state = try await tb.loopSync(wanted)
                 guard device === tb, unitBDevice === owner, loopSyncVisible else { return }
@@ -709,6 +715,12 @@ extension AppState {
             return
         }
         let state = tb.readUnitBState()
+        // The restore agent: unit B set up again since its two units were
+        // matched (the same cards show no change below).
+        if headlessRestore, let match = headlessTwoUnits?.match,
+           state?.present != true || state?.generation != match.unitBGeneration {
+            headlessRevokeTwoUnits("the driver set unit B up again")
+        }
         applyUnitB(state?.info, from: tb, confirmedAbsent: state?.present == false)
         // No bus access here: unit B's identity is read once, off the main
         // thread, by refreshUnitBOffMain (the health loop).
@@ -752,6 +764,7 @@ extension AppState {
         let appeared = info != nil && (unitB == nil || newConnection)
         unitB = info
         guard let info, let tb else {
+            headlessRevokeTwoUnits("unit B went")
             invalidateUnitBIdentity()
             unitBIdentityAttempted = false
             loopSyncState = nil
@@ -781,6 +794,7 @@ extension AppState {
         }
         if newConnection || unitBDevice == nil {
             if newConnection {
+                headlessRevokeTwoUnits("unit B changed")
                 invalidateUnitBIdentity()
                 unitBIdentityAttempted = false
             }
@@ -810,6 +824,14 @@ extension AppState {
         }
         if appeared {
             loopSyncNeedsRestore = true
+            // The restore agent, before it has matched the units, only reads:
+            // the names and Loop Sync follow when it admits them
+            // (`headlessAdmitTwoUnits`).
+            if headlessTwoUnitHold {
+                twoUnitReplayNeeded = true
+                print("[Maestro] Unit B: " + info.reportLines(unitAPrefix: peripheralPrefix).joined(separator: "; "))
+                return
+            }
             refreshUnitBNamingFromSaved()
             print("[Maestro] Unit B: " + info.reportLines(unitAPrefix: peripheralPrefix).joined(separator: "; "))
             // One owner: the health loop waits for both configured links and

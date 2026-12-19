@@ -32,8 +32,10 @@ import MaestroDevice
 /// - `recovery`: the recovery count moved while owner:
 ///   `HeadlessRestorePlan.recovery` (never the app's
 ///   `restoreAfterLinkRecovery`, which rewrites every output and mixer).
-/// - `failSafe`: two units, 64 channels, converters or unread cards: the
-///   driver's state is left alone; link state only.
+/// - `failSafe`: converters, unread cards, or two units at 64 channels not
+///   matched to what was saved for them: the driver's state is left alone;
+///   link state only. At 64 channels, a change in unit B (the driver set it
+///   up or left it) is worth one more evaluation.
 /// - `guiOwned`: the app asked; writes drained, connection closed, lock
 ///   released.
 /// - `errorBackoff`: the connection failed; closed, retried after a pause.
@@ -75,9 +77,19 @@ final class RestoreAgent {
         var yieldHoldOff: Duration = .seconds(2)
         /// A yield asked for during a FRESH or RECOVERY restore waits for the
         /// restore to end, at most this long (FRESH takes 14-15 s on the
-        /// unit); then it is let go as any other yield. Below the app's wait
+        /// unit); then it is let go as any other yield. With
+        /// `twoUnitUnlockLimit` after it, well below the app's wait
         /// (`AppHandOver.finishWait`, 30 s), so the agent lets go first.
-        var finishBeforeYieldLimit: Duration = .seconds(25)
+        var finishBeforeYieldLimit: Duration = .seconds(22)
+        /// Letting go during a two-unit replay: how long the stopped replay
+        /// may take to send the units' unlock (the only write still
+        /// admitted, `HardwareWriteGate.close`) before the gate is retired.
+        var twoUnitUnlockLimit: Duration = .seconds(2)
+        /// A unit-B-only recovery that did not write all of unit B's part
+        /// (a write failed) is tried again this long after, at most
+        /// `unitBRetries` times for the same set-up of unit B.
+        var unitBRetryPause: Duration = .seconds(5)
+        var unitBRetries = 5
         /// A yield asked for while the unit is off (or its device not yet
         /// found) waits at most this long for one look at the driver: if a
         /// restore is due and the unit is live, it runs as above; otherwise
@@ -87,6 +99,10 @@ final class RestoreAgent {
         var settlePasses = 30
         var settlePause: Duration = .seconds(2)
         var identityWait: Duration = .seconds(10)
+        /// Two units at 64 channels: how long unit B is waited for after
+        /// the link is up, and the looks that must agree before anything is
+        /// written (`AppState.headlessConfirmTwoUnits`).
+        var twoUnitLooks = HeadlessTwoUnitLooks()
         /// Missed link-state reads before the connection counts as lost.
         var lostAfter = 3
         /// Whether this login session is the one at the screen.
@@ -298,6 +314,8 @@ final class RestoreAgent {
     }
 
     private func completeYield(then next: Phase) async {
+        // A two-unit write told to stop ends with its unlock first.
+        await state?.headlessFinishTwoUnitReplay(limit: environment.twoUnitUnlockLimit)
         if let gate = connection?.hardwareWriteGate {
             // Never release with a write of ours still in the driver: wait
             // for it however long it takes. The app ends this process if it
@@ -525,6 +543,7 @@ final class RestoreAgent {
     }
 
     private func closeConnection() {
+        unitBRetry = nil
         state?.headlessStopWriting()
         connection?.closeDextClient()
         connection = nil
@@ -607,6 +626,16 @@ final class RestoreAgent {
                 }
             } else if reading.recoveryCount != lastDriver?.recoveryCount {
                 await recover(state, tb, reading)
+            } else if twoUnitsChangedSinceStandDown(state, tb) {
+                // Evaluated again as a driver not yet watched: the stamp
+                // rule, then RECOVERY or FRESH.
+                AppState.restoreNote("two units: unit B changed since standing down; looking again")
+                lastDriver = nil
+                evaluated = false
+                continue
+            } else if unitBReconfigured(state, tb) {
+                AppState.restoreNote("two units: the driver set unit B up again")
+                await recover(state, tb, reading, unitBOnly: true)
             } else if phase != .failSafe {
                 enter(.ownerIdle)
                 // Back from a short link drop with the same recovery count:
@@ -667,7 +696,7 @@ final class RestoreAgent {
             await recover(state, tb, reading)
             return true
         }
-        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return false }
+        guard await readUnit(state, tb), !yielding else { return false }
         // The saved state is kept per Symphony I/O: without its identity
         // nothing can be looked up, and nothing is written.
         guard state.unitAIdentity != nil else {
@@ -677,23 +706,25 @@ final class RestoreAgent {
         if let reason = state.headlessFailSafeReason(tb) {
             remember()
             ownership?.writeStamp(nil)
-            enter(.failSafe, "\(reason); the driver's state is left alone")
+            standDown(state, tb, reason)
             return true
         }
         remember()
+        await state.headlessAdmitTwoUnits(tb)
         // No stamp while the restore runs: a hand-over or an end partway
         // leaves none (`HardwareOwnerStamp`). The driver state it starts on
         // is the only one it may stamp.
         ownership?.writeStamp(nil)
         let entry = tb.linkState()
-        enter(.fresh, "fresh driver; restoring the saved state")
-        let ran = await state.runHeadlessPlan(.fresh, on: tb, stop: { [unowned self] in self.yielding })
+        let plan: HeadlessRestorePlan = state.usesTwoUnitReplay ? .freshTwoUnits : .fresh
+        enter(.fresh, "fresh driver; restoring the saved state" + (state.usesTwoUnitReplay ? " of both units" : ""))
+        let ran = await state.runHeadlessPlan(plan, on: tb, stop: { [unowned self] in self.yielding })
         let owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
                                               stop: { [unowned self] in self.yielding })
         guard !yielding else { return true }
         AppState.restoreNote("fresh restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (owed.isEmpty ? "; nothing owed" : "; still owed: \(owed.joined(separator: ", "))"))
-        stampAfterFresh(state, tb, entry: entry, completed: ran == HeadlessRestorePlan.fresh.steps && owed.isEmpty)
+        stampAfterFresh(state, tb, entry: entry, completed: ran == plan.steps && owed.isEmpty)
         enter(.ownerIdle)
         if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
         return true
@@ -755,6 +786,20 @@ final class RestoreAgent {
     /// the unit, to save the level and mute changes made from here on.
     private func recordAfterAdopt(_ state: AppState, _ tb: ThunderboltDeviceConnection) async {
         guard !yielding, ownership != nil else { return }
+        // Two units: nothing written here either. The units are matched by
+        // reads only, so that unit B switched off and on later is put back
+        // (`unitBReconfigured`); a match that fails leaves that to the app.
+        if PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 {
+            guard await readUnit(state, tb), !yielding else { return }
+            if let reason = state.headlessFailSafeReason(tb) {
+                AppState.restoreNote("adopted two units; a later power cycle of unit B is left for the app: \(reason)")
+                state.headlessTwoUnits = nil
+                state.headlessUnitBWatchedGeneration = nil
+            }
+            // Matched: kept for `unitBReconfigured`; admitted (and written)
+            // only by a later recovery.
+            return
+        }
         guard await state.headlessPrepareRecordingAfterAdopt(tb, identityWait: environment.identityWait),
               !yielding, phase == .adopt || phase == .ownerIdle else {
             AppState.levelsLog.info("restore agent: adopted; level changes are not saved on this connection")
@@ -764,16 +809,16 @@ final class RestoreAgent {
     }
 
     private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
-                         _ reading: AppState.HeadlessDriverReading) async {
+                         _ reading: AppState.HeadlessDriverReading, unitBOnly: Bool = false) async {
         defer { lastDriver = (reading.nonce, reading.recoveryCount) }
         // The driver state this recovery replays: the only one it may stamp.
         let entry = tb.linkState()
         let before = state.cardLayout
         let seen = lastDriver?.recoveryCount
-        guard await state.headlessReadUnit(tb, identityWait: environment.identityWait), !yielding else { return }
+        guard await readUnit(state, tb), !yielding else { return }
         if let reason = state.headlessFailSafeReason(tb) {
             ownership?.writeStamp(nil)
-            enter(.failSafe, "\(reason); the driver's state is left alone")
+            standDown(state, tb, reason)
             return
         }
         if before.slot1 != nil, before != state.cardLayout {
@@ -786,15 +831,78 @@ final class RestoreAgent {
         // when the recovery completes (`stampAfterRecovery`).
         let prior = ownership?.readStamp().stamp
         ownership?.writeStamp(nil)
-        enter(.recovery, "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)")
-        let ran = await state.runHeadlessPlan(.recovery, on: tb, stop: { [unowned self] in self.yielding })
+        await state.headlessAdmitTwoUnits(tb)
+        let twoUnits = state.usesTwoUnitReplay
+        let plan: HeadlessRestorePlan = !twoUnits ? .recovery : unitBOnly ? .unitBRecovery : .recoveryTwoUnits
+        state.headlessUnitBWritten = false
+        enter(.recovery, unitBOnly ? "unit B was set up again (two units)"
+              : "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)" + (twoUnits ? " (two units)" : ""))
+        let ran = await state.runHeadlessPlan(plan, on: tb, stop: { [unowned self] in self.yielding })
         guard !yielding else { return }
-        AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))")
-        stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: ran == HeadlessRestorePlan.recovery.steps)
+        let completed = ran == plan.steps && (!plan.steps.contains(.unitBSettings) || state.headlessUnitBWritten)
+        noteUnitBRetry(state, owed: plan.steps.contains(.unitBSettings) && !state.headlessUnitBWritten)
+        AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))"
+            + (completed ? "" : "; not complete"))
+        stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: completed)
         enter(.ownerIdle)
         // Restored first (the quieter of the saved and the unit's boot
         // level), then changes are saved again.
         if !yielding { state.headlessStartRecordingMonitorChanges(tb) }
+    }
+
+    /// The unit's identity and cards, and at 64 channels unit B's (looked
+    /// at until they agree, `HeadlessTwoUnitLooks`).
+    private func readUnit(_ state: AppState, _ tb: ThunderboltDeviceConnection) async -> Bool {
+        await state.headlessReadUnit(tb, identityWait: environment.identityWait,
+                                     twoUnits: environment.twoUnitLooks,
+                                     stop: { [unowned self] in self.yielding })
+    }
+
+    /// Fail safe. At 64 channels unit B is remembered as the driver reports
+    /// it, so that a change in it (set up later, or again) is looked at once
+    /// more (`twoUnitsChangedSinceStandDown`).
+    private func standDown(_ state: AppState, _ tb: ThunderboltDeviceConnection, _ reason: String) {
+        state.headlessTwoUnitsStoodDownAt = PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2
+            ? state.headlessUnitBReport(tb) ?? HeadlessUnitBReport(present: false, generation: 0) : nil
+        enter(.failSafe, "\(reason); the driver's state is left alone")
+    }
+
+    /// Stood down at 64 channels and the driver has since set unit B up, or
+    /// set it up again: evaluate once more.
+    private func twoUnitsChangedSinceStandDown(_ state: AppState, _ tb: ThunderboltDeviceConnection) -> Bool {
+        guard phase == .failSafe, let seen = state.headlessTwoUnitsStoodDownAt,
+              let now = state.headlessUnitBReport(tb), now.present, now != seen else { return false }
+        state.headlessTwoUnitsStoodDownAt = now
+        return true
+    }
+
+    /// Two units restored and idle: the driver set unit B up again (unit B
+    /// was switched off and on, which unit A's recovery count does not
+    /// show). Its generation moved since the units were confirmed.
+    ///
+    /// Or unit B's part of the last recovery was not all written (a write
+    /// failed): tried again after `unitBRetryPause`, at most `unitBRetries`
+    /// times for the same set-up of unit B.
+    private func unitBReconfigured(_ state: AppState, _ tb: ThunderboltDeviceConnection) -> Bool {
+        guard phase == .ownerIdle, state.usesTwoUnitReplay, let watched = state.headlessUnitBWatchedGeneration,
+              let now = state.headlessUnitBReport(tb), now.present else { return false }
+        if now.generation != watched { return true }
+        guard let retry = unitBRetry, retry.generation == now.generation,
+              retry.attempts <= environment.unitBRetries, ContinuousClock.now >= retry.after else { return false }
+        AppState.restoreNote("two units: unit B's settings were not all written; trying again (\(retry.attempts) of \(environment.unitBRetries))")
+        return true
+    }
+
+    /// Unit B's part still owed after a recovery: when to try again.
+    private var unitBRetry: (generation: UInt32, attempts: Int, after: ContinuousClock.Instant)?
+
+    private func noteUnitBRetry(_ state: AppState, owed: Bool) {
+        guard owed, phase != .failSafe, let generation = state.headlessUnitBWatchedGeneration else {
+            unitBRetry = nil
+            return
+        }
+        let attempts = unitBRetry?.generation == generation ? (unitBRetry?.attempts ?? 0) + 1 : 1
+        unitBRetry = (generation, attempts, ContinuousClock.now + environment.unitBRetryPause)
     }
 
     /// The connection's AudioDeviceID still names a device with the UID it

@@ -132,6 +132,8 @@ struct RestoreAgentTests {
         env.settlePasses = 12
         env.settlePause = .zero
         env.identityWait = .milliseconds(50)
+        env.twoUnitLooks = HeadlessTwoUnitLooks(wait: .milliseconds(300), looks: 3, spacing: .milliseconds(20))
+        env.unitBRetryPause = .milliseconds(50)
         env.appRemoved = { false }
         env.onConsole = onConsole
         env.audioDeviceCurrent = audioDeviceCurrent
@@ -628,6 +630,605 @@ struct RestoreAgentTests {
         #expect(!agent.history.contains(.recovery))
         #expect(driver.sent.count == sent)
         await stop(run)
+    }
+
+    // MARK: Two units (issue 70)
+
+    private let unitBIdentity: UInt64 = 0xF2C0_7002
+    private let layoutB = CardLayout(slot1: .analogADDA16, slot2: .none)
+
+    private func unitBState(generation: UInt32 = 1, valid: [UInt8] = [1, 1]) -> UnitBState {
+        UnitBState(present: true, boardType: [IOCardType.analogADDA16.rawValue, IOCardType.none.rawValue],
+                   boardValid: valid, prefix: 0x42, clockSource: 1, setupFlags: 1, txErrors: 0,
+                   generation: generation)
+    }
+
+    /// A driver running two units at 64 channels. Loop Sync is readable and
+    /// differs from the saved choice, so a Loop Sync restore would write.
+    private func twoUnitDriver(generation: UInt32 = 1) -> FakeThunderboltDriver {
+        let driver = FakeThunderboltDriver()
+        driver.portSelectionOverride = PortSelection.ports1And2.rawValue
+        driver.unitB = unitBState(generation: generation)
+        driver.port2 = SecondPortState(portCount: 2, flags: 0x0F)
+        driver.loopSyncSettings = LoopSyncSettings(enabled: true, master: .a)
+        return driver
+    }
+
+    /// Unit B answers its unique-ID read (0xC0 on port 2) with `id`.
+    private func seedUnitBIdentity(_ driver: FakeThunderboltDriver, _ id: UInt64) {
+        driver.seedRead(command: SymphonyIdentityReader.command, port: ThunderboltUnitBConnection.port,
+                        reply: (0..<8).map { UInt8(truncatingIfNeeded: id >> (56 - 8 * $0)) })
+    }
+
+    /// Unit A's cards read now; unit B found and identified by the agent.
+    private func configureUnitAOnly() -> @MainActor (AppState) -> Void {
+        { state in
+            state.servingDextBuild = .build(140)
+            state.primaryBoardSource = .detected
+            state.secondaryBoardSource = .detected
+        }
+    }
+
+    /// What the window saved and restored for this pair of units (unit A
+    /// `identity` on port 1, unit B `unitB` on port 2): Mixer 1 on unit A's
+    /// Line 1/2, a Loop Sync choice, and the pair recorded as the window
+    /// records it after a two-unit replay (unless `recordPair` is false).
+    private func saveTwoUnitState(unitB: UInt64, recordPair: Bool = true) {
+        UserDefaults.standard.removeObject(forKey: "mixerWideState.migratedTo")
+        UserDefaults.standard.set(true, forKey: ThunderboltInputRoutingMigration.doneKey)
+        LoopSyncSettings(enabled: false, master: .a).save(in: .standard)
+        let state = AppState()
+        let driver = twoUnitDriver()
+        let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                             audioDeviceID: 0, driver: driver)
+        state.device = tb
+        state.connectionMode = .hardware
+        state.transportType = .thunderbolt
+        state.isHardwareInitialized = true
+        state.servingDextBuild = .build(140)
+        state.unitAIdentity = identity
+        state.unitAIdentityState = .known(identity)
+        state.primaryBoardType = layout.slot1
+        state.secondaryBoardType = layout.slot2
+        state.primaryBoardSource = .detected
+        state.secondaryBoardSource = .detected
+        state.unitB = driver.unitB?.info
+        state.unitBDevice = tb.makeUnitBConnection()
+        state.unitBOwner = ObjectIdentifier(tb)
+        state.portSelection.deviceReported(dataSourceID: PortSelection.ports1And2.rawValue, state: nil)
+        state.unitBIdentity = unitB
+        state.unitBIdentityState = .known(unitB)
+        #expect(state.unitBOnCard)
+        state.peripheralRoutingCache(direction: "output").save([16: Set([0])])
+        if recordPair {
+            TwoUnitPairRecord.record(a: identity, b: unitB, productID: tb.identifier.productID, in: .standard)
+        }
+    }
+
+    /// Nothing at all reached the units or the card: no card write, no unit
+    /// write, no Loop Sync, no monitor device.
+    private func nothingWritten(_ driver: FakeThunderboltDriver, _ item: String = "") {
+        #expect(cardWrites(driver.log[...]) == 0, "\(item)")
+        #expect(driver.sent.filter { $0.command != SymphonyIdentityReader.command }.isEmpty, "\(item)")
+        #expect(driver.loopSyncWrites.isEmpty, "\(item)")
+        #expect(driver.monitorDeviceCalls.isEmpty, "\(item)")
+    }
+
+    @Test("two units at 64 channels, the pair the window last set up: FRESH restores both units, the card's 64 routes and both mixers")
+    func twoUnitsMatchedRestoreBoth() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.fresh))
+        #expect(!agent.history.contains(.failSafe))
+        let state = try #require(counter.states.last)
+        #expect(state.usesTwoUnitReplay)
+        #expect(state.unitBIdentity == unitBIdentity)
+        #expect(!state.twoUnitReplayNeeded)
+        #expect(driver.routes.count == 64)
+        #expect(driver.mixerFeeds == [0: 0, 1: 0])
+        let needed = CardWriteLogChecker.required(layout: layout, second: layoutB,
+                                                  routes: state.thunderboltCaptureRoutes(unit: .a),
+                                                  secondRoutes: state.thunderboltCaptureRoutes(unit: .b))
+        #expect(CardWriteLogChecker.violations(driver.log, required: needed) == [])
+        // Unit B's own input table was written (port 2), and Loop Sync
+        // restored once the units were admitted.
+        #expect(driver.sent.contains { $0.command == 0x31 && $0.port == ThunderboltUnitBConnection.port })
+        #expect(driver.loopSyncWrites == [LoopSyncSettings(enabled: false, master: .a)])
+        // Idle: nothing more is written.
+        let mark = driver.sent.count
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(driver.sent.count == mark)
+        await stop(run)
+    }
+
+    @Test("two units: unit B's identity unread, a slot unread, another unit B, unit B changing between looks, ports swapped, another unit A, or no pair recorded: nothing written, not even Loop Sync or the monitor device")
+    func twoUnitsMismatchWritesNothing() async throws {
+        enum Case: CaseIterable { case identityUnread, slotUnread, otherUnitB, unstable, swapped, otherUnitA, noPairRecorded }
+        for item in Case.allCases {
+            let restore = restoringDefaults()
+            defer { restore() }
+            let url = try scratchLock()
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            switch item {
+            case .swapped:
+                // The window set up B on port 1 and A on port 2; now A is on 1.
+                saveTwoUnitState(unitB: unitBIdentity, recordPair: false)
+                TwoUnitPairRecord.record(a: unitBIdentity, b: identity,
+                                         productID: SimulatedDevice.symphonyIO32ch().identifier.productID, in: .standard)
+            case .otherUnitA:
+                saveTwoUnitState(unitB: unitBIdentity, recordPair: false)
+                TwoUnitPairRecord.record(a: 0xF2C0_7055, b: unitBIdentity,
+                                         productID: SimulatedDevice.symphonyIO32ch().identifier.productID, in: .standard)
+            case .noPairRecorded:
+                saveTwoUnitState(unitB: unitBIdentity, recordPair: false)
+            default:
+                saveTwoUnitState(unitB: unitBIdentity)
+            }
+            let driver = twoUnitDriver()
+            switch item {
+            case .identityUnread: driver.refuseRead(command: SymphonyIdentityReader.command, port: ThunderboltUnitBConnection.port)
+            case .slotUnread: driver.unitB = unitBState(valid: [1, 0]); seedUnitBIdentity(driver, unitBIdentity)
+            case .otherUnitB: seedUnitBIdentity(driver, 0xF2C0_7099)
+            default: seedUnitBIdentity(driver, unitBIdentity)
+            }
+            // Unit B set up again by the driver every few ms: never the same twice.
+            let churn = Task.detached {
+                var generation: UInt32 = 1
+                while !Task.isCancelled, item == .unstable {
+                    generation += 1
+                    driver.unitB = UnitBState(present: true, boardType: [IOCardType.analogADDA16.rawValue, IOCardType.none.rawValue],
+                                              boardValid: [1, 1], prefix: 0x42, clockSource: 1, setupFlags: 1,
+                                              txErrors: 0, generation: generation)
+                    try? await Task.sleep(for: .milliseconds(3))
+                }
+            }
+            let agent = makeAgent(driver, lock: url, configure: configureUnitAOnly())
+            let run = Task { await agent.run() }
+            #expect(await until { agent.phase == .failSafe }, "\(item)")
+            try await Task.sleep(for: .milliseconds(150))
+            churn.cancel()
+            nothingWritten(driver, "\(item)")
+            #expect(!agent.history.contains(.fresh), "\(item)")
+            #expect(!agent.history.contains(.recovery), "\(item)")
+            await stop(run)
+        }
+    }
+
+    @Test("two units: unit B set up after the agent stood down is looked at again and restored")
+    func twoUnitsLateUnitB() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        driver.unitB = UnitBState(present: false, boardType: [0, 0], boardValid: [0, 0], prefix: 0,
+                                  clockSource: 0, setupFlags: 0, txErrors: 0, generation: 1)
+        seedUnitBIdentity(driver, unitBIdentity)
+        let agent = makeAgent(driver, lock: url, configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .failSafe })
+        nothingWritten(driver)
+        driver.unitB = unitBState(generation: 2)
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.fresh))
+        #expect(driver.routes.count == 64)
+        await stop(run)
+    }
+
+    /// Restored and idle, then `change` happens to unit B. Returns the
+    /// driver and what was sent from the change on.
+    private func afterRestoreUnitB(_ change: @escaping (FakeThunderboltDriver) -> Void) async throws
+        -> (agent: RestoreAgent, driver: FakeThunderboltDriver, run: Task<Void, Never>, mark: Int, logMark: Int) {
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let url = try scratchLock()
+        let agent = makeAgent(driver, lock: url, configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        let mark = driver.sent.count
+        let logMark = driver.log.count
+        change(driver)
+        return (agent, driver, run, mark, logMark)
+    }
+
+    @Test("two units restored and idle: unit B switched off and on puts back unit B's routing and settings only; unit A and the card are not written")
+    func twoUnitsUnitBPowerCycle() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (agent, driver, run, mark, logMark) = try await afterRestoreUnitB { $0.unitB = self.unitBState(generation: 3) }
+        #expect(await until { agent.history.contains(.recovery) })
+        #expect(await until { agent.phase == .ownerIdle })
+        let sent = driver.sent[mark...]
+        #expect(sent.contains { $0.command == 0x31 && $0.port == ThunderboltUnitBConnection.port }, "unit B's input table written again")
+        #expect(sent.allSatisfy { $0.port == ThunderboltUnitBConnection.port || $0.command == SymphonyIdentityReader.command },
+                "nothing to unit A or the card: \(sent.filter { $0.port != ThunderboltUnitBConnection.port })")
+        #expect(cardWrites(driver.log[logMark...]) == 0)
+        let after = driver.sent.count
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(driver.sent.count == after)
+        await stop(run)
+    }
+
+    @Test("two units restored and idle: unit A's link recovery puts back both units' input routing and settings, never the card's routes or mixers")
+    func twoUnitsUnitARecovery() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (agent, driver, run, mark, logMark) = try await afterRestoreUnitB { driver in
+            driver.simulateLinkRecovery()
+            driver.unitB = self.unitBState(generation: 2)   // the driver set unit B up again too
+        }
+        #expect(await until { agent.history.contains(.recovery) })
+        #expect(await until { agent.phase == .ownerIdle })
+        let sent = driver.sent[mark...]
+        #expect(sent.contains { $0.command == 0x31 && $0.port == ThunderboltUnitBConnection.port })
+        #expect(sent.contains { $0.command == 0x31 && $0.port != ThunderboltUnitBConnection.port })
+        #expect(cardWrites(driver.log[logMark...]) == 0, "\(driver.log[logMark...].filter { if case .driverState = $0 { false } else { true } })")
+        await stop(run)
+    }
+
+    @Test("two units restored and idle: unit B replaced by another unit with the same cards: its ID is read again and nothing is written")
+    func twoUnitsUnitBReplaced() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (agent, driver, run, mark, logMark) = try await afterRestoreUnitB { driver in
+            self.seedUnitBIdentity(driver, 0xF2C0_7099)
+            driver.unitB = self.unitBState(generation: 5)
+        }
+        let monitorMark = driver.monitorDeviceCalls.count
+        #expect(await until { agent.phase == .failSafe })
+        try await Task.sleep(for: .milliseconds(100))
+        // Only its new ID (a read) tells it apart: same cards, same port.
+        #expect(driver.sent[mark...].isEmpty)
+        #expect(driver.monitorDeviceCalls.count == monitorMark, "no monitor-device choice for the other unit")
+        #expect(driver.loopSyncWrites.count == 1, "only the first restore's Loop Sync")
+        #expect(cardWrites(driver.log[logMark...]) == 0)
+        await stop(run)
+    }
+
+    @Test("two units: a yield during the two-unit replay stops it at the next write, both units are unlocked, then nothing")
+    func twoUnitsYieldStopsReplay() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let blockOnce = AgentTestFlag()
+        // The first unit table write (0x31) of the two-unit replay blocks.
+        driver.beforeCommand = { command in
+            guard command.command == 0x31, blockOnce.take() else { return }
+            entered.signal()
+            _ = release.wait(timeout: .now() + 10)
+        }
+        let agent = makeAgent(driver, lock: url, finishLimit: .milliseconds(30), configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        let blocked = await Task.detached { agentTestWait(entered) }.value
+        #expect(blocked)
+        #expect(agent.phase == .fresh)
+        agent.requestYield()
+        let atYield = driver.sent.count
+        // Let go (after the 30 ms finish limit): while the stopped replay
+        // finishes, only its unlock is admitted; any other write is refused.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(throws: DeviceConnectionError.self) {
+            try driver.sendVendorCommand(command: 0x2A, value: 0, payload: Data([1]), port: 0)
+        }
+        release.signal()
+        #expect(await until { agent.phase == .guiOwned || agent.phase == .waitingForLock })
+        let after = driver.sent[atYield...]
+        // The blocked write, then only the unlocks (0xDD), never another setting.
+        #expect(after.filter { $0.command != 0xDD }.count <= 1, "\(after.map(\.command))")
+        #expect(after.contains { $0.command == 0xDD }, "the units were unlocked")
+        #expect(!driver.isConnected)
+        await stop(run)
+    }
+
+    @Test("two units, adopted after the app: nothing written; unit B switched off and on later is put back")
+    func twoUnitsAdoptThenUnitBPowerCycle() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        // A driver that does not report its mixer state: ADOPT.
+        driver.reportsMixerInstance = false
+        let agent = makeAgent(driver, lock: url, configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.adopt))
+        nothingWritten(driver)
+        let mark = driver.sent.count
+        driver.unitB = unitBState(generation: 4)
+        #expect(await until { agent.history.contains(.recovery) })
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(driver.sent[mark...].contains { $0.command == 0x31 && $0.port == ThunderboltUnitBConnection.port })
+        await stop(run)
+    }
+
+    @Test("the window records the pair it restored at 64 channels; the agent never does")
+    func windowRecordsPair() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let product = SimulatedDevice.symphonyIO32ch().identifier.productID
+        UserDefaults.standard.removeObject(forKey: TwoUnitPairRecord.key(productID: product))
+        saveTwoUnitState(unitB: unitBIdentity, recordPair: false)
+        #expect(TwoUnitPairRecord.recorded(productID: product, in: .standard) == nil)
+        // The window's two-unit replay records it.
+        let state = AppState()
+        state.cardMixerCommandGap = .zero
+        state.cardMixerEditQuietWindow = .zero
+        let driver = twoUnitDriver()
+        let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                             audioDeviceID: 0, driver: driver)
+        state.device = tb
+        state.connectionMode = .hardware
+        state.transportType = .thunderbolt
+        state.isHardwareInitialized = true
+        state.servingDextBuild = .build(140)
+        state.unitAIdentity = identity
+        state.primaryBoardType = layout.slot1
+        state.secondaryBoardType = layout.slot2
+        state.primaryBoardSource = .detected
+        state.secondaryBoardSource = .detected
+        state.unitB = driver.unitB?.info
+        state.unitBDevice = tb.makeUnitBConnection()
+        state.unitBOwner = ObjectIdentifier(tb)
+        state.portSelection.deviceReported(dataSourceID: PortSelection.ports1And2.rawValue, state: nil)
+        state.unitBIdentity = unitBIdentity
+        state.twoUnitReplayNeeded = true
+        await state.replayUnitBSettings()
+        #expect(!state.twoUnitReplayNeeded)
+        #expect(TwoUnitPairRecord.matches(a: identity, b: unitBIdentity, productID: product, in: .standard))
+    }
+
+    /// A restore agent's state, made directly (no running agent, whose stop
+    /// would retire the gate), with both units confirmed and admitted at 64
+    /// channels as the agent's FRESH restore admits them.
+    private func admittedHeadlessState(_ driver: FakeThunderboltDriver) async -> (AppState, ThunderboltDeviceConnection) {
+        let state = AppState()
+        state.headlessRestore = true
+        state.cardMixerCommandGap = .zero
+        state.cardMixerEditQuietWindow = .zero
+        let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                             audioDeviceID: 0, driver: driver)
+        driver.connect(audioDeviceID: 0)
+        state.device = tb
+        state.connectionMode = .hardware
+        state.transportType = .thunderbolt
+        state.isHardwareInitialized = true
+        state.servingDextBuild = .build(140)
+        state.unitAIdentity = identity
+        state.unitAIdentityState = .known(identity)
+        state.primaryBoardType = layout.slot1
+        state.secondaryBoardType = layout.slot2
+        state.primaryBoardSource = .detected
+        state.secondaryBoardSource = .detected
+        await state.refreshThunderboltChannelOrder(tb)
+        await state.headlessConfirmTwoUnits(tb, wait: .milliseconds(300), looks: 2, spacing: .milliseconds(10))
+        #expect(state.headlessFailSafeReason(tb) == nil)
+        await state.headlessAdmitTwoUnits(tb)
+        #expect(state.headlessTwoUnitWritesAllowed)
+        // What the admission itself started (Loop Sync, the monitor device).
+        try? await Task.sleep(for: .milliseconds(100))
+        return (state, tb)
+    }
+
+    @Test("two units admitted, then 32 channels, another unit B and 64 again: the admission ends at the change; no card-input replay at 32, no Loop Sync or monitor device for the other unit")
+    func twoUnitsAdmissionEndsOnPortsChange() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let (state, tb) = await admittedHeadlessState(driver)
+        let logMark = driver.log.count
+        let sentMark = driver.sent.count
+        let loopMark = driver.loopSyncWrites.count
+        let monitorMark = driver.monitorDeviceCalls.count
+        // 32 channels: unit B goes.
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        driver.unitB = UnitBState(present: false, boardType: [0, 0], boardValid: [0, 0], prefix: 0,
+                                  clockSource: 0, setupFlags: 0, txErrors: 0, generation: 1)
+        state.applyPortSelection(id: tb.portSelectionID())
+        #expect(!state.headlessTwoUnitWritesAllowed)
+        #expect(state.headlessTwoUnits == nil)
+        // The 64 -> 32 card-input replay runs 100 ms after the change.
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(cardWrites(driver.log[logMark...]) == 0, "no card-input replay at 32")
+        #expect(driver.sent.count == sentMark)
+        // Another unit B with the same cards, then 64 channels again.
+        seedUnitBIdentity(driver, 0xF2C0_7099)
+        driver.unitB = unitBState(generation: 7)
+        driver.portSelectionOverride = PortSelection.ports1And2.rawValue
+        state.applyPortSelection(id: tb.portSelectionID())
+        state.refreshSecondPortState()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(state.unitB != nil, "unit B followed")
+        #expect(!state.headlessTwoUnitWritesAllowed)
+        #expect(driver.loopSyncWrites.count == loopMark, "no Loop Sync for the other unit")
+        #expect(driver.monitorDeviceCalls.count == monitorMark, "no monitor device for the other unit")
+        #expect(cardWrites(driver.log[logMark...]) == 0)
+        #expect(driver.sent.count == sentMark)
+    }
+
+    @Test("two units admitted, then the driver sets unit B up again with the same cards: the admission ends and the monitor device is not chosen again")
+    func twoUnitsAdmissionEndsOnUnitBGeneration() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let (state, _) = await admittedHeadlessState(driver)
+        let monitorMark = driver.monitorDeviceCalls.count
+        let loopMark = driver.loopSyncWrites.count
+        driver.unitB = unitBState(generation: 9)
+        state.refreshSecondPortState()
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(!state.headlessTwoUnitWritesAllowed)
+        #expect(state.headlessTwoUnits == nil)
+        #expect(driver.monitorDeviceCalls.count == monitorMark)
+        #expect(driver.loopSyncWrites.count == loopMark)
+    }
+
+    @Test("two units: unit B's own saved settings (its prefix) are sent to it on port 2, from its store bound to its ID")
+    func twoUnitsUnitBSavedSettingsSent() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        DeviceSettingsStore(defaults: .standard, productID: SimulatedDevice.symphonyIO32ch().identifier.productID,
+                            unit: .b, identity: unitBIdentity, allowLegacyMigration: false)
+            .record(.string("C"), for: PropertyAddress(selector: .prefix))
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let counter = Counter()
+        let agent = makeAgent(driver, lock: url, counter: counter, configure: configureUnitAOnly())
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        #expect(agent.history.contains(.fresh))
+        let prefix = ThunderboltDeviceConnection.prefixCommand
+        #expect(driver.sent.contains { $0.command == prefix && $0.port == ThunderboltUnitBConnection.port && $0.payload == [0x43] },
+                "\(driver.sent.filter { $0.port == ThunderboltUnitBConnection.port }.map(\.command))")
+        #expect(counter.states.last?.unitBPeripheralPrefix == "C")
+        await stop(run)
+    }
+
+    @Test("the window's two-unit replay for a unit B generation the driver has left sends nothing")
+    func replayPinnedToUnitBGeneration() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let state = AppState()
+        state.cardMixerCommandGap = .zero
+        state.cardMixerEditQuietWindow = .zero
+        let driver = twoUnitDriver(generation: 2)
+        let tb = ThunderboltDeviceConnection(identifier: SimulatedDevice.symphonyIO32ch().identifier,
+                                             audioDeviceID: 0, driver: driver)
+        driver.connect(audioDeviceID: 0)
+        state.device = tb
+        state.connectionMode = .hardware
+        state.transportType = .thunderbolt
+        state.isHardwareInitialized = true
+        state.servingDextBuild = .build(140)
+        state.unitAIdentity = identity
+        state.primaryBoardType = layout.slot1
+        state.secondaryBoardType = layout.slot2
+        state.primaryBoardSource = .detected
+        state.secondaryBoardSource = .detected
+        state.unitB = driver.unitB?.info
+        state.unitBDevice = tb.makeUnitBConnection()
+        state.unitBOwner = ObjectIdentifier(tb)
+        state.portSelection.deviceReported(dataSourceID: PortSelection.ports1And2.rawValue, state: nil)
+        state.unitBIdentity = unitBIdentity
+        await state.refreshThunderboltChannelOrder(tb)
+        let mark = driver.sent.count
+        let logMark = driver.log.count
+        state.twoUnitReplayNeeded = true
+        await state.replayUnitBSettings(expectedUnitBGeneration: 1)
+        #expect(state.twoUnitReplayNeeded, "not run")
+        #expect(driver.sent.count == mark)
+        #expect(cardWrites(driver.log[logMark...]) == 0)
+        // Control: the generation it is at now runs it.
+        await state.replayUnitBSettings(expectedUnitBGeneration: 2)
+        #expect(!state.twoUnitReplayNeeded)
+        #expect(driver.sent.count > mark)
+    }
+
+    @Test("Loop Sync restored for the confirmed unit B only: a driver that has set unit B up again is not written")
+    func loopSyncPinnedToUnitBGeneration() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let (state, _) = await admittedHeadlessState(driver)
+        driver.loopSyncSettings = LoopSyncSettings(enabled: true, master: .a)
+        let mark = driver.loopSyncWrites.count
+        driver.unitB = unitBState(generation: 5)
+        await state.refreshLoopSync(restoring: true, expectedUnitBGeneration: 1)
+        #expect(driver.loopSyncWrites.count == mark)
+        driver.unitB = unitBState(generation: 1)
+        await state.refreshLoopSync(restoring: true, expectedUnitBGeneration: 1)
+        #expect(driver.loopSyncWrites.count == mark + 1, "control: the confirmed generation is written")
+    }
+
+    @Test("two units restored and idle: a unit-B-only recovery that failed is tried again")
+    func twoUnitsUnitBRecoveryRetried() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let failOnce = AgentTestFlag()
+        let (agent, driver, run, mark, _) = try await afterRestoreUnitB { driver in
+            driver.shouldFail = { command in
+                command.command == 0x31 && command.port == ThunderboltUnitBConnection.port && failOnce.take()
+            }
+            driver.unitB = self.unitBState(generation: 3)
+        }
+        #expect(await until { self.count(agent, .recovery) >= 2 })
+        #expect(await until { agent.phase == .ownerIdle })
+        let written = driver.sent[mark...].filter { $0.command == 0x31 && $0.port == ThunderboltUnitBConnection.port }
+        #expect(!written.isEmpty, "unit B's input table written on the second try")
+        let after = driver.sent.count
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(driver.sent.count == after, "no more tries once written")
+        await stop(run)
+    }
+
+    @Test("two units: stood down with unit B absent, then looked at again when it appears: the Mac's output is switched back once, not again")
+    func twoUnitsReevaluationSwitchesOutputOnce() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveTwoUnitState(unitB: unitBIdentity)
+        let driver = twoUnitDriver()
+        seedUnitBIdentity(driver, unitBIdentity)
+        let output = FakeMacOutput()
+        output.current = symphonyUID
+        windowMovedOutputOnUnplug(driver, output)
+        #expect(outputMarker() != nil)
+        driver.unitB = UnitBState(present: false, boardType: [0, 0], boardValid: [0, 0], prefix: 0,
+                                  clockSource: 0, setupFlags: 0, txErrors: 0, generation: 1)
+        let present = AgentConsoleFlag(false)
+        let agent = makeAgent(driver, lock: url, present: { present.value }, configure: configureUnitAOnly(),
+                              output: output)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .noDriver })
+        driver.simulateDriverRestart()
+        present.value = true
+        agent.noteDriverEvent()
+        #expect(await until { agent.phase == .failSafe })
+        #expect(await until { output.sets == [symphonyUID] })
+        driver.unitB = unitBState(generation: 2)
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.fresh) })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(output.sets == [symphonyUID], "once")
+        await stop(run)
+    }
+
+    @Test("one unit: the plans and the single-unit steps are unchanged")
+    func singleUnitPlansUnchanged() {
+        #expect(HeadlessRestorePlan.fresh.steps == [.launchRestore, .volumeKeysOutput, .vbus])
+        #expect(HeadlessRestorePlan.recovery.steps == [.deviceSettings, .inputRoutingOnly])
+        #expect(HeadlessRestorePlan.freshTwoUnits.steps == [.launchRestore, .twoUnitReplay, .volumeKeysOutput, .vbus])
+        #expect(HeadlessRestorePlan.recoveryTwoUnits.steps == [.deviceSettings, .inputRoutingOnly, .unitBSettings])
+        #expect(HeadlessRestorePlan.unitBRecovery.steps == [.unitBSettings])
     }
 
     // MARK: Hand-over
@@ -2344,11 +2945,15 @@ struct RestoreAgentTests {
         await stop(run)
     }
 
-    @Test("the production bounds: the agent finishes for at most 25 s, the window waits at most 30 s from the answer")
+    @Test("the production bounds: the agent finishes for at most 22 s and a stopped two-unit replay's unlock 2 s more, well inside the window's 30 s from the answer")
     func productionFinishBounds() {
-        #expect(RestoreAgent.Environment().finishBeforeYieldLimit == .seconds(25))
+        let env = RestoreAgent.Environment()
+        #expect(env.finishBeforeYieldLimit == .seconds(22))
+        #expect(env.twoUnitUnlockLimit == .seconds(2))
         #expect(RestoreOwnershipLock.AppHandOver().finishWait == .seconds(30))
-        #expect(RestoreAgent.Environment().finishBeforeYieldLimit < RestoreOwnershipLock.AppHandOver().finishWait)
+        // At least 5 s left for the drain and closing the connection.
+        #expect(env.finishBeforeYieldLimit + env.twoUnitUnlockLimit + .seconds(5)
+                <= RestoreOwnershipLock.AppHandOver().finishWait)
         #expect(RestoreOwnershipLock.finishingNotificationName == "com.danielraffel.maestro.restore.finishing")
     }
 

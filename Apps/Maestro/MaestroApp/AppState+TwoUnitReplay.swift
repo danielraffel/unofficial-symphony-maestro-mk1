@@ -53,7 +53,7 @@ extension AppState {
     }
 
     @MainActor
-    func replayUnitBSettings() async {
+    func replayUnitBSettings(expectedUnitBGeneration: UInt32? = nil) async {
         guard usesTwoUnitReplay, twoUnitReplayNeeded, !twoUnitReplayRunning,
               !recallInFlight, Date() >= twoUnitRetryAfter,
               !twoUnitSleeping, connectionMode == .hardware, isHardwareInitialized,
@@ -70,6 +70,9 @@ extension AppState {
         let link = await Task.detached(priority: .utility) { tb.linkState() }.value
         let bGeneration = await Task.detached(priority: .utility) { tb.readUnitBState()?.generation }.value
         guard device === tb, unitBDevice === b, let link, let bGeneration else { return }
+        // The restore agent's replay is for the unit B it matched: one the
+        // driver has set up again since is not written (issue 70).
+        if let expectedUnitBGeneration, bGeneration != expectedUnitBGeneration { return }
         applyPhantomObservations(link)
         // Deferred mixer edits and routes up to here are in the plan (it is
         // built from the stores). The connection sends the card's part in the
@@ -88,6 +91,8 @@ extension AppState {
         let sendsResetDefaults = plan.consumesRoutingReset && !twoUnitResetDefaultsLanded(tb: tb, b: b)
         let replayDeferral = self.replayDeferral
         let recallEpoch = replayDeferral.currentEpoch()
+        // The restore agent letting go stops it at the next write (issue 70).
+        let agentStop = headlessWriteStop
         twoUnitReplayNeeded = false
         do {
             try await Task.detached(priority: .utility) {
@@ -95,6 +100,7 @@ extension AppState {
                                       unitBGeneration: bGeneration,
                                       shouldContinue: {
                                           replayDeferral.isValid(recallEpoch) && edits.isCurrent(editGeneration)
+                                              && !agentStop.isStopped
                                       }, progress: progress)
             }.value
             guard device === tb, unitBDevice === b else { return }
@@ -104,6 +110,10 @@ extension AppState {
                 speakerOutputMode = mode
             }
             refreshUnitBNamingFromSaved()
+            // The pair the restore agent may restore with Maestro closed.
+            if !headlessRestore, let a = unitAIdentity, let bID = unitBIdentity {
+                TwoUnitPairRecord.record(a: a, b: bID, productID: tb.identifier.productID, in: stateDefaults)
+            }
             invalidateThunderboltInputMeterMap()
             symphonyCardInputNamingRevision += 1
             symphonyCardInputEdits = symphonyCardInputStore?.load() ?? [:]

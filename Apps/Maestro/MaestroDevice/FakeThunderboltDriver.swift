@@ -356,7 +356,13 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
         }
     }
 
-    public func setMonitorDevice(_ unit: DeviceUnit) -> Bool { true }
+    /// Every monitor-device choice asked of the driver (selector 14), in order.
+    public var monitorDeviceCalls: [DeviceUnit] { lock.withLock { monitorDevices } }
+    private var monitorDevices: [DeviceUnit] = []
+    public func setMonitorDevice(_ unit: DeviceUnit) -> Bool {
+        lock.withLock { monitorDevices.append(unit) }
+        return true
+    }
     public func setMonitorOutput(_ output: KeyboardVolumeOutput, unit: DeviceUnit) -> Bool {
         lock.withLock {
             guard connected, acceptsMonitorOutput else { return false }
