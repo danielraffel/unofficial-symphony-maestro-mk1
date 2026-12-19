@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.55</title>
+      <pubDate>Sat, 19 Dec 2026 00:44:40 GMT</pubDate>
+      <sparkle:version>0.9.55</sparkle:version>
+      <sparkle:shortVersionString>0.9.55</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.55</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+Two USB fixes from testing, a note on the clock, and a clearer Master label in the Mixer. Both the Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **USB: a Symphony that was on while the Mac started could show as disconnected** until it was switched off and on. The USB helper starts with the Mac and could open the Symphony while macOS was still setting it up, which stopped macOS from finishing, so the Symphony's audio device never appeared. The helper now waits until macOS has set the Symphony up before opening it.
+- **USB: a headphone could play the wrong source, or nothing, until its Output Source was chosen again.** When this Mac had no Output Source saved for a headphone (after a new installation of macOS, for example), Maestro left the headphone on USB 1-2 while the Output page showed the source stored in the Symphony. Maestro now follows the source stored in the Symphony in that case, at every connection, as Apogee's software did. Choosing a source on the Output page still saves it on this Mac.
+
+### Changed
+
+- **Device Settings › Clock: an info button beside Clock Source** says which clock sources each connection offers. Over USB it is Internal only, as in Apogee's software, so Clock Source now shows Internal as text instead of a menu with one entry. Help › Clock says the same, and that an audio application with a session open, such as Logic, keeps the Symphony at its session's sample rate.
+- **Mixer: the label under Master names every output its mixer plays out of.** It shows the first, with "+ more" when there are others, and its tooltip lists them. It said "None" when the mixer fed no output and showed only the first output otherwise, as in Apogee's software; it now says "No output". It is still a label: outputs are chosen in Output Routing.
+- **The numbers on meter and fader scales use the same type as the level readouts**, so a 0 on a scale no longer looks different from the 0 below it.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.55/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="5CQTO2iFaINOiAtSJpDY4DLo0jkJaht2Xs7/BzwBAA6FbJUkvmTeGOho8TPVpyxnRK1yL8uQyjbSHsrLC6/7Bg==" length="7663676" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.54</title>
       <pubDate>Fri, 18 Dec 2026 10:01:31 GMT</pubDate>
       <sparkle:version>0.9.54</sparkle:version>
@@ -2595,6 +2620,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 5IofLW2zfLyx47bWE70kfiAO5RKhVKq3bs+6prY8OmQn/O1TsqWCS2SQeHhGck1uEvx5PqQpQGpee58PLRV2AA==
-length: 272732
+edSignature: gvnEKmXTEx0xbvnq6IHRteE8WtEpKOBVKExXCPlmnSVEqYrcVR3RyVAyhIUqJo0PmnwCJoKZYTR0DBqMSsuxBw==
+length: 275737
 -->
