@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.57 (beta)
+
+Small display fixes. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Changed
+
+- With no device connected, the sidebar now says "No device", in sentence case like Maestro's other labels.
+- The Speaker format menu is a little wider (the Speaker Select 1, 2 and 3 buttons are slightly narrower), so its arrows no longer overlap "Stereo (Out 1-2)" when the pointer is over it.
+- With tooltips turned off in Preferences, controls no longer carry an empty tooltip. Double-clicking a knob to type a level could briefly flash an empty tooltip box.
+
 ## 0.9.56 (beta)
 
 One USB fix: opening Maestro could briefly silence an output fed by a mixer. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.

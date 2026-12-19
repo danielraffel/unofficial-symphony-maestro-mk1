@@ -564,7 +564,7 @@ struct SidebarView: View {
                         HStack {
                             Image(systemName: "hifispeaker.slash")
                                 .foregroundStyle(.secondary)
-                            Text("No Device")
+                            Text("No device")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                         }

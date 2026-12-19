@@ -1069,7 +1069,9 @@ struct AudioOutputControlsView: View {
 
             // Analog Out Format below the knob, Speaker Select pills inline
             // to its right — the original's arrangement.
-            HStack(spacing: 3) {
+            // Tight spacing and narrow Speaker Select pills leave the format
+            // menu room for "Stereo (Out 1-2)" clear of its hover chevron.
+            HStack(spacing: 2) {
                 PillMenu(
                     text: speakerConfigLabels.first(where: { $0.0 == speakerConfig })?.1
                         ?? speakerConfigLabels.first?.1 ?? "Line",
@@ -1296,7 +1298,7 @@ struct AudioOutputControlsView: View {
         } label: {
             Text("\(index + 1)")
                 .font(.system(size: 9, weight: .medium))
-                .frame(width: 16, height: 18)
+                .frame(width: 14, height: 18)
                 .background(RoundedRectangle(cornerRadius: 4)
                     .fill(isOn ? Color.green.opacity(0.25) : Color.gray.opacity(0.15)))
                 .overlay(RoundedRectangle(cornerRadius: 4)

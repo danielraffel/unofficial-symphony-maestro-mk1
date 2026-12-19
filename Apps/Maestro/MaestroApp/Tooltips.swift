@@ -12,10 +12,16 @@ struct MaestroHelpModifier: ViewModifier {
 
     let text: String
 
-    // An empty help string shows no tooltip. Keeping one view structure means
-    // toggling the preference never rebuilds controls or resets their state.
+    // With tooltips off, or no text, the control has no help at all. An empty
+    // help string may still leave a tooltip region, and a view appearing under the
+    // pointer (a knob's type-in field after a double-click) could flash an
+    // empty tooltip. Switching the preference redraws the controls once.
     func body(content: Content) -> some View {
-        content.help(showTooltips ? text : "")
+        if showTooltips, !text.isEmpty {
+            content.help(text)
+        } else {
+            content
+        }
     }
 }
 
