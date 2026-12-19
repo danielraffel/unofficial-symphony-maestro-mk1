@@ -198,7 +198,7 @@ struct DeviceSettingsView: View {
     @State private var programmaticRate: Double?
     /// Pickers the last load changed, so their onChange knows the change came
     /// from the read, not the user (as `programmaticRate`).
-    @State private var loadedByRead: Set<String> = []
+    @State private var loadedByRead: [String: AnyHashable] = [:]
 
     // MARK: Shared
 
@@ -1035,9 +1035,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Bank 1 Source", selection: $meterBank1Source, choices: meterSourceOptions)
                 .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
                 .onChange(of: meterBank1Source) { _, newValue in
-                    // The load set it (`loadedByRead`); not the user's choice. Checked
-                    // first, so the mark never outlives the change it belongs to.
-                    guard loadedByRead.remove("bank1") == nil else { return }
+                    // The load set this value (`loadedByRead`); not the user's choice. A
+                    // different value is, even if a mark was left behind. Checked first.
+                    guard loadedByRead.removeValue(forKey: "bank1") != AnyHashable(newValue) else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.metersShowInput, element: 1, value: .uint32(newValue))
@@ -1047,9 +1047,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Bank 2 Source", selection: $meterBank2Source, choices: meterSourceOptions)
                 .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
                 .onChange(of: meterBank2Source) { _, newValue in
-                    // The load set it (`loadedByRead`); not the user's choice. Checked
-                    // first, so the mark never outlives the change it belongs to.
-                    guard loadedByRead.remove("bank2") == nil else { return }
+                    // The load set this value (`loadedByRead`); not the user's choice. A
+                    // different value is, even if a mark was left behind. Checked first.
+                    guard loadedByRead.removeValue(forKey: "bank2") != AnyHashable(newValue) else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.metersShowInput, element: 2, value: .uint32(newValue))
@@ -1059,9 +1059,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Peak Hold", selection: $peakHoldMode, choices: peakHoldOptions)
                 .maestroHelp("How long peak indications are held, on Maestro's meters and the Symphony's front panel.")
                 .onChange(of: peakHoldMode) { _, newValue in
-                    // The load set it (`loadedByRead`); not the user's choice. Checked
-                    // first, so the mark never outlives the change it belongs to.
-                    guard loadedByRead.remove("peak") == nil else { return }
+                    // The load set this value (`loadedByRead`); not the user's choice. A
+                    // different value is, even if a mark was left behind. Checked first.
+                    guard loadedByRead.removeValue(forKey: "peak") != AnyHashable(newValue) else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.peakHoldMode, value: .uint32(newValue))
@@ -1071,9 +1071,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Over Hold", selection: $overHoldMode, choices: overHoldOptions)
                 .maestroHelp("How long over indications are held, on Maestro's meters and the Symphony's front panel.")
                 .onChange(of: overHoldMode) { _, newValue in
-                    // The load set it (`loadedByRead`); not the user's choice. Checked
-                    // first, so the mark never outlives the change it belongs to.
-                    guard loadedByRead.remove("over") == nil else { return }
+                    // The load set this value (`loadedByRead`); not the user's choice. A
+                    // different value is, even if a mark was left behind. Checked first.
+                    guard loadedByRead.removeValue(forKey: "over") != AnyHashable(newValue) else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.oversHoldMode, value: .uint32(newValue))
@@ -1197,9 +1197,9 @@ struct DeviceSettingsView: View {
                 }
             }
             .onChange(of: peripheralPrefix) { _, newValue in
-                // The load set it (`loadedByRead`); not the user's choice. Checked
-                // first, so the mark never outlives the change it belongs to.
-                guard loadedByRead.remove("prefix") == nil else { return }
+                // The load set this value (`loadedByRead`); not the user's choice. A
+                // different value is, even if a mark was left behind. Checked first.
+                guard loadedByRead.removeValue(forKey: "prefix") != AnyHashable(newValue) else { return }
                 guard !isLoading else { return }
                 appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(newValue)
                 Task { await writeProperty(.prefix, value: .string(newValue)) }
@@ -1757,9 +1757,9 @@ struct DeviceSettingsView: View {
             // Each value the read changes is marked, so its picker's onChange
             // does not send it back to the unit: the loading flag may already
             // be down when that onChange runs.
-            func load<T: Equatable>(_ key: String, _ current: inout T, _ value: T) {
+            func load<T: Hashable>(_ key: String, _ current: inout T, _ value: T) {
                 guard current != value else { return }
-                loadedByRead.insert(key)
+                loadedByRead[key] = AnyHashable(value)
                 current = value
             }
             load("bank1", &meterBank1Source, bank1)

@@ -33,7 +33,11 @@ struct RestoreNoteDelayTests {
         let state = state()
         state.restoreStatusNote = PortStatusMessage.restoringMixerAndRouting
         state.scheduleRestoreNote()
-        try? await Task.sleep(for: .milliseconds(300))
+        #expect(!state.restoreNoteShown)
+        // Under a loaded test run the task can be late: wait for it, bounded.
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while !state.restoreNoteShown, clock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
         #expect(state.endpointStatusMessage == PortStatusMessage.restoringMixerAndRouting)
         state.restoreStatusNote = nil
         state.scheduleRestoreNote()

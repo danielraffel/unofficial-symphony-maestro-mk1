@@ -127,7 +127,7 @@ struct SettingsPagesTests {
             // and the picker's onChange checks the mark before anything else.
             let start = try #require(view.range(of: ".onChange(of: \(value)) { _, newValue in"))
             let body = view[start.upperBound...].prefix(400)
-            let mark = try #require(body.range(of: "guard loadedByRead.remove(\"\(key)\") == nil else { return }"))
+            let mark = try #require(body.range(of: "guard loadedByRead.removeValue(forKey: \"\(key)\") != AnyHashable(newValue) else { return }"))
             let loading = try #require(body.range(of: "guard !isLoading else { return }"))
             #expect(mark.lowerBound < loading.lowerBound)
         }
