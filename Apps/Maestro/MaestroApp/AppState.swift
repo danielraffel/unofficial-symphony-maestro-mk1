@@ -2487,6 +2487,9 @@ final class AppState: @unchecked Sendable {
                              supportsSearch: supportsSearch)
         if model != portSelection {
             if model.selection != portSelection.selection {
+                // The restore agent's two units are matched again before
+                // anything follows unit B (and no 64 -> 32 replay below).
+                headlessRevokeTwoUnits("the Ports setting changed")
                 twoUnitReplayNeeded = model.selection == .ports1And2
                 (unitBDevice as? ThunderboltUnitBConnection)?.invalidate()
                 applyUnitB(nil, from: nil, confirmedAbsent: model.selection == .port1)
@@ -3555,6 +3558,10 @@ final class AppState: @unchecked Sendable {
     /// Issue 70, two units: both units as the agent saw them the same on
     /// separate looks (`headlessConfirmTwoUnits`), for this connection.
     @ObservationIgnored var headlessTwoUnits: (connection: ObjectIdentifier, match: HeadlessTwoUnitMatch)?
+    /// Unit B's generation when the two units were last confirmed. Kept when
+    /// the admission ends (`headlessRevokeTwoUnits`), so the agent still
+    /// sees that the driver has set unit B up since (`unitBReconfigured`).
+    @ObservationIgnored var headlessUnitBWatchedGeneration: UInt32?
     /// Unit B as the driver reported it when the agent last stood down at 64
     /// channels: a change from this is worth one more look.
     @ObservationIgnored var headlessTwoUnitsStoodDownAt: HeadlessUnitBReport?

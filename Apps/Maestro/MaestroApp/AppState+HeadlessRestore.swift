@@ -267,6 +267,7 @@ extension AppState {
                                  spacing: Duration, poll: Duration = .milliseconds(250),
                                  stop: () -> Bool = { false }) async {
         headlessTwoUnits = nil
+        headlessUnitBWatchedGeneration = nil
         headlessTwoUnitWritesAllowed = false
         applyPortSelection(id: tb.portSelectionID())
         let clock = ContinuousClock()
@@ -290,23 +291,49 @@ extension AppState {
             }
         }
         headlessTwoUnits = (ObjectIdentifier(tb), first)
+        headlessUnitBWatchedGeneration = first.unitBGeneration
         Self.restoreNote("two units: unit A \(String(first.unitA, radix: 16)) and unit B \(String(first.unitB, radix: 16)) the same on \(max(looks, 2)) looks")
     }
 
-    /// The gate passed: unit B's ID is the one read, and from here on the
-    /// writes that follow unit B (Loop Sync, the monitor device, its names)
-    /// are allowed, as in the window.
+    /// The gate passed: unit B's ID is the one read, its own saved settings
+    /// are the ones kept under that ID, and from here on the writes that
+    /// follow unit B (Loop Sync, the monitor device, its names) are
+    /// allowed, as in the window.
+    ///
+    /// Unit B's settings store is bound as the window binds it
+    /// (`completeUnitIdentity`), but never from a copy kept before units had
+    /// IDs (`allowLegacyMigration: false`): the window has set this pair up
+    /// (`TwoUnitPairRecord`), so unit B's settings already sit under its ID.
     @MainActor
-    func headlessAdmitTwoUnits(_ tb: ThunderboltDeviceConnection) {
-        guard usesTwoUnitReplay, let match = headlessTwoUnits?.match else { return }
+    func headlessAdmitTwoUnits(_ tb: ThunderboltDeviceConnection) async {
+        guard usesTwoUnitReplay, let match = headlessTwoUnits?.match,
+              let b = unitBDevice as? ThunderboltUnitBConnection else { return }
         if unitBIdentity != match.unitB {
             invalidateUnitBIdentity()
             unitBIdentityState = .known(match.unitB)
         }
         unitBIdentityAttempted = true
+        let prefix = await b.settingsStore.resolveIdentity(productID: tb.identifier.productID, unit: .b,
+                                                           identity: match.unitB, allowLegacyMigration: false)
+        // Still the units confirmed: the admission ends at any change meanwhile.
+        guard device === tb, unitBDevice === b, headlessTwoUnits?.match == match else { return }
+        unitBPeripheralPrefix = prefix.map(CardLayout.peripheralPrefix) ?? unitBPeripheralPrefix
         headlessTwoUnitWritesAllowed = true
         refreshUnitBNamingFromSaved()
         refreshSecondPortState()
+    }
+
+    /// The units admitted are no longer known to be the ones there: unit B
+    /// went, was made again, the driver set it up again, or the Ports
+    /// setting changed. The writes that follow unit B wait until the agent
+    /// matches the two units again (`headlessTwoUnitHold`); the agent's
+    /// replays are refused until then (`headlessTwoUnitRefusal`). Nothing in
+    /// the window.
+    func headlessRevokeTwoUnits(_ why: String) {
+        guard headlessRestore, headlessTwoUnits != nil || headlessTwoUnitWritesAllowed else { return }
+        headlessTwoUnits = nil
+        headlessTwoUnitWritesAllowed = false
+        Self.restoreNote("two units: \(why); nothing more follows unit B until they are matched again")
     }
 
     /// Before each two-unit write pass: the units are still the admitted ones
@@ -320,7 +347,7 @@ extension AppState {
             return false
         }
         guard let match = headlessTwoUnits?.match else { return false }
-        if loopSyncNeedsRestore { await refreshLoopSync(restoring: true) }
+        if loopSyncNeedsRestore { await refreshLoopSync(restoring: true, expectedUnitBGeneration: match.unitBGeneration) }
         guard device === tb else { return false }
         await replayUnitBSettings(expectedUnitBGeneration: match.unitBGeneration)
         return true
@@ -340,7 +367,7 @@ extension AppState {
         }
         guard let match = headlessTwoUnits?.match, let b = unitBDevice as? ThunderboltUnitBConnection,
               let layoutB = unitBLayout else { return false }
-        if loopSyncNeedsRestore { await refreshLoopSync(restoring: true) }
+        if loopSyncNeedsRestore { await refreshLoopSync(restoring: true, expectedUnitBGeneration: match.unitBGeneration) }
         guard device === tb, unitBDevice === b else { return false }
         var plan = makeTwoUnitReplay(tb: tb, b: b, layoutB: layoutB)
         plan.units = [.b]
@@ -538,10 +565,15 @@ extension AppState {
         headlessWriteStop.stop()
         headlessStopRecordingMonitorChanges()
         // A two-unit replay in flight stops at its next write and then
-        // unlocks the units; the gate is retired once it has
-        // (`headlessFinishTwoUnitReplay`, then the agent's drain), so the
-        // unlock is not refused and no unit is left locked.
-        if !twoUnitReplayRunning, !headlessUnitBReplayRunning { device?.hardwareWriteGate?.retire() }
+        // unlocks the units. Until it has (`headlessFinishTwoUnitReplay`,
+        // then the agent's drain retires the gate), the gate admits that
+        // unlock and nothing else (`HardwareWriteGate.close`), so no unit is
+        // left locked and no other write goes out meanwhile.
+        if twoUnitReplayRunning || headlessUnitBReplayRunning {
+            device?.hardwareWriteGate?.close()
+        } else {
+            device?.hardwareWriteGate?.retire()
+        }
         stopThunderboltHealthCheck()
         cardMixerRestoreRun?.task.cancel()
     }

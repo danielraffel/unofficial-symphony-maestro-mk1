@@ -123,7 +123,9 @@ public struct TwoUnitReplay: Sendable {
                 }
                 do {
                     try cleanupValidate()
-                    ready = try unlock(unit)
+                    // Admitted by a closing write gate too (the restore agent
+                    // letting go waits for this unlock, nothing else).
+                    ready = try HardwareWriteGate.$isCleanup.withValue(true) { try unlock(unit) }
                 } catch { if failure == nil { failure = error } }
                 if ready { break }
                 if attempt < 9 { delay() }

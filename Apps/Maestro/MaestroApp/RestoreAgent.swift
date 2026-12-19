@@ -77,9 +77,19 @@ final class RestoreAgent {
         var yieldHoldOff: Duration = .seconds(2)
         /// A yield asked for during a FRESH or RECOVERY restore waits for the
         /// restore to end, at most this long (FRESH takes 14-15 s on the
-        /// unit); then it is let go as any other yield. Below the app's wait
+        /// unit); then it is let go as any other yield. With
+        /// `twoUnitUnlockLimit` after it, well below the app's wait
         /// (`AppHandOver.finishWait`, 30 s), so the agent lets go first.
-        var finishBeforeYieldLimit: Duration = .seconds(25)
+        var finishBeforeYieldLimit: Duration = .seconds(22)
+        /// Letting go during a two-unit replay: how long the stopped replay
+        /// may take to send the units' unlock (the only write still
+        /// admitted, `HardwareWriteGate.close`) before the gate is retired.
+        var twoUnitUnlockLimit: Duration = .seconds(2)
+        /// A unit-B-only recovery that did not write all of unit B's part
+        /// (a write failed) is tried again this long after, at most
+        /// `unitBRetries` times for the same set-up of unit B.
+        var unitBRetryPause: Duration = .seconds(5)
+        var unitBRetries = 5
         /// A yield asked for while the unit is off (or its device not yet
         /// found) waits at most this long for one look at the driver: if a
         /// restore is due and the unit is live, it runs as above; otherwise
@@ -305,7 +315,7 @@ final class RestoreAgent {
 
     private func completeYield(then next: Phase) async {
         // A two-unit write told to stop ends with its unlock first.
-        await state?.headlessFinishTwoUnitReplay(limit: .seconds(5))
+        await state?.headlessFinishTwoUnitReplay(limit: environment.twoUnitUnlockLimit)
         if let gate = connection?.hardwareWriteGate {
             // Never release with a write of ours still in the driver: wait
             // for it however long it takes. The app ends this process if it
@@ -533,6 +543,7 @@ final class RestoreAgent {
     }
 
     private func closeConnection() {
+        unitBRetry = nil
         state?.headlessStopWriting()
         connection?.closeDextClient()
         connection = nil
@@ -699,7 +710,7 @@ final class RestoreAgent {
             return true
         }
         remember()
-        state.headlessAdmitTwoUnits(tb)
+        await state.headlessAdmitTwoUnits(tb)
         // No stamp while the restore runs: a hand-over or an end partway
         // leaves none (`HardwareOwnerStamp`). The driver state it starts on
         // is the only one it may stamp.
@@ -783,6 +794,7 @@ final class RestoreAgent {
             if let reason = state.headlessFailSafeReason(tb) {
                 AppState.restoreNote("adopted two units; a later power cycle of unit B is left for the app: \(reason)")
                 state.headlessTwoUnits = nil
+                state.headlessUnitBWatchedGeneration = nil
             }
             // Matched: kept for `unitBReconfigured`; admitted (and written)
             // only by a later recovery.
@@ -819,7 +831,7 @@ final class RestoreAgent {
         // when the recovery completes (`stampAfterRecovery`).
         let prior = ownership?.readStamp().stamp
         ownership?.writeStamp(nil)
-        state.headlessAdmitTwoUnits(tb)
+        await state.headlessAdmitTwoUnits(tb)
         let twoUnits = state.usesTwoUnitReplay
         let plan: HeadlessRestorePlan = !twoUnits ? .recovery : unitBOnly ? .unitBRecovery : .recoveryTwoUnits
         state.headlessUnitBWritten = false
@@ -828,6 +840,7 @@ final class RestoreAgent {
         let ran = await state.runHeadlessPlan(plan, on: tb, stop: { [unowned self] in self.yielding })
         guard !yielding else { return }
         let completed = ran == plan.steps && (!plan.steps.contains(.unitBSettings) || state.headlessUnitBWritten)
+        noteUnitBRetry(state, owed: plan.steps.contains(.unitBSettings) && !state.headlessUnitBWritten)
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))"
             + (completed ? "" : "; not complete"))
         stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: completed)
@@ -866,10 +879,30 @@ final class RestoreAgent {
     /// Two units restored and idle: the driver set unit B up again (unit B
     /// was switched off and on, which unit A's recovery count does not
     /// show). Its generation moved since the units were confirmed.
+    ///
+    /// Or unit B's part of the last recovery was not all written (a write
+    /// failed): tried again after `unitBRetryPause`, at most `unitBRetries`
+    /// times for the same set-up of unit B.
     private func unitBReconfigured(_ state: AppState, _ tb: ThunderboltDeviceConnection) -> Bool {
-        guard phase == .ownerIdle, state.usesTwoUnitReplay, let confirmed = state.headlessTwoUnits?.match,
-              let now = state.headlessUnitBReport(tb) else { return false }
-        return now.present && now.generation != confirmed.unitBGeneration
+        guard phase == .ownerIdle, state.usesTwoUnitReplay, let watched = state.headlessUnitBWatchedGeneration,
+              let now = state.headlessUnitBReport(tb), now.present else { return false }
+        if now.generation != watched { return true }
+        guard let retry = unitBRetry, retry.generation == now.generation,
+              retry.attempts <= environment.unitBRetries, ContinuousClock.now >= retry.after else { return false }
+        AppState.restoreNote("two units: unit B's settings were not all written; trying again (\(retry.attempts) of \(environment.unitBRetries))")
+        return true
+    }
+
+    /// Unit B's part still owed after a recovery: when to try again.
+    private var unitBRetry: (generation: UInt32, attempts: Int, after: ContinuousClock.Instant)?
+
+    private func noteUnitBRetry(_ state: AppState, owed: Bool) {
+        guard owed, phase != .failSafe, let generation = state.headlessUnitBWatchedGeneration else {
+            unitBRetry = nil
+            return
+        }
+        let attempts = unitBRetry?.generation == generation ? (unitBRetry?.attempts ?? 0) + 1 : 1
+        unitBRetry = (generation, attempts, ContinuousClock.now + environment.unitBRetryPause)
     }
 
     /// The connection's AudioDeviceID still names a device with the UID it
