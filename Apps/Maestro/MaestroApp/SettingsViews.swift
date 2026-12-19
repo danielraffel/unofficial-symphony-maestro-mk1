@@ -271,6 +271,16 @@ struct DeviceSettingsView: View {
             (hasTwoMonitorDevices || appState.keyboardVolumeOutputAvailable || appState.keyboardVolumeUnavailableReason != nil)
     }
 
+    /// While Maestro is still looking, or the USB helper's version is not
+    /// read yet, Volume Keys may be about to appear: its place is kept so the
+    /// sections below do not move when it does (owner, 2026-12-19).
+    private var reservesVolumeKeys: Bool {
+        guard !appState.isControlOnlyUnit else { return false }
+        if !appState.launchRevealed { return true }
+        return appState.connectionMode == .hardware && appState.device is XPCDeviceConnection
+            && !appState.usbHelperVersionKnown
+    }
+
     /// The unit whose outputs the Audio Output pop-up lists: the one chosen
     /// as Peripheral, as in the original; unit A when there is one unit.
     private var volumeKeysUnit: DeviceUnit { hasTwoMonitorDevices ? appState.monitorDevice : .a }
@@ -314,7 +324,7 @@ struct DeviceSettingsView: View {
             clockSection(page)
             connectionSection
             vbusSection
-            if showsVolumeKeys { volumeKeysSection }
+            if showsVolumeKeys || reservesVolumeKeys { volumeKeysSection }
             frontPanelSection(page)
             cardsSection(page)
             if page == nil {
@@ -615,9 +625,12 @@ struct DeviceSettingsView: View {
                 if appState.activeUnit == .b {
                     LabeledContent("Device Name", value: "Symphony I/O")
                     LabeledContent("Connection", value: appState.connectionLabel)
-                } else if let info = parsedFirmware {
+                } else {
+                    // The rows are there before the firmware is read, with
+                    // "—" for the name until it is: the section keeps its
+                    // height and only the text changes (owner, 2026-12-19).
                     LabeledContent("Device Name",
-                                   value: appState.connectedUnit?.modelName ?? info.deviceName ?? "Symphony I/O")
+                                   value: appState.connectedUnit?.modelName ?? parsedFirmware.map { $0.deviceName ?? "Symphony I/O" } ?? "—")
                     LabeledContent("Connection", value: appState.connectionLabel)
                 }
 
@@ -719,10 +732,16 @@ struct DeviceSettingsView: View {
                 // page is self-describing.
                 LabeledContent("Device Name", value: "Symphony I/O (simulated)")
                 LabeledContent("Connection", value: "Card simulation — no hardware")
+            } else if !appState.launchRevealed {
+                // Still looking at launch: the connected layout, so nothing
+                // below moves when the Symphony is found; only the text
+                // changes. "Connecting…" as the sidebar badge says.
+                LabeledContent("Device Name", value: "—")
+                LabeledContent("Connection", value: "Connecting…")
+                Button("Rescan") {}
+                    .disabled(true)
             } else {
-                // Not "Offline" while Maestro is still looking at launch:
-                // the same word as the sidebar badge.
-                LabeledContent("Connection", value: appState.launchRevealed ? "Offline" : "Connecting…")
+                LabeledContent("Connection", value: "Offline")
             }
         }
     }
@@ -820,6 +839,18 @@ struct DeviceSettingsView: View {
         let output = appState.keyboardVolumeOutput(for: unit)
         let speakerMode = appState.keyboardVolumeSpeakerMode(for: unit)
         Section {
+            if !showsVolumeKeys {
+                // Kept in place while it may be about to appear
+                // (`reservesVolumeKeys`): the real row's height, no clicks.
+                Picker(selection: .constant(0)) {
+                    Text("—").tag(0)
+                } label: {
+                    InfoLabel(title: "Audio Output", paragraphs: SettingsInfoText.audioOutput,
+                              helpSection: .volumeKeys, appState: appState)
+                }
+                .pickerStyle(.menu)
+                .allowsHitTesting(false)
+            }
             if hasTwoMonitorDevices {
                 Picker("Peripheral", selection: Binding(
                     get: { appState.monitorDevice },

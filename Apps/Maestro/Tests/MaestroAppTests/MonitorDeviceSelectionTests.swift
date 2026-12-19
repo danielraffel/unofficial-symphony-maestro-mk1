@@ -25,8 +25,9 @@ struct MonitorDeviceSelectionTests {
         #expect(source.contains("Text(\"Volume Keys\")"))
         // The section is shown for the unit choice (two units) or the output
         // choice; the Peripheral pop-up itself only with two units, named as
-        // the original named it.
-        #expect(source.contains("if showsVolumeKeys { volumeKeysSection }"))
+        // the original named it. While Maestro is still connecting its
+        // place is kept (`reservesVolumeKeys`), so the page does not jump.
+        #expect(source.contains("if showsVolumeKeys || reservesVolumeKeys { volumeKeysSection }"))
         #expect(source.contains("hasTwoMonitorDevices || appState.keyboardVolumeOutputAvailable || appState.keyboardVolumeUnavailableReason != nil"))
         // An older USB helper: the pop-up is shown disabled, with the reason below it.
         #expect(source.contains("Picker(\"Audio Output\", selection: .constant(KeyboardVolumeOutput.speakers))"))
