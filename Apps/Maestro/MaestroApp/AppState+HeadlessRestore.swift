@@ -25,8 +25,17 @@ import os
 /// In both, speaker and headphone levels and mutes go only through the
 /// quieter-only, never-unmute step (`applyMonitorLevelsAtConnect`). The
 /// agent makes no Core Audio write (the Mac's mute, volume, default output or
-/// sample rate); two units, 64 channels and port-2 converters are left alone
-/// (`headlessFailSafeReason`).
+/// sample rate); port-2 converters, unread cards and a 64-channel system it
+/// could not match to what was saved are left alone (`headlessFailSafeReason`).
+///
+/// Two Symphony I/Os at 64 channels (issue 70, 2026-12-19): only once both
+/// units are matched to what was saved for them (`headlessTwoUnitRefusal`),
+/// as Apogee's daemon recalled each unit's settings by its hardware unique ID
+/// (og_source/symphonymk1/ext/maestrolink/Software/SymphonyIO.cpp:719-745,
+/// 4824-4846) and wrote nothing for a unit it had none for (:4858-4875).
+/// Then FRESH is the window's launch followed by its two-unit replay, and
+/// RECOVERY is what the window does at a recovery at 64 channels: the device
+/// settings, then the two-unit replay (`freshTwoUnits`, `recoveryTwoUnits`).
 struct HeadlessRestorePlan: Equatable, Sendable {
     enum Step: String, CaseIterable, Sendable {
         /// The window's launch restore (`restoreSavedStateAtLaunch`).
@@ -40,6 +49,10 @@ struct HeadlessRestorePlan: Equatable, Sendable {
         case volumeKeysOutput
         /// The VBus size the driver serves.
         case vbus
+        /// Two units: both units' tables, the card's routes and mixers and
+        /// both units' settings (`replayUnitBSettings`), as the window's
+        /// health loop sends them at 64 channels.
+        case twoUnitReplay
     }
 
     let steps: [Step]
@@ -49,6 +62,53 @@ struct HeadlessRestorePlan: Equatable, Sendable {
 
     /// A link recovery seen while owner.
     static let recovery = HeadlessRestorePlan(steps: [.deviceSettings, .inputRoutingOnly])
+
+    /// Two matched units, fresh driver: the window's launch, then its
+    /// two-unit replay (at 64 channels the launch leaves routing and mixers
+    /// to that replay).
+    static let freshTwoUnits = HeadlessRestorePlan(steps: [.launchRestore, .twoUnitReplay, .volumeKeysOutput, .vbus])
+
+    /// Two matched units, link recovery: what the window does at a recovery
+    /// at 64 channels (`restoreAfterLinkRecovery`): the device settings, then
+    /// the two-unit replay in place of the single-unit routing.
+    static let recoveryTwoUnits = HeadlessRestorePlan(steps: [.deviceSettings, .twoUnitReplay])
+}
+
+/// Issue 70, two units: what the agent compares between its looks. Both
+/// identities, unit B's cards and the driver's unit B generation (bumped each
+/// time the driver configures or leaves unit B: SymphonyThunderbridge.cpp,
+/// LeaveTwoUnit and ConfigureUnitB), the driver instance and its recovery
+/// count.
+struct HeadlessTwoUnitMatch: Equatable, Sendable {
+    var unitA: UInt64
+    var unitB: UInt64
+    var unitBCards: SecondUnitInfo
+    var unitBGeneration: UInt32
+    var nonce: UInt64?
+    var recoveryCount: UInt32
+}
+
+/// Unit B as the driver last reported it (selector 11, no bus traffic).
+struct HeadlessUnitBReport: Equatable, Sendable {
+    var present: Bool
+    var generation: UInt32
+}
+
+/// The agent has stopped writing; read from the thread a two-unit replay
+/// runs on.
+final class HeadlessWriteStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+    var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+}
+
+/// How long the agent waits for unit B at 64 channels, and how it looks
+/// (`headlessConfirmTwoUnits`).
+struct HeadlessTwoUnitLooks: Sendable {
+    var wait: Duration = .seconds(30)
+    var looks = 3
+    var spacing: Duration = .seconds(1)
 }
 
 extension AppState {
@@ -83,18 +143,123 @@ extension AppState {
     }
 
     /// Why the agent must leave this system alone, nil when it may write:
-    /// only one Symphony I/O on port 1 at 32 channels, cards read.
+    /// one Symphony I/O at 32 channels with its cards read, or two at 64
+    /// channels matched to what was saved for them (`headlessTwoUnitRefusal`).
     @MainActor
     func headlessFailSafeReason(_ tb: ThunderboltDeviceConnection) -> String? {
         if connectedUnit != nil { return "the connected unit is not a Symphony I/O" }
-        if usesTwoUnitReplay { return "two units" }
-        if PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 { return "64 channels" }
         if converterSystem != nil || mixedPort2ConverterRouting || cardLayout.converter != nil
             || cardLayout.converterLayout != nil { return "converters" }
+        if usesTwoUnitReplay || PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 {
+            if let reason = headlessTwoUnitRefusal(tb) { return reason }
+        }
         if let reason = RoutingResetGuard.refusalReason(board1: primaryBoardReading, board2: secondaryBoardReading) {
             return reason
         }
         return nil
+    }
+
+    /// Two units at 64 channels: why they are not the two units the saved
+    /// state was made for, nil when they are. Each unit's saved state is kept
+    /// under its hardware unique ID, as Apogee's daemon kept it
+    /// (og_source/symphonymk1/ext/maestrolink/Software/SymphonyIO.cpp:719-745
+    /// reads the ID, :4824-4846 names the settings by it); nothing saved for
+    /// this pair is nothing written (:4858-4875). The same checks as the
+    /// window's two-unit replay (`replayUnitBSettings`), and the units seen
+    /// the same on separate looks (`headlessConfirmTwoUnits`) at this driver
+    /// state.
+    @MainActor
+    func headlessTwoUnitRefusal(_ tb: ThunderboltDeviceConnection) -> String? {
+        guard PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 else {
+            return "64 channels: the Ports setting changed"
+        }
+        guard let info = unitB, info.setupComplete, unitBDevice is ThunderboltUnitBConnection,
+              usesTwoUnitReplay, unitBLayout != nil, unitBInputRoutingAllowed else {
+            return "64 channels: unit B is not set up"
+        }
+        guard let a = unitAIdentity, let b = unitBIdentity else {
+            return "64 channels: a unit's identity is not known"
+        }
+        guard primaryBoardSource == .detected, secondaryBoardSource == .detected,
+              unitBBoardSource(slot: 0) == .detected, unitBBoardSource(slot: 1) == .detected else {
+            return "64 channels: a unit's cards were not read"
+        }
+        if let reason = thunderboltChannelOrderUnknownReason { return "64 channels: \(reason)" }
+        guard headlessTwoUnitStateSaved else {
+            return "64 channels: nothing is saved for these two units; left for the app"
+        }
+        guard let confirmed = headlessTwoUnits, confirmed.connection == ObjectIdentifier(tb),
+              confirmed.match.unitA == a, confirmed.match.unitB == b, confirmed.match.unitBCards == info,
+              let now = headlessTwoUnitLook(tb), now == confirmed.match else {
+            return "64 channels: the two units were not the same on separate looks"
+        }
+        return nil
+    }
+
+    /// Something is saved for this pair of units in this order: the card's
+    /// output table (kept per ordered pair, `cardIdentityTopology`) or unit
+    /// B's own input routing or channel settings (kept under its identity).
+    @MainActor
+    var headlessTwoUnitStateSaved: Bool {
+        guard unitAIdentity != nil, unitBIdentity != nil else { return false }
+        let output = peripheralRoutingCache(direction: "output")
+        if output.loadMulti() != nil || output.load() != nil { return true }
+        if let cache = unitBInputRoutingCache, cache.load() != nil { return true }
+        let inputs: [InputChannelState]? = unitBChannelStateStore.load(ChannelStateStore.inputKey)
+        return inputs != nil
+    }
+
+    /// One look at both units: the driver's cached state only (selectors 5
+    /// and 11, no bus traffic). Nil when either cannot be read, the unit is
+    /// not live, or unit B is not configured.
+    @MainActor
+    func headlessTwoUnitLook(_ tb: ThunderboltDeviceConnection) -> HeadlessTwoUnitMatch? {
+        guard let link = tb.linkState(), ThunderboltEndpointHealth.evaluate(linkState: link).isLive,
+              let report = tb.readUnitBState(), report.present, let cards = report.info, cards.setupComplete,
+              let a = unitAIdentity, let b = unitBIdentity else { return nil }
+        return HeadlessTwoUnitMatch(unitA: a, unitB: b, unitBCards: cards, unitBGeneration: report.generation,
+                                    nonce: link.mixerInstance?.nonce, recoveryCount: link.recoveryCount)
+    }
+
+    /// Unit B as the driver reports it now (no bus traffic).
+    @MainActor
+    func headlessUnitBReport(_ tb: ThunderboltDeviceConnection) -> HeadlessUnitBReport? {
+        tb.readUnitBState().map { HeadlessUnitBReport(present: $0.present, generation: $0.generation) }
+    }
+
+    /// At 64 channels: wait, at most `wait`, for unit B to be set up with its
+    /// identity read, as the window's health loop finds it
+    /// (`refreshUnitBOffMain`), then look at both units `looks` times,
+    /// `spacing` apart. They count as confirmed only when every look is the
+    /// same (kiwimartin's suggestion on issue 70: a stable match across
+    /// separate polls, not one snapshot). Anything else leaves them
+    /// unconfirmed, and `headlessTwoUnitRefusal` says why.
+    @MainActor
+    func headlessConfirmTwoUnits(_ tb: ThunderboltDeviceConnection, wait: Duration, looks: Int,
+                                 spacing: Duration, poll: Duration = .milliseconds(250),
+                                 stop: () -> Bool = { false }) async {
+        headlessTwoUnits = nil
+        applyPortSelection(id: tb.portSelectionID())
+        let clock = ContinuousClock()
+        let deadline = clock.now + wait
+        while device === tb, !stop() {
+            await refreshUnitBOffMain(tb)
+            let ready = unitB?.setupComplete == true && unitBDevice != nil && unitBIdentityState != .pending
+            if ready || clock.now >= deadline { break }
+            try? await Task.sleep(for: poll)
+        }
+        guard device === tb, !stop(), let first = headlessTwoUnitLook(tb) else { return }
+        for _ in 1..<max(looks, 2) {
+            try? await Task.sleep(for: spacing)
+            guard device === tb, !stop() else { return }
+            await refreshUnitBOffMain(tb)
+            guard headlessTwoUnitLook(tb) == first else {
+                Self.restoreNote("two units: they changed between looks; left for the app")
+                return
+            }
+        }
+        headlessTwoUnits = (ObjectIdentifier(tb), first)
+        Self.restoreNote("two units: unit A \(String(first.unitA, radix: 16)) and unit B \(String(first.unitB, radix: 16)) the same on \(max(looks, 2)) looks")
     }
 
     /// Mark a live endpoint connected, as the reconnect path does, when it
@@ -113,13 +278,21 @@ extension AppState {
     /// changed meanwhile.
     @MainActor
     func headlessReadUnit(_ tb: ThunderboltDeviceConnection, identityWait: Duration = .seconds(10),
-                          poll: Duration = .milliseconds(100)) async -> Bool {
+                          poll: Duration = .milliseconds(100),
+                          twoUnits: HeadlessTwoUnitLooks = HeadlessTwoUnitLooks(),
+                          stop: () -> Bool = { false }) async -> Bool {
         await initializeHardwareIfNeeded()
         await readCardTypes()
         let clock = ContinuousClock()
         let deadline = clock.now + identityWait
         while device === tb, unitAIdentityState == .pending, clock.now < deadline {
             try? await Task.sleep(for: poll)
+        }
+        // At 64 channels, unit B as well (one Symphony I/O: nothing here).
+        if device === tb, connectedUnit == nil, unitAIdentity != nil,
+           PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 {
+            await headlessConfirmTwoUnits(tb, wait: twoUnits.wait, looks: twoUnits.looks,
+                                          spacing: twoUnits.spacing, stop: stop)
         }
         // `readCardTypes` has read the driver's channel order too, as in
         // the window's launch.
@@ -155,6 +328,10 @@ extension AppState {
             await serviceKeyboardVolumeOutput()
         case .vbus:
             await serviceVBus()
+        case .twoUnitReplay:
+            twoUnitReplayNeeded = true
+            twoUnitRetryAfter = .distantPast
+            await replayUnitBSettings()
         }
     }
 
@@ -204,6 +381,7 @@ extension AppState {
         if inputRoutingReplayNeeded { owed.append("input routing") }
         if monitorLevelsOwed != nil { owed.append("levels at connect") }
         if let wanted = keyboardVolumeWanted(), wanted != keyboardVolumeSent { owed.append("volume keys output") }
+        if usesTwoUnitReplay, twoUnitReplayNeeded || twoUnitReplayRunning { owed.append("two-unit replay") }
         return owed
     }
 
@@ -232,6 +410,9 @@ extension AppState {
                 await syncInputRoutingToHardware()
             }
             rearmCardMixerRestoreIfPending()
+            // Two units: the window's health loop retries the replay with its
+            // own growing pause (`twoUnitRetryAfter`).
+            if usesTwoUnitReplay, twoUnitReplayNeeded, !stop() { await replayUnitBSettings() }
         }
         return headlessRestoreOwed(tb)
     }
@@ -240,6 +421,7 @@ extension AppState {
     /// the unit over): no new write is admitted from here on.
     @MainActor
     func headlessStopWriting() {
+        headlessWriteStop.stop()
         headlessStopRecordingMonitorChanges()
         device?.hardwareWriteGate?.retire()
         stopThunderboltHealthCheck()
@@ -277,8 +459,15 @@ extension AppState {
     /// False when it cannot be known (identity, fail-safe systems).
     @MainActor
     func headlessPrepareRecordingAfterAdopt(_ tb: ThunderboltDeviceConnection, identityWait: Duration) async -> Bool {
+        // Two units: changes are not saved at 64 channels (below), so unit B
+        // is not waited for here.
+        guard PortSelection(dataSourceID: tb.portSelectionID()) != .ports1And2 else { return false }
         guard await headlessReadUnit(tb, identityWait: identityWait), device === tb,
               unitAIdentity != nil, headlessFailSafeReason(tb) == nil else { return false }
+        // Two units: the levels at connect and their recording are unit A's
+        // only, so changes are not saved at 64 channels (as before issue 70's
+        // two-unit restore).
+        guard !usesTwoUnitReplay else { return false }
         if tb.storedSpeakerModeIsLine { speakerOutputMode = SpeakerOutputLogic.line }
         await serviceKeyboardVolumeOutput()
         guard device === tb, let link = tb.linkState(),
@@ -306,6 +495,10 @@ extension AppState {
     /// mute controls, as the window does (`installASPListeners`).
     @MainActor
     func headlessStartRecordingMonitorChanges(_ tb: ThunderboltDeviceConnection) {
+        guard !usesTwoUnitReplay else {
+            Self.levelsLog.info("restore agent: level changes are not saved with two units")
+            return
+        }
         guard device === tb, monitorLevelsSettled?.connection === tb else {
             Self.levelsLog.info("restore agent: level changes are not saved on this connection (levels not settled)")
             return

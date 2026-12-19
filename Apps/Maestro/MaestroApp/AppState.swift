@@ -3550,6 +3550,15 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored weak var restoreWriteRefused: ThunderboltDeviceConnection?
     /// The agent's RECOVERY wrote every saved input route (`headlessReplayInputRouting`).
     @ObservationIgnored var headlessInputRoutingWritten = false
+    /// Issue 70, two units: both units as the agent saw them the same on
+    /// separate looks (`headlessConfirmTwoUnits`), for this connection.
+    @ObservationIgnored var headlessTwoUnits: (connection: ObjectIdentifier, match: HeadlessTwoUnitMatch)?
+    /// Unit B as the driver reported it when the agent last stood down at 64
+    /// channels: a change from this is worth one more look.
+    @ObservationIgnored var headlessTwoUnitsStoodDownAt: HeadlessUnitBReport?
+    /// Set when the agent stops writing (`headlessStopWriting`); read off the
+    /// main actor by a two-unit replay in flight, which stops at its next write.
+    let headlessWriteStop = HeadlessWriteStop()
     /// The stamp as found when the lock was taken at launch
     /// (`takeOwnerStampAtLaunch`), for the launch's decision.
     @ObservationIgnored var launchStampRead: HardwareOwnerStampRead?

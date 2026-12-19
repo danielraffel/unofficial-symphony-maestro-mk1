@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes that may affect your setup
+
+- **Two Symphony I/Os at 64 channels (ThunderBridge and PCIe): the background restore now covers them** (issue 70). Until now, with two units at 64 channels it changed nothing, and your setup came back only when you opened Maestro. It now puts back both units' routing, both mixers and both units' settings after a Mac restart, and when either unit is switched off and on, but only when both units are the ones your setup was saved for (Maestro knows each by its hardware ID, as Apogee's software did) and they look the same for a few seconds after they come up. Anything else (another unit on either port, a card not read, nothing saved for this pair) is left for Maestro to set up when you open it, as before. With two units, a level you change while Maestro is closed is not kept. One Symphony I/O, USB and converters work as before.
+
 ## 0.9.58 (beta)
 
 A calmer launch. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.

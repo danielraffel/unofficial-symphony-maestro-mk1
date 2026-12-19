@@ -88,6 +88,8 @@ extension AppState {
         let sendsResetDefaults = plan.consumesRoutingReset && !twoUnitResetDefaultsLanded(tb: tb, b: b)
         let replayDeferral = self.replayDeferral
         let recallEpoch = replayDeferral.currentEpoch()
+        // The restore agent letting go stops it at the next write (issue 70).
+        let agentStop = headlessWriteStop
         twoUnitReplayNeeded = false
         do {
             try await Task.detached(priority: .utility) {
@@ -95,6 +97,7 @@ extension AppState {
                                       unitBGeneration: bGeneration,
                                       shouldContinue: {
                                           replayDeferral.isValid(recallEpoch) && edits.isCurrent(editGeneration)
+                                              && !agentStop.isStopped
                                       }, progress: progress)
             }.value
             guard device === tb, unitBDevice === b else { return }
