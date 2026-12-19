@@ -16,6 +16,7 @@ A calmer launch, and the background restore now covers two Symphony I/Os at 64 c
 - Device Settings opens with the values it last read and changes only what differs, instead of filling its fields one by one each time it opens. The device name is there as soon as the page opens, and the values read when it opens appear together.
 - The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer, with the sidebar wide enough for every page name. After that it keeps the size you give it.
 - A routing column whose two channels have different names, such as "Mic 1/Line 2", shows its kinds over its numbers, "Mic/Line" over "1/2", like every other column, instead of leaving the last number alone on the second line.
+- Device Settings lists the front-panel meter bank sources inputs first: Analog In 1-8, Analog Out 1-8, Digital In 1-8, and so on.
 - **Two units at 64 channels: when a preset recall or a mixer change interrupts Maestro's restore of both units, it now always sends both units the unlock that ends a restore, as Apogee's software did.** Before, a restore stopped this way did not send it.
 
 ## 0.9.57 (beta)

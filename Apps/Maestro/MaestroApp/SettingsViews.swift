@@ -244,15 +244,17 @@ struct DeviceSettingsView: View {
 
     // P3F-52: eMaestroEnum_MetersShowValues — source options for each front panel meter bank.
     // Evidence: og_source/generic/mAEstroTypes.h lines 17-39
+    /// Inputs before outputs in each range (owner, 2026-12-19). Only the
+    /// order shown; each row sends its own value.
     private let allMeterSourceOptions: [(UInt32, String)] = [
-        (0, "Analog Out 1-8"),
         (1, "Analog In 1-8"),
-        (2, "Digital Out 1-8"),
+        (0, "Analog Out 1-8"),
         (3, "Digital In 1-8"),
-        (4, "Analog Out 9-16"),
+        (2, "Digital Out 1-8"),
         (5, "Analog In 9-16"),
-        (6, "Digital Out 9-16"),
+        (4, "Analog Out 9-16"),
         (7, "Digital In 9-16"),
+        (6, "Digital Out 9-16"),
     ]
 
     /// The installed cards' layout — capability gating on this page comes from here.

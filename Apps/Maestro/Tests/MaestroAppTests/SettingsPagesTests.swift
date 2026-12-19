@@ -116,6 +116,19 @@ struct SettingsPagesTests {
         #expect(view.contains("private var showsBothUnitsFooter: Bool { appState.unitPickerVisible }"))
     }
 
+    @Test("Meter bank sources list inputs before outputs, each with its own value")
+    func meterSourceOrder() throws {
+        let text = try source("MaestroApp/SettingsViews.swift")
+        let rows = ["(1, \"Analog In 1-8\")", "(0, \"Analog Out 1-8\")", "(3, \"Digital In 1-8\")",
+                    "(2, \"Digital Out 1-8\")", "(5, \"Analog In 9-16\")", "(4, \"Analog Out 9-16\")",
+                    "(7, \"Digital In 9-16\")", "(6, \"Digital Out 9-16\")"]
+        var cursor = text.startIndex
+        for row in rows {
+            let found = try #require(text.range(of: row, range: cursor..<text.endIndex))
+            cursor = found.upperBound
+        }
+    }
+
     @Test("A value the load sets is never written back to the unit by its picker")
     func loadedValuesNotWrittenBack() throws {
         let text = try source("MaestroApp/SettingsViews.swift")
