@@ -293,7 +293,8 @@ extension AppState {
                 // unconfirmed, or the next launch restores again and pauses the audio.
                 if !held, reportAfterRestore, canReportHeld(), plan != nil, settleChecks < 6,
                    status?.supportsUnitHoldsPlan == true,
-                   usb.planWritesInFlight || (writes != nil && usb.settledPlanWriteSequence != writes) {
+                   XPCDeviceConnection.planWritesMoved(recorded: writes, settledNow: usb.settledPlanWriteSequence,
+                                                       failed: usb.planWriteHasFailed) {
                     settleChecks += 1
                     attempts -= 1
                     print("[USBPlan] writes landed while checking; checking again")

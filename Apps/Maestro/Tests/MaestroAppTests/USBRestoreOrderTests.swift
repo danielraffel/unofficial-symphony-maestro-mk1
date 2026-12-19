@@ -783,6 +783,20 @@ struct USBRestoreOrderTests {
         #expect(unit.heldReports.last == true)
     }
 
+    @Test("The plan is checked again when a write was in flight as it was recorded, or finished since; not after a failure")
+    func planWritesMovedCases() {
+        // In flight when recorded, finished by the check (the case seen on the unit).
+        #expect(XPCDeviceConnection.planWritesMoved(recorded: nil, settledNow: 12, failed: false))
+        // Still in flight at the check.
+        #expect(XPCDeviceConnection.planWritesMoved(recorded: nil, settledNow: nil, failed: false))
+        // Settled when recorded, another write landed since.
+        #expect(XPCDeviceConnection.planWritesMoved(recorded: 10, settledNow: 12, failed: false))
+        // Nothing moved.
+        #expect(!XPCDeviceConnection.planWritesMoved(recorded: 12, settledNow: 12, failed: false))
+        // A failed write is not waited for.
+        #expect(!XPCDeviceConnection.planWritesMoved(recorded: nil, settledNow: nil, failed: true))
+    }
+
     @Test("Quitting right after a routing edit still leaves a confirmed plan, so the next launch skips")
     func quitRightAfterEditPublishesPlan() async throws {
         let reset = restoringDefaults()

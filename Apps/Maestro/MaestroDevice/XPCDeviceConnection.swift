@@ -1730,9 +1730,13 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         lock.withLock { !planWriteFailed && pendingPlanWrites == 0 ? planWriteSequence : nil }
     }
 
-    /// Whether a plan write is still awaiting the unit, and none has failed.
-    public var planWritesInFlight: Bool {
-        lock.withLock { !planWriteFailed && pendingPlanWrites > 0 }
+    /// Whether a plan write has failed since the last full restore.
+    public var planWriteHasFailed: Bool { lock.withLock { planWriteFailed } }
+
+    /// Whether to check the plan again: no write failed, and one was in flight
+    /// when `recorded` was taken (nil) or has finished since.
+    public static func planWritesMoved(recorded: UInt64?, settledNow: UInt64?, failed: Bool) -> Bool {
+        !failed && (recorded == nil || settledNow != recorded)
     }
 
     public func confirmsPlan(_ plan: USBRecordedRestorePlan, recordedAt sequence: UInt64,
