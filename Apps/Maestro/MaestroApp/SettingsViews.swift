@@ -196,6 +196,9 @@ struct DeviceSettingsView: View {
     /// rate and showing it writes it straight back -- a pointless hardware write
     /// on every refresh, and it clears whatever the last error said.
     @State private var programmaticRate: Double?
+    /// Pickers the last load changed, so their onChange knows the change came
+    /// from the read, not the user (as `programmaticRate`).
+    @State private var loadedByRead: Set<String> = []
 
     // MARK: Shared
 
@@ -545,6 +548,7 @@ struct DeviceSettingsView: View {
                     }
                     .disabled(showsLoadingLook || isProToolsMode || rateSettling || appState.hardwareWritesSuspended)
                     .allowsHitTesting(!isLoading)
+                    .accessibilityRespondsToUserInteraction(!isLoading)
                     .maestroHelp("Set the Symphony's sample rate. An audio application with a session open, such as a DAW, may set its own rate instead.")
                     .onChange(of: sampleRate) { _, newRate in
                         // Our own assignment, not the user's. This is checked BEFORE
@@ -690,6 +694,7 @@ struct DeviceSettingsView: View {
                 }
                 .disabled(showsLoadingLook)
                 .allowsHitTesting(!isLoading)
+                .accessibilityRespondsToUserInteraction(!isLoading)
             }
         } header: {
             Text("Clock")
@@ -1030,6 +1035,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Bank 1 Source", selection: $meterBank1Source, choices: meterSourceOptions)
                 .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
                 .onChange(of: meterBank1Source) { _, newValue in
+                    // The load set it (`loadedByRead`); not the user's choice. Checked
+                    // first, so the mark never outlives the change it belongs to.
+                    guard loadedByRead.remove("bank1") == nil else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.metersShowInput, element: 1, value: .uint32(newValue))
@@ -1039,6 +1047,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Bank 2 Source", selection: $meterBank2Source, choices: meterSourceOptions)
                 .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
                 .onChange(of: meterBank2Source) { _, newValue in
+                    // The load set it (`loadedByRead`); not the user's choice. Checked
+                    // first, so the mark never outlives the change it belongs to.
+                    guard loadedByRead.remove("bank2") == nil else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.metersShowInput, element: 2, value: .uint32(newValue))
@@ -1048,6 +1059,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Peak Hold", selection: $peakHoldMode, choices: peakHoldOptions)
                 .maestroHelp("How long peak indications are held, on Maestro's meters and the Symphony's front panel.")
                 .onChange(of: peakHoldMode) { _, newValue in
+                    // The load set it (`loadedByRead`); not the user's choice. Checked
+                    // first, so the mark never outlives the change it belongs to.
+                    guard loadedByRead.remove("peak") == nil else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.peakHoldMode, value: .uint32(newValue))
@@ -1057,6 +1071,9 @@ struct DeviceSettingsView: View {
                 settingsPicker("Over Hold", selection: $overHoldMode, choices: overHoldOptions)
                 .maestroHelp("How long over indications are held, on Maestro's meters and the Symphony's front panel.")
                 .onChange(of: overHoldMode) { _, newValue in
+                    // The load set it (`loadedByRead`); not the user's choice. Checked
+                    // first, so the mark never outlives the change it belongs to.
+                    guard loadedByRead.remove("over") == nil else { return }
                     guard !isLoading else { return }
                     Task {
                         await writeProperty(.oversHoldMode, value: .uint32(newValue))
@@ -1152,6 +1169,7 @@ struct DeviceSettingsView: View {
                     }
                     .disabled(showsLoadingLook || isWritingOpticalFormat)
                     .allowsHitTesting(!isLoading)
+                    .accessibilityRespondsToUserInteraction(!isLoading)
                 }
 
                 if hasMicPre {
@@ -1179,6 +1197,9 @@ struct DeviceSettingsView: View {
                 }
             }
             .onChange(of: peripheralPrefix) { _, newValue in
+                // The load set it (`loadedByRead`); not the user's choice. Checked
+                // first, so the mark never outlives the change it belongs to.
+                guard loadedByRead.remove("prefix") == nil else { return }
                 guard !isLoading else { return }
                 appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(newValue)
                 Task { await writeProperty(.prefix, value: .string(newValue)) }
@@ -1186,6 +1207,7 @@ struct DeviceSettingsView: View {
         }
         .disabled(showsLoadingLook)
         .allowsHitTesting(!isLoading)
+        .accessibilityRespondsToUserInteraction(!isLoading)
     }
 
     /// Read-only facts: what hardware this is, and the driver extension serving it.
@@ -1732,12 +1754,20 @@ struct DeviceSettingsView: View {
             if let optical1 { setOpticalReadback(optical1, card: 0) }
             if let optical2 { setOpticalReadback(optical2, card: 1) }
             if let readMode { deviceMode = readMode }
-            meterBank1Source = bank1
-            meterBank2Source = bank2
-            if let readPeak { peakHoldMode = readPeak }
-            if let readOver { overHoldMode = readOver }
+            // Each value the read changes is marked, so its picker's onChange
+            // does not send it back to the unit: the loading flag may already
+            // be down when that onChange runs.
+            func load<T: Equatable>(_ key: String, _ current: inout T, _ value: T) {
+                guard current != value else { return }
+                loadedByRead.insert(key)
+                current = value
+            }
+            load("bank1", &meterBank1Source, bank1)
+            load("bank2", &meterBank2Source, bank2)
+            if let readPeak { load("peak", &peakHoldMode, readPeak) }
+            if let readOver { load("over", &overHoldMode, readOver) }
             if let readPrefix {
-                peripheralPrefix = String(readPrefix.prefix(1))
+                load("prefix", &peripheralPrefix, String(readPrefix.prefix(1)))
                 appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(readPrefix)
             }
         }

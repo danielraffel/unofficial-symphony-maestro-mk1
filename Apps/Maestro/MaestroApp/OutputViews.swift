@@ -1055,12 +1055,18 @@ struct AudioOutputControlsView: View {
                     if controlPage == nil { appState.showLevelOverlay(source: .speaker, level: speakerLevel, muted: speakerMuted) }
                     applyMonitorToggle(.mute, clicked: .speaker, value: speakerMuted)
                 }
+                // Not dimmed until the cards are known, but never clickable
+                // while the speaker controls are off (as the knob).
+                .allowsHitTesting(speakerControlsEnabled)
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputMute)))
                 outputToggle("D", isOn: speakerDimBinding, tint: RackPalette.dim,
                              tooltip: Self.dimTooltip("speaker"),
                              enabled: !speakerDimmed) {
                     applyMonitorToggle(.dim, clicked: .speaker, value: speakerDim)
                 }
+                // Not dimmed until the cards are known, but never clickable
+                // while the speaker controls are off (as the knob).
+                .allowsHitTesting(speakerControlsEnabled)
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputDim)))
                 .symphonyOnly(converterVolumeKeys)
                 outputToggle("Σ", isOn: speakerMonoBinding, tint: RackPalette.sum,

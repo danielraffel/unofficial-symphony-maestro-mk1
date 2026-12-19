@@ -1668,6 +1668,8 @@ struct RefusesInputWhileLoading: ViewModifier {
         content
             .disabled(loading && slow)
             .allowsHitTesting(!loading)
+            // VoiceOver's actions too, not only clicks.
+            .accessibilityRespondsToUserInteraction(!loading)
             .task(id: loading) {
                 guard loading else { slow = false; return }
                 try? await Task.sleep(for: PageLoading.lookDelay)

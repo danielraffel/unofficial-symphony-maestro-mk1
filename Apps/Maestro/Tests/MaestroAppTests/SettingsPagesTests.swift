@@ -116,6 +116,23 @@ struct SettingsPagesTests {
         #expect(view.contains("private var showsBothUnitsFooter: Bool { appState.unitPickerVisible }"))
     }
 
+    @Test("A value the load sets is never written back to the unit by its picker")
+    func loadedValuesNotWrittenBack() throws {
+        let text = try source("MaestroApp/SettingsViews.swift")
+        let view = String(try declaration("struct DeviceSettingsView: View {", in: text))
+        for (key, value) in [("bank1", "meterBank1Source"), ("bank2", "meterBank2Source"),
+                             ("peak", "peakHoldMode"), ("over", "overHoldMode"), ("prefix", "peripheralPrefix")] {
+            // The load marks it,
+            #expect(view.contains("load(\"\(key)\", &\(value),"))
+            // and the picker's onChange checks the mark before anything else.
+            let start = try #require(view.range(of: ".onChange(of: \(value)) { _, newValue in"))
+            let body = view[start.upperBound...].prefix(400)
+            let mark = try #require(body.range(of: "guard loadedByRead.remove(\"\(key)\") == nil else { return }"))
+            let loading = try #require(body.range(of: "guard !isLoading else { return }"))
+            #expect(mark.lowerBound < loading.lowerBound)
+        }
+    }
+
     @Test("Unit A's Device Name is known when the page opens, not after the firmware read")
     func deviceNameKnownAtOpen() throws {
         let text = try source("MaestroApp/SettingsViews.swift")

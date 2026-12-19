@@ -171,8 +171,7 @@ struct StatusBarView: View {
             // Every change of the message (and of the cable icon with it)
             // is the same short crossfade, never a jump for one and a fade
             // for another (owner, 2026-12-19).
-            .animation(StatusFade.animation, value: appState.endpointStatusMessage)
-            .animation(StatusFade.animation, value: hasConnectionIssue)
+            .animation(StatusFade.animation, value: statusPieceID)
 
             // Clear Meters — resets all peak hold and over indicators (fixed position, far right)
             Button {

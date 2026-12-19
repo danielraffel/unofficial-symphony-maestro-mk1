@@ -806,5 +806,9 @@ struct RoutingHeaderLinesTests {
         #expect(CardLayout.headerLines("Inst 1/Mic 2") == ("Inst/Mic", "1/2"))
         #expect(CardLayout.headerLines("Mic 1/N.A.") == ("Mic", "1/N.A."))
         #expect(CardLayout.headerLines("N.A.") == ("N.A.", ""))
+        #expect(CardLayout.headerLines("N.A./B Line 1") == ("N.A./B Line", "1"))
+        #expect(CardLayout.headerLines("Vox/Gtr L") == ("Vox/Gtr", "L"))
+        #expect(CardLayout.headerLines("SPDIF Cx 1/Mic 2") == ("SPDIF Cx/Mic", "1/2"))
+        #expect(CardLayout.headerLines("B Mic 1/Line 2") == ("B Mic/Line", "1/2"))
     }
 }
