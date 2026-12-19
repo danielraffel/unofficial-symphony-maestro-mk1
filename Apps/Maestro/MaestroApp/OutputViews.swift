@@ -232,6 +232,10 @@ struct AudioOutputControlsView: View {
             mode: speakerConfig, analogOutputChannels: analogOutputStripCount)
     }
 
+    /// Dimmed only once the cards are known: before that the speaker
+    /// controls would dim and come back at every launch.
+    private var speakerDimmed: Bool { !speakerControlsEnabled && (controlPage != nil || layout.isKnown) }
+
     /// Sum to Mono is also dead in 5.1 and 7.1 (`SymphonyIO.cpp:7335-7344`).
     private var speakerSumEnabled: Bool {
         SpeakerOutputLogic.sumToMonoEnabled(
@@ -571,13 +575,8 @@ struct AudioOutputControlsView: View {
                 .padding(.bottom, 8)
             }
         }
-        // While Maestro is still looking for the unit at launch the page
-        // takes no clicks but is not drawn greyed out: it turned grey
-        // and back in the second the badge says "Connecting…"
-        // (owner, 2026-12-18). The reveal waits for the saved settings,
-        // so a page that is still not editable afterwards greys out.
-        .disabled(!canEditHardware && appState.launchRevealed)
-        .allowsHitTesting(canEditHardware)
+        // Not greyed out for a short load: see `PageLoading`.
+        .refusesInputWhileLoading(!canEditHardware)
         .navigationTitle("Output")
         .onAppear {
             scrollRestorationPending = true
@@ -1040,8 +1039,9 @@ struct AudioOutputControlsView: View {
                       : "Speaker Level — controls the speaker output level. In 2 or 3 "
                       + "Speaker Sets mode every active set is adjusted together. "
                       + "Drag to adjust, or double-click the knob or its value to type a level.")
-                .disabled(!speakerControlsEnabled)
-                .opacity(speakerControlsEnabled ? 1 : 0.4)
+                .disabled(speakerDimmed)
+                .allowsHitTesting(speakerControlsEnabled)
+                .opacity(speakerDimmed ? 0.4 : 1)
 
                 // M / D / Σ, in the original's order and with the original's
                 // meanings: M is Mute, Σ is Sum to Mono. We used to label
@@ -1051,14 +1051,14 @@ struct AudioOutputControlsView: View {
                 outputToggle("M", isOn: speakerMutedBinding, tint: RackPalette.mute,
                              tooltip: converterVolumeKeys ? ConverterMonitorText.mute
                                  : "Mute — silences the speaker output.",
-                             enabled: speakerControlsEnabled) {
+                             enabled: !speakerDimmed) {
                     if controlPage == nil { appState.showLevelOverlay(source: .speaker, level: speakerLevel, muted: speakerMuted) }
                     applyMonitorToggle(.mute, clicked: .speaker, value: speakerMuted)
                 }
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputMute)))
                 outputToggle("D", isOn: speakerDimBinding, tint: RackPalette.dim,
                              tooltip: Self.dimTooltip("speaker"),
-                             enabled: speakerControlsEnabled) {
+                             enabled: !speakerDimmed) {
                     applyMonitorToggle(.dim, clicked: .speaker, value: speakerDim)
                 }
                 .modifier(MonitorReadingAvailability(unknown: monitorUnknown(.outputDim)))

@@ -3448,25 +3448,25 @@ final class AppState: @unchecked Sendable {
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
 
-    /// False from launch until the pages are ready: the Symphony is found and
-    /// its saved settings are loaded, so the pages can edit. Until then the
-    /// connection badge says "Connecting…", the status bar holds back its
-    /// values (it says it is looking) and the pages take no clicks without
-    /// being drawn greyed out. Then all of it shows in one short fade, instead
-    /// of "Disconnected", dashes and a grey page that are about to change.
-    /// It does not wait for the mixer restore: waiting for it put the status
-    /// a second after the page, two changes instead of one (owner, 2026-12-18).
+    /// False from launch until Maestro has found the Symphony (or found that
+    /// there is none). Until then the connection badge says "Connecting…"
+    /// and the status bar holds back its values (it says it is looking);
+    /// then both show in one short fade, at the moment 0.9.55 turned its
+    /// badge green, instead of "Disconnected" and dashes about to be wrong.
+    /// It waits neither for the mixer restore nor for the saved settings:
+    /// either put the status a second after the page (owner, 2026-12-18).
+    /// The pages do not wait for it; see `PageLoading`.
     var launchRevealed = true
     @ObservationIgnored var launchRevealTask: Task<Void, Never>?
     /// The longest the window waits before showing everything anyway.
     static let launchRevealLimit: Duration = .seconds(4)
 
-    /// Connected, awake, and the unit's saved settings are loaded.
+    /// Connected and awake.
     var launchConnectionSettled: Bool {
-        connectionMode == .hardware && !hardwareWritesSuspended && mixerPreferences.isWritable
+        connectionMode == .hardware && !hardwareWritesSuspended
     }
 
-    /// Wait for discovery and the pages to be ready (or the limit), then
+    /// Wait for discovery and the connection (or the limit), then
     /// show the held-back parts in one fade.
     @MainActor
     func beginLaunchReveal() {
@@ -3490,7 +3490,10 @@ final class AppState: @unchecked Sendable {
     func revealLaunch() {
         launchRevealTask = nil
         guard !launchRevealed else { return }
-        withAnimation(.easeOut(duration: 0.25)) { launchRevealed = true }
+        // No transaction animation: the badge and the status message change
+        // as every other message does, at once. Only the status values fade
+        // in (`StatusBarView`).
+        launchRevealed = true
     }
     /// The background restore agent's state (`RestoreAgent`, issue 70):
     /// ThunderBridge/PCIe only, no window, no meters, no Mac volume sync, no

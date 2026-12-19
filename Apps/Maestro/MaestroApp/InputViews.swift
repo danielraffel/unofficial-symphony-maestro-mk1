@@ -593,13 +593,8 @@ private struct AudioInputControlsView: View {
                 .padding(.bottom, 8)
             }
         }
-        // While Maestro is still looking for the unit at launch the page
-        // takes no clicks but is not drawn greyed out: it turned grey
-        // and back in the second the badge says "Connecting…"
-        // (owner, 2026-12-18). The reveal waits for the saved settings,
-        // so a page that is still not editable afterwards greys out.
-        .disabled(!canEditHardware && appState.launchRevealed)
-        .allowsHitTesting(canEditHardware)
+        // Not greyed out for a short load: see `PageLoading`.
+        .refusesInputWhileLoading(!canEditHardware)
         .navigationTitle("Input")
         .onAppear {
             scrollRestorationPending = true

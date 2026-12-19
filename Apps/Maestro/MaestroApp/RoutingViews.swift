@@ -344,9 +344,9 @@ struct InputRoutingView: View {
         .task(id: "\(appState.viewReloadToken)-\(appState.cardLayoutToken)-\(appState.unitBLayoutToken)-\(prefix)") {
             isLoadingRoutes = true
             showLoadingIndicator = false
-            // Only show indicator if loading takes more than 300ms
+            // Only show the indicator for a slow load (`PageLoading`)
             let indicatorTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
+                try? await Task.sleep(for: PageLoading.lookDelay)
                 if !Task.isCancelled && isLoadingRoutes { showLoadingIndicator = true }
             }
             // Refresh a complete snapshot, then publish once; never paint one
@@ -933,9 +933,9 @@ struct OutputRoutingView: View {
         .task(id: "\(appState.viewReloadToken)-\(appState.cardLayoutToken)") {
             isLoadingRoutes = true
             showLoadingIndicator = false
-            // Only show indicator if loading takes more than 300ms
+            // Only show the indicator for a slow load (`PageLoading`)
             let indicatorTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
+                try? await Task.sleep(for: PageLoading.lookDelay)
                 if !Task.isCancelled && isLoadingRoutes { showLoadingIndicator = true }
             }
             // Same order as the input grid: measurement if there is one, otherwise

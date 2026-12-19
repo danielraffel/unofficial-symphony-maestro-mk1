@@ -104,6 +104,7 @@ struct StatusBarView: View {
             }
             }
             .opacity(appState.launchRevealed ? 1 : 0)
+            .animation(.easeOut(duration: 0.25), value: appState.launchRevealed)
 
             Spacer()
 
@@ -405,6 +406,9 @@ struct MonitorToolbarView: View {
         let speakerControlsEnabled = (convertersOnly && !converterKeysOff) || (!convertersOnly && SpeakerOutputLogic.speakerControlsEnabled(
             mode: appState.speakerOutputMode,
             analogOutputChannels: appState.cardLayout.analogOutputStripCount))
+        // Dimmed only once the cards are known: before that the speaker
+        // knob would dim and come back at every launch.
+        let speakerDimmed = !speakerControlsEnabled && appState.cardLayout.isKnown
         return HStack(spacing: 12) {
             // Speaker: mute icon + knob
             HStack(spacing: 4) {
@@ -432,8 +436,9 @@ struct MonitorToolbarView: View {
                 }
                 .maestroHelp(convertersOnly ? ConverterMonitorText.mute
                       : appState.speakerMuted ? "Speaker: Unmute" : "Speaker: Mute")
-                .disabled(!speakerControlsEnabled)
-                .opacity(speakerControlsEnabled ? 1 : 0.4)
+                .disabled(speakerDimmed)
+                .allowsHitTesting(speakerControlsEnabled)
+                .opacity(speakerDimmed ? 0.4 : 1)
 
                 toolbarKnob(
                     value: $state.speakerLevel, muted: appState.speakerMuted,
@@ -460,8 +465,9 @@ struct MonitorToolbarView: View {
                 )
                 .maestroHelp(convertersOnly ? ConverterMonitorText.volume
                       : "Speaker level — drag to adjust")
-                .disabled(!speakerControlsEnabled)
-                .opacity(speakerControlsEnabled ? 1 : 0.4)
+                .disabled(speakerDimmed)
+                .allowsHitTesting(speakerControlsEnabled)
+                .opacity(speakerDimmed ? 0.4 : 1)
             }
 
             Divider().frame(height: 20)

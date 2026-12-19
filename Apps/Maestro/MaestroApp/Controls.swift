@@ -1646,6 +1646,42 @@ struct BorderedDropdownLabel: View {
     }
 }
 
+// MARK: - Loading without flashing
+
+/// How long a load may take before a page shows that it is loading (greyed
+/// controls, placeholder bars, a spinner). A load shorter than this ends
+/// before such a look could be read, so drawing it only flashed the page:
+/// at every launch the Input page turned grey and back, Device Settings
+/// swapped in placeholders (owner, 2026-12-18). Until then the page keeps
+/// its look, refuses clicks, and its values change in place when they arrive.
+enum PageLoading {
+    static let lookDelay: Duration = .seconds(1)
+}
+
+/// Refuses clicks while `loading`, and draws the content disabled only once
+/// the load has lasted `PageLoading.lookDelay`.
+struct RefusesInputWhileLoading: ViewModifier {
+    let loading: Bool
+    @State private var slow = false
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(loading && slow)
+            .allowsHitTesting(!loading)
+            .task(id: loading) {
+                guard loading else { slow = false; return }
+                try? await Task.sleep(for: PageLoading.lookDelay)
+                if !Task.isCancelled { slow = true }
+            }
+    }
+}
+
+extension View {
+    func refusesInputWhileLoading(_ loading: Bool) -> some View {
+        modifier(RefusesInputWhileLoading(loading: loading))
+    }
+}
+
 // MARK: - Channel strip standard
 
 /// The sizes every channel strip shares (Input, Output, Mixer, and the

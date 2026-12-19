@@ -124,6 +124,9 @@ struct DeviceSettingsView: View {
     @State private var settingsLoading = true
     /// `loadProperties` is in flight. Lowered only by the newest properties load.
     @State private var propertiesLoading = true
+    /// The load has lasted `PageLoading.lookDelay`: only then does the page
+    /// show placeholders and grey its controls. Before, it refuses clicks.
+    @State private var loadIsSlow = false
 
     /// True while either load is in flight.
     ///
@@ -139,7 +142,11 @@ struct DeviceSettingsView: View {
     /// settings page without a device
     /// (`og_source/maestro2/App/Controllers/APSystemSymphonySetupViewController.m:67-70`
     /// disables the controls rather than redacting them).
-    private var showsPlaceholder: Bool { (settingsLoading || propertiesLoading) && appState.routingHardwareAvailable }
+    private var showsPlaceholder: Bool {
+        (settingsLoading || propertiesLoading) && appState.routingHardwareAvailable && loadIsSlow
+    }
+    /// Disabled-looking only for a slow load; see `PageLoading`.
+    private var showsLoadingLook: Bool { isLoading && loadIsSlow }
 
     /// Hover text for the AIM info button — the one fact that matters at a glance.
     private static let aimExplainer =
@@ -347,7 +354,12 @@ struct DeviceSettingsView: View {
         // and Rescan, and Rescan is exactly what someone reaches for during a load
         // that is taking 30 s. Only the controls whose onChange would drop the write
         // need to refuse the click.
-        .animation(.easeIn(duration: 0.15), value: isLoading)
+        .animation(.easeIn(duration: 0.15), value: showsLoadingLook)
+        .task(id: isLoading) {
+            guard isLoading else { loadIsSlow = false; return }
+            try? await Task.sleep(for: PageLoading.lookDelay)
+            if !Task.isCancelled { loadIsSlow = true }
+        }
         // Two loads, each on the trigger it always had. `settingsLoadID` includes
         // `viewReloadToken`, so every read that moved to `loadSettings` still runs
         // on each trigger it ran on before, and nothing is read twice.
@@ -438,7 +450,8 @@ struct DeviceSettingsView: View {
                             }
                         }
                     }
-                    .disabled(isLoading || isProToolsMode || rateSettling || appState.hardwareWritesSuspended)
+                    .disabled(showsLoadingLook || isProToolsMode || rateSettling || appState.hardwareWritesSuspended)
+                    .allowsHitTesting(!isLoading)
                     .maestroHelp("Set the Symphony's sample rate. An audio application with a session open, such as a DAW, may set its own rate instead.")
                     .onChange(of: sampleRate) { _, newRate in
                         // Our own assignment, not the user's. This is checked BEFORE
@@ -582,7 +595,8 @@ struct DeviceSettingsView: View {
                         }
                     }
                 }
-                .disabled(isLoading)
+                .disabled(showsLoadingLook)
+                .allowsHitTesting(!isLoading)
             }
         } header: {
             Text("Clock")
@@ -706,7 +720,9 @@ struct DeviceSettingsView: View {
                 LabeledContent("Device Name", value: "Symphony I/O (simulated)")
                 LabeledContent("Connection", value: "Card simulation — no hardware")
             } else {
-                LabeledContent("Connection", value: "Offline")
+                // Not "Offline" while Maestro is still looking at launch:
+                // the same word as the sidebar badge.
+                LabeledContent("Connection", value: appState.launchRevealed ? "Offline" : "Connecting…")
             }
         }
     }
@@ -950,7 +966,8 @@ struct DeviceSettingsView: View {
                 }
             }
         }
-        .disabled(page == nil && isLoading)
+        .disabled(page == nil && showsLoadingLook)
+        .allowsHitTesting(!(page == nil && isLoading))
     }
 
     // S/PDIF Coax Replace/Mirror are not here — controls are in the Input tab
@@ -1009,7 +1026,8 @@ struct DeviceSettingsView: View {
                             .maestroHelp("Choose whether this card's optical ports use ADAT/SMUX or S/PDIF format.")
                         }
                     }
-                    .disabled(isLoading || isWritingOpticalFormat)
+                    .disabled(showsLoadingLook || isWritingOpticalFormat)
+                    .allowsHitTesting(!isLoading)
                 }
 
                 if hasMicPre {
@@ -1042,7 +1060,8 @@ struct DeviceSettingsView: View {
                 Task { await writeProperty(.prefix, value: .string(newValue)) }
             }
         }
-        .disabled(isLoading)
+        .disabled(showsLoadingLook)
+        .allowsHitTesting(!isLoading)
     }
 
     /// Read-only facts: what hardware this is, and the driver extension serving it.

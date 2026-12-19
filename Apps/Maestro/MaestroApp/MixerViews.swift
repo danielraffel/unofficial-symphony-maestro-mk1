@@ -585,8 +585,9 @@ struct MixerView: View {
         } message: {
             Text("This resets Mix \(selectedMixer + 1)'s input faders, pans, mute/solo states, Master, and Software Return. Output Routing and channel labels are not changed.")
         }
-        .disabled(!editor.canEdit(appState))
-        .allowsHitTesting(editor.canEdit(appState))
+        // Not greyed out for a short load (the meters flashed dark and
+        // light at every launch): see `PageLoading`.
+        .refusesInputWhileLoading(!editor.canEdit(appState))
         .navigationTitle("Mixer \(selectedMixer + 1)")
         .task {
             // Local state is already complete; only hardware synchronization

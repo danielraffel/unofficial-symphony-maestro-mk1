@@ -41,18 +41,30 @@ struct LaunchRevealTests {
             MixerPreferences(legacyDefaults: .standard, readOnly: !writable))
     }
 
-    @Test("Connected: shown once the saved settings are loaded, not before")
-    func waitsForSavedSettings() async {
+    @Test("Connected: shown at once, without waiting for the saved settings")
+    func doesNotWaitForSavedSettings() async {
         let state = AppState()
         state.launchRevealed = false
         state.launchDiscoveryPending = false
         state.connectionMode = .hardware
         setPreferences(state, writable: false)
         state.beginLaunchReveal()
-        try? await Task.sleep(for: .milliseconds(400))
+        await waitUntil({ state.launchRevealed }, limit: .seconds(1))
+        #expect(state.launchRevealed)
+    }
+
+    @Test("Still looking: held back until the Symphony is found")
+    func waitsForDiscovery() async {
+        let state = AppState()
+        state.launchRevealed = false
+        state.launchDiscoveryPending = true
+        state.connectionMode = .disconnected
+        state.beginLaunchReveal()
+        try? await Task.sleep(for: .milliseconds(300))
         #expect(!state.launchRevealed)
-        setPreferences(state, writable: true)
-        await waitUntil { state.launchRevealed }
+        state.connectionMode = .hardware
+        state.launchDiscoveryPending = false
+        await waitUntil({ state.launchRevealed }, limit: .seconds(1))
         #expect(state.launchRevealed)
     }
 
@@ -69,13 +81,12 @@ struct LaunchRevealTests {
         #expect(state.launchRevealed)
     }
 
-    @Test("Settings that never load do not hold the window back past the limit")
+    @Test("A search that never ends does not hold the window back past the limit")
     func limitRevealsAnyway() async {
         let state = AppState()
         state.launchRevealed = false
-        state.launchDiscoveryPending = false
-        state.connectionMode = .hardware
-        setPreferences(state, writable: false)
+        state.launchDiscoveryPending = true
+        state.connectionMode = .disconnected
         state.beginLaunchReveal()
         await waitUntil({ state.launchRevealed }, limit: AppState.launchRevealLimit + .seconds(1))
         #expect(state.launchRevealed)
