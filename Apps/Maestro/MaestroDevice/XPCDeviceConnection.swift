@@ -2437,6 +2437,7 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             await sequenceOwner.release()
         } catch {
             await sequenceOwner.release()
+            if covered { print("[USBPlan] write not confirmed: \(address.selector) \(address.scope) \(address.element): \(error)") }
             throw error
         }
         await listenerStorage.notifyListeners(for: address, change: PropertyChange(address: address, value: value))
@@ -2841,11 +2842,15 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
             if usbCmd == SymphonyIOCommand.mixerInputPan.rawValue { return }
         }
         beginPlanWrite()
-        guard writeGate.allowsWrites else { finishPlanWrite(success: false); return }
+        guard writeGate.allowsWrites else {
+            print("[USBPlan] mixer write held back by the write gate: 0x\(String(usbCmd, radix: 16)) mixer \(mixer) ch \(channel)")
+            finishPlanWrite(success: false); return
+        }
         let request = USBControlRequest(direction: .write, request: usbCmd, value: mixer, index: channel, data: Data([value]))
         transport.sendMixerParam(usbCmd: usbCmd, mixer: mixer, channel: channel, value: value) { [weak self] ok in
             guard let self else { return }
             if ok { lock.withLock { confirmedPlanValues.note(request) } }
+            else { print("[USBPlan] mixer write not confirmed: \(request)") }
             finishPlanWrite(success: ok)
             Task { @MainActor in self.planWriteCompleted?() }
         }

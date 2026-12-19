@@ -151,12 +151,47 @@ extension AppState {
         }
     }
 
+    /// Whether an edit's plan publication is still waiting for its debounce.
+    @MainActor var usbPlanPublishPendingForQuit: Bool {
+        usbPlanDebounce != nil && device is XPCDeviceConnection && connectionMode != .simulated
+    }
+
+    /// On quit, publish the plan an edit left waiting, within `timeout`. Quitting
+    /// within the debounce otherwise left the helper without a plan, and the
+    /// next launch restored again (pausing mixer-fed outputs).
+    @MainActor
+    func flushPendingUSBPlanForQuit(timeout: Duration = .milliseconds(1500)) async {
+        let deadline = ContinuousClock.now + timeout
+        // Writes that finish while it is sent (a mixer reset's, say) schedule
+        // another publication: send that one too, within the same bound.
+        for _ in 0..<4 {
+            guard usbPlanPublishPendingForQuit, let usb = device as? XPCDeviceConnection else { return }
+            usbPlanDebounce?.cancel()
+            usbPlanDebounce = nil
+            guard usbRestoreTask == nil, publicationKey(usb) != nil else { return }
+            publishUSBProtectedPairs(on: usb)
+            guard let publication = usbPairPublication else { return }
+            let left = deadline - ContinuousClock.now
+            guard left > .zero else { return }
+            let finished = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await publication.value; return true }
+                group.addTask { try? await Task.sleep(for: left); return false }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+            guard finished else { return }
+            await Task.yield()
+        }
+    }
+
     @MainActor
     func scheduleUSBPlanPublish(on usb: XPCDeviceConnection) {
         guard let key = publicationKey(usb), (usbHelperVersion ?? 0) >= XPCDeviceConnection.restorePlanHelperVersion else { return }
         usbPlanDebounce?.cancel()
         usbPlanDebounce = Task { @MainActor [weak self, weak usb] in
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.usbPlanDebounce = nil
             guard let self, let usb, self.usbRestoreTask == nil, self.publicationKey(usb) == key else { return }
             self.publishUSBProtectedPairs(on: usb)
         }

@@ -783,6 +783,39 @@ struct USBRestoreOrderTests {
         #expect(unit.heldReports.last == true)
     }
 
+    @Test("Quitting right after a routing edit still leaves a confirmed plan, so the next launch skips")
+    func quitRightAfterEditPublishesPlan() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0097
+        let (state, usb, unit) = try makeState(uid: "quit-edit", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        await state.restoreUSBUnit(usb, helperMixer: 0)
+        await state.usbPairPublication?.value
+        #expect(unit.heldReports.last == true)
+        // Change a route; the helper drops the plan, and its publication waits for the debounce.
+        state.peripheralRoutingCache(direction: "output").save([9: Set([0])])
+        _ = try await state.writeOutputRoutePair(destLeft: 32, srcLeft: 96, device: usb)
+        state.usbSavedPlanChanged()
+        for _ in 0..<200 where !state.usbPlanPublishPendingForQuit { try await Task.sleep(for: .milliseconds(1)) }
+        #expect(state.usbPlanPublishPendingForQuit)
+        #expect(unit.shadow?.appliedPlanDigest == nil)
+        let reports = unit.heldReports.count
+        // Quit now, well inside the debounce.
+        await state.flushPendingUSBPlanForQuit()
+        #expect(unit.shadow?.appliedPlanDigest != nil)
+        #expect(unit.heldReports.count > reports)
+        #expect(unit.heldReports.last == true)
+        let before = unit.writes.count
+        let (next, reopened, _) = try makeState(uid: "quit-edit", identity: identity, routeMixer1ToLine12: false, unit: unit)
+        await next.restoreUSBUnit(reopened, helperMixer: 0)
+        await next.usbPairPublication?.value
+        #expect(unit.writes.count == before)
+        #expect(unit.skipped?.1 == 7)
+    }
+
     @Test("Only acknowledged edits on the restored configure may attest to the saved plan",
           arguments: ["fader", "route", "failed", "timeout", "pending", "failed-fader", "suspended", "owed", "older", "reconfigured", "saved-only"])
     func publishAfterAppEdit(scenario: String) async throws {

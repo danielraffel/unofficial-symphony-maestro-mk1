@@ -131,6 +131,10 @@ extension StandardDefaultsSuites.USBRestoreOrderTests {
             if setup == .missingDocument { defaults.set(file.path, forKey: "currentSetupURL") }
             let delegate = MaestroAppDelegate()
             delegate.appState = state
+            // Quitting right after an edit first sends its waiting USB plan
+            // (and replies later); do that step here so the reply is immediate.
+            await state.flushPendingUSBPlanForQuit()
+            #expect(!state.usbPlanPublishPendingForQuit)
             #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
             delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
             state.usbPlanDebounce?.cancel()

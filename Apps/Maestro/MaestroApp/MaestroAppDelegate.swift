@@ -108,11 +108,15 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
         // A stuck device never holds up quitting beyond those bounds.
         guard let appState else { return .terminateNow }
         let identify = appState.identifyA.isOn || appState.identifyB.isOn
+        // An edit's USB plan still waiting to be published goes to the helper
+        // first, so the next launch can skip the restore (1.5 s at most).
+        let plan = appState.usbPlanPublishPendingForQuit
         // Nothing to send and nothing in the driver: quit now.
-        if !identify, appState.retireHardwareWritesForQuit().isEmpty { return .terminateNow }
+        if !identify, !plan, appState.retireHardwareWritesForQuit().isEmpty { return .terminateNow }
         let a = identify ? appState.identifyA.reset() : nil
         let b = identify ? appState.identifyB.reset() : nil
         Task { @MainActor in
+            if plan { await appState.flushPendingUSBPlanForQuit() }
             if identify {
                 let lights = Task { @MainActor in
                     await a?.value
