@@ -620,8 +620,10 @@ struct SidebarView: View {
         .onAppear { SidebarFocus.installArrowKeys(appState) }
         .navigationTitle("Maestro")
         // Wide enough by default for the longest badge, "ThunderBridge
-        // Connected"; it can still be dragged down to the minimum.
-        .frame(minWidth: 158, idealWidth: 182)
+        // Connected"; it can still be dragged down to the minimum. The split
+        // view's own column width: a plain `.frame` ideal width is ignored
+        // and the first window opened the sidebar at the minimum.
+        .navigationSplitViewColumnWidth(min: 158, ideal: 182)
     }
 }
 

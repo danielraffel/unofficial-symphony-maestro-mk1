@@ -10,7 +10,7 @@ A calmer launch. Only the Maestro app changes. The USB helper is the same as in 
 - The sample rate and clock source no longer blink to "—" while Maestro starts.
 - The status bar's message and the connection badge change with the same short, gentle fade every time, as do the text values on Device Settings.
 - Device Settings opens with the values it last read and changes only what differs, instead of filling its fields one by one each time it opens. The device name is there as soon as the page opens.
-- The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer. After that it keeps the size you give it.
+- The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer, with the sidebar wide enough for every page name. After that it keeps the size you give it.
 
 ## 0.9.57 (beta)
 
