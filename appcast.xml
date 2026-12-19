@@ -7,6 +7,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.56</title>
+      <pubDate>Sat, 19 Dec 2026 04:34:43 GMT</pubDate>
+      <sparkle:version>0.9.56</sparkle:version>
+      <sparkle:shortVersionString>0.9.56</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.56</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+One USB fix: opening Maestro could briefly silence an output fed by a mixer. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Fixed
+
+- **USB: opening Maestro could silence Line 1/2 (or any output or headphone fed by a mixer) for a few seconds.** When the Symphony already holds this Mac's settings, Maestro leaves it alone at launch. It could only tell that after the USB helper had restored the settings itself, at the Mac's start; after Maestro restored them (after an update, or a reconnection), it never could, because analog channel settings it found already on the Symphony were not counted. So every later launch restored again, and took mixer-fed outputs off their mixer while it did. Those settings now count; a headphone that follows the Symphony's own Output Source no longer makes the saved settings look different at each launch; the routing Maestro sends again just after a restore no longer stops it from confirming that the Symphony has the settings; and quitting Maestro within a couple of seconds of changing a setting no longer leaves that confirmation unsent. The first launch after updating still restores the settings once, so a mixer-fed output can go quiet briefly that one time.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.56/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="nZ0isFvG0jmRLqcqi7JerF+RMBqw+KYL+I7EqFo44XLcOf71x1JNKtQgwmMlx2IL/0GLGugxyHHE/N1xggGUAw==" length="7681900" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.55</title>
       <pubDate>Sat, 19 Dec 2026 00:44:40 GMT</pubDate>
       <sparkle:version>0.9.55</sparkle:version>
@@ -2620,6 +2638,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: gvnEKmXTEx0xbvnq6IHRteE8WtEpKOBVKExXCPlmnSVEqYrcVR3RyVAyhIUqJo0PmnwCJoKZYTR0DBqMSsuxBw==
-length: 275737
+edSignature: AvjoAnLJKDIRhhGMX+4VKR7Pz0xT6CkS7xr38+wY9b32NjHg2EzcPnfI4PlwWnmR4Tdv4VaxSFaC9Cj6DSWNDA==
+length: 278034
 -->
