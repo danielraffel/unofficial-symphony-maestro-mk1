@@ -116,6 +116,27 @@ struct SettingsPagesTests {
         #expect(view.contains("private var showsBothUnitsFooter: Bool { appState.unitPickerVisible }"))
     }
 
+    @Test("Symphony Source: no lines under the row, and the row is kept while loading")
+    func symphonySourceSteady() throws {
+        let text = try source("MaestroApp/SettingsViews.swift")
+        let view = String(try declaration("struct DeviceSettingsView: View {", in: text))
+        // No explanation lines under the row; the popover explains the choices.
+        #expect(!view.contains("PortSelection.explanationLines("))
+        #expect(view.contains("Text(PortSelection.infoText(convertersOnPort1: appState.convertersOnPort1))"))
+        #expect(view.contains("} else if reservesSymphonySource {"))
+        let reserve = String(try declaration("private var reservesSymphonySource: Bool {", in: view))
+        #expect(reserve.contains("appState.transportType == .thunderbolt") && reserve.contains("isLoading"))
+    }
+
+    @Test("Device Settings' last reading is kept per transport and device, not only per object")
+    func snapshotKeyedByTransport() throws {
+        let text = try source("MaestroApp/AppState.swift")
+        let key = String(try declaration("private var deviceSettingsSnapshotKey: String {", in: text))
+        #expect(key.contains("transportType"))
+        #expect(key.contains("device?.identifier.displayName"))
+        #expect(key.contains("unitAGeneration"))
+    }
+
     @Test("Meter bank sources list inputs before outputs, each with its own value")
     func meterSourceOrder() throws {
         let text = try source("MaestroApp/SettingsViews.swift")
@@ -153,7 +174,8 @@ struct SettingsPagesTests {
         #expect(view.contains("LabeledContent(\"Device Name\", value: unitADeviceName)"))
         // Falls back to the name the read will give, not "—", once a device is there.
         let name = String(try declaration("var unitADeviceName: String {", in: view))
-        #expect(name.contains("guard let device = appState.device else { return \"—\" }"))
+        #expect(name.contains("guard let device = appState.device else { return parsedFirmware?.deviceName ?? \"—\" }"))
+        #expect(name.contains("if appState.transportType == .thunderbolt || device is ThunderboltDeviceConnection { return \"Symphony I/O\" }"))
         #expect(name.contains("device.identifier.displayName"))
         #expect(!view.contains("parsedFirmware.map { $0.deviceName ?? \"Symphony I/O\" } ?? \"—\""))
         // Over ThunderBridge the read sets the same name before it is shown.

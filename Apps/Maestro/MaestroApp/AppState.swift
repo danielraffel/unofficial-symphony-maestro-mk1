@@ -3462,7 +3462,11 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var deviceSettingsSnapshot: (key: String, value: DeviceSettingsSnapshot)?
 
     private var deviceSettingsSnapshotKey: String {
+        // The transport and the device's own name too: a device object's
+        // identity can be reused, and a USB reading must never seed a
+        // ThunderBridge page (owner, 2026-12-19).
         "\(activeUnit)|\(preferenceViewScope(for: activeUnit).generation)|\(device.map { ObjectIdentifier($0).hashValue } ?? 0)"
+            + "|\(transportType.map { "\($0)" } ?? "none")|\(device?.identifier.displayName ?? "")|\(unitAGeneration)"
     }
 
     func deviceSettingsSeed() -> DeviceSettingsSnapshot? {

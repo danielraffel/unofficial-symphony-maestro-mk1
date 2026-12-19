@@ -718,9 +718,20 @@ struct DeviceSettingsView: View {
     /// `deviceInfoReportForDiagnostics` does.
     var unitADeviceName: String {
         if let model = appState.connectedUnit?.modelName { return model }
-        if let name = parsedFirmware?.deviceName { return name }
-        guard let device = appState.device else { return "—" }
-        return appState.transportType == .thunderbolt ? "Symphony I/O" : device.identifier.displayName
+        guard let device = appState.device else { return parsedFirmware?.deviceName ?? "—" }
+        // Over ThunderBridge it is always Symphony I/O, from the first frame:
+        // the connection's identifier still reads "Symphony I/O : USB Audio",
+        // which showed until the firmware read replaced it (owner, 2026-12-19).
+        if appState.transportType == .thunderbolt || device is ThunderboltDeviceConnection { return "Symphony I/O" }
+        return parsedFirmware?.deviceName ?? device.identifier.displayName
+    }
+
+    /// The Symphony Source row is kept (with "—") while the page loads on
+    /// ThunderBridge with a driver that has the selector, until the driver's
+    /// answer is in.
+    private var reservesSymphonySource: Bool {
+        appState.transportType == .thunderbolt && appState.activeUnit == .a && isLoading
+            && (appState.servingDextBuild == nil || SymphonyExtendedSelectors.supported(by: appState.servingDextBuild))
     }
 
     private var audioConnectionSection: some View {
@@ -799,22 +810,26 @@ struct DeviceSettingsView: View {
                                 }
                         }
                     }
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(PortSelection.explanationLines(convertersOnPort1: appState.convertersOnPort1), id: \.self) { Text($0) }
-                        if let status = shown.statusLine {
+                    // No explanation lines under the row: the ⓘ popover explains
+                    // the choices, and the lines made the section grow as the
+                    // page loaded (owner, 2026-12-19).
+                    if let status = shown.statusLine {
+                        Group {
                             if shown.statusIsRefusal {
-                                // A refused request: stands apart from the
-                                // grey explanation lines above it.
+                                // A refused request: stands apart in orange.
                                 Label(status, systemImage: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
-                                    .padding(.top, 4)
                             } else {
-                                Text(status).padding(.top, 2)
+                                Text(status)
                             }
                         }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                } else if reservesSymphonySource {
+                    // Kept while the page loads on ThunderBridge, so the
+                    // section does not grow when the menu arrives.
+                    LabeledContent("Symphony Source") { Text("—").foregroundStyle(.secondary) }
                 }
 
                 // Same action as the File > Rescan menu item; one concept,
