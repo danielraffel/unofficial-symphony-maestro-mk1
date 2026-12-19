@@ -21,9 +21,87 @@ import MaestroDevice
 /// Evidence: `og_source/maestro2/App/Controllers/APDeviceSettingsTabRowViewController.m`
 /// Evidence: `og_source/maestro2/App/Controllers/APSystemSetupTabRowViewController.m`
 /// Evidence: `og_source/generic/CoreAudio/mAEstro.h` — clock and sample rate properties
+/// What Device Settings last read for one unit on one connection, so the page
+/// opens with it and a reload changes only what differs. It used to open on
+/// fixed defaults (no rate, "Internal", unknown cards, no device name) and
+/// blank rows before re-reading them, and the fields flickered as the reads
+/// came in (owner, 2026-12-19). Display only: never written to the hardware.
+struct DeviceSettingsSnapshot {
+    var opticalFormatCard1: UInt32?
+    var opticalFormatCard2: UInt32?
+    var meterBank1Source: UInt32
+    var meterBank2Source: UInt32
+    var peripheralPrefix: String
+    var deviceMode: UInt32
+    var peakHoldMode: UInt32
+    var overHoldMode: UInt32
+    var sampleRate: Double
+    var clockSource: UInt32
+    var clockLocked: Bool
+    var firmwareVersion: String
+    var parsedFirmware: FirmwareInfo?
+    var board1Reading: BoardTypeReading
+    var board2Reading: BoardTypeReading
+    var availableRates: [Double]
+}
+
 struct DeviceSettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
+
+    init(appState: AppState? = nil) {
+        guard let appState else { return }
+        if let seed = appState.deviceSettingsSeed() {
+            _opticalFormatCard1 = State(initialValue: seed.opticalFormatCard1)
+            _opticalFormatCard2 = State(initialValue: seed.opticalFormatCard2)
+            _meterBank1Source = State(initialValue: seed.meterBank1Source)
+            _meterBank2Source = State(initialValue: seed.meterBank2Source)
+            _peripheralPrefix = State(initialValue: seed.peripheralPrefix)
+            _deviceMode = State(initialValue: seed.deviceMode)
+            _peakHoldMode = State(initialValue: seed.peakHoldMode)
+            _overHoldMode = State(initialValue: seed.overHoldMode)
+            _sampleRate = State(initialValue: seed.sampleRate)
+            _clockSource = State(initialValue: seed.clockSource)
+            _clockLocked = State(initialValue: seed.clockLocked)
+            _firmwareVersion = State(initialValue: seed.firmwareVersion)
+            _parsedFirmware = State(initialValue: seed.parsedFirmware)
+            _board1Reading = State(initialValue: seed.board1Reading)
+            _board2Reading = State(initialValue: seed.board2Reading)
+            _availableRates = State(initialValue: seed.availableRates)
+        } else {
+            // The first open: what Maestro already knows (the status bar's
+            // rate and lock, the cards read at connect).
+            if let rate = appState.meterDevice?.nominalSampleRate, rate > 0 {
+                _sampleRate = State(initialValue: rate)
+            }
+            if let locked = appState.meterDevice?.isClockLocked {
+                _clockLocked = State(initialValue: appState.clockLockSuppressed ? true : locked)
+            }
+            if appState.activeUnit == .a {
+                _board1Reading = State(initialValue: appState.primaryBoardReading)
+                _board2Reading = State(initialValue: appState.secondaryBoardReading)
+            }
+        }
+    }
+
+    /// The text values a re-read can change, for their crossfade.
+    private var fadedValues: String {
+        [firmwareVersion, parsedFirmware?.deviceName ?? "", String(clockLocked),
+         appState.connectionLabel, String(describing: board1Reading), String(describing: board2Reading),
+         appState.connectionMode == .hardware ? "h" : "o"].joined(separator: "|")
+    }
+
+    private var snapshot: DeviceSettingsSnapshot {
+        DeviceSettingsSnapshot(
+            opticalFormatCard1: opticalFormatCard1, opticalFormatCard2: opticalFormatCard2,
+            meterBank1Source: meterBank1Source, meterBank2Source: meterBank2Source,
+            peripheralPrefix: peripheralPrefix, deviceMode: deviceMode,
+            peakHoldMode: peakHoldMode, overHoldMode: overHoldMode,
+            sampleRate: sampleRate, clockSource: clockSource, clockLocked: clockLocked,
+            firmwareVersion: firmwareVersion, parsedFirmware: parsedFirmware,
+            board1Reading: board1Reading, board2Reading: board2Reading,
+            availableRates: availableRates)
+    }
 
     // MARK: Read by `loadSettings` (front panel, cards, naming, mode, meter holds)
 
@@ -365,6 +443,9 @@ struct DeviceSettingsView: View {
         // that is taking 30 s. Only the controls whose onChange would drop the write
         // need to refuse the click.
         .animation(.easeIn(duration: 0.15), value: showsLoadingLook)
+        // A re-read that changes a shown value (device name, firmware,
+        // clock status, cards) crossfades it, as the status bar does.
+        .animation(StatusFade.animation, value: fadedValues)
         .task(id: isLoading) {
             guard isLoading else { loadIsSlow = false; return }
             try? await Task.sleep(for: PageLoading.lookDelay)
@@ -1510,10 +1591,15 @@ struct DeviceSettingsView: View {
         let generation = UUID()
         settingsLoadGeneration = generation
         settingsLoading = true
-        opticalFormatCard1 = nil
-        opticalFormatCard2 = nil
+        // Kept while re-read (only a slot without optical ports clears), so
+        // the rows do not vanish and come back.
+        if !layout.hasOpticalPorts(slot: 0) { opticalFormatCard1 = nil }
+        if !layout.hasOpticalPorts(slot: 1) { opticalFormatCard2 = nil }
         defer {
-            if settingsLoadGeneration == generation { settingsLoading = false }
+            if settingsLoadGeneration == generation {
+                settingsLoading = false
+                appState.saveDeviceSettingsSnapshot(snapshot)
+            }
         }
         guard appState.unitDevice != nil else { return }
         // P3G-25 pattern: add 30-second timeout guard to prevent permanent spinner
@@ -1873,10 +1959,13 @@ struct DeviceSettingsView: View {
         // includes this one's (`viewReloadToken`). Do not add them back.
         let generation = UUID()
         propertiesLoadGeneration = generation
-        firmwareVersion = "—"
-        parsedFirmware = nil
         propertiesLoading = true
-        defer { if propertiesLoadGeneration == generation { propertiesLoading = false } }
+        defer {
+            if propertiesLoadGeneration == generation {
+                propertiesLoading = false
+                appState.saveDeviceSettingsSnapshot(snapshot)
+            }
+        }
         guard let device = appState.device else {
             errorMessage = "No device connected"
             return
@@ -1959,26 +2048,32 @@ struct DeviceSettingsView: View {
         // with full component details — but the daemon is broken on macOS 26.
         // The XPC path can read 'AEve' (version) which returns 3 bytes (major.minor.build),
         // but USB vendor reads may fail on MKI firmware. Fall back to static device info.
+        // Read into locals and assigned once, so the rows that show them
+        // change only if the reading differs (they were blanked first).
+        var readFirmware: FirmwareInfo?
+        var readVersion = "—"
         do {
             if let ver = (try await device.getProperty(PropertyAddress(selector: .versionString))).asString,
                !ver.isEmpty {
-                parsedFirmware = FirmwareInfo.parse(ver)
+                readFirmware = FirmwareInfo.parse(ver)
             }
         } catch {
             // versionString not available (expected on XPC path)
         }
-        if parsedFirmware == nil {
+        if readFirmware == nil {
             // Try raw firmware version (3 bytes → "major.minor.build")
             do {
                 if let ver = (try await device.getProperty(PropertyAddress(selector: .version))).asString,
                    !ver.isEmpty {
-                    firmwareVersion = ver
+                    readVersion = ver
                 }
             } catch {
                 // USB vendor reads may fail on MKI — use static info
             }
-            parsedFirmware = FirmwareInfo.fromDevice(device, firmwareVersion: firmwareVersion)
+            readFirmware = FirmwareInfo.fromDevice(device, firmwareVersion: readVersion)
         }
+        if firmwareVersion != readVersion { firmwareVersion = readVersion }
+        parsedFirmware = readFirmware
         await loadBoardReadings(device: device)
         // ThunderBridge has no daemon XML and no `.version` property: read the
         // components with 0xA0 as the original did (SymphonyIO.cpp:756, 807,

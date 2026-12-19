@@ -666,7 +666,9 @@ struct ConnectionBadge: View {
 
     var body: some View {
         Text(label)
+            .contentTransition(.opacity)
             .statusPill(color)
+            .animation(StatusFade.animation, value: label)
     }
 
     private var label: String {
@@ -806,7 +808,7 @@ struct DetailView: View {
             .id(appState.mixerViewScopes)
         case .inputRouting:   InputRoutingView(appState: appState)
         case .outputRouting:  OutputRoutingView(appState: appState)
-        case .deviceSettings: DeviceSettingsView()
+        case .deviceSettings: DeviceSettingsView(appState: appState)
         case .appSettings:    AppSettingsView()
         }
     }

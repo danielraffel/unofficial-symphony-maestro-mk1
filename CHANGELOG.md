@@ -8,6 +8,9 @@ A calmer launch. Only the Maestro app changes. The USB helper is the same as in 
 
 - **Opening Maestro is calmer.** While Maestro looks for the Symphony, the sidebar says "Connecting…" and the status bar "Looking for your Symphony…". Once it is found, the connection, clock status, sample rate and clock source appear together. "Disconnected" shows only when no Symphony is found. The pages no longer flash while they load: Input, Output and the Mixer (including its meters) no longer turn grey and back, the speaker controls no longer dim and come back, Device Settings no longer swaps in grey placeholder bars or moves its sections down as the connection details arrive, and the routing pages no longer show a brief spinner. A page that is loading ignores clicks, and shows that it is loading only if that takes more than a second.
 - The sample rate and clock source no longer blink to "—" while Maestro starts.
+- The status bar's message and the connection badge change with the same short, gentle fade every time, as do the text values on Device Settings.
+- Device Settings opens with the values it last read and changes only what differs, instead of filling its fields one by one each time it opens.
+- The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer. After that it keeps the size you give it.
 
 ## 0.9.57 (beta)
 

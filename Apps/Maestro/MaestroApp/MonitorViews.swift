@@ -104,7 +104,7 @@ struct StatusBarView: View {
             }
             }
             .opacity(appState.launchRevealed ? 1 : 0)
-            .animation(.easeOut(duration: 0.25), value: appState.launchRevealed)
+            .animation(StatusFade.animation, value: appState.launchRevealed)
 
             Spacer()
 
@@ -121,6 +121,7 @@ struct StatusBarView: View {
                             Text(appState.endpointStatusMessage)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.orange.opacity(0.8))
+                                .contentTransition(.opacity)
                         }
                     }
                     .buttonStyle(.plain)
@@ -159,8 +160,14 @@ struct StatusBarView: View {
                     Text(appState.endpointStatusMessage)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .contentTransition(.opacity)
                 }
             }
+            // Every change of the message (and of the cable icon with it)
+            // is the same short crossfade, never a jump for one and a fade
+            // for another (owner, 2026-12-19).
+            .animation(StatusFade.animation, value: appState.endpointStatusMessage)
+            .animation(StatusFade.animation, value: hasConnectionIssue)
 
             // Clear Meters — resets all peak hold and over indicators (fixed position, far right)
             Button {
@@ -740,4 +747,11 @@ extension View {
             self
         }
     }
+}
+
+/// The one fade the status bar, the connection badge and Device Settings'
+/// text values use when they change (owner, 2026-12-19: gentle, and the same
+/// for every message).
+enum StatusFade {
+    static let animation: Animation = .easeInOut(duration: 0.2)
 }

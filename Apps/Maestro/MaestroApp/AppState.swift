@@ -3445,6 +3445,24 @@ final class AppState: @unchecked Sendable {
         for observer in sleepWakeObservers { center.removeObserver(observer) }
     }
 
+    /// Device Settings' last reading, for the unit and connection it was read
+    /// on (`DeviceSettingsSnapshot`). In memory only.
+    @ObservationIgnored var deviceSettingsSnapshot: (key: String, value: DeviceSettingsSnapshot)?
+
+    private var deviceSettingsSnapshotKey: String {
+        "\(activeUnit)|\(preferenceViewScope(for: activeUnit).generation)|\(device.map { ObjectIdentifier($0).hashValue } ?? 0)"
+    }
+
+    func deviceSettingsSeed() -> DeviceSettingsSnapshot? {
+        guard let deviceSettingsSnapshot, deviceSettingsSnapshot.key == deviceSettingsSnapshotKey else { return nil }
+        return deviceSettingsSnapshot.value
+    }
+
+    func saveDeviceSettingsSnapshot(_ value: DeviceSettingsSnapshot) {
+        guard device != nil, connectionMode == .hardware || connectionMode == .simulated else { return }
+        deviceSettingsSnapshot = (deviceSettingsSnapshotKey, value)
+    }
+
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
 

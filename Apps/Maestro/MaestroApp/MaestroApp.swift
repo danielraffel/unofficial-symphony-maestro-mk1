@@ -117,7 +117,14 @@ struct MaestroApp: App {
                 .frame(minWidth: 800, minHeight: 500)
         }
         .handlesExternalEvents(matching: [])
-        .defaultSize(width: 1440, height: 700)
+        // The first launch only (macOS keeps each person's own size after
+        // that): the screen's full width, and the Mixer's height, so the
+        // Mixer fits without empty space below it (owner, 2026-12-19).
+        .defaultWindowPlacement { _, context in
+            let screen = context.defaultDisplay.visibleRect
+            return WindowPlacement(.top, size: CGSize(width: screen.width,
+                                                      height: min(MaestroWindow.firstHeight, screen.height)))
+        }
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button("Quit Maestro", action: appDelegate.quitFromMenu)
@@ -387,4 +394,9 @@ struct MaestroApp: App {
             directory.deleteLastPathComponent()
         }
     }
+}
+
+enum MaestroWindow {
+    /// The Mixer's height: its strips fit with no empty space below.
+    static let firstHeight: CGFloat = 552
 }
