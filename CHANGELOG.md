@@ -1,18 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.9.58 (beta)
+
+A calmer launch, and the background restore now covers two Symphony I/Os at 64 channels. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
 
 ### Changes that may affect your setup
 
 - **Two Symphony I/Os at 64 channels (ThunderBridge and PCIe): the background restore now covers them** (issue 70). Until now, with two units at 64 channels it changed nothing, and your setup came back only when you opened Maestro. It now restores them, but only for the two units Maestro last set up at 64 channels, each on the same port as then (Maestro knows each by its hardware ID, as Apogee's software did), and only once they look the same for a few seconds after they come up. **Open Maestro once with both units connected after installing this version**, so that it knows them; until then the background restore leaves two units alone, as before. After a Mac restart it puts back both units' routing, both mixers and both units' settings. When one unit is switched off and on, it puts back that unit's Input Routing and settings (and unit A's, when unit A was), and the driver keeps Output Routing and the mixers. Another unit on either port, the units swapped, or a card that was not read is left for Maestro to set up when you open it. With two units, a level you change while Maestro is closed is not kept. One Symphony I/O, USB and converters work as before.
-
-### Changed
-
-- **Two units at 64 channels: when a preset recall or a mixer change interrupts Maestro's restore of both units, it now always sends both units the unlock that ends a restore, as Apogee's software did.** Before, a restore stopped this way did not send it.
-
-## 0.9.58 (beta)
-
-A calmer launch. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
 
 ### Changed
 
@@ -22,6 +16,7 @@ A calmer launch. Only the Maestro app changes. The USB helper is the same as in 
 - Device Settings opens with the values it last read and changes only what differs, instead of filling its fields one by one each time it opens. The device name is there as soon as the page opens.
 - The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer, with the sidebar wide enough for every page name. After that it keeps the size you give it.
 - A routing column whose two channels have different names, such as "Mic 1/Line 2", shows its kinds over its numbers, "Mic/Line" over "1/2", like every other column, instead of leaving the last number alone on the second line.
+- **Two units at 64 channels: when a preset recall or a mixer change interrupts Maestro's restore of both units, it now always sends both units the unlock that ends a restore, as Apogee's software did.** Before, a restore stopped this way did not send it.
 
 ## 0.9.57 (beta)
 
