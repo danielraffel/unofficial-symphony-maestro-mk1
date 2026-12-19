@@ -13,13 +13,13 @@ enum PresetOpenError: LocalizedError {
 }
 
 extension AppState {
-    /// The text under a mixer's Master fader: the first output the mixer is
-    /// routed to in Output Routing (unit A's outputs, then unit B's), or
-    /// "None". From the saved routing only: the default routes no mixer
+    /// The outputs named under a mixer's Master fader: every output the
+    /// mixer is routed to in Output Routing (unit A's, then unit B's), empty
+    /// when none. From the saved routing only: the default routes no mixer
     /// (see `mixersRoutedToOutput`), and the Mixer page never reads the unit
-    /// for this.
+    /// for this. `MasterOutputLabel` makes the label and tooltip.
     @MainActor
-    func masterOutputLabel(mixer: Int) -> String {
+    func masterOutputs(mixer: Int) -> [String] {
         let twoUnits = unitBOnCard
         let softwarePairs = (device?.identifier.mode.channelCount ?? 16) / 2
         // Unit A's saved table keeps its mixer rows after its own software
@@ -28,8 +28,8 @@ extension AppState {
         let unitA = (rows: peripheralRoutingCache(direction: "output").loadMulti() ?? [:],
                      mixerRow: mixerRowA,
                      names: cardLayout.outputRoutingColumns.map(\.stereoName))
-        guard twoUnits, let layoutB = unitBLayout else { return MasterOutputLabel.text(unitA: unitA) }
-        return MasterOutputLabel.text(
+        guard twoUnits, let layoutB = unitBLayout else { return MasterOutputLabel.outputs(unitA: unitA) }
+        return MasterOutputLabel.outputs(
             unitA: unitA,
             unitB: (rows: unitBOutputRoutingCache?.loadMulti() ?? [:],
                     mixerRow: TwoUnitOutputRouting.rowCount - 2 + mixer,

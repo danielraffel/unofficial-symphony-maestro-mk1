@@ -1416,29 +1416,40 @@ struct MixerView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: mixerControlRowHeight)
                 .accessibilityHidden(true)
-            Text(masterOutputLabel)
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                .padding(.horizontal, 4)
-                .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(RackPalette.wellEdge.opacity(0.6), lineWidth: 1))
-                .maestroHelp("The output Mixer \(selectedMixer + 1) is routed to in Output Routing. None: Mixer \(selectedMixer + 1) is not routed to an output.")
+            // The first output, "+ more" when there are several ("+" when
+            // that does not fit); the tooltip lists them.
+            let outputs = masterOutputs
+            let label = MasterOutputLabel.label(outputs)
+            ViewThatFits(in: .horizontal) {
+                masterOutputText(label.full)
+                masterOutputText(label.short)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            .padding(.horizontal, 4)
+            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(RackPalette.wellEdge.opacity(0.6), lineWidth: 1))
+            .maestroHelp(appState.converterRoutingSurface ? "" : MasterOutputLabel.tooltip(mixer: selectedMixer, outputs: outputs))
         }
         // No optical offset: Master's fader row now has the same fixed
         // height as every strip, so its readout already lines up (the old
         // -2 pt nudge left it 2 pt high; owner screenshot 2026-11-23).
     }
 
-    /// "Line 1/2" when this mixer is routed there in Output Routing, "None"
-    /// when it feeds no output. Read from the saved routing, never from the
-    /// unit; the page is rebuilt on return from Output Routing.
-    private var masterOutputLabel: String {
+    /// The outputs this mixer is routed to in Output Routing, empty when it
+    /// feeds none. Read from the saved routing, never from the unit; the
+    /// page is rebuilt on return from Output Routing.
+    private var masterOutputs: [String] {
         _ = appState.viewReloadToken
-        return appState.converterRoutingSurface ? "" : appState.masterOutputLabel(mixer: selectedMixer)
+        return appState.converterRoutingSurface ? [] : appState.masterOutputs(mixer: selectedMixer)
+    }
+
+    private func masterOutputText(_ text: String) -> some View {
+        Text(appState.converterRoutingSurface ? "" : text)
+            .font(.system(size: 9, weight: .medium, design: .rounded))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
     }
 
     /// The USB connection, or nil on ThunderBridge and in simulation.

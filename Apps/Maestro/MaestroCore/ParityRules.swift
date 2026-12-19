@@ -13,28 +13,58 @@ public enum MixerFaderLevel {
     }
 }
 
-/// The output a mixer's Master strip names: the first Output Routing column
-/// its row feeds, in column order (analog, then digital), as the original's
-/// label did (og_source/maestro2/App/Controllers/APMixerMasterViewController.m:114-208).
+/// The outputs a mixer's Master strip names, and its tooltip. The original's
+/// label showed only the first Output Routing column the mixer's row fed, or
+/// "None" (og_source/maestro2/App/Controllers/APMixerMasterViewController.m:114-208),
+/// so a mixer sent to several outputs looked as if it fed one. Ours shows the
+/// first and says there are more, and the tooltip lists them (issue 69,
+/// owner 2026-12-18). Still a label, never a control.
 public enum MasterOutputLabel {
-    public static let none = "None"
+    public static let none = "No output"
+    /// Outputs listed in the tooltip before "and N more".
+    public static let tooltipLimit = 6
 
     /// `rows` is the saved Output Routing (row → columns); the default
-    /// routes no mixer, so saved rows are all that can name one.
-    public static func firstColumn(rows: [Int: Set<Int>], mixerRow: Int, columnCount: Int) -> Int? {
-        rows[mixerRow]?.filter { (0..<columnCount).contains($0) }.min()
+    /// routes no mixer, so saved rows are all that can name one. Columns
+    /// the cards no longer have are left out.
+    public static func columns(rows: [Int: Set<Int>], mixerRow: Int, columnCount: Int) -> [Int] {
+        (rows[mixerRow] ?? []).filter { (0..<columnCount).contains($0) }.sorted()
     }
 
-    /// Unit A's outputs first, then unit B's.
-    public static func text(unitA: (rows: [Int: Set<Int>], mixerRow: Int, names: [String]),
-                            unitB: (rows: [Int: Set<Int>], mixerRow: Int, names: [String])? = nil) -> String {
-        if let col = firstColumn(rows: unitA.rows, mixerRow: unitA.mixerRow, columnCount: unitA.names.count) {
-            return unitA.names[col]
+    /// Every output the mixer feeds, in column order: unit A's, then unit B's.
+    public static func outputs(unitA: (rows: [Int: Set<Int>], mixerRow: Int, names: [String]),
+                               unitB: (rows: [Int: Set<Int>], mixerRow: Int, names: [String])? = nil) -> [String] {
+        var names = columns(rows: unitA.rows, mixerRow: unitA.mixerRow, columnCount: unitA.names.count)
+            .map { unitA.names[$0] }
+        if let unitB {
+            names += columns(rows: unitB.rows, mixerRow: unitB.mixerRow, columnCount: unitB.names.count)
+                .map { unitB.names[$0] }
         }
-        if let unitB, let col = firstColumn(rows: unitB.rows, mixerRow: unitB.mixerRow, columnCount: unitB.names.count) {
-            return unitB.names[col]
+        return names
+    }
+
+    /// The label, and a shorter one for when it does not fit.
+    public static func label(_ outputs: [String]) -> (full: String, short: String) {
+        guard let first = outputs.first else { return (none, none) }
+        guard outputs.count > 1 else { return (first, first) }
+        return (first + " + more", first + " +")
+    }
+
+    /// `mixer` is zero-based.
+    public static func tooltip(mixer: Int, outputs: [String]) -> String {
+        let name = "Mixer \(mixer + 1)"
+        switch outputs.count {
+        case 0:
+            return "\(name) isn't sent to an output, so its mix isn't heard.\nSend it to one in Output Routing."
+        case 1:
+            return "\(name) plays out of \(outputs[0]).\nChange it in Output Routing."
+        default:
+            var lines = ["\(name) plays out of:"]
+            lines += outputs.prefix(tooltipLimit).map { "• " + $0 }
+            if outputs.count > tooltipLimit { lines.append("• and \(outputs.count - tooltipLimit) more") }
+            lines.append("Change them in Output Routing.")
+            return lines.joined(separator: "\n")
         }
-        return none
     }
 }
 

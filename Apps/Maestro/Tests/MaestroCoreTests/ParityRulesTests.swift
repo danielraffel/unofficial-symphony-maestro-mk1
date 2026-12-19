@@ -11,21 +11,46 @@ struct ParityRulesTests {
         #expect(MixerFaderLevel.played(-0.0).sign == .plus)
     }
 
-    @Test("Master names the first output its mixer feeds, or None")
+    @Test("Master names the outputs its mixer feeds, or No output")
     func masterLabel() {
         let names = ["Line 1/2", "Line 3/4", "ADAT 1/2"]
-        #expect(MasterOutputLabel.text(unitA: ([:], 16, names)) == "None")
-        #expect(MasterOutputLabel.text(unitA: ([16: [1]], 16, names)) == "Line 3/4")
-        #expect(MasterOutputLabel.text(unitA: ([16: [2, 0]], 16, names)) == "Line 1/2")
+        let bNames = ["B Line 1/2", "B Line 3/4"]
+        #expect(MasterOutputLabel.outputs(unitA: ([:], 16, names)) == [])
+        #expect(MasterOutputLabel.outputs(unitA: ([16: [1]], 16, names)) == ["Line 3/4"])
+        // Column order, whatever order they were saved in.
+        #expect(MasterOutputLabel.outputs(unitA: ([16: [2, 0]], 16, names)) == ["Line 1/2", "ADAT 1/2"])
         // Mixer 2's row is its own.
-        #expect(MasterOutputLabel.text(unitA: ([16: [0]], 17, names)) == "None")
-        #expect(MasterOutputLabel.text(unitA: ([17: [2]], 17, names)) == "ADAT 1/2")
+        #expect(MasterOutputLabel.outputs(unitA: ([16: [0]], 17, names)) == [])
+        #expect(MasterOutputLabel.outputs(unitA: ([17: [2]], 17, names)) == ["ADAT 1/2"])
         // A saved column the cards no longer have is not named.
-        #expect(MasterOutputLabel.text(unitA: ([16: [7]], 16, names)) == "None")
+        #expect(MasterOutputLabel.outputs(unitA: ([16: [7]], 16, names)) == [])
         // Two units: unit A first, then unit B.
-        #expect(MasterOutputLabel.text(unitA: ([:], 16, names), unitB: ([32: [1]], 32, ["B Line 1/2", "B Line 3/4"])) == "B Line 3/4")
+        #expect(MasterOutputLabel.outputs(unitA: ([:], 16, names), unitB: ([32: [1]], 32, bNames)) == ["B Line 3/4"])
+        #expect(MasterOutputLabel.outputs(unitA: ([16: [0]], 16, names), unitB: ([32: [1, 0]], 32, bNames))
+                == ["Line 1/2", "B Line 1/2", "B Line 3/4"])
         #expect(PresetPackageKind.classify(fileNames: ["USBAudio_Symphony I_O_77.plist"]) == .maestro2)
-        #expect(MasterOutputLabel.text(unitA: ([16: [0]], 16, names), unitB: ([32: [1]], 32, ["B Line 1/2", "B Line 3/4"])) == "Line 1/2")
+
+        // The label: the first output, and that there are more.
+        #expect(MasterOutputLabel.label([]) == ("No output", "No output"))
+        #expect(MasterOutputLabel.label(["Line 1/2"]) == ("Line 1/2", "Line 1/2"))
+        #expect(MasterOutputLabel.label(["Line 1/2", "ADAT 1/2"]) == ("Line 1/2 + more", "Line 1/2 +"))
+    }
+
+    @Test("Master's tooltip lists the outputs, six at most")
+    func masterTooltip() {
+        #expect(MasterOutputLabel.tooltip(mixer: 0, outputs: []) ==
+                "Mixer 1 isn't sent to an output, so its mix isn't heard.\nSend it to one in Output Routing.")
+        #expect(MasterOutputLabel.tooltip(mixer: 1, outputs: ["Line 1/2"]) ==
+                "Mixer 2 plays out of Line 1/2.\nChange it in Output Routing.")
+        #expect(MasterOutputLabel.tooltip(mixer: 0, outputs: ["Line 1/2", "B Line 3/4"]) ==
+                "Mixer 1 plays out of:\n• Line 1/2\n• B Line 3/4\nChange them in Output Routing.")
+        let six = (1...6).map { "Out \($0)" }
+        #expect(MasterOutputLabel.tooltip(mixer: 0, outputs: six) ==
+                (["Mixer 1 plays out of:"] + six.map { "• " + $0 } + ["Change them in Output Routing."]).joined(separator: "\n"))
+        let eighteen = (1...18).map { "Out \($0)" }
+        let lines = MasterOutputLabel.tooltip(mixer: 1, outputs: eighteen).components(separatedBy: "\n")
+        #expect(lines == ["Mixer 2 plays out of:"] + eighteen.prefix(6).map { "• " + $0 }
+                + ["• and 12 more", "Change them in Output Routing."])
     }
 
     @Test("a muted speaker is shown muted, the unit is not written")
