@@ -150,7 +150,7 @@ struct StatusBarView: View {
                         }
                     }
                 } else {
-                    if appState.connectionMode == .hardware {
+                    if appState.connectionMode == .hardware, appState.launchRevealed {
                         Image(systemName: "cable.connector")
                             .font(.system(size: 11))
                             .foregroundStyle(.green)

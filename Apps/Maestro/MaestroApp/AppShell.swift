@@ -150,12 +150,8 @@ struct ContentView: View {
                     )
                 }
                 StatusBarView()
-                // Held back until the launch has settled, then shown with
-                // the rest in one fade (`AppState.launchRevealed`).
                 DetailView(area: appState.selectedArea)
                     .frame(maxHeight: .infinity)
-                    .opacity(appState.launchRevealed ? 1 : 0)
-                    .allowsHitTesting(appState.launchRevealed)
             }
             // P3F-44: warm cream overlay in light mode; neutral in dark mode.
             // The page is the system's under-page grey, not the window colour:
@@ -170,8 +166,6 @@ struct ContentView: View {
                 if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMonitor == true {
                     ToolbarItemGroup(placement: .primaryAction) {
                         MonitorToolbarView()
-                            .opacity(appState.launchRevealed ? 1 : 0)
-                            .allowsHitTesting(appState.launchRevealed)
                     }
                     // No glass capsule round the monitor controls. The AppKit
                     // pass below missed items built after launch, so the

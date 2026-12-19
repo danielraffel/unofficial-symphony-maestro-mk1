@@ -3449,10 +3449,10 @@ final class AppState: @unchecked Sendable {
     var launchDiscoveryPending = false
 
     /// False from launch until the connection has settled. Until then the
-    /// window holds back what depends on the Symphony (the connection badge,
-    /// the status bar's values, the toolbar levels and the page) and shows
-    /// them together in one short fade, instead of each arriving, blinking
-    /// or sweeping on its own (owner, 2026-12-18).
+    /// connection badge says "Connecting…" and the status bar holds back its
+    /// values (it says it is looking); then both show in one short fade,
+    /// instead of "Disconnected" and dashes that are about to be wrong. The
+    /// page and the toolbar are not held back (owner, 2026-12-18).
     var launchRevealed = true
     @ObservationIgnored var launchRevealTask: Task<Void, Never>?
     /// The longest the window waits before showing everything anyway.
