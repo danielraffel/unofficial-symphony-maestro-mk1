@@ -370,8 +370,14 @@ public struct CardLayout: Sendable, Equatable {
         return Self.softwarePairName(hardwarePair: Self.stereoName(left: l, right: r), prefix: prefix)
     }
 
-    /// A stereo name split into the routing header's two lines.
+    /// A stereo name split into the routing header's two lines. A pair whose
+    /// two channels have different names ("Mic 1/Line 2", `stereoName`)
+    /// splits at the slash, one channel a line, not before its last number.
     static func headerLines(_ stereo: String) -> (type: String, channels: String) {
+        if let slash = stereo.firstIndex(of: "/"),
+           stereo[stereo.index(after: slash)...].contains(" ") {
+            return (String(stereo[...slash]), String(stereo[stereo.index(after: slash)...]))
+        }
         guard let space = stereo.lastIndex(of: " ") else { return (stereo, "") }
         return (String(stereo[..<space]), String(stereo[stereo.index(after: space)...]))
     }

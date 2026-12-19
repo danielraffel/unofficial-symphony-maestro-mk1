@@ -794,3 +794,16 @@ struct AnalogStripCoaxNameTests {
         #expect((0..<8).allSatisfy { digital.coaxNameForAnalogInputStrip($0) == nil })
     }
 }
+
+@Suite("Routing header lines")
+struct RoutingHeaderLinesTests {
+    @Test("A pair of one kind splits before its numbers; a mixed pair splits at the slash")
+    func split() {
+        #expect(CardLayout.headerLines("Line 3/4") == ("Line", "3/4"))
+        #expect(CardLayout.headerLines("AES 1/2") == ("AES", "1/2"))
+        #expect(CardLayout.headerLines("SPDIF Cx 1/2") == ("SPDIF Cx", "1/2"))
+        #expect(CardLayout.headerLines("Mic 1/Line 2") == ("Mic 1/", "Line 2"))
+        #expect(CardLayout.headerLines("Mic 1/N.A.") == ("Mic", "1/N.A."))
+        #expect(CardLayout.headerLines("N.A.") == ("N.A.", ""))
+    }
+}

@@ -11,6 +11,7 @@ A calmer launch. Only the Maestro app changes. The USB helper is the same as in 
 - The status bar's message and the connection badge change with the same short, gentle fade every time, as do the text values on Device Settings.
 - Device Settings opens with the values it last read and changes only what differs, instead of filling its fields one by one each time it opens. The device name is there as soon as the page opens.
 - The first time Maestro opens, its window is as wide as the screen and as tall as the Mixer, with the sidebar wide enough for every page name. After that it keeps the size you give it.
+- A routing column whose two channels have different names, such as "Mic 1/Line 2", shows one name a line instead of leaving the last number alone on the second line.
 
 ## 0.9.57 (beta)
 
