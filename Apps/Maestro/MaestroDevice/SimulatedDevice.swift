@@ -112,6 +112,12 @@ public final class SimulatedDevice: DeviceConnection, @unchecked Sendable {
             storage.setValue(.uint32(0), for: PropertyAddress(selector: .instrumentGain, scope: .input, element: el))
             storage.setValue(.bool(false), for: PropertyAddress(selector: .phantom, scope: .input, element: el))
         }
+        // S/PDIF Coax Replaces, one per slot whose card has the coax input
+        // (off), so the "SPDIF Cx" names can be simulated.
+        for (slot, card) in [configuration.slot1, configuration.slot2].enumerated() where card.hasSPDIFCoax {
+            storage.setValue(.uint32(0), for: PropertyAddress(selector: .spdifReplaceID, scope: .input,
+                                                             element: UInt32(slot)))
+        }
     }
 
     /// Channel labels this configuration should show on the Input page.
