@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.58 (beta)
+
+A calmer launch. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Changed
+
+- **Opening Maestro no longer flashes "Disconnected".** While Maestro looks for the Symphony, the sidebar says "Connecting…" and the status bar "Looking for your Symphony…". Once it is connected, the status, the level knobs and the page appear together in one short fade, already at their values, instead of each arriving on its own. "Disconnected" shows only when no Symphony is found.
+- The sample rate and clock source no longer blink to "—" while Maestro starts.
+
 ## 0.9.57 (beta)
 
 Small display fixes. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.

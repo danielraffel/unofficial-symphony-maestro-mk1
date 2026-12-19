@@ -56,6 +56,10 @@ struct StatusBarView: View {
         let hardwareAvailable = clock.locked != nil
         let shownClockLocked = clock.locked == true
         HStack(spacing: 16) {
+            // Clock status, rate and source, with their separators: held back
+            // (their space kept) until the launch has settled, then shown
+            // with the rest of the window in one fade.
+            HStack(spacing: 16) {
             // Clock lock indicator
             HStack(spacing: 4) {
                 Image(systemName: shownClockLocked ? "lock.fill" : "lock.open")
@@ -98,6 +102,8 @@ struct StatusBarView: View {
                 .contentShape(Rectangle())
                 .maestroHelp(appState.isControlOnlyUnit ? "Pro Tools sets the clock source." : "Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
             }
+            }
+            .opacity(appState.launchRevealed ? 1 : 0)
 
             Spacer()
 
@@ -243,12 +249,18 @@ struct StatusBarView: View {
     }
 
     private func observeStatus() async {
-        sampleRate = nil
-        clockLocked = false
-        clockSourceDisplayName = "—"
+        // Cleared only when there is nothing to read. A re-read of a connected
+        // unit (the connection's state changes a few times while it starts)
+        // keeps the values shown until new ones arrive; clearing them made the
+        // rate and clock source blink to "—" (owner, 2026-12-18).
         guard appState.isHardwareInitialized,
               appState.connectionMode != .disconnected,
-              let device = appState.device else { return }
+              let device = appState.device else {
+            sampleRate = nil
+            clockLocked = false
+            clockSourceDisplayName = "—"
+            return
+        }
 
         if let conn = statusConnection {
             do {

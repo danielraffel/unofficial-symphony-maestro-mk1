@@ -150,8 +150,12 @@ struct ContentView: View {
                     )
                 }
                 StatusBarView()
+                // Held back until the launch has settled, then shown with
+                // the rest in one fade (`AppState.launchRevealed`).
                 DetailView(area: appState.selectedArea)
                     .frame(maxHeight: .infinity)
+                    .opacity(appState.launchRevealed ? 1 : 0)
+                    .allowsHitTesting(appState.launchRevealed)
             }
             // P3F-44: warm cream overlay in light mode; neutral in dark mode.
             // The page is the system's under-page grey, not the window colour:
@@ -166,6 +170,8 @@ struct ContentView: View {
                 if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMonitor == true {
                     ToolbarItemGroup(placement: .primaryAction) {
                         MonitorToolbarView()
+                            .opacity(appState.launchRevealed ? 1 : 0)
+                            .allowsHitTesting(appState.launchRevealed)
                     }
                     // No glass capsule round the monitor controls. The AppKit
                     // pass below missed items built after launch, so the
@@ -555,7 +561,8 @@ struct SidebarView: View {
                                         transportType: appState.transportType,
                                         transportPresent: appState.transportPresent,
                                         cardName: appState.connectionShortName,
-                                        isSimulatingCards: appState.cardSimulation != nil)
+                                        isSimulatingCards: appState.cardSimulation != nil,
+                                        connecting: !appState.launchRevealed)
                         if let line = appState.controlOnlyStatusLine {
                             Text(line).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -659,6 +666,9 @@ struct ConnectionBadge: View {
     var cardName: String? = nil
     /// The debug card-simulation harness is driving this session.
     var isSimulatingCards: Bool = false
+    /// Launch, before the connection has settled (`AppState.launchRevealed`):
+    /// a neutral "Connecting…", not a "Disconnected" that is about to be wrong.
+    var connecting: Bool = false
 
     var body: some View {
         Text(label)
@@ -666,6 +676,7 @@ struct ConnectionBadge: View {
     }
 
     private var label: String {
+        if connecting { return "Connecting…" }
         switch mode {
         case .hardware:
             if hasError { return "\(transportName) Error" }
@@ -687,6 +698,7 @@ struct ConnectionBadge: View {
     }
 
     private var color: Color {
+        if connecting { return .secondary }
         switch mode {
         case .hardware:
             if hasError { return .orange }

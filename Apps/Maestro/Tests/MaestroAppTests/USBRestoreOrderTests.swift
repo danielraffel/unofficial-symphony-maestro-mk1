@@ -391,6 +391,8 @@ struct USBRestoreOrderTests {
         UserDefaults.standard.removeObject(forKey: "mixerWideState.migratedTo")
         let state = AppState()
         state.usbMixerStripSpacing = .zero
+        // These tests start after the launch: its reveal has happened.
+        state.launchRevealed = true
         state.connectionMode = .hardware
         state.transportType = .usb
         state.isHardwareInitialized = true

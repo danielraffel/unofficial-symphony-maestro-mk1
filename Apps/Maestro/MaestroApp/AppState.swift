@@ -809,6 +809,9 @@ final class AppState: @unchecked Sendable {
     /// Symphony behind an enumerated ThunderBridge is distinct from a missing
     /// transport, while the existing scanning/error messages remain intact.
     var endpointStatusMessage: String {
+        // Until the launch reveal, the bar keeps saying it is looking; then
+        // the message changes at once, as every status message does.
+        if !launchRevealed, connectionMode == .hardware { return "Looking for your Symphony…" }
         if let hardwareSuspendedNote { return hardwareSuspendedNote }
         if connectionMode == .hardware, let restoreStatusNote { return restoreStatusNote }
         if endpointDisconnected {
@@ -3380,6 +3383,7 @@ final class AppState: @unchecked Sendable {
         // background thread and connects exactly as this did.
         if simulationRequest == nil {
             launchDiscoveryPending = true
+            launchRevealed = false
             print("[Maestro] AppState.init: Symphony discovery deferred until the window is up")
         } else {
             print("[Maestro] CARD SIMULATION: hardware discovery skipped — session pinned to the simulated unit")
@@ -3443,6 +3447,55 @@ final class AppState: @unchecked Sendable {
 
     /// Set by init when Core Audio still has to be asked for the Symphony.
     var launchDiscoveryPending = false
+
+    /// False from launch until the connection has settled. Until then the
+    /// window holds back what depends on the Symphony (the connection badge,
+    /// the status bar's values, the toolbar levels and the page) and shows
+    /// them together in one short fade, instead of each arriving, blinking
+    /// or sweeping on its own (owner, 2026-12-18).
+    var launchRevealed = true
+    @ObservationIgnored var launchRevealTask: Task<Void, Never>?
+    /// The longest the window waits before showing everything anyway.
+    static let launchRevealLimit: Duration = .seconds(4)
+    /// How long the connection must stay settled before the reveal.
+    static let launchRevealSettle: Duration = .milliseconds(250)
+
+    /// Connected and nothing being restored or validated.
+    var launchConnectionSettled: Bool {
+        connectionMode == .hardware && !hardwareWritesSuspended && restoreStatusNote == nil
+            && usbRestoreTask == nil && !usbRestoreOwed
+    }
+
+    /// Wait for discovery and the connection to settle (or the limit), then
+    /// show the held-back parts in one fade.
+    @MainActor
+    func beginLaunchReveal() {
+        guard !launchRevealed, launchRevealTask == nil else { return }
+        launchRevealTask = Task { @MainActor [weak self] in
+            let deadline = ContinuousClock.now + Self.launchRevealLimit
+            while ContinuousClock.now < deadline, !Task.isCancelled {
+                guard let self else { return }
+                if !self.launchDiscoveryPending, !self.launchDiscoveryInProgress {
+                    // Nothing found: show the window as it is (Disconnected).
+                    if self.connectionMode != .hardware { break }
+                    if self.launchConnectionSettled {
+                        try? await Task.sleep(for: Self.launchRevealSettle)
+                        if self.launchConnectionSettled { break }
+                        continue
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            self?.revealLaunch()
+        }
+    }
+
+    @MainActor
+    func revealLaunch() {
+        launchRevealTask = nil
+        guard !launchRevealed else { return }
+        withAnimation(.easeOut(duration: 0.25)) { launchRevealed = true }
+    }
     /// The background restore agent's state (`RestoreAgent`, issue 70):
     /// ThunderBridge/PCIe only, no window, no meters, no Mac volume sync, no
     /// default-device switch, no reconnect of its own (the agent connects and
@@ -3501,6 +3554,7 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func completeLaunchDiscovery() async {
         guard launchDiscoveryPending else { return }
+        beginLaunchReveal()
         launchDiscoveryPending = false
         if controlOnlySimulation != nil {
             if let unit = controlOnly { await refreshControlOnlySettings(unit) }
