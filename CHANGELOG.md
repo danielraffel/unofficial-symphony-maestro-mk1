@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.59 (beta)
+
+Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+
+### Changed
+
+- The connection badge in the sidebar fades in whole when it changes, as the status bar does, instead of seeming to unroll from "Connecting…".
+
 ## 0.9.58 (beta)
 
 A calmer launch, and the background restore now covers two Symphony I/Os at 64 channels. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.

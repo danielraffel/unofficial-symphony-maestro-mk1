@@ -667,10 +667,17 @@ struct ConnectionBadge: View {
     var connecting: Bool = false
 
     var body: some View {
-        Text(label)
-            .contentTransition(.opacity)
-            .statusPill(color)
-            .animation(StatusFade.animation, value: label)
+        // The whole pill fades, text and capsule together, as the status bar's
+        // message does. Fading only the text let the capsule's width animate
+        // from "Connecting…" to "ThunderBridge Connected", so the new label
+        // looked as if it unrolled (owner, 2026-12-19).
+        ZStack(alignment: .leading) {
+            Text(label)
+                .statusPill(color)
+                .id(label)
+                .transition(.opacity)
+        }
+        .animation(StatusFade.animation, value: label)
     }
 
     private var label: String {
