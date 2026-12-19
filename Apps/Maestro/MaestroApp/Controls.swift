@@ -216,6 +216,11 @@ enum ControlFace {
 enum ReadoutType {
     static let value = Font.system(size: 11).monospacedDigit()
     static let meter = Font.system(size: 10).monospacedDigit()
+    /// The dB numbers on meter and fader scales: the same face, so a 0 on a
+    /// scale matches the 0 in the readout below it (owner, 2026-12-18).
+    static func scale(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        Font.system(size: size, weight: weight).monospacedDigit()
+    }
 }
 
 // MARK: - Rack palette
@@ -1047,7 +1052,7 @@ struct FaderView: View {
                 // Label
                 let label = formatDB(val)
                 let text = Text(label)
-                    .font(.system(size: isDefault ? 8 : 7.5, weight: isDefault ? .semibold : .regular, design: .monospaced))
+                    .font(ReadoutType.scale(size: isDefault ? 8 : 7.5, weight: isDefault ? .semibold : .regular))
                     .foregroundColor(.gray.opacity(isDefault ? 0.9 : 0.6))
                 context.draw(text, at: CGPoint(x: size.width - tickLen - 2, y: y), anchor: .trailing)
             }
@@ -1324,7 +1329,7 @@ private struct MeterScaleMarks: View, Equatable {
                         ? (db == 0 ? "0" : "-\(db)")
                         : "\(db)"
                     let text = Text(label)
-                        .font(.system(size: 8, design: .monospaced))
+                        .font(ReadoutType.scale(size: 8))
                         .foregroundColor(RackPalette.scaleText)
                     context.draw(text, at: CGPoint(x: size.width - 7, y: y), anchor: .trailing)
                 } else {
@@ -1339,7 +1344,7 @@ private struct MeterScaleMarks: View, Equatable {
                         ? (db == 0 ? "0" : "-\(db)")
                         : "\(db)"
                     let text = Text(label)
-                        .font(.system(size: 8, design: .monospaced))
+                        .font(ReadoutType.scale(size: 8))
                         .foregroundColor(RackPalette.scaleText)
                     context.draw(text, at: CGPoint(x: 7, y: y), anchor: .leading)
                 }

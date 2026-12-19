@@ -13,6 +13,7 @@ Two USB fixes from testing, a note on the clock, and a clearer Master label in t
 
 - **Device Settings › Clock: an info button beside Clock Source** says which clock sources each connection offers. Over USB it is Internal only, as in Apogee's software, so Clock Source now shows Internal as text instead of a menu with one entry. Help › Clock says the same, and that an audio application with a session open, such as Logic, keeps the Symphony at its session's sample rate.
 - **Mixer: the label under Master names every output its mixer plays out of.** It shows the first, with "+ more" when there are others, and its tooltip lists them. It said "None" when the mixer fed no output and showed only the first output otherwise, as in Apogee's software; it now says "No output". It is still a label: outputs are chosen in Output Routing.
+- **The numbers on meter and fader scales use the same type as the level readouts**, so a 0 on a scale no longer looks different from the 0 below it.
 
 ## 0.9.54 (beta)
 

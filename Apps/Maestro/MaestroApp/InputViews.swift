@@ -1344,7 +1344,7 @@ struct ADATStereoPairView: View {
                 // Centered label with minus sign (dBFS)
                 let label = db == 0 ? "0" : "-\(db)"
                 let text = Text(label)
-                    .font(.system(size: 7.5, design: .monospaced))
+                    .font(ReadoutType.scale(size: 7.5))
                     .foregroundColor(.gray)
                 context.draw(text, at: CGPoint(x: size.width / 2, y: y), anchor: .center)
             }
