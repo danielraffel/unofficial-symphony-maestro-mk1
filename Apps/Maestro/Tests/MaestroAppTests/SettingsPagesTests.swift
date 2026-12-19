@@ -116,6 +116,20 @@ struct SettingsPagesTests {
         #expect(view.contains("private var showsBothUnitsFooter: Bool { appState.unitPickerVisible }"))
     }
 
+    @Test("Unit A's Device Name is known when the page opens, not after the firmware read")
+    func deviceNameKnownAtOpen() throws {
+        let text = try source("MaestroApp/SettingsViews.swift")
+        let view = String(try declaration("struct DeviceSettingsView: View {", in: text))
+        #expect(view.contains("LabeledContent(\"Device Name\", value: unitADeviceName)"))
+        // Falls back to the name the read will give, not "—", once a device is there.
+        let name = String(try declaration("var unitADeviceName: String {", in: view))
+        #expect(name.contains("guard let device = appState.device else { return \"—\" }"))
+        #expect(name.contains("device.identifier.displayName"))
+        #expect(!view.contains("parsedFirmware.map { $0.deviceName ?? \"Symphony I/O\" } ?? \"—\""))
+        // Over ThunderBridge the read sets the same name before it is shown.
+        #expect(view.contains("if appState.transportType == .thunderbolt { readFirmware?.deviceName = \"Symphony I/O\" }"))
+    }
+
     @Test("Each hardware value is read by exactly one of the page's two loads")
     func noDuplicateReads() throws {
         let text = try source("MaestroApp/SettingsViews.swift")

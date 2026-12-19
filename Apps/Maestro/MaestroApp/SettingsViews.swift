@@ -86,7 +86,7 @@ struct DeviceSettingsView: View {
 
     /// The text values a re-read can change, for their crossfade.
     private var fadedValues: String {
-        [firmwareVersion, parsedFirmware?.deviceName ?? "", String(clockLocked),
+        [firmwareVersion, unitADeviceName, String(clockLocked),
          appState.connectionLabel, String(describing: board1Reading), String(describing: board2Reading),
          appState.connectionMode == .hardware ? "h" : "o"].joined(separator: "|")
     }
@@ -700,6 +700,17 @@ struct DeviceSettingsView: View {
         if !appState.isControlOnlyUnit { audioConnectionSection }
     }
 
+    /// Unit A's name: the connected unit's model, else what the firmware read
+    /// said, else the name that read will give (Symphony I/O over
+    /// ThunderBridge, the USB product name otherwise), as
+    /// `deviceInfoReportForDiagnostics` does.
+    var unitADeviceName: String {
+        if let model = appState.connectedUnit?.modelName { return model }
+        if let name = parsedFirmware?.deviceName { return name }
+        guard let device = appState.device else { return "—" }
+        return appState.transportType == .thunderbolt ? "Symphony I/O" : device.identifier.displayName
+    }
+
     private var audioConnectionSection: some View {
         Section("Connection") {
             if appState.connectionMode == .hardware {
@@ -707,11 +718,10 @@ struct DeviceSettingsView: View {
                     LabeledContent("Device Name", value: "Symphony I/O")
                     LabeledContent("Connection", value: appState.connectionLabel)
                 } else {
-                    // The rows are there before the firmware is read, with
-                    // "—" for the name until it is: the section keeps its
-                    // height and only the text changes (owner, 2026-12-19).
-                    LabeledContent("Device Name",
-                                   value: appState.connectedUnit?.modelName ?? parsedFirmware.map { $0.deviceName ?? "Symphony I/O" } ?? "—")
+                    // The name is known before the firmware is read (the
+                    // same name the read gives), so it is there when the page
+                    // opens instead of appearing after it (owner, 2026-12-19).
+                    LabeledContent("Device Name", value: unitADeviceName)
                     LabeledContent("Connection", value: appState.connectionLabel)
                 }
 
@@ -2072,6 +2082,9 @@ struct DeviceSettingsView: View {
             }
             readFirmware = FirmwareInfo.fromDevice(device, firmwareVersion: readVersion)
         }
+        // Over ThunderBridge the name is Symphony I/O (set again below with
+        // the versions); set it now so it does not change twice.
+        if appState.transportType == .thunderbolt { readFirmware?.deviceName = "Symphony I/O" }
         if firmwareVersion != readVersion { firmwareVersion = readVersion }
         parsedFirmware = readFirmware
         await loadBoardReadings(device: device)
