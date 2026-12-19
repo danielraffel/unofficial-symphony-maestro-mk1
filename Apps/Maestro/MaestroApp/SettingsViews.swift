@@ -1623,11 +1623,20 @@ struct DeviceSettingsView: View {
             do { try await Task.sleep(for: .milliseconds(100)) }
             catch { return }
         }
+        // Read into locals and set together at the end, so the values that
+        // were not already shown arrive in one change (one fade), not one row
+        // at a time as each read answers (owner, 2026-12-19).
+        var optical1: UInt32?
+        var optical2: UInt32?
+        var readMode: UInt32?
+        var bank1 = meterBank1Source
+        var bank2 = meterBank2Source
+        var readPeak: UInt32?
+        var readOver: UInt32?
+        var readPrefix: String?
         if layout.hasOpticalPorts(slot: 0) {
             do {
-                if let fmt = (try await readSetting(opticalFormatSelector(card: 0), element: 0))?.asUInt32 {
-                    setOpticalReadback(fmt, card: 0)
-                }
+                optical1 = (try await readSetting(opticalFormatSelector(card: 0), element: 0))?.asUInt32
             } catch is CancellationError {
                 return
             } catch {
@@ -1636,9 +1645,7 @@ struct DeviceSettingsView: View {
         }
         if layout.hasOpticalPorts(slot: 1) {
             do {
-                if let fmt = (try await readSetting(opticalFormatSelector(card: 1), element: 1))?.asUInt32 {
-                    setOpticalReadback(fmt, card: 1)
-                }
+                optical2 = (try await readSetting(opticalFormatSelector(card: 1), element: 1))?.asUInt32
             } catch is CancellationError {
                 return
             } catch {
@@ -1646,9 +1653,7 @@ struct DeviceSettingsView: View {
             }
         }
         do {
-            if let mode = (try await readSetting(.deviceMode))?.asUInt32 {
-                deviceMode = mode
-            }
+            readMode = (try await readSetting(.deviceMode))?.asUInt32
         } catch is CancellationError {
             return
         } catch {
@@ -1657,7 +1662,7 @@ struct DeviceSettingsView: View {
         // P3G-35 / P3F-52: Read meter display state on init.
         do {
             if let src = (try await readSetting(.metersShowInput, element: 1))?.asUInt32 {
-                meterBank1Source = src
+                bank1 = src
             }
         } catch is CancellationError {
             return
@@ -1666,7 +1671,7 @@ struct DeviceSettingsView: View {
         }
         do {
             if let src = (try await readSetting(.metersShowInput, element: 2))?.asUInt32 {
-                meterBank2Source = src
+                bank2 = src
             }
         } catch is CancellationError {
             return
@@ -1677,20 +1682,18 @@ struct DeviceSettingsView: View {
         // a dead front-panel bank. Fall back to the card-aware default.
         // Evidence: `SymphonyIOMonitorDefaults.meterSourceBank1/2`.
         let options = meterSourceOptions
-        if !options.contains(where: { $0.0 == meterBank1Source }) {
-            meterBank1Source = UInt32(SymphonyIOMonitorDefaults.meterSourceBank1(
+        if !options.contains(where: { $0.0 == bank1 }) {
+            bank1 = UInt32(SymphonyIOMonitorDefaults.meterSourceBank1(
                 hasAnalogInputs: layout.slot1.analogInputChannels
                     + layout.slot2.analogInputChannels > 0).rawValue)
         }
-        if !options.contains(where: { $0.0 == meterBank2Source }) {
-            meterBank2Source = UInt32(SymphonyIOMonitorDefaults.meterSourceBank2(
+        if !options.contains(where: { $0.0 == bank2 }) {
+            bank2 = UInt32(SymphonyIOMonitorDefaults.meterSourceBank2(
                 hasAnalogOutputs: layout.slot1.analogOutputChannels
                     + layout.slot2.analogOutputChannels > 0).rawValue)
         }
         do {
-            if let peak = (try await readSetting(.peakHoldMode))?.asUInt32 {
-                peakHoldMode = peak
-            }
+            readPeak = (try await readSetting(.peakHoldMode))?.asUInt32
         } catch is CancellationError {
             return
         } catch {
@@ -1698,7 +1701,7 @@ struct DeviceSettingsView: View {
         }
         do {
             if let over = (try await readSetting(.oversHoldMode))?.asUInt32 {
-                overHoldMode = MeterDisplaySettings.OverHoldMode.allCases
+                readOver = MeterDisplaySettings.OverHoldMode.allCases
                     .first { $0.wireValue == over }?.userFacingValue.wireValue
                     ?? MeterDisplaySettings.OverHoldMode.infinite.wireValue
             }
@@ -1710,13 +1713,25 @@ struct DeviceSettingsView: View {
         do {
             if let pfx = (try await readSetting(.prefix))?.asString,
                !pfx.isEmpty {
-                peripheralPrefix = String(pfx.prefix(1))
-                appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(pfx)
+                readPrefix = pfx
             }
         } catch is CancellationError {
             return
         } catch {
             print("[Maestro] ERROR: loadSettings prefix failed: \(error)")
+        }
+        // A newer load owns the rows now; it sets them itself.
+        guard settingsLoadGeneration == generation else { return }
+        if let optical1 { setOpticalReadback(optical1, card: 0) }
+        if let optical2 { setOpticalReadback(optical2, card: 1) }
+        if let readMode { deviceMode = readMode }
+        meterBank1Source = bank1
+        meterBank2Source = bank2
+        if let readPeak { peakHoldMode = readPeak }
+        if let readOver { overHoldMode = readOver }
+        if let readPrefix {
+            peripheralPrefix = String(readPrefix.prefix(1))
+            appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(readPrefix)
         }
     }
 
