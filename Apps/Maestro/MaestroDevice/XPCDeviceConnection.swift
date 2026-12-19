@@ -1730,12 +1730,37 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
         lock.withLock { !planWriteFailed && pendingPlanWrites == 0 ? planWriteSequence : nil }
     }
 
+    /// Whether a plan write is still awaiting the unit, and none has failed.
+    public var planWritesInFlight: Bool {
+        lock.withLock { !planWriteFailed && pendingPlanWrites > 0 }
+    }
+
     public func confirmsPlan(_ plan: USBRecordedRestorePlan, recordedAt sequence: UInt64,
                              status: USBWriteShadow) -> Bool {
         lock.withLock {
             !planWriteFailed && pendingPlanWrites == 0 && planWriteSequence == sequence &&
                 status.helperInstance != nil && status.helperInstance == restoreHelperInstance &&
                 status.configures != nil && status.configures == elisionConfigures && confirmedPlanValues.holds(plan)
+        }
+    }
+
+    /// Why ``confirmsPlan(_:recordedAt:status:)`` is false, for the log.
+    public func planConfirmationGaps(_ plan: USBRecordedRestorePlan, recordedAt sequence: UInt64,
+                                     status: USBWriteShadow) -> String {
+        lock.withLock {
+            var gaps: [String] = []
+            if planWriteFailed { gaps.append("a write failed") }
+            if pendingPlanWrites != 0 { gaps.append("\(pendingPlanWrites) writes pending") }
+            if planWriteSequence != sequence { gaps.append("write sequence \(sequence) -> \(planWriteSequence)") }
+            if status.helperInstance == nil || status.helperInstance != restoreHelperInstance { gaps.append("helper instance changed") }
+            if status.configures == nil || status.configures != elisionConfigures {
+                gaps.append("configure \(elisionConfigures.map(String.init) ?? "-") -> \(status.configures.map(String.init) ?? "-")")
+            }
+            let missing = confirmedPlanValues.unconfirmed(plan)
+            if missing.count > 0 {
+                gaps.append("\(missing.count) registers unconfirmed: " + missing.sample.joined(separator: "; "))
+            }
+            return gaps.isEmpty ? "none" : gaps.joined(separator: ", ")
         }
     }
 

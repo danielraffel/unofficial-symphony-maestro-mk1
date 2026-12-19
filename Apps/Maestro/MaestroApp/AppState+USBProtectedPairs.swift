@@ -211,7 +211,9 @@ extension AppState {
             var result = USBPlanPublishResult.storageFailed
             // Re-read the revision and re-record on contention. Continued
             // contention uses the same bounded backoff as a lost reply.
-            for _ in 0..<3 {
+            var attempts = 0, settleChecks = 0
+            while attempts < 3 {
+                attempts += 1
                 guard current() else { return }
                 let status = withPlan ? await usb.helperPlanStatus() : nil
                 let base = status?.planRevision
@@ -249,6 +251,26 @@ extension AppState {
                 if reportAfterRestore, canReportHeld(), let plan, let writes, let status, status.supportsUnitHoldsPlan,
                    status.configures == configure, status.headphoneUnitIdentity == row.identity {
                     held = usb.confirmsPlan(plan, recordedAt: writes, status: status)
+                }
+                // Writes that echo the restore (the routing and headphone syncs
+                // after it) can be in flight or land while the plan is recorded.
+                // Wait for them and check again rather than report the plan
+                // unconfirmed, or the next launch restores again and pauses the audio.
+                if !held, reportAfterRestore, canReportHeld(), plan != nil, settleChecks < 6,
+                   status?.supportsUnitHoldsPlan == true,
+                   usb.planWritesInFlight || (writes != nil && usb.settledPlanWriteSequence != writes) {
+                    settleChecks += 1
+                    attempts -= 1
+                    print("[USBPlan] writes landed while checking; checking again")
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                if !held, reportAfterRestore, let plan {
+                    if let writes, let status {
+                        print("[USBPlan] not held: " + usb.planConfirmationGaps(plan, recordedAt: writes, status: status))
+                    } else {
+                        print("[USBPlan] not held: writes \(writes == nil ? "unsettled" : "settled"), status \(status == nil ? "missing" : "ok")")
+                    }
                 }
                 result = await usb.publishPairs(identity: row.identity, card0: row.card0, card1: row.card1,
                                                  mask: mask, intersect: intersect, plan: plan, baseRevision: base, unitHoldsPlan: held)

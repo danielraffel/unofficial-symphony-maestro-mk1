@@ -103,4 +103,20 @@ struct USBPlanValues {
         for write in plan.writes { saved.note(write) }
         return saved.values.allSatisfy { values[$0.key] == $0.value }
     }
+
+    /// The plan's registers this connection has not confirmed, for the log.
+    func unconfirmed(_ plan: USBRecordedRestorePlan, limit: Int = 12) -> (count: Int, sample: [String]) {
+        var saved = Self()
+        for write in plan.writes { saved.note(write) }
+        let missing = saved.values.filter { values[$0.key] != $0.value }
+        let hex = { (d: Data?) in d.map { $0.map { String(format: "%02x", $0) }.joined() } ?? "-" }
+        let sample = missing.prefix(limit).map { key, want -> String in
+            switch key {
+            case let .route(dest): return "route \(dest) want \(hex(want)) have \(hex(values[key]))"
+            case let .property(req, value, index):
+                return String(format: "0x%02x v%u i%u", req, value, index) + " want \(hex(want)) have \(hex(values[key]))"
+            }
+        }
+        return (missing.count, sample.sorted())
+    }
 }

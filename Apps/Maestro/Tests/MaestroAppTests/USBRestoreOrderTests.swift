@@ -126,8 +126,14 @@ final class RecordingUnit: XPCTransport, @unchecked Sendable {
         return .accepted
     }
     var shadow: USBWriteShadow?
+    /// Runs once, at the next status question (as the plan is about to be recorded).
+    var beforeNextStatus: (@Sendable () async -> Void)?
     func writeShadow() async -> USBWriteShadow? {
-        lock.withLock {
+        if let hook = lock.withLock({ () -> (@Sendable () async -> Void)? in
+            defer { beforeNextStatus = nil }
+            return beforeNextStatus
+        }) { await hook() }
+        return lock.withLock {
             var report = shadow
             if (version ?? 0) >= 11 { report?.planRevision = rowRevision }
             return report
@@ -610,6 +616,52 @@ struct USBRestoreOrderTests {
         #expect(unit.heldReports.last == true)
         let before = unit.writes.count
         let (third, reopened, _) = try makeState(uid: "warm-held", identity: identity, unit: unit)
+        await third.restoreUSBUnit(reopened, helperMixer: 0)
+        await third.usbPairPublication?.value
+        #expect(unit.writes.count == before)
+        #expect(unit.skipped?.1 == 7)
+    }
+
+    @Test("A write that echoes the restore while the plan is recorded does not stop the plan being confirmed")
+    func echoWriteDuringRecordingStillReportsHeld() async throws {
+        let reset = restoringDefaults()
+        defer { reset() }
+        let identity: UInt64 = 0xF2A0_0095
+        let (first, usb, unit) = try makeState(uid: "echo-held", identity: identity)
+        unit.version = 13
+        unit.shadow = USBWriteShadow(configures: 7, headphoneUnitIdentity: identity, helperInstance: 72)
+        unit.shadow?.supportsUnitHoldsPlan = true
+        await first.restoreUSBUnit(usb, helperMixer: 0)
+        await first.usbPairPublication?.value
+        unit.shadow?.appliedPlanDigest = nil
+        unit.shadow?.appliedPlanConfigure = nil
+        let (second, warm, _) = try makeState(uid: "echo-held", identity: identity, unit: unit)
+        // After the restore, as Maestro's routing sync does: write output 32's
+        // route again with the source the restore gave it, while the plan is recorded.
+        let source = try #require(unit.writes.last { write in
+            write.request == SymphonyIOCommand.audioRouting.rawValue && write.data.first == 32
+        }?.data[1])
+        let reports = unit.heldReports.count
+        await second.restoreUSBUnit(warm, helperMixer: 0)
+        // The write reaches the unit before the status question is answered and
+        // is acknowledged while the plan is being recorded.
+        unit.onWrite = { write in
+            if write.isOutputRoute { try? await Task.sleep(for: .milliseconds(300)) }
+        }
+        unit.beforeNextStatus = { [unit] in
+            let sent = unit.writes.count
+            Task { @MainActor in
+                try? await warm.setProperty(PropertyAddress(selector: .routing, scope: .output, element: 32),
+                                            value: .uint32(UInt32(source)))
+            }
+            for _ in 0..<2000 where unit.writes.count == sent { try? await Task.sleep(for: .milliseconds(1)) }
+        }
+        await second.usbPairPublication?.value
+        #expect(unit.beforeNextStatus == nil)
+        #expect(unit.heldReports.count > reports)
+        #expect(unit.heldReports.last == true)
+        let before = unit.writes.count
+        let (third, reopened, _) = try makeState(uid: "echo-held", identity: identity, unit: unit)
         await third.restoreUSBUnit(reopened, helperMixer: 0)
         await third.usbPairPublication?.value
         #expect(unit.writes.count == before)
