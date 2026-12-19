@@ -393,6 +393,7 @@ struct USBRestoreOrderTests {
         state.usbMixerStripSpacing = .zero
         // These tests start after the launch: its reveal has happened.
         state.launchRevealed = true
+        state.restoreNoteDelay = .zero
         state.connectionMode = .hardware
         state.transportType = .usb
         state.isHardwareInitialized = true

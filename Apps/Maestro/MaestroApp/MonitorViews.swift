@@ -108,7 +108,11 @@ struct StatusBarView: View {
 
             Spacer()
 
-            // System status + reconnect
+            // System status + reconnect. The whole message, icon included, is
+            // one piece keyed by what it says: a change fades the old one out
+            // where it was and the new one in where it belongs, so nothing
+            // slides as the text width changes (owner, 2026-12-19).
+            ZStack(alignment: .trailing) {
             HStack(spacing: 4) {
                 if hasConnectionIssue {
                     Button {
@@ -121,7 +125,6 @@ struct StatusBarView: View {
                             Text(appState.endpointStatusMessage)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.orange.opacity(0.8))
-                                .contentTransition(.opacity)
                         }
                     }
                     .buttonStyle(.plain)
@@ -160,8 +163,10 @@ struct StatusBarView: View {
                     Text(appState.endpointStatusMessage)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .contentTransition(.opacity)
                 }
+            }
+            .id(statusPieceID)
+            .transition(.opacity)
             }
             // Every change of the message (and of the cable icon with it)
             // is the same short crossfade, never a jump for one and a fade
@@ -210,6 +215,13 @@ struct StatusBarView: View {
         .onChange(of: sampleRate) { _, rate in
             if let rate, rate > 0 { appState.channelNaming.sampleRate = rate }
         }
+    }
+
+    /// What the status message shows, as one key: its text, whether it is
+    /// the reconnect button, and whether the cable icon is there.
+    private var statusPieceID: String {
+        let icon = appState.connectionMode == .hardware && appState.launchRevealed
+        return "\(hasConnectionIssue)|\(icon)|\(appState.endpointStatusMessage)"
     }
 
     private var hasConnectionIssue: Bool {

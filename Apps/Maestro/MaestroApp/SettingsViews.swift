@@ -140,6 +140,8 @@ struct DeviceSettingsView: View {
     /// onChange can tell it from a user selection. Same idea as `programmaticRate`.
     @State private var programmaticClockSource: UInt32?
     @State private var propertiesLoadGeneration = UUID()
+    /// The two loads' late values, set together (`DeviceSettingsLateValues`).
+    @State private var lateValues = DeviceSettingsLateValues()
     @State private var clockLocked: Bool = false
     @State private var firmwareVersion: String = "—"
     @State private var parsedFirmware: FirmwareInfo?
@@ -1601,11 +1603,13 @@ struct DeviceSettingsView: View {
         let generation = UUID()
         settingsLoadGeneration = generation
         settingsLoading = true
+        lateValues.begin("settings")
         // Kept while re-read (only a slot without optical ports clears), so
         // the rows do not vanish and come back.
         if !layout.hasOpticalPorts(slot: 0) { opticalFormatCard1 = nil }
         if !layout.hasOpticalPorts(slot: 1) { opticalFormatCard2 = nil }
         defer {
+            lateValues.end("settings")
             if settingsLoadGeneration == generation {
                 settingsLoading = false
                 appState.saveDeviceSettingsSnapshot(snapshot)
@@ -1722,16 +1726,20 @@ struct DeviceSettingsView: View {
         }
         // A newer load owns the rows now; it sets them itself.
         guard settingsLoadGeneration == generation else { return }
-        if let optical1 { setOpticalReadback(optical1, card: 0) }
-        if let optical2 { setOpticalReadback(optical2, card: 1) }
-        if let readMode { deviceMode = readMode }
-        meterBank1Source = bank1
-        meterBank2Source = bank2
-        if let readPeak { peakHoldMode = readPeak }
-        if let readOver { overHoldMode = readOver }
-        if let readPrefix {
-            peripheralPrefix = String(readPrefix.prefix(1))
-            appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(readPrefix)
+        // Set together with the other load's values (`lateValues`), in one change.
+        await lateValues.apply("settings") {
+            guard settingsLoadGeneration == generation else { return }
+            if let optical1 { setOpticalReadback(optical1, card: 0) }
+            if let optical2 { setOpticalReadback(optical2, card: 1) }
+            if let readMode { deviceMode = readMode }
+            meterBank1Source = bank1
+            meterBank2Source = bank2
+            if let readPeak { peakHoldMode = readPeak }
+            if let readOver { overHoldMode = readOver }
+            if let readPrefix {
+                peripheralPrefix = String(readPrefix.prefix(1))
+                appState.unitPeripheralPrefix = CardLayout.peripheralPrefix(readPrefix)
+            }
         }
     }
 
@@ -1938,7 +1946,8 @@ struct DeviceSettingsView: View {
     ///
     /// Building the detection mechanism itself is out of scope here; this only
     /// stops the panel presenting a guess as a measurement.
-    private func loadBoardReadings(device: any DeviceConnection) async {
+    private func loadBoardReadings(device: any DeviceConnection,
+                                   firmware: FirmwareInfo?) async -> (BoardTypeReading, BoardTypeReading) {
         let simulating = SimulatedDevice.isSimulatingCards()
         let defaults = UserDefaults.standard
 
@@ -1951,8 +1960,8 @@ struct DeviceSettingsView: View {
         }
 
         // The daemon's version XML is an on-device source too, when it works.
-        let xml1 = parsedFirmware?.xmlBoardType(slot: 1)
-        let xml2 = parsedFirmware?.xmlBoardType(slot: 2)
+        let xml1 = firmware?.xmlBoardType(slot: 1)
+        let xml2 = firmware?.xmlBoardType(slot: 2)
 
         let live1 = await liveRead(.primaryBoardType) ?? xml1
         let live2 = await liveRead(.secondaryBoardType) ?? xml2
@@ -1965,10 +1974,10 @@ struct DeviceSettingsView: View {
         let cached2 = defaults.object(forKey: "cachedSecondaryBoardType") != nil
             ? appState.secondaryBoardType : nil
 
-        board1Reading = BoardTypeReading.resolve(live: live1, cached: cached1, isSimulated: simulating)
-            .withHardwareMajor(appState.primaryBoardHardwareMajor)
-        board2Reading = BoardTypeReading.resolve(live: live2, cached: cached2, isSimulated: simulating)
-            .withHardwareMajor(appState.secondaryBoardHardwareMajor)
+        return (BoardTypeReading.resolve(live: live1, cached: cached1, isSimulated: simulating)
+                    .withHardwareMajor(appState.primaryBoardHardwareMajor),
+                BoardTypeReading.resolve(live: live2, cached: cached2, isSimulated: simulating)
+                    .withHardwareMajor(appState.secondaryBoardHardwareMajor))
     }
 
     private func loadProperties() async {
@@ -1985,7 +1994,9 @@ struct DeviceSettingsView: View {
         let generation = UUID()
         propertiesLoadGeneration = generation
         propertiesLoading = true
+        lateValues.begin("properties")
         defer {
+            lateValues.end("properties")
             if propertiesLoadGeneration == generation {
                 propertiesLoading = false
                 appState.saveDeviceSettingsSnapshot(snapshot)
@@ -2100,9 +2111,7 @@ struct DeviceSettingsView: View {
         // Over ThunderBridge the name is Symphony I/O (set again below with
         // the versions); set it now so it does not change twice.
         if appState.transportType == .thunderbolt { readFirmware?.deviceName = "Symphony I/O" }
-        if firmwareVersion != readVersion { firmwareVersion = readVersion }
-        parsedFirmware = readFirmware
-        await loadBoardReadings(device: device)
+        let (readBoard1, readBoard2) = await loadBoardReadings(device: device, firmware: readFirmware)
         // ThunderBridge has no daemon XML and no `.version` property: read the
         // components with 0xA0 as the original did (SymphonyIO.cpp:756, 807,
         // 981, 990), here and nowhere else. 2-4 bounded reads, skipped for
@@ -2113,16 +2122,26 @@ struct DeviceSettingsView: View {
                 reading.source == .detected || reading.source == .cached ? reading.card : nil
             }
             let versions = await appState.loadThunderboltVersions(
-                slot1: installed(board1Reading), slot2: installed(board2Reading))
+                slot1: installed(readBoard1), slot2: installed(readBoard2))
             guard propertiesLoadGeneration == generation, appState.device === device else { return }
-            var info = parsedFirmware ?? FirmwareInfo()
+            var info = readFirmware ?? FirmwareInfo()
             info.deviceName = "Symphony I/O"
             info.firmwareVersion = versions?.text(.overall)
             info.fpgaVersion = versions?.text(.mainFPGA)
             info.ioBoard1Version = versions?.text(.primaryFPGA)
             info.ioBoard2Version = versions?.text(.secondaryFPGA)
-            parsedFirmware = info
+            readFirmware = info
         }
+        // Set together with the other load's values (`lateValues`), in one change.
+        guard propertiesLoadGeneration == generation else { return }
+        await lateValues.apply("properties") {
+            guard propertiesLoadGeneration == generation else { return }
+            if firmwareVersion != readVersion { firmwareVersion = readVersion }
+            parsedFirmware = readFirmware
+            board1Reading = readBoard1
+            board2Reading = readBoard2
+        }
+        guard propertiesLoadGeneration == generation else { return }
         // Hand the assembled report to AppState so the About box can copy hardware and
         // software in one button without duplicating the provenance logic above.
         appState.refreshSecondPortState()
@@ -2585,5 +2604,47 @@ struct AppSettingsView: View {
         // The page colour behind every page (`ContentView`), not the form's own.
         .scrollContentBackground(.hidden)
         .navigationTitle("App Settings")
+    }
+}
+
+/// Device Settings reads in two loads that finish at different moments. Each
+/// hands its late values here; they are set together, in one change (one
+/// fade), when every load still reading has handed its own over, or after
+/// `limit`, so the page never waits long on a slow read (owner, 2026-12-19).
+@MainActor
+final class DeviceSettingsLateValues {
+    static let limit: Duration = PageLoading.lookDelay
+    private var reading: [String: Int] = [:]
+    private var held: [String: () -> Void] = [:]
+
+    func begin(_ load: String) { reading[load, default: 0] += 1 }
+
+    /// A load that ended (finished, returned early or was cancelled) no
+    /// longer holds the others back.
+    func end(_ load: String) {
+        if let count = reading[load] { reading[load] = count > 1 ? count - 1 : nil }
+        if let own = held.removeValue(forKey: load) { own() }
+        flushIfReady()
+    }
+
+    func apply(_ load: String, limit: Duration = DeviceSettingsLateValues.limit,
+               _ values: @escaping () -> Void) async {
+        held[load] = values
+        if flushIfReady() { return }
+        let clock = ContinuousClock()
+        let deadline = clock.now + limit
+        while held[load] != nil, clock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if let own = held.removeValue(forKey: load) { own() }
+    }
+
+    @discardableResult
+    private func flushIfReady() -> Bool {
+        guard !held.isEmpty, reading.keys.allSatisfy({ held[$0] != nil }) else { return false }
+        let all = held
+        held = [:]
+        for values in all.values { values() }
+        return true
     }
 }

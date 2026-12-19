@@ -321,6 +321,13 @@ final class AppState: @unchecked Sendable {
     /// Status bar text while saved routing or mixer state is not on the unit
     /// yet (`updateRestoreStatus`).
     var restoreStatusNote: String?
+    /// The note is in the status bar only once it has lasted
+    /// `restoreNoteDelay` (the pages' one-second rule): a restore that ends
+    /// sooner never shows it, so a launch changes the message once
+    /// (owner, 2026-12-19).
+    var restoreNoteShown = false
+    @ObservationIgnored var restoreNoteDelay: Duration = PageLoading.lookDelay
+    @ObservationIgnored var restoreNoteTask: Task<Void, Never>?
     /// One-time explanation shown after the driver-144 fader migration.
     var mixerHeadroomNotice: String?
     /// The ThunderBridge connection `thunderboltAppliedChannelOrder` was read
@@ -813,7 +820,7 @@ final class AppState: @unchecked Sendable {
         // the message changes at once, as every status message does.
         if !launchRevealed, connectionMode == .hardware { return "Looking for your Symphony…" }
         if let hardwareSuspendedNote { return hardwareSuspendedNote }
-        if connectionMode == .hardware, let restoreStatusNote { return restoreStatusNote }
+        if connectionMode == .hardware, restoreNoteShown, let restoreStatusNote { return restoreStatusNote }
         if endpointDisconnected {
             if portStatusMessage != nil,
                let short = PortStatusMessage.shortStatus(thunderboltPortLink, port: .primary,

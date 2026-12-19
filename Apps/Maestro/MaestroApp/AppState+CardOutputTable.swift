@@ -537,6 +537,28 @@ extension AppState {
             }
         }
         if restoreStatusNote != note { restoreStatusNote = note }
+        scheduleRestoreNote()
+    }
+
+    /// Shows the note once it has lasted `restoreNoteDelay`, hides it at once
+    /// when it clears. A note that changes while shown stays shown.
+    @MainActor
+    func scheduleRestoreNote() {
+        guard restoreStatusNote != nil else {
+            restoreNoteTask?.cancel()
+            restoreNoteTask = nil
+            if restoreNoteShown { restoreNoteShown = false }
+            return
+        }
+        guard !restoreNoteShown, restoreNoteTask == nil else { return }
+        if restoreNoteDelay == .zero { restoreNoteShown = true; return }
+        let delay = restoreNoteDelay
+        restoreNoteTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.restoreNoteTask = nil
+            if self.restoreStatusNote != nil { self.restoreNoteShown = true }
+        }
     }
 }
 
