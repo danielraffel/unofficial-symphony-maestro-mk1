@@ -2396,6 +2396,8 @@ final class AppState: @unchecked Sendable {
            let selection = portSelection.selection,
            selection == .ports1And2,
            unitB?.setupComplete == true {
+            // Not by the restore agent before it has matched the two units.
+            guard !headlessTwoUnitHold else { refreshConverterSystem(); return }
             let saved = MonitorDeviceSelectionStore.load(productID: tb.identifier.productID)
             if monitorSelectionTask == nil { requestMonitorDevice(saved, persist: false) }
         } else if monitorDevice != .a || monitorSelectionTask != nil {
@@ -2500,7 +2502,7 @@ final class AppState: @unchecked Sendable {
             portSearchTask?.cancel()
             portSearchTask = nil
         }
-        if was64, model.selection?.channelCount != 64 {
+        if was64, model.selection?.channelCount != 64, !(headlessRestore && !headlessTwoUnitWritesAllowed) {
             // No card mixer replay here (D5 runs only on a fresh driver). The
             // driver keeps both mixers across 64 -> 32: DisablePort2Audio,
             // Port2AudioFallBack and LeaveTwoUnit leave mixer[2] and
@@ -3556,6 +3558,21 @@ final class AppState: @unchecked Sendable {
     /// Unit B as the driver reported it when the agent last stood down at 64
     /// channels: a change from this is worth one more look.
     @ObservationIgnored var headlessTwoUnitsStoodDownAt: HeadlessUnitBReport?
+    /// Unit B's unique ID as the agent read it, for the driver instance and
+    /// its set-up of unit B (`headlessReadUnitBIdentity`).
+    @ObservationIgnored var headlessUnitBIdentityRead: (generation: UInt32, nonce: UInt64?, id: UInt64)?
+    /// The agent has admitted the two units (`headlessAdmitTwoUnits`): what
+    /// follows unit B (Loop Sync, the monitor device) may be written.
+    @ObservationIgnored var headlessTwoUnitWritesAllowed = false
+    /// The agent's last write of unit B's part ran to the end.
+    @ObservationIgnored var headlessUnitBWritten = false
+    @ObservationIgnored var headlessUnitBReplayRunning = false
+    /// The agent at 64 channels before it has admitted the units: finding
+    /// unit B reads, and writes nothing (no Loop Sync restore, no monitor
+    /// device, no names from its saved settings).
+    var headlessTwoUnitHold: Bool {
+        headlessRestore && !headlessTwoUnitWritesAllowed && portSelection.selection == .ports1And2
+    }
     /// Set when the agent stops writing (`headlessStopWriting`); read off the
     /// main actor by a two-unit replay in flight, which stops at its next write.
     let headlessWriteStop = HeadlessWriteStop()

@@ -24,9 +24,15 @@ public struct TwoUnitReplay: Sendable {
     /// been written in full.
     public var mixerLayouts: (a: CardLayout, b: CardLayout)?
     public var mixerRoutes: (a: [ThunderboltInputMeterMap.Route], b: [ThunderboltInputMeterMap.Route])?
+    /// Nil: both units and the card (the whole replay). Otherwise only these
+    /// units' own writes: no card table, no card mixer, and only these units
+    /// unlocked (the restore agent's recovery of unit B alone, issue 70).
+    public var units: [DeviceUnit]?
     public init() {}
 
-    public var writes: [Write] { tables + card + settings + [.headphones(.a), .headphones(.b)] }
+    public var writes: [Write] {
+        tables + card + settings + (units ?? DeviceUnit.allCases).map { .headphones($0) }
+    }
 
     /// What a replay got onto the hardware before it ended, for a caller
     /// that must not repeat part of it on the retry.
@@ -74,6 +80,7 @@ public struct TwoUnitReplay: Sendable {
     /// failure (og_source/maestrolink/Software/SymphonyIO.cpp:4712-4735).
     public func run(validate: () throws -> Void, send: (Write) throws -> Void,
                     unlock: (DeviceUnit) throws -> Bool,
+                    validateCleanup: (() throws -> Void)? = nil,
                     delay: () -> Void = { Thread.sleep(forTimeInterval: 0.005) }) throws {
         try validate()
         var failure: (any Error)?
@@ -83,6 +90,13 @@ public struct TwoUnitReplay: Sendable {
                 try send(write)
             }
         } catch { failure = error }
+        // The unlock runs even after the writes were stopped (a recall, a
+        // mixer edit, the restore agent letting go): it checks that the
+        // target is still the same, not whether to go on. The phantom
+        // clean-up does not: it is a change, and a stop sends no change.
+        func cleanupValidate() throws {
+            if let validateCleanup { try validateCleanup() } else { try validate() }
+        }
         if failure != nil {
             // Clear each unit independently; a failure on A must not prevent B's
             // safety cleanup. Validation still refuses a stale/replaced target.
@@ -93,7 +107,7 @@ public struct TwoUnitReplay: Sendable {
                 catch { failure = error }
             }
         }
-        for unit in DeviceUnit.allCases {
+        for unit in units ?? DeviceUnit.allCases {
             var ready = false
             for attempt in 0..<10 {
                 if attempt == 9 {
@@ -108,7 +122,7 @@ public struct TwoUnitReplay: Sendable {
                     if clearedPhantom && failure == nil { failure = DeviceConnectionError.transportError("Preference unlock timed out") }
                 }
                 do {
-                    try validate()
+                    try cleanupValidate()
                     ready = try unlock(unit)
                 } catch { if failure == nil { failure = error } }
                 if ready { break }

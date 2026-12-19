@@ -304,6 +304,8 @@ final class RestoreAgent {
     }
 
     private func completeYield(then next: Phase) async {
+        // A two-unit write told to stop ends with its unlock first.
+        await state?.headlessFinishTwoUnitReplay(limit: .seconds(5))
         if let gate = connection?.hardwareWriteGate {
             // Never release with a write of ours still in the driver: wait
             // for it however long it takes. The app ends this process if it
@@ -622,7 +624,7 @@ final class RestoreAgent {
                 continue
             } else if unitBReconfigured(state, tb) {
                 AppState.restoreNote("two units: the driver set unit B up again")
-                await recover(state, tb, reading)
+                await recover(state, tb, reading, unitBOnly: true)
             } else if phase != .failSafe {
                 enter(.ownerIdle)
                 // Back from a short link drop with the same recovery count:
@@ -697,6 +699,7 @@ final class RestoreAgent {
             return true
         }
         remember()
+        state.headlessAdmitTwoUnits(tb)
         // No stamp while the restore runs: a hand-over or an end partway
         // leaves none (`HardwareOwnerStamp`). The driver state it starts on
         // is the only one it may stamp.
@@ -772,6 +775,19 @@ final class RestoreAgent {
     /// the unit, to save the level and mute changes made from here on.
     private func recordAfterAdopt(_ state: AppState, _ tb: ThunderboltDeviceConnection) async {
         guard !yielding, ownership != nil else { return }
+        // Two units: nothing written here either. The units are matched by
+        // reads only, so that unit B switched off and on later is put back
+        // (`unitBReconfigured`); a match that fails leaves that to the app.
+        if PortSelection(dataSourceID: tb.portSelectionID()) == .ports1And2 {
+            guard await readUnit(state, tb), !yielding else { return }
+            if let reason = state.headlessFailSafeReason(tb) {
+                AppState.restoreNote("adopted two units; a later power cycle of unit B is left for the app: \(reason)")
+                state.headlessTwoUnits = nil
+            }
+            // Matched: kept for `unitBReconfigured`; admitted (and written)
+            // only by a later recovery.
+            return
+        }
         guard await state.headlessPrepareRecordingAfterAdopt(tb, identityWait: environment.identityWait),
               !yielding, phase == .adopt || phase == .ownerIdle else {
             AppState.levelsLog.info("restore agent: adopted; level changes are not saved on this connection")
@@ -781,7 +797,7 @@ final class RestoreAgent {
     }
 
     private func recover(_ state: AppState, _ tb: ThunderboltDeviceConnection,
-                         _ reading: AppState.HeadlessDriverReading) async {
+                         _ reading: AppState.HeadlessDriverReading, unitBOnly: Bool = false) async {
         defer { lastDriver = (reading.nonce, reading.recoveryCount) }
         // The driver state this recovery replays: the only one it may stamp.
         let entry = tb.linkState()
@@ -803,22 +819,18 @@ final class RestoreAgent {
         // when the recovery completes (`stampAfterRecovery`).
         let prior = ownership?.readStamp().stamp
         ownership?.writeStamp(nil)
+        state.headlessAdmitTwoUnits(tb)
         let twoUnits = state.usesTwoUnitReplay
-        let plan: HeadlessRestorePlan = twoUnits ? .recoveryTwoUnits : .recovery
-        enter(.recovery, "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)"
-              + (twoUnits ? " (two units)" : ""))
+        let plan: HeadlessRestorePlan = !twoUnits ? .recovery : unitBOnly ? .unitBRecovery : .recoveryTwoUnits
+        state.headlessUnitBWritten = false
+        enter(.recovery, unitBOnly ? "unit B was set up again (two units)"
+              : "link recovery \(seen.map(String.init) ?? "?") → \(reading.recoveryCount)" + (twoUnits ? " (two units)" : ""))
         let ran = await state.runHeadlessPlan(plan, on: tb, stop: { [unowned self] in self.yielding })
-        // Two units: the window's health loop retries the replay until it
-        // lands; the agent does the same, at most `settlePasses` times.
-        var owed: [String] = []
-        if twoUnits, ran == plan.steps, !yielding {
-            owed = await state.headlessSettle(tb, passes: environment.settlePasses, pause: environment.settlePause,
-                                              stop: { [unowned self] in self.yielding })
-        }
         guard !yielding else { return }
+        let completed = ran == plan.steps && (!plan.steps.contains(.unitBSettings) || state.headlessUnitBWritten)
         AppState.restoreNote("recovery restore: \(ran.map(\.rawValue).joined(separator: ", "))"
-            + (owed.isEmpty ? "" : "; still owed: \(owed.joined(separator: ", "))"))
-        stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: ran == plan.steps && owed.isEmpty)
+            + (completed ? "" : "; not complete"))
+        stampAfterRecovery(state, tb, prior: prior, entry: entry, completed: completed)
         enter(.ownerIdle)
         // Restored first (the quieter of the saved and the unit's boot
         // level), then changes are saved again.

@@ -832,13 +832,19 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         // ones the plan routes: a channel past a card's outputs or in an
         // empty slot is written disabled, so "this mixer feeds nothing" is
         // true of the card and not only of the plan.
-        let planned = Set(cardWrites.compactMap {
-            if case .output(let route) = $0 { route.channel } else { nil }
-        })
-        let all = Set(UInt8(0)..<(2 * ThunderboltCardRouting.channelCount))
-        cardWrites += all.subtracting(planned).sorted().map { .output(Self.disabledRoute($0)) }
-        cardMixers.declareTable(channels: all)
-        plan.card = CardOutputTableOrder.ordered(cardWrites, written: cardMixers.writtenMixers).map { .card($0) }
+        // A plan for the units alone (the agent's recovery of unit B) leaves
+        // the card's table and mixers as they are.
+        if plan.units == nil {
+            let planned = Set(cardWrites.compactMap {
+                if case .output(let route) = $0 { route.channel } else { nil }
+            })
+            let all = Set(UInt8(0)..<(2 * ThunderboltCardRouting.channelCount))
+            cardWrites += all.subtracting(planned).sorted().map { .output(Self.disabledRoute($0)) }
+            cardMixers.declareTable(channels: all)
+            plan.card = CardOutputTableOrder.ordered(cardWrites, written: cardMixers.writtenMixers).map { .card($0) }
+        } else {
+            plan.card = []
+        }
         var required: [Int: Set<PropertyAddress>] = [:]
         if let layouts = plan.mixerLayouts {
             for mixer in 0..<2 {
@@ -855,6 +861,11 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         var sent: [Int: Set<PropertyAddress>] = [:]
         func validate() throws {
             guard shouldContinue() else { throw DeviceConnectionError.notConnected }
+            try validateTarget()
+        }
+        // The same units on the same driver state: also checked before the
+        // clean-up and the unlock, which run after the writes were stopped.
+        func validateTarget() throws {
             let link = linkState()
             let stateB = readUnitBState()
             let channels = portSelectionID().flatMap(PortSelection.init(rawValue:))?.channelCount ?? 0
@@ -926,7 +937,7 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             if unit == .b { return try unitB.finishRecovery() }
             try self.dextClient.sendVendorCommand(command: 0xDD, value: 0, payload: Data([0]))
             return try self.dextClient.readVendorCommand(command: 0xDD, value: 0, responseLength: 1) == Data([0])
-        })
+        }, validateCleanup: validateTarget)
     }
 
     // MARK: - DeviceConnection Protocol

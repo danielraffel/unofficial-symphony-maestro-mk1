@@ -810,6 +810,14 @@ extension AppState {
         }
         if appeared {
             loopSyncNeedsRestore = true
+            // The restore agent, before it has matched the units, only reads:
+            // the names and Loop Sync follow when it admits them
+            // (`headlessAdmitTwoUnits`).
+            if headlessTwoUnitHold {
+                twoUnitReplayNeeded = true
+                print("[Maestro] Unit B: " + info.reportLines(unitAPrefix: peripheralPrefix).joined(separator: "; "))
+                return
+            }
             refreshUnitBNamingFromSaved()
             print("[Maestro] Unit B: " + info.reportLines(unitAPrefix: peripheralPrefix).joined(separator: "; "))
             // One owner: the health loop waits for both configured links and
