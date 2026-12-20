@@ -35,4 +35,25 @@ struct TooltipsTests {
             #expect(!source.contains(".help("), "raw help call in \(file.lastPathComponent)")
         }
     }
+
+    /// macOS 26 could open its Writing Tools or suggestions panel, empty,
+    /// under a knob's type-in field (owner, 2026-12-20). Every untitled
+    /// value or name field opts out.
+    @Test("every untitled type-in field opts out of Writing Tools and suggestions")
+    func typeInFieldsArePlain() throws {
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("MaestroApp")
+        var found = 0
+        for file in try FileManager.default.contentsOfDirectory(at: appRoot, includingPropertiesForKeys: nil)
+            where file.pathExtension == "swift" {
+            let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n")
+            for (n, line) in lines.enumerated() where line.contains("TextField(\"\", text:") {
+                found += 1
+                let next = lines[n..<min(n + 6, lines.count)].joined()
+                #expect(next.contains(".plainValueEntry()"), "\(file.lastPathComponent):\(n + 1)")
+            }
+        }
+        #expect(found >= 4)
+    }
 }

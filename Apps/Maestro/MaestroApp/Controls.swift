@@ -681,6 +681,7 @@ struct RotaryKnobView: View {
 
     private var editField: some View {
         TextField("", text: $editText)
+            .plainValueEntry()
             .font(ReadoutType.value)
             .multilineTextAlignment(.center)
             .textFieldStyle(.plain)
@@ -851,6 +852,7 @@ struct FaderView: View {
             if !externalReadout {
                 if isEditing {
                     TextField("", text: $editText)
+                        .plainValueEntry()
                         .font(ReadoutType.value)
                         .frame(width: 40)
                         .multilineTextAlignment(.center)
@@ -1442,6 +1444,7 @@ struct EditableLevelReadout<ID: Hashable>: View {
 
     private var field: some View {
         TextField("", text: $editText)
+            .plainValueEntry()
             .font(ReadoutType.value)
             .multilineTextAlignment(.center)
             .textFieldStyle(.plain)
@@ -1908,4 +1911,15 @@ enum ChannelRackStyle {
 extension Notification.Name {
     /// A knob opened its value for typing; any other knob's field closes.
     static let rotaryKnobBeganEditing = Notification.Name("RotaryKnobBeganEditing")
+}
+
+extension View {
+    /// A field for typing a level or a short name. macOS 26 opened its Writing
+    /// Tools or suggestions panel, empty, under a knob's type-in field as the
+    /// value was selected (owner, 2026-12-20: "flashed the empty white
+    /// popup"); neither has anything to offer here.
+    func plainValueEntry() -> some View {
+        writingToolsBehavior(.disabled)
+            .autocorrectionDisabled()
+    }
 }

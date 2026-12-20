@@ -2141,6 +2141,7 @@ struct MixerChannelStripView: View {
                         get: { customLabel },
                         set: { onCustomLabelChange($0) }
                     ))
+                    .plainValueEntry()
                     .textFieldStyle(.plain)
                     .font(.system(size: 9, weight: .medium, design: .rounded))
                     .multilineTextAlignment(.center)
