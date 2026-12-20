@@ -76,6 +76,7 @@ static int send_intersect_pairs(uint64_t identity, unsigned card0, unsigned card
     return send_pair_message(m);
 }
 
+static uint64_t pairConfigureEndedNs; /* before the start settle */
 static void configure_pairs(uint64_t identity, unsigned a, unsigned b, unsigned startup)
 {
     dispatch_sync(gQueue, ^{
@@ -83,6 +84,8 @@ static void configure_pairs(uint64_t identity, unsigned a, unsigned b, unsigned 
         pairUnit = (RestoreEndpoint){.unit = identity, .cards = {a,b}, .startup = startup};
         endpoint = &pairUnit;
         init_usb_hardware();
+        pairConfigureEndedNs = scriptedNowNs;
+        finish_start_settle();
     });
 }
 
@@ -1582,7 +1585,7 @@ static void readiness_budget_is_single(void)
     CHECK(send_pairs(42,6,1,lineAndHP) == 0, "seed a row for the early readiness path");
     uint64_t start = scriptedNowNs;
     configure_pairs(42,6,1,0);
-    CHECK(scriptedNowNs - start <= 1500 * NSEC_PER_MSEC,
+    CHECK(pairConfigureEndedNs - start <= 1500 * NSEC_PER_MSEC,
           "an unready protected configure uses one 1.5 s readiness budget");
     write_pair_fixture(&before, sizeof before);
 }

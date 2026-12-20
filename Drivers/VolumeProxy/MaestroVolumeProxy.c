@@ -505,7 +505,24 @@ static bool gUnlockOwed;
 static uint64_t gUnlockDueNs;
 static bool gUnlockReleaseAsked;
 static dispatch_source_t gUnlockTimer;
+/* Until when an unlock owed by configure waits for audio to start, even with
+   no enrolled app. 0 when no such wait is running. */
+static uint64_t gUnlockSettleUntilNs;
 #define RESTORE_UNLOCK_DEADLINE_NS (8ull * NSEC_PER_SEC)
+/* 2026-12-20: three times (two units, 0.9.58 and 0.9.59) a unit that had just
+   come up in USB Audio mode was unlocked by configure, audio started about
+   90 ms later, and Maestro's first clock read (0x51) 70-320 ms after that
+   got 0xE00002ED; endpoint 0 never answered again until the unit was
+   switched off and on. Each time Maestro connected about half a second
+   before configure's unlock and its restore enrollment arrived too late.
+   When the enrollment was in time the unit stayed locked while audio
+   started, a read 1 ms after the start was answered, and the unlock 8 s
+   later was harmless. So a slow configure never unlocks a unit just before
+   its audio starts: the unlock waits until audio has run this long, and an
+   app that enrolls meanwhile gets the usual restore hold. */
+#define START_UNLOCK_SETTLE_NS (2ull * NSEC_PER_SEC)
+/* Configure normally takes about 0.2 s; at the three failures it took 3.5 s. */
+#define START_SLOW_CONFIGURE_NS (1ull * NSEC_PER_SEC)
 #define RESTORE_UNLOCK_TICK_NS NSEC_PER_SEC
 
 static void service_owed_unlock(void);
@@ -521,12 +538,21 @@ static void clear_owed_unlock(const char *reason, bool released)
     }
     gUnlockOwed = false;
     gUnlockDueNs = 0;
+    gUnlockSettleUntilNs = 0;
     gUnlockReleaseAsked = false;
     if (gUnlockTimer) {
         dispatch_source_cancel(gUnlockTimer);
         dispatch_release(gUnlockTimer);
     }
     gUnlockTimer = NULL;
+}
+
+/* What the app is told: a release it asked for counts as done while only
+   the start settle (START_UNLOCK_SETTLE_NS) still delays the write. */
+static bool unlock_owed_to_app(void)
+{
+    return gUnlockOwed && !(gUnlockReleaseAsked &&
+                            clock_gettime_nsec_np(CLOCK_MONOTONIC) < gUnlockSettleUntilNs);
 }
 
 static bool app_requested_restore_hold(void)
@@ -4031,8 +4057,12 @@ static void service_owed_unlock(void)
 {
     if (!gUnlockOwed || gLockedForPower) return;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    /* Nothing, not even the app's release, unlocks before audio has run
+       (START_UNLOCK_SETTLE_NS); a release asked meanwhile is sent after. */
+    if (now < gUnlockSettleUntilNs) return;
     const char *reason = gUnlockReleaseAsked ? "app request" :
-                         !app_requested_restore_hold() ? "last enrolled peer left" :
+                         !app_requested_restore_hold() ?
+                             (gUnlockSettleUntilNs ? "audio started" : "last enrolled peer left") :
                          now >= gUnlockDueNs ? "deadline" : NULL;
     if (!reason) return;
 
@@ -4294,6 +4324,7 @@ static int configure_fpga_routing(void)
     int err;
 
     /* ── Step 1: Lock/mute XMOS while we configure ─────────────────────── */
+    const uint64_t configureStartedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint8_t lock = 1;
     bool lockComplete = true;
     err = usb_vendor_write_raw(VCMD_PREF_LOAD_LOCK, 0, &lock, 1, USB_WRITE_CONFIGURE, &lockComplete);
@@ -4511,8 +4542,17 @@ static int configure_fpga_routing(void)
     const bool powerOwnsLock = restoreRequested && gPowerLockRequested;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     /* Preserve the deadline of a hold already owed on entry. */
-    const bool hold = restoreRequested && !powerOwnsLock && gUSBDev &&
-                      (gUnlockOwed ? now < gUnlockDueNs : locked && configure == gConfigureCount);
+    const bool restoreHold = restoreRequested && !powerOwnsLock && gUSBDev &&
+                             (gUnlockOwed ? now < gUnlockDueNs : locked && configure == gConfigureCount);
+    /* A slow configure (a unit just switched on holds its first request for
+       seconds) ends as Maestro connects and starts reading; audio for this
+       unit starts right after it. Hold the unlock through that start (see
+       START_UNLOCK_SETTLE_NS). A configure of normal length is over well
+       before the app's first read and keeps the unlock here. */
+    const bool settleHold = !restoreHold && !restoreRequested && !gPowerLockRequested && gUSBDev &&
+                            locked && configure == gConfigureCount && !gAudioStartedNs &&
+                            now - configureStartedNs >= START_SLOW_CONFIGURE_NS;
+    const bool hold = restoreHold || settleHold;
     if (powerOwnsLock) {
         gLockedForPower = true;
         err = 0;  /* the wake path owns this lock */
@@ -4545,6 +4585,10 @@ static int configure_fpga_routing(void)
     gConfiguredAtNs = err ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC);
     flush_volume_state();
     if (hold) {
+        if (settleHold) {
+            const uint64_t settle = clock_gettime_nsec_np(CLOCK_MONOTONIC) + START_UNLOCK_SETTLE_NS;
+            if (settle > gUnlockSettleUntilNs) gUnlockSettleUntilNs = settle;
+        }
         if (!gUnlockOwed) {
             gUnlockOwed = true;
             gUnlockFailedOnOpenHandle = 0;
@@ -4556,10 +4600,12 @@ static int configure_fpga_routing(void)
                 dispatch_source_set_event_handler(gUnlockTimer, ^{ service_owed_unlock(); });
                 dispatch_resume(gUnlockTimer);
             }
-            LOG("Restore unlock hold armed (8 s deadline)");
+            if (settleHold) LOG("Start unlock hold armed (unlock once audio has run 2 s)");
+            else LOG("Restore unlock hold armed (8 s deadline)");
         }
         /* Without its timer nothing would service the hold: release now. */
         gUnlockReleaseAsked = gUnlockTimer == NULL;
+        if (!gUnlockTimer) gUnlockSettleUntilNs = 0;
     }
     service_owed_unlock();
     CachedPlan *plan = cached_plan(open_plan_key());
@@ -4595,7 +4641,7 @@ static int configure_fpga_routing(void)
            that has just been switched on holds its first request for seconds,
            so counting from the open would start the replay the moment it
            first answers. The app's restore never arrives that early. */
-        gReplayDue = now + 3*NSEC_PER_SEC;
+        gReplayDue = (settleHold ? gUnlockSettleUntilNs : now) + 3*NSEC_PER_SEC;
         if (gReplayDue < gOpenedAtNs + 3*NSEC_PER_SEC) gReplayDue = gOpenedAtNs + 3*NSEC_PER_SEC;
         uint64_t delay = gReplayDue > now ? gReplayDue-now : 0;
         gReplayRemainingMs = plan->summary.estimateMs;
@@ -5814,7 +5860,9 @@ static void handle_peer(xpc_connection_t peer) {
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 const PeerRecord *record = peer_record_find(peer);
-                const bool restoreUnlock = gUnlockOwed && record && record->holdUnlockForRestore &&
+                const bool restoreUnlock = gUnlockOwed &&
+                    ((record && record->holdUnlockForRestore) ||
+                     clock_gettime_nsec_np(CLOCK_MONOTONIC) < gUnlockSettleUntilNs) &&
                     bReq == VCMD_PREF_LOAD_LOCK && !wVal && !wIdx && copyLen == 1 && dataCopy[0] == 0;
                 if (!gUSBDev && !restoreUnlock) {
                     LOG_ERR("setProperty: USB device not open");
@@ -5902,7 +5950,7 @@ static void handle_peer(xpc_connection_t peer) {
                 int err = restoreUnlock ? 0 : set_property_write(bReq, nValue, dataCopy, copyLen, &held);
                 int mixerVal = mixer_param_payload(bReq, dataCopy, copyLen);
                 if (restoreUnlock)
-                    LOG("setProperty: deferred enrolled peer's 0xDD=0 during restore");
+                    LOG("setProperty: deferred a 0xDD=0 while the unlock is held");
                 else if (held)
                     LOG("setProperty cmd=0x%02X wVal=%u wIdx=%u len=%u: the unit already holds it, not sent",
                         bReq, wVal, wIdx, copyLen);
@@ -6161,7 +6209,7 @@ static void handle_peer(xpc_connection_t peer) {
                     xpc_dictionary_set_uint64(reply, "appliedPlanConfigure", gAppliedConfigure);
                 }
                 xpc_dictionary_set_uint64(reply, "helperInstance", gHelperInstance);
-                xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
+                xpc_dictionary_set_bool(reply, "unlockOwed", unlock_owed_to_app());
                 if (gUnitIdentity) xpc_dictionary_set_uint64(reply, "headphoneUnitIdentity", gUnitIdentity);
                 xpc_dictionary_set_data(reply, "headphoneLevelVerified", gHeadphoneLevelVerified,
                                         sizeof gHeadphoneLevelVerified);
@@ -6281,7 +6329,7 @@ static void handle_peer(xpc_connection_t peer) {
                     status = -1;
                 }
                 xpc_dictionary_set_int64(reply, "status", status);
-                xpc_dictionary_set_bool(reply, "unlockOwed", gUnlockOwed);
+                xpc_dictionary_set_bool(reply, "unlockOwed", unlock_owed_to_app());
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
                 xpc_release(peer);
@@ -6814,7 +6862,10 @@ int main(void) {
         stop_replay("helper stopping");
         /* Never exit with a unit left muted by an unlock this helper owes. */
         /* One bounded attempt; never a recovery on the way out. */
-        if (gUnlockOwed) { gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; service_owed_unlock(); }
+        if (gUnlockOwed) {
+            gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; gUnlockSettleUntilNs = 0;
+            service_owed_unlock();
+        }
         flush_volume_state();
         _exit(0);
     });

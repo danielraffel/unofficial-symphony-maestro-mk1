@@ -3155,18 +3155,13 @@ final class AppState: @unchecked Sendable {
         }
         usbAutoSwitchTask?.cancel()
         usbAutoSwitchTask = Task { @MainActor in
-            for _ in 0..<12 {
-                if Task.isCancelled { return }
-                if let maestro = CoreAudioDeviceConnection.deviceID(named: Self.aspUSBDeviceName) {
-                    switchTo(maestro)
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
-            if Task.isCancelled { return }
-            print("[Maestro] Auto-switch: '\(Self.aspUSBDeviceName)' not found after 3 s (AudioServerPlugin not installed?) — falling back to Apple's USB Audio device")
-            // Re-resolve: the ID captured at plug-in may be gone or renumbered by now.
-            if let usb = classCompliantUSB() { switchTo(usb) }
+            await USBOutputAutoSwitch(
+                maestroUSB: { CoreAudioDeviceConnection.deviceID(named: Self.aspUSBDeviceName) },
+                classCompliantUSB: {
+                    CoreAudioDeviceConnection.discoverAllSymphonyIO().first(where: { $0.transportType == .usb })?.audioDeviceID
+                },
+                currentDefault: { CoreAudioDeviceConnection.currentDefaultOutputDevice() },
+                setDefault: { CoreAudioDeviceConnection.setDefaultOutputDevice($0) }).run()
         }
     }
 

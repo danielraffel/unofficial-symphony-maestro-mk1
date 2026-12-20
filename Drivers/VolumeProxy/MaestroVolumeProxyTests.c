@@ -1129,10 +1129,19 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
 
 static unsigned failSpeakerReads;   /* the next N 0x26 reads get no answer */
 static bool modeChangeOnFailedProbe; /* ...and the unit re-enumerates as Pro Tools HD */
+/* A request the unit holds, as one just switched on does (3.3 s on 0xA1 at
+   the 2026-12-20 failure). Applied once. */
+static uint8_t heldRequest;
+static uint64_t heldRequestNs;
+
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
     if (controlEndpointDead) return kIOReturnNotResponding;
+    if (heldRequest && request->bRequest == heldRequest && scriptedNowNs) {
+        scriptedNowNs += heldRequestNs;
+        heldRequest = 0;
+    }
     if (failSpeakerReads && (request->bmRequestType & 0x80) && request->bRequest == VCMD_SPEAKER_VOL) {
         --failSpeakerReads;
         if (modeChangeOnFailedProbe) scriptedProductID = 0x0F;   /* now Pro Tools HD */
@@ -1259,6 +1268,19 @@ static IOUSBDeviceInterface245 scriptedDevice = {
 };
 static IOUSBDeviceInterface245 *scriptedHandle = &scriptedDevice;
 
+/* A slow configure leaves its unlock owed until audio has run
+   (START_UNLOCK_SETTLE_NS). On gQueue: let that time pass and send it, so a
+   trace check sees the unlock the unit gets. */
+static unsigned startSettlesFinished;
+static void finish_start_settle(void)
+{
+    if (!gUnlockOwed || !gUnlockSettleUntilNs || app_requested_restore_hold()) return;
+    ++startSettlesFinished;
+    if (scriptedNowNs && scriptedNowNs < gUnlockSettleUntilNs) scriptedNowNs = gUnlockSettleUntilNs;
+    else if (!scriptedNowNs) gUnlockSettleUntilNs = 1; /* real clock: already past */
+    service_owed_unlock();
+}
+
 static void run_configure_script(const RestoreTransfer *script, size_t length)
 {
     restoreScript = script;
@@ -1267,6 +1289,7 @@ static void run_configure_script(const RestoreTransfer *script, size_t length)
     gUSBDev = &scriptedHandle;
     uint64_t previousCount = gConfigureCount;
     CHECK(configure_fpga_routing() == 0, "configure took the final unlock");
+    finish_start_settle();
     CHECK(gConfigureCount == previousCount + 1, "configure did not re-enter");
     CHECK(restorePosition == length, "configure consumed the whole script");
 }
@@ -1746,6 +1769,90 @@ static const RestoreTransfer legacy[] = {
 #undef DIRECT_OUTPUTS
 #undef OUTPUT
 
+/* 2026-12-20: a unit just switched on held configure's first board read for
+   3.3 s, configure unlocked it as Maestro connected, audio started 90 ms
+   later and Maestro's first clock read wedged endpoint 0. A slow configure
+   now leaves the unit locked until audio has run START_UNLOCK_SETTLE_NS. */
+static void slow_configure(void)
+{
+    restoreScript = legacy;
+    restoreLength = sizeof legacy / sizeof *legacy - 1;   /* everything but the unlock */
+    restorePosition = 0;
+    heldRequest = 0xA1;
+    heldRequestNs = 3300 * NSEC_PER_MSEC;
+    strictRestoreScript = true;
+    dispatch_sync(gQueue, ^{
+        unregister_rate_listener();
+        stop_audio_output();
+        gAudioStartedNs = 0;
+        close_usb_device();
+        init_usb_hardware();
+    });
+    strictRestoreScript = false;
+    heldRequest = 0;
+}
+
+static void test_slow_configure_holds_unlock_through_audio_start(void)
+{
+    static const RestoreTransfer unlock[] = {UNLOCK};
+    enroll_restore_peer(false);
+
+    /* No app enrolled: the unlock waits for the settle, then goes once. */
+    slow_configure();
+    CHECK(restorePosition == restoreLength && gUnlockOwed && gUnlockSettleUntilNs && gUnlockTimer,
+          "a slow configure keeps the unit locked through the audio start");
+    const uint64_t settle = gUnlockSettleUntilNs;
+    CHECK(settle >= scriptedNowNs + START_UNLOCK_SETTLE_NS - NSEC_PER_SEC, "the settle runs about 2 s from configure's end");
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    scriptedNowNs = settle - 1;
+    tick_owed_unlock();
+    CHECK(gUnlockOwed && restorePosition == 0, "no unlock before audio has run");
+    send_legacy_unlock();
+    CHECK(gUnlockOwed && restorePosition == 0, "an unenrolled app's unlock during the settle is deferred");
+    scriptedNowNs = settle;
+    tick_owed_unlock();
+    CHECK(!gUnlockOwed && restorePosition == 1 && !gUnlockTimer && !gUnlockSettleUntilNs,
+          "after the settle the unlock is sent once");
+
+    /* Maestro enrolls during the settle (it connected about 0.5 s before
+       configure ended): its restore hold takes over. */
+    slow_configure();
+    enroll_restore_peer(true);
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    scriptedNowNs = gUnlockSettleUntilNs;
+    tick_owed_unlock();
+    CHECK(gUnlockOwed && restorePosition == 0, "a late enrollment keeps the unit locked for the restore");
+    CHECK(!send_restore_release() && restorePosition == 1 && !gUnlockOwed,
+          "the app's release after its restore unlocks");
+
+    /* A release that comes during the settle counts as done for the app and
+       is sent once audio has run. */
+    enroll_restore_peer(false);
+    slow_configure();
+    enroll_restore_peer(true);
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    CHECK(!send_restore_release() && gUnlockOwed && restorePosition == 0,
+          "an early release is acknowledged without unlocking yet");
+    scriptedNowNs = gUnlockSettleUntilNs;
+    tick_owed_unlock();
+    CHECK(!gUnlockOwed && restorePosition == 1, "the early release is sent after the settle");
+
+    /* A configure of normal length still unlocks at its end. */
+    enroll_restore_peer(false);
+    restoreScript = legacy; restoreLength = sizeof legacy / sizeof *legacy; restorePosition = 0;
+    strictRestoreScript = true;
+    dispatch_sync(gQueue, ^{
+        stop_audio_output();
+        gAudioStartedNs = 0;
+        close_usb_device();
+        init_usb_hardware();
+    });
+    strictRestoreScript = false;
+    CHECK(restorePosition == restoreLength && !gUnlockOwed && !gUnlockSettleUntilNs,
+          "a fast configure keeps its unlock at the end");
+    enroll_restore_peer(true);
+}
+
 static void test_configure_unlock_hold(void)
 {
     char directory[] = "/tmp/maestro-restore-hold-XXXXXX";
@@ -1966,6 +2073,8 @@ static void test_configure_unlock_hold(void)
     Block_release(testPeerHandler);
     testPeer = enrolledPeer;
     testPeerHandler = enrolledHandler;
+
+    test_slow_configure_holds_unlock_through_audio_start();
 
     Block_release(unlockTick);
     unlockTick = NULL;
