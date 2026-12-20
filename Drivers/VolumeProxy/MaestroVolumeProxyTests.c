@@ -1801,8 +1801,16 @@ static void test_slow_configure_holds_unlock_through_audio_start(void)
     slow_configure();
     CHECK(restorePosition == restoreLength && gUnlockOwed && gUnlockSettleUntilNs && gUnlockTimer,
           "a slow configure keeps the unit locked through the audio start");
+    CHECK(gUnlockSettleUntilNs >= scriptedNowNs + START_UNLOCK_SETTLE_NS - NSEC_PER_SEC,
+          "the settle runs about 2 s from configure's end");
+    /* Audio that starts late (Core Audio restarting) moves the settle. */
+    scriptedNowNs += 3 * NSEC_PER_SEC;
+    if (!gAudioRing) gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+    dispatch_sync(gQueue, ^{ stop_audio_output(); start_audio_output(gAudioRing); });
+    CHECK(gAudioStartedNs && gUnlockSettleUntilNs == gAudioStartedNs + START_UNLOCK_SETTLE_NS,
+          "the settle counts from the audio start");
     const uint64_t settle = gUnlockSettleUntilNs;
-    CHECK(settle >= scriptedNowNs + START_UNLOCK_SETTLE_NS - NSEC_PER_SEC, "the settle runs about 2 s from configure's end");
     restoreScript = unlock; restoreLength = 1; restorePosition = 0;
     scriptedNowNs = settle - 1;
     tick_owed_unlock();

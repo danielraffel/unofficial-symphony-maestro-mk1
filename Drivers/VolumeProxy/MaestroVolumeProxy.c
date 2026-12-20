@@ -2065,6 +2065,10 @@ static void start_audio_output(MaestroAudioShm* shm)
         AudioComponentInstanceDispose(gOutputUnit); gOutputUnit = NULL; return;
     }
     gAudioStartedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    /* The start settle counts from the audio start itself, which can come
+       seconds after configure (Core Audio restarting, 2026-12-20). */
+    if (gUnlockOwed && gUnlockSettleUntilNs && gAudioStartedNs + START_UNLOCK_SETTLE_NS > gUnlockSettleUntilNs)
+        gUnlockSettleUntilNs = gAudioStartedNs + START_UNLOCK_SETTLE_NS;
     if (!gSilentStartRebuilding) gSilentStartRebuilds = 0;
     gSilentStartRebuilding = false;
 
