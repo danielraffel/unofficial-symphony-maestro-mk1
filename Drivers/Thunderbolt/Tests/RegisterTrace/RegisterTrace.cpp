@@ -614,12 +614,20 @@ struct FakeCard : HostBackend {
         intPending = 0;
     }
 
+    // Called before each config or BAR access is answered ('c' config read,
+    // 'R' BAR load, 'W' BAR store), so a scenario can remove the endpoint
+    // exactly there. Cleared by the callee when it has fired.
+    std::function<void(char, uint64_t)> beforeAccess;
+    void before(char kind, uint64_t off) { if (beforeAccess) { auto f = beforeAccess; f(kind, off); } }
+
     void ConfigRead32(uint64_t off, uint32_t *v) override {
+        before('c', off);
         *v = !endpointPresent ? 0xFFFFFFFFu
            : (off == 0x00 ? (((uint32_t)pciDeviceID << 16) | kApogeeVendorID) : 0u);
         line("CR32 0x%02llx 0x%08x", (unsigned long long)off, *v);
     }
     void ConfigRead16(uint64_t off, uint16_t *v) override {
+        before('c', off);
         *v = !endpointPresent ? (uint16_t)0xFFFF : (off == 0x04 ? pciCommand : (uint16_t)0);
         line("CR16 0x%02llx 0x%04x", (unsigned long long)off, *v);
     }
@@ -645,6 +653,7 @@ struct FakeCard : HostBackend {
     }
 
     void MemRead32(uint8_t, uint64_t off, uint32_t *v) override {
+        before('R', off);
         const bool dmaOn = (reg[kRegGCSR] & (kGCSR_A2HDMAEnable | kGCSR_H2ADMAEnable)) != 0;
         switch (off) {
         case kRegIDReg:         *v = idReg; break;
@@ -668,6 +677,7 @@ struct FakeCard : HostBackend {
     }
 
     void MemWrite32(uint8_t, uint64_t off, uint32_t v) override {
+        before('W', off);
         line("W 0x%06llx 0x%08x", (unsigned long long)off, v);
         if (!endpointPresent) return;
         const unsigned p = off == kRegXLink2TX ? 1 : 0;
@@ -7910,6 +7920,306 @@ static void RunEndpointGoneChecks()
     }
 }
 
+// Review of the 2026-12-19 change (findings 1-6). Each case removes the
+// endpoint at one exact access (FakeCard::beforeAccess or onSleep) and asserts
+// that nothing touches the BAR after the first read that came back all-ones.
+static size_t FirstAllOnesLoad(const FakeCard &c, size_t from)
+{
+    for (size_t i = from; i < c.lines.size(); i++) {
+        const std::string &l = c.lines[i];
+        if (l.compare(0, 2, "R ") == 0 && l.size() >= 10 && l.compare(l.size() - 10, 10, "0xffffffff") == 0)
+            return i;
+    }
+    return SIZE_MAX;
+}
+static size_t CountLine(const FakeCard &c, size_t from, const char *what)
+{
+    size_t n = 0;
+    for (size_t i = from; i < c.lines.size(); i++) if (c.lines[i] == what) n++;
+    return n;
+}
+// After a Start() that failed: Start unwound itself, so only the objects go.
+static void FinishFailedStart(Run &r)
+{
+    r.drv->release();
+    r.pci->release();
+    r.drv = nullptr;
+    gHostBackend = nullptr;
+}
+// Nothing on the BAR after the first all-ones load from `from` (that load
+// itself is the one access allowed), and no polling sleep after it.
+static void CheckStoppedAtAllOnes(const char *name, const FakeCard &c, size_t from)
+{
+    const size_t gone = FirstAllOnesLoad(c, from);
+    CHECK(gone != SIZE_MAX, "%s: no load read all-ones (the removal did not happen where intended)", name);
+    if (gone == SIZE_MAX) return;
+    CHECK(BarSince(c, gone + 1) == 0, "%s: %zu BAR accesses after the all-ones read (%zu writes); first: '%s'",
+          name, BarSince(c, gone + 1), BarSince(c, gone + 1, 'W'),
+          [&]{ for (size_t i = gone + 1; i < c.lines.size(); i++) if (IsBarAccess(c.lines[i])) return c.lines[i].c_str(); return ""; }());
+    CHECK(SleptMsSince(c, gone) == 0, "%s: %llu ms of sleeping after the all-ones read", name,
+          (unsigned long long)SleptMsSince(c, gone));
+}
+
+static void RunEndpointGoneReviewChecks()
+{
+    // Finding 1a: a newer failure during the resume wait. Another caller (the
+    // app's health probe) finds the endpoint gone while the wake waits its
+    // 250 ms; the endpoint is back for the wake's second probe. The wake's
+    // older success must not reopen BAR access.
+    {
+        Options o; o.name = "resume: a newer failure during the wait"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t wake = c.lines.size();
+        kern_return_t probe = kIOReturnSuccess;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 250") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false;
+            uint32_t w[16] = {};
+            probe = r.drv->ReadTimingHealth(w);
+            c.endpointPresent = true;
+        };
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(probe != kIOReturnSuccess, "%s: the health probe succeeded on a gone endpoint", o.name);
+        CHECK(BarSince(c, wake) == 0, "%s: %zu BAR accesses after a newer failure (first resume must be discarded)",
+              o.name, BarSince(c, wake));
+        Irq(r, 1);
+        CHECK(BarSince(c, wake) == 0, "%s: the IRQ touched the card after the discarded resume", o.name);
+        // A later steady probe resumes, with the clear first.
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        size_t first = SIZE_MAX;
+        for (size_t i = wake; i < c.lines.size(); i++) if (IsBarAccess(c.lines[i])) { first = i; break; }
+        CHECK(first != SIZE_MAX && c.lines[first] == "W 0x000008 0xffffffff",
+              "%s: a steady endpoint did not resume afterwards with the IntStatus clear first", o.name);
+        Finish(o, r);
+    }
+    // Finding 1b: two callers confirm the same resume. Only one waits, and
+    // the IntStatus clear is written once.
+    {
+        Options o; o.name = "resume: two callers"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t wake = c.lines.size();
+        kern_return_t probe = kIOReturnSuccess;
+        size_t probeBar = 0;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 250") return;
+            c.onSleep = nullptr;
+            const size_t m = c.lines.size();
+            uint32_t w[16] = {};
+            probe = r.drv->ReadTimingHealth(w);
+            probeBar = BarSince(c, m);
+        };
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(CountLine(c, wake, "S 250") == 1, "%s: %zu resume waits (want one owner)", o.name, CountLine(c, wake, "S 250"));
+        CHECK(CountLine(c, wake, "W 0x000008 0xffffffff") == 1, "%s: IntStatus cleared %zu times on one resume",
+              o.name, CountLine(c, wake, "W 0x000008 0xffffffff"));
+        CHECK(probe != kIOReturnSuccess && probeBar == 0,
+              "%s: the second caller touched the card (%zu accesses, 0x%x) before the owner resumed", o.name, probeBar, probe);
+        Finish(o, r);
+    }
+    // Finding 2: the tunnel drops between the identity read and the Command
+    // read of the wake's second probe. 0xFFFF has Memory Space Enable set but
+    // is not an answer.
+    {
+        Options o; o.name = "resume: Command register unreadable"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t wake = c.lines.size();
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 250") return;
+            c.onSleep = nullptr;
+            c.beforeAccess = [&](char kind, uint64_t off) {
+                if (kind != 'c' || off != 0x04) return;
+                c.beforeAccess = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(CountLine(c, wake, "CR16 0x04 0xffff") == 1, "%s: the Command read was not the one removed", o.name);
+        CHECK(BarSince(c, wake) == 0, "%s: %zu BAR accesses after a 0xFFFF Command read", o.name, BarSince(c, wake));
+        c.beforeAccess = nullptr;
+        Finish(o, r);
+    }
+    // Finding 3a: Start(): gone at the quiesce's GCSR read. Nothing after it.
+    {
+        Options o; o.name = "Start: gone at the quiesce"; o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        o.beforeStart = [](FakeCard &c) {
+            c.beforeAccess = [&c](char kind, uint64_t off) {
+                if (kind != 'R' || off != kRegGCSR) return;
+                c.beforeAccess = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        RunScenario(o, r);
+        CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
+        CheckStoppedAtAllOnes(o.name, r.card, 0);
+        FinishFailedStart(r);
+    }
+    // Finding 3b: Start(): gone while ConfigureSymphonyLink waits for the
+    // unit's clock. That is not "no Symphony attached": no post-config
+    // reads, no routing or mixer writes.
+    {
+        Options o; o.name = "Start: gone during the bus init"; o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        o.beforeStart = [](FakeCard &c) {
+            c.onSleep = [&c] {
+                if (c.lines.back() != "S 200") return;
+                c.onSleep = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        RunScenario(o, r);
+        CHECK(r.card.onSleep == nullptr, "%s: the bus init never waited for the clock", o.name);
+        CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
+        CheckStoppedAtAllOnes(o.name, r.card, 0);
+        FinishFailedStart(r);
+    }
+    // Finding 4a: the IRQ finds the endpoint gone during the rate change's
+    // 10 ms DMA settle. SetDDSSampleRate must not read GCSR after that.
+    {
+        Options o; o.name = "rate change: IRQ suspends during the settle"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        size_t afterIrq = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 10") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false;
+            Irq(r, 1);
+            afterIrq = c.lines.size();
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(afterIrq != SIZE_MAX, "%s: the endpoint was never removed", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
+        if (afterIrq != SIZE_MAX)
+            CHECK(BarSince(c, afterIrq) == 0, "%s: %zu BAR accesses after the IRQ suspended (%zu writes)", o.name,
+                  BarSince(c, afterIrq), BarSince(c, afterIrq, 'W'));
+        Finish(o, r);
+    }
+    // Finding 4, the entry point with no IO start (Core Audio's nominal rate
+    // set with IO stopped): the same transaction, gone after the settle.
+    {
+        Options o; o.name = "rate sync with no IO: gone after the settle"; o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        gHostAudio.device->SetSampleRate(96000.0);
+        size_t removal = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 10") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false; removal = c.lines.size();
+        };
+        SymphonySyncHardwareRate(gHostAudio.device, 96000.0, 0, "test, gone after the settle");
+        HostPump();
+        CHECK(removal != SIZE_MAX, "%s: the rate was not applied (no settle)", o.name);
+        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        Finish(o, r);
+    }
+#if defined(TRACE_HAVE_PORT2) && defined(TRACE_HAVE_PORT2_AUDIO)
+    // Finding 4b/4c: at 64 channels. (b) gone in port 2's lock wait before
+    // the change: port 1 is not told. (c) gone in port 2's lock wait after
+    // its command: the rate change fails, and port 2's routing and buffers
+    // are not written back (the 32-channel fallback).
+    for (int afterCommand = 0; afterCommand < 2; afterCommand++) {
+        Options o; o.shortFlow = true;
+        o.name = afterCommand ? "64 ch rate change: gone in port 2's lock after its command"
+                              : "64 ch rate change: gone in port 2's lock before the change";
+        o.port1 = Port::Symphony; o.port2 = Port::Converters; o.portCountProperty = 2;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        Select(r, 1, "select Port 1-2: 64ch");
+        CHECK(StreamChannels(false) == 64, "%s: not at 64 channels (%u)", o.name, StreamChannels(false));
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        const size_t mark = c.lines.size();
+        size_t removal = SIZE_MAX;
+        bool settled = false;
+        c.onSleep = [&] {
+            if (c.lines.back() == "S 10") { settled = true; return; }
+            if (!settled || c.lines.back() != "S 50") return;
+            if (afterCommand && RateCommands(c, mark, kRegXLink2TX).size() < 4) return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false; removal = c.lines.size();
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(removal != SIZE_MAX, "%s: the endpoint was never removed", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
+        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        Finish(o, r);
+    }
+#endif
+    // Finding 5: a vendor read whose reply never comes because the endpoint
+    // went after the request. The reply poll stops at the first all-ones RX
+    // read instead of loading the BAR every 1 ms for 200 ms.
+    {
+        Options o; o.name = "vendor read: gone while waiting for the reply"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        c.port[0].dropVendorReads = 1;
+        size_t removal = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 1") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false; removal = c.lines.size();
+        };
+        uint32_t w[16] = {};
+        const kern_return_t rc = r.drv->ReadTimingHealth(w);
+        HostPump();
+        CHECK(removal != SIZE_MAX, "%s: the reply poll never slept", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: the read succeeded", o.name);
+        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        Finish(o, r);
+    }
+    // Finding 6: the startup unmute meets a blip. The read-modify-write is
+    // skipped; the unmute stays pending and is done once the card answers.
+    {
+        gHostStartupOutputHoldNs = 3000000000ull;
+        struct Restore { ~Restore() { gHostStartupOutputHoldNs = 0; } } restore;
+        Options o; o.name = "startup unmute: blip at the ClkCtrl read"; o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        gHostAudio.device->SetSampleRate(48000.0);
+        SymphonySyncHardwareRate(gHostAudio.device, 48000.0, 0, "test, Core Audio restores 48 kHz");
+        HostPump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        bool blipped = false;
+        c.beforeAccess = [&](char kind, uint64_t off) {
+            if (kind != 'R' || off != kRegClkCtrl) return;
+            c.beforeAccess = nullptr;
+            c.endpointPresent = false;
+            blipped = true;
+        };
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        CHECK(blipped, "%s: the release never read ClkCtrl", o.name);
+        CHECK(OutputGate(c) == 0x60000000u, "%s: output released on a gone endpoint (ClkCtrl=0x%08x)", o.name,
+              c.reg[kRegClkCtrl]);
+        c.beforeAccess = nullptr;
+        c.endpointPresent = true;
+        for (int i = 0; i < 3 && OutputGate(c) != 0x70000000u; i++) {
+            r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        }
+        CHECK(OutputGate(c) == 0x70000000u, "%s: the output stayed muted after the card came back (ClkCtrl=0x%08x)",
+              o.name, c.reg[kRegClkCtrl]);
+        Finish(o, r);
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::string outDir;
@@ -7937,6 +8247,7 @@ int main(int argc, char **argv)
     RunStartupOutputMuteChecks();
     RunSameValueChecks();
     RunEndpointGoneChecks();
+    RunEndpointGoneReviewChecks();
 #ifdef TRACE_HAVE_MIC_PRE_DAW
     RunMicPreDAWControls();
 #endif

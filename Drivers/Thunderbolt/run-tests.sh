@@ -469,19 +469,28 @@ if $USE_REF; then
         # Panic 2026-12-19: a resume from a BAR-access suspend (every wake)
         # needs a second config-space answer kResumeConfirmMs later. Against a
         # base without it, each resume is exactly "S 250", "CR32 0x00 ..",
-        # "CR16 0x04 .." inserted before the IntStatus clear; those four-line
-        # groups are reduced to the clear and everything else stays exact.
-        # The goldens above are compared unfiltered.
+        # "CR16 0x04 .." inserted between the base's own successful probe and
+        # its IntStatus clear. Only such a group is dropped: the two lines
+        # after "S 250" must repeat the two before it exactly, those must be a
+        # successful probe (a ThunderBridge or Symphony 64 identity, and a
+        # Command value other than 0xffff with Memory Space Enable set), and
+        # the IntStatus clear must follow at once. A failed confirmation, or a
+        # group anywhere else, stays in and fails the comparison. Everything
+        # else stays exact; the goldens above are compared unfiltered.
         WORK_CMP="$TMP/work"
         if ! grep -q 'kResumeConfirmMs' "$TMP/ref-src/Drivers/Thunderbolt/Source/SymphonyThunderbridge.cpp" \
            && grep -q 'kResumeConfirmMs = 250' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
             WORK_CMP="$TMP/work-resume-confirm"
             mkdir -p "$WORK_CMP"
             for f in "$TMP/work"/p1-*.trace "$TMP/work"/p2-*.trace; do
+                # (macOS awk has no strtonum: the MSE test is on the last hex digit.)
                 awk '{ l[NR] = $0 } END {
                     for (i = 1; i <= NR; i++) {
-                        if (i + 3 <= NR && l[i] == "S 250" && l[i+1] ~ /^CR32 0x00 0x[0-9a-f]+$/ &&
-                            l[i+2] ~ /^CR16 0x04 0x[0-9a-f]+$/ && l[i+3] == "W 0x000008 0xffffffff") { i += 2; continue }
+                        if (i >= 3 && i + 3 <= NR && l[i] == "S 250" &&
+                            l[i-2] ~ /^CR32 0x00 0x2[12]0019c2$/ &&
+                            l[i-1] ~ /^CR16 0x04 0x[0-9a-f][0-9a-f][0-9a-f][2367abef]$/ && l[i-1] != "CR16 0x04 0xffff" &&
+                            l[i+1] == l[i-2] && l[i+2] == l[i-1] &&
+                            l[i+3] == "W 0x000008 0xffffffff") { i += 2; continue }
                         print l[i]
                     } }' "$f" > "$WORK_CMP/$(basename "$f")"
             done
