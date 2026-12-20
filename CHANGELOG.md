@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.61 (beta)
+
+Two additions to Help and the user guide. Only the Maestro app changes.
+
+### Changed
+
+- Help › Troubleshooting: what to do when the Symphony isn't found over USB after a Mac restart but appears once it is switched off and on. The Mac didn't detect it during the restart, as some Macs (Mac minis in particular) do with other audio interfaces too; a powered USB hub, another port or a cable without adapters usually stops it. Thanks to a tester who tracked this down.
+- Help › Pro Tools HD mode: Pro Tools asks to be quit and reopened when you change its Playback Engine. That is Pro Tools' own behaviour, and Maestro's pages stay as they are while it switches.
+
 ## 0.9.60 (beta)
 
 A small fix to typing a value. Only the Maestro app changes.

@@ -12,6 +12,8 @@ Open Maestro from Applications after installation. With a ThunderBridge connecte
 
 The Symphony front-panel mode selects the active transport: Symphony mode for ThunderBridge, or a USB mode for USB. In macOS Sound settings or your audio application's device settings, select the appropriate Symphony device. For the provided USB path use **Symphony I/O : Maestro USB**. USB supports 16 channels each way; ThunderBridge supports 32. Supported sample rates depend on the connection and hardware configuration.
 
+If the Symphony isn't found over USB after a Mac restart but appears once you switch it off and on, the Mac didn't detect it during the restart; Maestro can't see a unit macOS hasn't detected. Some Macs, Mac minis in particular, do this with other audio interfaces too. A powered USB hub, a different USB port, or a cable without adapters usually stops it.
+
 ## Find the controls
 
 - **Input:** channel reference levels, trims and available input options. A compatible microphone-preamp module adds its corresponding controls.
@@ -81,6 +83,7 @@ Things to know:
 - Maestro shows the Symphony's own settings and does not replay settings saved on the Mac. One exception: the headphone sources, which the Symphony forgets when it restarts (Apogee's software put them back too). The Symphony stores the front-panel meter bank sources itself in these modes, a few seconds after you change them, so leave it switched on for a moment after a change.
 - The status row shows the sample rate the Symphony measures and **Pro Tools** as the clock. It follows within about ten seconds when you open a session at another rate. **Ready** means the clock is internal or the external source is locked.
 - If Maestro says **Disconnected** with the Symphony in this mode and USB connected, unplug and reconnect the USB cable, or switch the Symphony off and on.
+- Changing Pro Tools' **Playback Engine** (for example from the Mac's speakers to HD Native) makes Pro Tools ask to be quit and reopened. That is Pro Tools' own behaviour; Maestro's pages stay as they are while it switches.
 - Changing the **Main Output** format turns off Mute, Dim and Sum to Mono, as in Apogee's software. Outputs 1-2 are a volume-controlled speaker output by default (about 20 dB down); choose **Line** to make them fixed line level, for example with an external monitor controller. Turn that controller down first.
 - Once the settings are made you can unplug USB; Pro Tools does not need it.
 - Changing the mode back to **USB** or **Symphony** on the front panel returns Maestro to its normal pages, and your saved settings for that connection come back.
