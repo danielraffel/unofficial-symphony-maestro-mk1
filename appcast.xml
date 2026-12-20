@@ -7,6 +7,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.60</title>
+      <pubDate>Sun, 20 Dec 2026 21:03:52 GMT</pubDate>
+      <sparkle:version>0.9.60</sparkle:version>
+      <sparkle:shortVersionString>0.9.60</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.60</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A small fix to typing a value. Only the Maestro app changes.
+
+### Fixed
+
+- Double-clicking a knob or level to type a value could briefly open an empty panel under it. It was a macOS text panel (Writing Tools or text suggestions) with nothing to offer for a number. Maestro's type-in fields no longer open it. With tooltips off, this also explains the "empty tooltip" flash that 0.9.57 tried to fix.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.60/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="LzSqfqSRSnSiT/ngGZQ0BJffMfkWAfQHOYFMQ5ZhFmTFmyrOG9GRWz4+Vi10sMedHAeQnZ6MSj/ZEd/WXT4+Bw==" length="7814136" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.59</title>
       <pubDate>Sun, 20 Dec 2026 19:49:36 GMT</pubDate>
       <sparkle:version>0.9.59</sparkle:version>
@@ -2728,6 +2746,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 5FNuEXYgOvGeT+XvVwIBuZQCVHQnUekY3O4ei7zAkjjdktBe7Xz7aFODWFjq52+TlKc2g02Qcul0jrdqA/P+Ag==
-length: 291536
+edSignature: eofvW5doIUYB94rZ4i/PRQQG1KXq0jDT4jzeQKSTlEwdnt9BW8u3aOlUPlkUcUPru663jhdh6qMKX+mxPW70DA==
+length: 292940
 -->
