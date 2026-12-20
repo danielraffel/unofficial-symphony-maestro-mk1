@@ -2,12 +2,18 @@
 
 ## 0.9.59 (beta)
 
-A fix for a Symphony on USB that stops answering, and small App Settings changes. The Maestro app and the USB helper change; the ThunderBridge and PCIe driver is the same as in 0.9.48.
+A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe driver when the card disappears, and small App Settings and Device Settings changes. The Maestro app, the USB helper and the ThunderBridge and PCIe driver (build 169) all change.
+
+### Changes that may affect your setup
+
+- **ThunderBridge and PCIe: audio comes back about a quarter of a second later after the Mac wakes.** The driver now waits until the card has answered twice, 250 ms apart, before it talks to it again.
 
 ### Fixed
 
 - **USB: a Symphony that stopped answering until it was switched off and on.** When one request to the Symphony went unanswered, Maestro's USB helper reset its USB port. Apogee's software never does this, and in two reports the reset left the Symphony answering nothing at all: once just after audio started, and once while it was changing to Pro Tools HD mode, where Maestro then showed no Input or Output pages. A Symphony left like that is also not found when the Mac restarts. The helper now waits a moment and asks again, and never resets the port.
 - **USB: switching to Pro Tools HD mode.** When the Symphony changed mode, the helper kept looking for it in USB Audio mode for up to 15 seconds before Maestro could show its Pro Tools HD pages. It now hands over at once.
+- **ThunderBridge and PCIe: the Mac could restart (kernel panic) when the card disappeared just after a wake.** After a Mac woke from a deep sleep with its battery run down, the Thunderbolt connection to the ThunderBridge came and went for a minute, and the driver wrote to the card at a moment it was gone, which restarts the Mac. The driver now stops at once when the card stops answering, and waits until it has answered twice before talking to it again. Afterwards the ThunderBridge kept dropping off Thunderbolt until its power was unplugged; if that ever happens to you, unplug the ThunderBridge's power for ten seconds.
+- **ThunderBridge and PCIe: a sample-rate change on a card that has just disappeared** went on waiting for the card for a second. macOS's audio service can crash in that moment (a fault in macOS, reported to Apple), stopping sound in every app. The driver now gives up at once, which makes that much less likely.
 - Diagnostics now also show how the Symphony is connected over USB (directly, or through which hubs) and each channel's saved level, gain and insert.
 
 ### Changed
@@ -15,6 +21,8 @@ A fix for a Symphony on USB that stops answering, and small App Settings changes
 - The connection badge in the sidebar fades in whole when it changes, as the status bar does, instead of seeming to unroll from "Connecting…".
 - App Settings › Updates: one line under the update channel, and "Updates are never installed automatically." under the automatic check.
 - App Settings: Diagnostics has its own section, and Report a Bug and Gearspace are under Feedback & Support. Discuss on Gearspace is a button like Report a Bug, and the line under Report a Bug now says that without diagnostics we can't investigate.
+- Device Settings no longer redraws in stages as Maestro opens. While it is still looking for the Symphony, the page already has the rows of the connection you used last time (ThunderBridge or USB), with "—" in them, and only the values appear when the Symphony is found. After you switch connections the page changes once.
+- The status bar shows "—" until the clock has been read, instead of a brief "Clock Mismatch", and Loop Sync's rows show "—" while they load instead of "Not read".
 
 ## 0.9.58 (beta)
 
