@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.60 (beta)
+
+A small fix to typing a value. Only the Maestro app changes.
+
+### Fixed
+
+- Double-clicking a knob or level to type a value could briefly open an empty panel under it. It was a macOS text panel (Writing Tools or text suggestions) with nothing to offer for a number. Maestro's type-in fields no longer open it. With tooltips off, this also explains the "empty tooltip" flash that 0.9.57 tried to fix.
+
 ## 0.9.59 (beta)
 
 A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe driver when the card disappears, and small App Settings and Device Settings changes. The Maestro app, the USB helper and the ThunderBridge and PCIe driver (build 169) all change.
