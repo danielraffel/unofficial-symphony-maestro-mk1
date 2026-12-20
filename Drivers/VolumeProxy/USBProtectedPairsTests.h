@@ -580,22 +580,23 @@ static void speaker_mode_preserves_digital_shadow(void)
           !reports_applied(&p) && gDigitalShadow[0][0] == 0,"routing reset clears routes and applied only");
 }
 
-static void retained_handle_waits_after_reset(void)
+/* No port reset any more (2026-12-20): a unit that answers after a pause
+   keeps its handle and what it holds, so nothing is replayed to it. */
+static void retained_handle_kept_after_pause(void)
 {
     TestPlan p = test_plan("line-and-hp");
     enroll_test_plan(&p);
     configure_pairs(71,3,0,2);
     finish_replay();
     scriptedNowNs += 5*NSEC_PER_SEC;
-    uint64_t reset = scriptedNowNs;
     unsigned opens = scriptedOpens;
-    scriptedResetResult = kIOReturnSuccess;
+    unsigned resets = scriptedResets;
     gLastRecoveryAttempt = 0;
-    dispatch_sync(gQueue, ^{ CHECK(!try_recover_usb(),"reset recovered the open handle"); });
-    scriptedResetResult = kIOReturnError;
+    gUSBRegistryID = scriptedRegistryID;
     unsigned first = pairUnit.transfers;
-    CHECK(reports_applied(&p) && scriptedOpens == opens && pairUnit.transfers > first &&
-          pairUnit.submittedAt[first] >= reset + 3*NSEC_PER_SEC,"retained handle settles again before replay");
+    dispatch_sync(gQueue, ^{ CHECK(!try_recover_usb(true),"a pause recovered the open handle"); });
+    CHECK(reports_applied(&p) && scriptedOpens == opens && scriptedResets == resets &&
+          pairUnit.transfers == first + 1,"retained handle is asked once and nothing is replayed");
 }
 
 static int report_test_plan(TestPlan *p, uint64_t base, bool badDigest)
@@ -1773,7 +1774,7 @@ static void test_protected_pairs(void)
     interrupted_silence_survives_restart();
     first_restore_on_unidentified_unit();
     speaker_mode_preserves_digital_shadow();
-    retained_handle_waits_after_reset();
+    retained_handle_kept_after_pause();
     write_pair_fixture(&beforePlans,sizeof beforePlans);
     restart_plan_store();
     app_reports_held_plan();

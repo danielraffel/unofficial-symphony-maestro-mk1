@@ -481,10 +481,38 @@ final class DiagnosticsRecorder {
         let blocks = raw.components(separatedBy: "+-o ").filter { $0.contains("\"idVendor\" = 3168") }
         guard !blocks.isEmpty else { return "Symphony over USB: not present" }
         let keep = ["USB Product Name", "idProduct", "bcdDevice", "Device Speed", "UsbLinkSpeed", "kUSBCurrentConfiguration"]
-        return "Symphony over USB:\n" + blocks.map { b in
+        let tree = run("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"], timeout: 10)
+        let paths = usbPaths(tree: tree, matching: "Symphony I/O")
+        return "Symphony over USB:\n" + paths.map { "  USB path: " + $0 + "\n" }.joined() + blocks.map { b in
             b.split(separator: "\n").filter { line in keep.contains { line.contains($0) } }
                 .map { "  " + $0.trimmingCharacters(in: CharacterSet(charactersIn: " |")) }.joined(separator: "\n")
         }.joined(separator: "\n  --\n")
+    }
+
+    /// Each device whose name contains `name`, with the hubs between it and
+    /// the Mac, from `ioreg -p IOUSB` (indentation is the tree). A hub or dock
+    /// in the path matters for a unit that is not found at start-up
+    /// (2026-12-20). Names only: no serial numbers or IDs.
+    nonisolated static func usbPaths(tree: String, matching name: String) -> [String] {
+        var stack: [(depth: Int, name: String)] = []
+        var paths: [String] = []
+        for line in tree.split(separator: "\n") {
+            guard let marker = line.range(of: "+-o ") else { continue }
+            let depth = line.distance(from: line.startIndex, to: marker.lowerBound)
+            var entry = String(line[marker.upperBound...])
+            if let cut = entry.range(of: "  <class") { entry = String(entry[..<cut.lowerBound]) }
+            if let at = entry.lastIndex(of: "@") { entry = String(entry[..<at]) }
+            while let last = stack.last, last.depth >= depth { stack.removeLast() }
+            stack.append((depth, entry))
+            if entry.contains(name) {
+                // "Root", then the Mac's own USB controller; what follows is
+                // the hubs and the device.
+                let hops = stack.dropFirst(2).map(\.name)
+                paths.append((["Mac"] + hops).joined(separator: " → ")
+                             + (hops.count > 1 ? " (through \(hops.count - 1) hub\(hops.count == 2 ? "" : "s"))" : " (directly)"))
+            }
+        }
+        return paths
     }
 
     nonisolated private static func pciBlock() -> String {

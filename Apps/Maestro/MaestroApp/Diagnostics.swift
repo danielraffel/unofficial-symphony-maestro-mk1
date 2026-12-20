@@ -223,6 +223,39 @@ extension AppState {
         return lines.joined(separator: "\n")
     }
 
+    /// The saved per-channel settings, as Maestro last wrote them: a channel
+    /// on another reference level, gain or insert explains a level that
+    /// differs from its neighbours (2026-12-20, "insert 8 is lower").
+    var savedChannelDiagnostics: String {
+        let inputs: [InputChannelState] = channelStateStore.load(ChannelStateStore.inputKey) ?? []
+        let outputs: [OutputChannelState] = channelStateStore.load(ChannelStateStore.outputKey) ?? []
+        return Self.channelSettingsLines(inputs: inputs, outputs: outputs).joined(separator: "\n")
+    }
+
+    static func channelSettingsLines(inputs: [InputChannelState], outputs: [OutputChannelState]) -> [String] {
+        func dB(_ value: Double) -> String { String(format: "%.1f", value) }
+        func level(_ raw: UInt32) -> String { AnalogInputLevel(rawValue: raw)?.displayName ?? "unknown (\(raw))" }
+        var lines = ["Saved channel settings (as Maestro last set them)"]
+        if inputs.isEmpty { lines.append("Inputs: none saved") }
+        for (i, input) in inputs.enumerated() {
+            var parts = ["In \(i + 1): \(level(input.inputType))"]
+            if AnalogInputLevel(rawValue: input.inputType)?.isPreampLevel == true {
+                parts.append("gain \(dB(input.gain))")
+                if input.phantom { parts.append("48V") }
+                if input.group != 0 { parts.append("group \(input.group)") }
+                if input.insert != 0 { parts.append("insert \(input.insert)" + (input.insertReturn ? " (return on)" : " (return off)")) }
+            } else {
+                parts.append("trim \(dB(input.trim))")
+            }
+            lines.append(parts.joined(separator: ", "))
+        }
+        if outputs.isEmpty { lines.append("Outputs: none saved") }
+        for (i, output) in outputs.enumerated() {
+            lines.append("Out \(i + 1): \(level(output.analogRefLevel)), trim \(dB(output.trim))")
+        }
+        return lines
+    }
+
     private static func savedMixerLevels(_ preferences: MixerPreferences) -> [String] {
         func strip(_ key: String) -> String? {
             guard let data = preferences.data(forKey: key) else { return nil }
@@ -316,6 +349,7 @@ extension AppState {
         if !isControlOnlyUnit, let phantom = micPrePhantomDiagnostics { blocks.append(phantom) }
         blocks.append(softwareInfoReport.clipboardText)
         if !isControlOnlyUnit { blocks.append(savedMixerDiagnostics) }
+        if !isControlOnlyUnit { blocks.append(savedChannelDiagnostics) }
         blocks.append(usbLaunchDiagnostics)
         // Not supported alongside Maestro (issue 31), so every report says
         // whether they are there. Omitted until the launch check has run.

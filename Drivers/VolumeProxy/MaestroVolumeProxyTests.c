@@ -1127,10 +1127,17 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
     return kIOReturnSuccess;
 }
 
+static unsigned failSpeakerReads;   /* the next N 0x26 reads get no answer */
+static bool modeChangeOnFailedProbe; /* ...and the unit re-enumerates as Pro Tools HD */
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
     if (controlEndpointDead) return kIOReturnNotResponding;
+    if (failSpeakerReads && (request->bmRequestType & 0x80) && request->bRequest == VCMD_SPEAKER_VOL) {
+        --failSpeakerReads;
+        if (modeChangeOnFailedProbe) scriptedProductID = 0x0F;   /* now Pro Tools HD */
+        return kIOReturnNotResponding;
+    }
     if (controlHoldEnd && scriptedNowNs >= controlHoldStart && scriptedNowNs < controlHoldEnd) {
         uint64_t deadline = scriptedNowNs + (uint64_t)transferTimeout * NSEC_PER_MSEC;
         if (transferTimeout && deadline < controlHoldEnd) {
@@ -1242,7 +1249,8 @@ static IOReturn scripted_open(void *self)
 }
 static IOReturn scripted_close(void *self) { (void)self; ++scriptedCloses; return kIOReturnSuccess; }
 static IOReturn scriptedResetResult = kIOReturnError;
-static IOReturn scripted_reset(void *self) { (void)self; return scriptedResetResult; }
+static unsigned scriptedResets;
+static IOReturn scripted_reset(void *self) { (void)self; ++scriptedResets; return scriptedResetResult; }
 static ULONG scripted_release(void *self) { (void)self; return 0; }
 static IOUSBDeviceInterface245 scriptedDevice = {
     .DeviceRequest = scripted_control, .DeviceRequestTO = scripted_control_timed,
@@ -1308,10 +1316,13 @@ static void test_recovery_then_device_id_change(uint64_t currentRegistryID, unsi
     restoreLength = sizeof script / sizeof script[0];
     restorePosition = 0;
     const uint64_t configures = gConfigureCount;
+    failSpeakerReads = 1;   /* the first look after the pause gets no answer */
+    scriptedResets = 0;
     dispatch_sync(gQueue, ^{
-        CHECK(try_recover_usb() == 0 && restorePosition == configureLength &&
+        CHECK(try_recover_usb(true) == 0 && restorePosition == configureLength &&
               scriptedOpens == 1 && scriptedCloses == 1 && gConfigureCount == configures + 1,
               "recovery reopens the unit and configures it once");
+        CHECK(scriptedResets == 0, "recovery never resets the unit's USB port");
         CHECK(scriptedAudioStops == 0 && gBoundDeviceID == 249,
               "recovery leaves the running AudioUnit alone");
         scriptedAudioDevice = 254;
@@ -1342,6 +1353,79 @@ static void test_recovery_then_device_id_change(uint64_t currentRegistryID, unsi
     free(gAudioRing);
     gAudioRing = NULL;
     scriptedAudioDevice = kAudioObjectUnknown;
+}
+
+/* 2026-12-20: one transfer failed with a bus transaction error; the port
+   reset that followed stopped audio and the unit never answered again. A unit
+   that answers after a pause keeps what it holds: no reset, no reopen, no
+   configure. */
+static void test_recovery_transient_no_reset(void)
+{
+    gQueue = dispatch_queue_create("maestro.recovery-transient-test", DISPATCH_QUEUE_SERIAL);
+    scriptedAudioDevice = 249;
+    scriptedOpens = scriptedCloses = scriptedResets = 0;
+    failSpeakerReads = 0;
+    gUSBDev = &scriptedHandle;
+    gRecoveryDisarmed = 0;
+    gLastRecoveryAttempt = 0;
+    gRecoveryFailures = 2;
+    scriptedRegistryID = 12;
+    gUSBRegistryID = 12;
+    const uint64_t configures = gConfigureCount;
+    dispatch_sync(gQueue, ^{
+        CHECK(try_recover_usb(true) == 0, "a unit that answers after a pause is recovered");
+    });
+    CHECK(scriptedResets == 0 && scriptedOpens == 0 && scriptedCloses == 0,
+          "a transient failure neither resets nor reopens the unit");
+    CHECK(gConfigureCount == configures, "a transient failure configures nothing again");
+    CHECK(gRecoveryFailures == 0 && gUSBDev == &scriptedHandle, "the handle is kept and the failure count cleared");
+    /* A different enumeration answering is not this handle's unit: reopen. */
+    scriptedRegistryID = 13;
+    gLastRecoveryAttempt = 0;
+    scriptedOpenUnavailable = true;      /* the reopen itself is not under test */
+    scriptedNowNs = 1000 * NSEC_PER_SEC; /* fake the back-off sleeps */
+    dispatch_sync(gQueue, ^{
+        CHECK(try_recover_usb(true) == -1, "an answer from another enumeration is not taken as recovery");
+    });
+    CHECK(scriptedResets == 0 && scriptedOpens == 5, "it reopens instead, still without a reset");
+    scriptedOpenUnavailable = false;
+    scriptedNowNs = 0;
+    gRecoveryFailures = 0;
+    gUSBRegistryID = 0;
+    scriptedRegistryID = 0;
+    gUSBDev = NULL;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    dispatch_release(gQueue);
+}
+
+/* 2026-12-20 (tester diagnostics): the unit left USB Audio for Pro Tools HD
+   mode during recovery; the helper looked for USB Audio for 12 s more. With
+   Core Audio no longer listing it, recovery hands over at once. */
+static void test_recovery_mode_change_hands_over(void)
+{
+    gQueue = dispatch_queue_create("maestro.recovery-mode-test", DISPATCH_QUEUE_SERIAL);
+    scriptedAudioDevice = 249;
+    scriptedOpens = scriptedCloses = scriptedResets = 0;
+    failSpeakerReads = 1;
+    modeChangeOnFailedProbe = true;
+    gUSBDev = &scriptedHandle;
+    gRecoveryDisarmed = 0;
+    gLastRecoveryAttempt = 0;
+    gRecoveryFailures = 0;
+    const uint64_t configures = gConfigureCount;
+    const uint64_t started = scriptedNowNs = 1000 * NSEC_PER_SEC;
+    dispatch_sync(gQueue, ^{
+        CHECK(try_recover_usb(true) == -1, "a unit that changed mode is not recovered as USB Audio");
+    });
+    CHECK(scriptedResets == 0 && scriptedOpens == 0 && gUSBDev == NULL && gConfigureCount == configures,
+          "recovery closes the handle, opens nothing and configures nothing");
+    CHECK(scriptedNowNs - started < 1 * NSEC_PER_SEC, "recovery hands over without the reopen back-off");
+    CHECK(gRecoveryFailures == 0, "a mode change is not a failed recovery");
+    modeChangeOnFailedProbe = false;
+    scriptedProductID = 0;
+    scriptedNowNs = 0;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    dispatch_release(gQueue);
 }
 
 static void test_recovery_rebind(void)
@@ -3672,6 +3756,8 @@ int main(void)
     check_digital_settings();
     check_reconfigure_holdoff();
     check_transport_filter();
+    test_recovery_transient_no_reset();
+    test_recovery_mode_change_hands_over();
     test_recovery_rebind();
     test_silent_start_rebuild();
     test_unconfigured_symphony_not_opened();

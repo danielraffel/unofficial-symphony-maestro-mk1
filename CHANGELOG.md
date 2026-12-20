@@ -2,7 +2,13 @@
 
 ## 0.9.59 (beta)
 
-Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
+A fix for a Symphony on USB that stops answering, and small App Settings changes. The Maestro app and the USB helper change; the ThunderBridge and PCIe driver is the same as in 0.9.48.
+
+### Fixed
+
+- **USB: a Symphony that stopped answering until it was switched off and on.** When one request to the Symphony went unanswered, Maestro's USB helper reset its USB port. Apogee's software never does this, and in two reports the reset left the Symphony answering nothing at all: once just after audio started, and once while it was changing to Pro Tools HD mode, where Maestro then showed no Input or Output pages. A Symphony left like that is also not found when the Mac restarts. The helper now waits a moment and asks again, and never resets the port.
+- **USB: switching to Pro Tools HD mode.** When the Symphony changed mode, the helper kept looking for it in USB Audio mode for up to 15 seconds before Maestro could show its Pro Tools HD pages. It now hands over at once.
+- Diagnostics now also show how the Symphony is connected over USB (directly, or through which hubs) and each channel's saved level, gain and insert.
 
 ### Changed
 

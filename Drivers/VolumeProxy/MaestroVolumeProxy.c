@@ -2555,7 +2555,7 @@ static bool handle_is_from_before_replug(IOReturn kr, bool unitPublished)
 /* Try to recover a stale USB handle by closing and reopening the device.
    Returns 0 on success (device reopened + FPGA reconfigured + volume restored).
    Strategy:
-     1. Try ResetDevice() first — lightweight USB port reset
+     1. Wait half a second and ask the unit once (no port reset: see Step 1)
      2. Close and retry open with increasing backoff delays
 
    DO NOT re-add an unconditional USBDeviceReEnumerate() escalation here. It reads
@@ -2570,8 +2570,8 @@ static bool handle_is_from_before_replug(IOReturn kr, bool unitPublished)
    USBDeviceReEnumerate "will send a terminate message to all clients ... emulating
    an unplug" and "should be used by clients wishing to take advantage of the Device
    Firmware Update Class specification" — i.e. it is a DFU tool by design.
-   IOUSBLib.h:1200-1216 confirms ResetDevice "will not reenumerate the device",
-   which is why step 1 below is safe to keep.
+   IOUSBLib.h:1200-1216 confirms ResetDevice "will not reenumerate the device".
+   Since 2026-12-20 recovery does not call ResetDevice either (see Step 1).
 
    Do NOT cite og_source for this, and do not repeat the earlier claim that every
    USBDeviceReEnumerate in og_source is a DFU path — that is false.
@@ -2631,7 +2631,9 @@ static bool recovery_can_wait(uint64_t waitNs)
     return true;
 }
 
-static int try_recover_usb(void)
+static bool usb_enumeration_matches_open_handle(void);
+static bool usb_audio_unit_in_registry(void);
+static int try_recover_usb(bool mayBeTransient)
 {
     if (!recovery_can_wait(0)) return -1;
 
@@ -2661,17 +2663,44 @@ static int try_recover_usb(void)
     if (find_usb_device() == kAudioObjectUnknown)
         return defer_to_device_listener("the audio device is not present");
 
-    /* Step 1: Try ResetDevice on the current handle (lightweight port reset) */
+    /* Step 1: a pause and one look, NOT a port reset.
+       No Symphony controller in Apogee's original resets the unit when a
+       transfer fails (the generic ApoUSB resets are a firmware-update path,
+       ApoUSB.cpp:1240, and the Apogee ONE's wake path, ApoUSB.cpp:328 from
+       ONEDeviceController.cpp:2137). 2026-12-20 (tester diagnostics, 0.9.58): one clock read failed
+       with a bus transaction error 0.3 s after audio started on a unit that had
+       been on for 5.6 s; the ResetDevice here aborted its three audio streams,
+       and the unit never answered again until it was switched off and on (and
+       a unit left like that is not found when the Mac restarts). No log has
+       ever shown the reset bring a unit back. So: wait, ask once, and if the
+       unit answers, carry on with what it already holds -- nothing was reset,
+       so nothing is configured again. */
     if (gUSBDev) {
-        IOReturn kr = (*gUSBDev)->ResetDevice(gUSBDev);
-        LOG("ResetDevice: 0x%08X (%s)", kr, kr == kIOReturnSuccess ? "OK" : "failed");
-        shadow_reset();   /* a port reset: what the unit holds is not known */
-        /* CoreAudio can lag the bus by a moment; the port saying "no device" is
-           the same fact from the other side. */
+        /* mayBeTransient: the transfer failed without the bus saying the unit
+           is gone (not "no device"). Otherwise the look below only tells a
+           handle from before a replug from a unit that is off the bus. */
+        /* Never delay a sleep or shutdown: no pause while the power lock is
+           being written (set_power_lock: "one try, never delay the Mac"). */
+        if (mayBeTransient && !gPowerLockRequested) {
+            if (!recovery_can_wait(500 * NSEC_PER_MSEC)) {
+                gRecoveryInProgress = 0;
+                return -1;
+            }
+            usleep(500000);
+        }
+        IOReturn kr = ep0_probe();
+        /* Only the enumeration this handle opened: an answer from anything
+           else goes through the reopen below, which configures what is there. */
+        if (mayBeTransient && kr == kIOReturnSuccess && usb_enumeration_matches_open_handle()) {
+            LOG("USB recovery: the unit answers again after a pause — no reset, nothing to restore");
+            gRecoveryFailures  = 0;
+            gRecoveryInProgress = 0;
+            return 0;
+        }
+        /* The handle saying "no device" while Core Audio lists the unit: the
+           handle is from before a replug and the listener will not fire again;
+           one reopen tells that apart from Core Audio lagging an unplug. */
         if (kr == kIOReturnNoDevice) {
-            /* Checked just above: Core Audio publishes the unit. Then the handle is
-               from before a replug and the listener will not fire again; one
-               reopen tells that apart from Core Audio lagging an unplug. */
             if (handle_is_from_before_replug(kr, find_usb_device() != kAudioObjectUnknown)) {
                 close_usb_device();
                 if (open_usb_device() == 0 && ep0_is_live()) {
@@ -2684,22 +2713,8 @@ static int try_recover_usb(void)
             }
             return defer_to_device_listener("the unit is off the bus");
         }
-        if (kr == kIOReturnSuccess) {
-            gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-            if (!recovery_can_wait(500 * NSEC_PER_MSEC)) {
-                gRecoveryInProgress = 0;
-                return -1;
-            }
-            usleep(500000);  /* 500ms for device to stabilize after reset */
-            if (ep0_is_live()) {
-                LOG("ResetDevice succeeded — EP0 answers");
-                if (configure_fpga_routing() != USB_CONFIGURE_SUPERSEDED) restore_cached_volume();
-                gRecoveryFailures  = 0;
-                gRecoveryInProgress = 0;
-                return 0;
-            }
-            LOG("ResetDevice succeeded but EP0 still does not answer, reopening");
-        }
+        LOG("USB recovery: %s; reopening the handle (no port reset)",
+            kr == kIOReturnSuccess ? "reopening to configure what is there" : "the unit still does not answer");
     }
 
     /* Step 2: NOT a re-enumerate. See the header comment — on this device
@@ -2722,9 +2737,18 @@ static int try_recover_usb(void)
 
     close_usb_device();
 
-    /* Step 3: Retry open with increasing delays (the port reset needs time to settle) */
+    /* Step 3: Retry open with increasing delays (a unit that is coming back needs time) */
     int delays_ms[] = { 1000, 2000, 3000, 4000, 5000 };
     for (int i = 0; i < 5; i++) {
+        /* The USB Audio unit is no longer in the registry, which does not lag
+           the bus as Core Audio can: it left the bus,
+           or changed mode (to Pro Tools HD, control-only). Hand over now
+           instead of looking for the old mode for up to 15 s: the listener
+           and the control-only path take it from here. 2026-12-20 (tester
+           diagnostics): 12 s spent looking for USB Audio after the unit had
+           re-enumerated as Pro Tools HD. */
+        if (!usb_audio_unit_in_registry())
+            return defer_to_device_listener("the unit left USB Audio (unplugged, or another mode)");
         if (!recovery_can_wait((uint64_t)delays_ms[i] * NSEC_PER_MSEC)) {
             gRecoveryInProgress = 0;
             return -1;
@@ -2797,7 +2821,7 @@ static int16_t gDigitalShadow[SHADOW_DIGITAL_COUNT][2]; /* -1: unknown */
 /* How many times configure_fpga_routing has started on any unit since this
    helper started. Every configure puts every output and both headphones back
    on the direct table, also the ones Maestro never hears about (a stale
-   handle or a ResetDevice in try_recover_usb, where its reads never answer
+   handle reopened by try_recover_usb, where its reads never answer
    "no unit"). Sent with getWriteShadow; Maestro restores the saved routing
    when it changes. gQueue only. */
 
@@ -2941,7 +2965,7 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     IOReturn kr = usb_control_request(&req);
     if (configurePair != USB_WRITE_REPLAY && kr != kIOReturnSuccess && is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor write cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
-        if (try_recover_usb() == 0) {
+        if (try_recover_usb(kr != kIOReturnNoDevice) == 0) {
             if (configurePair != USB_WRITE_NORMAL && configure != gConfigureCount) return -1;
             if (configurePair == USB_WRITE_NORMAL) {
                 if (!identified || !identified_row(open_plan_key()) || !same_pair_key(target,open_plan_key())) return -1;
@@ -3999,7 +4023,7 @@ static int current_board_type(uint32_t board)
 }
 
 static void power_unlock_retry(unsigned generation);
-static int try_recover_usb(void);
+static int try_recover_usb(bool mayBeTransient);
 /* Consecutive failed owed-unlock writes on a handle that stayed open. */
 static unsigned gUnlockFailedOnOpenHandle;
 
@@ -4032,7 +4056,7 @@ static void service_owed_unlock(void)
            configures; that configure then ends with the unlock. */
         if (!temporary && !gRecoveryInProgress && ++gUnlockFailedOnOpenHandle >= 3) {
             gUnlockFailedOnOpenHandle = 0;
-            try_recover_usb();
+            try_recover_usb(false);   /* three failures: reopen and configure */
             if (!gUnlockOwed) return;
         }
         static uint64_t nextFailureLogNs;
@@ -4624,7 +4648,7 @@ static int usb_vendor_read_raw(uint8_t bRequest, uint16_t wValue, uint16_t wInde
 
     if (is_stale_handle_error(kr)) {
         LOG_ERR("USB vendor read cmd=0x%02X failed: 0x%08X (stale handle)", bRequest, kr);
-        if (try_recover_usb() == 0) {
+        if (try_recover_usb(kr != kIOReturnNoDevice) == 0) {
             if (configure && configure != gConfigureCount) return -1;
             /* Retry the read on the new handle */
             req.wLenDone = 0;
@@ -4722,6 +4746,17 @@ static void init_usb_hardware(void)
 
 dispatch_queue_t gQueue;  /* serial queue for all daemon + audio work */
 static int gListenerRegistered = 0;
+
+/* Whether a Symphony in USB Audio mode is on the bus now. */
+static bool usb_audio_unit_in_registry(void)
+{
+    CFMutableDictionaryRef match = usb_device_matching();
+    if (!match) return true;   /* unknown: keep looking, as before */
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!svc) return false;
+    IOObjectRelease(svc);
+    return true;
+}
 
 static bool usb_enumeration_matches_open_handle(void)
 {
