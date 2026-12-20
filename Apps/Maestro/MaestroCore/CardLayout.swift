@@ -293,21 +293,21 @@ public struct CardLayout: Sendable, Equatable {
     /// "A Line 1/2". Display only; the names themselves, the Symphony's
     /// Peripheral Prefix and the Core Audio channel names are unchanged.
     ///
-    /// The letter is dropped only when every name that is not "N.A." starts
-    /// with the same "<letter> ": with names of more than one unit (two
-    /// Symphony I/Os, or several converters) the letters are what tells
-    /// them apart, so they are all kept.
+    /// Names without a letter ("Mixer 1", "N.A.") are left as they are. The
+    /// letter is dropped only when every name that has one has the same
+    /// letter: with names of more than one unit (two Symphony I/Os, or
+    /// several converters) the letters are what tells them apart, so they
+    /// are all kept.
     public static func namesWithoutSharedPrefix(_ names: [String]) -> [String] {
-        var shared: Character?
-        for name in names where !isNotApplicable(name) && !name.isEmpty {
+        func letter(_ name: String) -> Character? {
             let chars = Array(name)
             guard chars.count > 2, chars[1] == " ", let ascii = chars[0].asciiValue,
-                  ascii >= 0x41, ascii <= 0x5A else { return names }
-            if let s = shared, s != chars[0] { return names }
-            shared = chars[0]
+                  ascii >= 0x41, ascii <= 0x5A else { return nil }
+            return chars[0]
         }
-        guard shared != nil else { return names }
-        return names.map { isNotApplicable($0) || $0.isEmpty ? $0 : String($0.dropFirst(2)) }
+        let letters = Set(names.compactMap(letter))
+        guard letters.count == 1 else { return names }
+        return names.map { letter($0) == nil ? $0 : String($0.dropFirst(2)) }
     }
 
     /// The software INPUT row labels for a routing grid: each row named after

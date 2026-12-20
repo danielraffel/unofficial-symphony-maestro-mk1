@@ -14,9 +14,11 @@ struct RoutingPrefixDisplayTests {
         #expect(CardLayout.namesWithoutSharedPrefix(two) == two)
     }
 
-    @Test func aNameWithoutALetterLeavesEveryNameAsItIs() {
-        let mixed = ["A Line 1/2", "Mixer 1"]
-        #expect(CardLayout.namesWithoutSharedPrefix(mixed) == mixed)
+    @Test func namesWithoutALetterStayAndTheOthersLoseIt() {
+        // Output Routing: the unit's outputs, then the two mixers.
+        #expect(CardLayout.namesWithoutSharedPrefix(["A Line 1/2", "A ADAT 23/24", "Mixer 1", "Mixer 2"])
+                == ["Line 1/2", "ADAT 23/24", "Mixer 1", "Mixer 2"])
+        #expect(CardLayout.namesWithoutSharedPrefix(["Mixer 1"]) == ["Mixer 1"])
         #expect(CardLayout.namesWithoutSharedPrefix(["N.A.", "N.A."]) == ["N.A.", "N.A."])
         #expect(CardLayout.namesWithoutSharedPrefix([]) == [])
     }
