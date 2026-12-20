@@ -7948,6 +7948,26 @@ static void FinishFailedStart(Run &r)
 }
 // Nothing on the BAR after the first all-ones load from `from` (that load
 // itself is the one access allowed), and no polling sleep after it.
+// ReadLinkState word 7: BAR access suspended (ivars only, no card access).
+static bool BarSuspended(Run &r)
+{
+    uint32_t w[16] = {};
+    r.drv->ReadLinkState(w);
+    return w[7] != 0;
+}
+static void CheckStoppedAtAllOnes(const char *name, const FakeCard &c, size_t from);
+// The same, and the loss is latched for everything that follows: BAR access
+// suspended, and an interrupt then touches nothing.
+static void CheckStoppedAndLatched(const char *name, Run &r, size_t from, bool irq = true)
+{
+    CheckStoppedAtAllOnes(name, r.card, from);
+    CHECK(BarSuspended(r), "%s: the confirmed loss did not suspend BAR access", name);
+    if (!irq) return;
+    const size_t mark = r.card.lines.size();
+    Irq(r, 1);
+    CHECK(BarSince(r.card, mark) == 0, "%s: an interrupt after the loss touched the card (%zu accesses)",
+          name, BarSince(r.card, mark));
+}
 static void CheckStoppedAtAllOnes(const char *name, const FakeCard &c, size_t from)
 {
     const size_t gone = FirstAllOnesLoad(c, from);
@@ -8061,7 +8081,7 @@ static void RunEndpointGoneReviewChecks()
         };
         RunScenario(o, r);
         CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
-        CheckStoppedAtAllOnes(o.name, r.card, 0);
+        CheckStoppedAndLatched(o.name, r, 0, false);
         FinishFailedStart(r);
     }
     // Finding 3b: Start(): gone while ConfigureSymphonyLink waits for the
@@ -8080,7 +8100,7 @@ static void RunEndpointGoneReviewChecks()
         RunScenario(o, r);
         CHECK(r.card.onSleep == nullptr, "%s: the bus init never waited for the clock", o.name);
         CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
-        CheckStoppedAtAllOnes(o.name, r.card, 0);
+        CheckStoppedAndLatched(o.name, r, 0, false);
         FinishFailedStart(r);
     }
     // Finding 4a: the IRQ finds the endpoint gone during the rate change's
@@ -8125,7 +8145,7 @@ static void RunEndpointGoneReviewChecks()
         SymphonySyncHardwareRate(gHostAudio.device, 96000.0, 0, "test, gone after the settle");
         HostPump();
         CHECK(removal != SIZE_MAX, "%s: the rate was not applied (no settle)", o.name);
-        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
         Finish(o, r);
     }
 #if defined(TRACE_HAVE_PORT2) && defined(TRACE_HAVE_PORT2_AUDIO)
@@ -8158,10 +8178,101 @@ static void RunEndpointGoneReviewChecks()
         const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
         CHECK(removal != SIZE_MAX, "%s: the endpoint was never removed", o.name);
         CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
-        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
         Finish(o, r);
     }
 #endif
+    // Review 2: Start(): gone at the bus init's first command (SET_EXT_LOCK's
+    // TX read). Start stops there, and the loss is latched.
+    {
+        Options o; o.name = "Start: gone at the bus init's first command"; o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        o.beforeStart = [](FakeCard &c) {
+            c.beforeAccess = [&c](char kind, uint64_t off) {
+                if (kind != 'R' || off != kRegXLink1TX) return;
+                c.beforeAccess = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        RunScenario(o, r);
+        CHECK(r.card.beforeAccess == nullptr, "%s: the bus init never read the TX register", o.name);
+        CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
+        CheckStoppedAndLatched(o.name, r, 0, false);
+        FinishFailedStart(r);
+    }
+    // Review 2: the rate change's mute read-modify-write reads all-ones. No
+    // GCSR read or write follows, and the loss is latched.
+    {
+        Options o; o.name = "rate change: gone at the mute"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        const size_t mark = c.lines.size();
+        c.beforeAccess = [&](char kind, uint64_t off) {
+            if (kind != 'R' || off != kRegClkCtrl) return;
+            c.beforeAccess = nullptr;
+            c.endpointPresent = false;
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(c.beforeAccess == nullptr, "%s: the rate change never read ClkCtrl", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
+        CheckStoppedAndLatched(o.name, r, mark);
+        Finish(o, r);
+    }
+#if defined(TRACE_HAVE_PORT2) && defined(TRACE_HAVE_PORT2_AUDIO)
+    // Review 2: at 64 channels, port 2's clock check before the change reads
+    // all-ones. Port 1 is not told, nothing else is read, the loss is latched.
+    {
+        Options o; o.name = "64 ch rate change: gone at port 2's clock check"; o.shortFlow = true;
+        o.port1 = Port::Symphony; o.port2 = Port::Converters; o.portCountProperty = 2;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        Select(r, 1, "select Port 1-2: 64ch");
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        size_t removal = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 10") return;
+            c.onSleep = nullptr;
+            removal = c.lines.size();
+            c.beforeAccess = [&](char kind, uint64_t off) {
+                if (kind != 'R' || off != kRegXLinkClocking) return;
+                c.beforeAccess = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(removal != SIZE_MAX && c.beforeAccess == nullptr, "%s: port 2's clock was never read", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
+        if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
+        c.beforeAccess = nullptr;
+        Finish(o, r);
+    }
+#endif
+    // Review 2: a user-client vendor read whose reply never comes (no health
+    // probe after it): the RX poll's confirmed loss itself latches.
+    {
+        Options o; o.name = "user-client vendor read: gone while waiting for the reply"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        c.port[0].dropVendorReads = 1;
+        size_t removal = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 1") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false; removal = c.lines.size();
+        };
+        uint8_t observation[12] = {};
+        const kern_return_t rc = r.drv->ReadVendorCommand(0x28, 1, observation, 12);
+        CHECK(removal != SIZE_MAX, "%s: the reply poll never slept", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: the read succeeded", o.name);
+        if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
+        Finish(o, r);
+    }
     // Finding 5: a vendor read whose reply never comes because the endpoint
     // went after the request. The reply poll stops at the first all-ones RX
     // read instead of loading the BAR every 1 ms for 200 ms.
@@ -8182,7 +8293,7 @@ static void RunEndpointGoneReviewChecks()
         HostPump();
         CHECK(removal != SIZE_MAX, "%s: the reply poll never slept", o.name);
         CHECK(rc != kIOReturnSuccess, "%s: the read succeeded", o.name);
-        if (removal != SIZE_MAX) CheckStoppedAtAllOnes(o.name, c, removal);
+        if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
         Finish(o, r);
     }
     // Finding 6: the startup unmute meets a blip. The read-modify-write is

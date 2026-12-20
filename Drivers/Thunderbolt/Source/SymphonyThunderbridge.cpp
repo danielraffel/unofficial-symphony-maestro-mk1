@@ -1034,15 +1034,76 @@ static bool SleepDuringEnumeration(SymphonyThunderbridge_IVars *ivars, unsigned 
 // WaitForLock kept loading and writing the BAR until 13.457): a BAR load that
 // returns all-ones can be the endpoint gone. Before anything is written back
 // or polled again, ask config space. True when the endpoint is not there; then
-// BAR access is suspended exactly as a failed HardwareReachable probe does
-// (ivars may be null on the older helpers: the caller only stops). Costs a
-// config read only on that abnormal value, so normal traces are unchanged.
-// Never from the IRQ queue (it reads flags only).
+// BAR access is suspended exactly as a failed HardwareReachable probe does.
+// Costs a config read only on that abnormal value, so normal traces are
+// unchanged. Never from the IRQ queue (it reads flags only).
+//
+// Second review of that change: about 140 call sites reach this through the
+// older helpers (SendXLinkCommand, SendVendorRequest, ReadVendorRequest,
+// ModifyRegister, XLinkInquire...) that take only the device, so a loss
+// they confirmed stopped that one call and nothing else. Rather than thread
+// the driver state through all of them, each instance registers its
+// IOPCIDevice at Start (sGoneLatch below): a confirmed loss with no ivars
+// latches the suspend for the instance that owns the device, so the IRQ
+// handler and every later transaction see it whichever helper found it.
+struct GoneLatchSlot {
+    IOPCIDevice                  *dev;     // atomic
+    SymphonyThunderbridge_IVars  *ivars;   // atomic; null while being set or cleared
+};
+static GoneLatchSlot sGoneLatch[16];
+
+// Start(), once ivars->pciDevice is held. A slot with the same device
+// pointer (an earlier instance whose device was freed and the address reused)
+// is taken over; its owner's free() then leaves it alone.
+static void RegisterGoneLatch(SymphonyThunderbridge_IVars *ivars)
+{
+    IOPCIDevice *dev = ivars->pciDevice;
+    if (!dev) return;
+    for (auto &slot : sGoneLatch) {
+        if (__atomic_load_n(&slot.dev, __ATOMIC_ACQUIRE) == dev) {
+            __atomic_store_n(&slot.ivars, ivars, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    for (auto &slot : sGoneLatch) {
+        IOPCIDevice *expected = nullptr;
+        if (__atomic_compare_exchange_n(&slot.dev, &expected, dev, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&slot.ivars, ivars, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    STERR("Endpoint-loss latch: no free slot (more than 16 instances?) — "
+          "losses found by the device-only helpers stop only that call");
+}
+
+// free(): before ivars is released.
+static void UnregisterGoneLatch(SymphonyThunderbridge_IVars *ivars)
+{
+    for (auto &slot : sGoneLatch) {
+        SymphonyThunderbridge_IVars *expected = ivars;
+        if (__atomic_compare_exchange_n(&slot.ivars, &expected, nullptr, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&slot.dev, nullptr, __ATOMIC_RELEASE);
+    }
+}
+
+static SymphonyThunderbridge_IVars *GoneLatchFor(IOPCIDevice *dev)
+{
+    if (!dev) return nullptr;
+    for (auto &slot : sGoneLatch)
+        if (__atomic_load_n(&slot.dev, __ATOMIC_ACQUIRE) == dev)
+            if (SymphonyThunderbridge_IVars *iv = __atomic_load_n(&slot.ivars, __ATOMIC_ACQUIRE))
+                return iv;
+    return nullptr;
+}
+
 static bool EndpointGoneAfterAllOnes(IOPCIDevice *dev, uint32_t value,
                                      SymphonyThunderbridge_IVars *ivars)
 {
     if (value != 0xFFFFFFFFu) return false;
     if (dev && PCIEndpointPresent(dev)) return false;
+    if (!ivars) ivars = GoneLatchFor(dev);
     if (ivars && SuspendBarAccess(ivars, true))
         STLOG("BAR read returned all-ones and config space does not answer — BAR access suspended");
     return true;
@@ -2162,6 +2223,11 @@ static void Port2RateBefore(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_
     uint32_t clk = 0;
     for (int n = 0; n < 5 && !clock; n++) {
         ReadRegister(dev, mi, kRegXLinkClocking, &clk);
+        // 2026-12-19 review 2: all-ones has port 2's clock and rate bits set.
+        if (EndpointGoneAfterAllOnes(dev, clk, p2->ivars)) {
+            STERR("ChangeSampleRate: endpoint gone at port 2's clock check — nothing sent");
+            return;
+        }
         clock = (clk & kXLinkRX2ClockDetect) != 0 && (clk & kXLinkSR2Mask) != 0;
     }
     if (!clock) {
@@ -3091,6 +3157,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         STLOG("XLink: SET_EXT_LOCK(addr=1, internal clock)");
     }
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // WaitForLock — poll for no DataLinkSlip over 250ms (5 × 50ms)
     // Legacy: XLink.cpp:2529-2627. Check DATA_SLIP_STICKY bit.
     IOSleep(50);
@@ -3121,6 +3188,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     }
     STLOG("XLink: WaitForLock (pre-enum): %{public}s", locked ? "LOCKED" : "TIMEOUT");
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // ── 16. Enumerate: assign address, pass commands ──────────────────
     // Legacy BusInit:601-654. Assign addr 1, enable pass-through.
 
@@ -3131,6 +3199,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         STLOG("XLink: SET_ADDR(1) sent — device assigned address 1");
     }
     IOSleep(10);
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
 
     if (!SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
                            1, kXLinkCmdPassCommands, 1)) {
@@ -3140,6 +3209,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     }
     IOSleep(10);
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // ── 17. SetWCMaster (post-enumeration) ────────────────────────────
     // Legacy BusInit:672 — calls SetWCMaster again after enumeration.
     // "Ensure clocking is set correctly (if fExternalWC==FALSE, it won't
@@ -3155,6 +3225,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         STLOG("XLink: SET_EXT_LOCK(post-enum, addr=1, internal)");
     }
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // WaitForLock again
     IOSleep(50);
     WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1Status,
@@ -3183,6 +3254,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     }
     STLOG("XLink: WaitForLock (post-enum): %{public}s", locked ? "LOCKED" : "TIMEOUT");
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // ── 18. Set sample rate ──────────────────────────────────────────
     // Legacy: SetDDSSampleRate() first, then SetSampleRate() sends to ADDR_ALL.
 
@@ -3191,7 +3263,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     // dext 151: the rest of Start runs on the link at this rate, so it is not
     // deferred; Start's output gate instead stays closed until Core Audio's
     // saved rate is on the hardware (MaybeReleaseStartupOutputMute).
-    SetDDSSampleRate(ivars->pciDevice, ivars->barMemoryIndex, rate, ivars->isLegacyPCIe2100);
+    SetDDSSampleRate(ivars->pciDevice, ivars->barMemoryIndex, rate, ivars->isLegacyPCIe2100, ivars);
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
 
     if (!SendXLinkCommand(ivars->pciDevice, ivars->barMemoryIndex,
                            kXLinkCmdAddrAll, kXLinkCmdSetSampleRate, rateCode)) {
@@ -3235,6 +3308,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         PulseFrameSyncLegacyPCIe(ivars->pciDevice, ivars->barMemoryIndex, "link sample-rate set");
     }
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // ── 19. Unmute ──────────────────────────────────────────────────
     // Legacy: SetDeviceMute(bus, addr, false) → UNMUTE, data=0x80
 
@@ -3246,6 +3320,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     }
     IOSleep(50);
 
+    if (EndpointFoundGone(ivars)) return false;   // review 2: a command above found the endpoint gone
     // ── 19b. Configure Symphony IO speaker + routing ────────────────
     // The ThunderBridge FPGA routing (steps 21b/21c) moves audio between DMA
     // and the XLink bus. But the Symphony IO has its OWN internal crosspoint
@@ -3689,6 +3764,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             out->monitorMute = ivars->converterTrimMuted;
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-0a. PreferenceLoadLock(true) — mute XMOS while configuring ──
         // Legacy: ApplySettingsToHardware() locks before any routing changes.
         // Without this, the XMOS may apply partial routing and produce glitches.
@@ -3717,6 +3793,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             IOSleep(10);
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-0b. Speaker settings ──────────────────────────────────
         // Set analog output configuration: stereo mode, 20 dB attenuation,
         // unmuted. Matches the USB proxy's defaults (MaestroVolumeProxy.c).
@@ -3799,6 +3876,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             IOSleep(10);
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-0b2. Clock mode: Internal, Master ──────────────────────
         // Tell the XMOS processor to use Internal clock in Master mode.
         // Without this, the XMOS doesn't know it's the clock master and
@@ -3838,6 +3916,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             IOSleep(10);
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-0c. Set optical format to ADAT/SMUX on both IOBoards ──
         // The ADAT optical port needs its frame generator configured.
         // cmd 0x34: nValue = board index (0 or 1), data = 0 for ADAT/SMUX.
@@ -3911,6 +3990,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             }
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-1. Playback routing: XLink → board outputs, analog first ──
         // dext 150: the n-th board output in the unit's host channel order
         // (every analog output of slot 1, then of slot 2, then slot 1's
@@ -3929,6 +4009,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         // mixer's SW Return input (0xE4) does not accept an XLink (0x00)
         // source; the USB proxy feeds it from P2P (0xC0).
         //
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-1b. Board 1's outputs in their own 0x31 request ──────
         // A Symphony I/O occupies 32 channels on its XLink port
         // (MAX_SYMPHONY_CHANNELS_ON_BUS), so XLink 0-31 reach both boards
@@ -3955,6 +4036,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             }
         }
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-2. Capture: board inputs → P2P ch 0-31, analog first ──
         // Route hardware inputs to P2P (Peer-to-Peer) destinations.
         // P2P (0xC0+) is the XMOS abstract host interface — the XMOS firmware
@@ -3971,6 +4053,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         // are written each time, the unused tail as None, so a table from an
         // earlier configuration (e.g. 16 + 16 at a Start with the Symphony off,
         // then the types read on link recovery) leaves nothing behind.
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-2b. Second half (P2P 16-31) in its own 0x31 request ──────
         {
             for (int half = 0; half < 2; half++) {
@@ -4025,6 +4108,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         // (SymphonyIO::ApplySettingsToHardware, og_source/symphonymk1/ext/
         // maestrolink/Software/SymphonyIO.cpp:4660-4735).
 
+        if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-4. PreferenceLoadLock(false) — unlock XMOS, audio can flow ──
         // CRITICAL: Without this unlock, the XMOS stays muted and NO audio
         // reaches the DAC even though XLink frames arrive.
@@ -8389,6 +8473,7 @@ void SymphonyThunderbridge::free()
             IOLockFree(ivars->portPublishLock);
             ivars->portPublishLock = nullptr;
         }
+        UnregisterGoneLatch(ivars);
         IOSafeDeleteNULL(ivars, SymphonyThunderbridge_IVars, 1);
     }
     super::free();
@@ -8451,6 +8536,7 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
         return kIOReturnUnsupported;
     }
     ivars->pciDevice->retain();
+    RegisterGoneLatch(ivars);   // 2026-12-19 review 2: see EndpointGoneAfterAllOnes
 
     // ── 2. Open a session to the PCIe device ────────────────────────────────
 
@@ -10905,13 +10991,24 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
         }
 
         // 1. Mute FPGA outputs (legacy: MuteOutputs before StopDMA)
-        ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegClkCtrl,
-                       0, kClkCtrl_Unmute | kClkCtrl_InputUnmute | kClkCtrl_OutputUnmute);
+        // 2026-12-19 review 2: the read found the endpoint gone (latched);
+        // nothing more goes to the card, as for a stop.
+        if (!ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegClkCtrl,
+                            0, kClkCtrl_Unmute | kClkCtrl_InputUnmute | kClkCtrl_OutputUnmute, ivars)) {
+            aborted = true;
+            STERR("StartDevice: endpoint gone at the mute — rate change not started");
+            return;
+        }
 
         // 2. Stop DMA (clear enable + trigger bits, re-assert write-only ch count)
         {
             uint32_t gcsr = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegGCSR, &gcsr);
+            if (EndpointGoneAfterAllOnes(ivars->pciDevice, gcsr, ivars)) {   // review 2
+                aborted = true;
+                STERR("StartDevice: endpoint gone at the DMA stop — rate change not started");
+                return;
+            }
             gcsr = (gcsr & ~kGCSR_DMAMask) | (kGCSR_DMAOutSize32 | kGCSR_DMAInSize32);
             gcsr &= ~(kGCSR_A2HDMAEnable | kGCSR_H2ADMAEnable |
                        kGCSR_A2HTrigSelect | kGCSR_H2ATrigSelect |
@@ -10924,10 +11021,14 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
         // in a one-port build.
         const bool bothPorts = ivars->portCount == 2 &&
             __atomic_load_n(&ivars->portMode, __ATOMIC_ACQUIRE) == 64;
-        if (bothPorts)
-            ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegGCSR2,
-                           kGCSR2_DMAOutSize32 | kGCSR2_DMAInSize32,
-                           kGCSR2_DMAEnableMask | kGCSR2_DMAMask);
+        if (bothPorts &&
+            !ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegGCSR2,
+                            kGCSR2_DMAOutSize32 | kGCSR2_DMAInSize32,
+                            kGCSR2_DMAEnableMask | kGCSR2_DMAMask, ivars)) {
+            aborted = true;   // review 2
+            STERR("StartDevice: endpoint gone at port 2's DMA stop — rate change not started");
+            return;
+        }
         IOSleep(10);  // Let last DMA transfer complete
 
         // 3. Change sample rate via XLink (full lock/verify/lock sequence).
