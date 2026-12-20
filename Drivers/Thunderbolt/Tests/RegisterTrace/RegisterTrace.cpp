@@ -8024,7 +8024,9 @@ static void RunEndpointGoneReviewChecks()
         Finish(o, r);
     }
     // Finding 1b: two callers confirm the same resume. Only one waits, and
-    // the IntStatus clear is written once.
+    // the IntStatus clear is written once. Review 5: the owner here stays in
+    // its wait past the other caller's bound; that caller then goes on as
+    // the single-probe driver did, but neither clears IntStatus nor resumes.
     {
         Options o; o.name = "resume: two callers"; o.shortFlow = true;
         Run r;
@@ -8033,21 +8035,96 @@ static void RunEndpointGoneReviewChecks()
         r.drv->SetPowerState(kIOServicePowerCapabilityOff);
         const size_t wake = c.lines.size();
         kern_return_t probe = kIOReturnSuccess;
-        size_t probeBar = 0;
+        size_t probeClears = 0;
         c.onSleep = [&] {
             if (c.lines.back() != "S 250") return;
             c.onSleep = nullptr;
             const size_t m = c.lines.size();
             uint32_t w[16] = {};
             probe = r.drv->ReadTimingHealth(w);
-            probeBar = BarSince(c, m);
+            probeClears = CountLine(c, m, "W 0x000008 0xffffffff");
         };
         r.drv->SetPowerState(kIOServicePowerCapabilityOn);
         CHECK(CountLine(c, wake, "S 250") == 1, "%s: %zu resume waits (want one owner)", o.name, CountLine(c, wake, "S 250"));
         CHECK(CountLine(c, wake, "W 0x000008 0xffffffff") == 1, "%s: IntStatus cleared %zu times on one resume",
               o.name, CountLine(c, wake, "W 0x000008 0xffffffff"));
-        CHECK(probe != kIOReturnSuccess && probeBar == 0,
-              "%s: the second caller touched the card (%zu accesses, 0x%x) before the owner resumed", o.name, probeBar, probe);
+        CHECK(probe == kIOReturnSuccess && probeClears == 0,
+              "%s: the second caller failed (0x%x) or cleared IntStatus (%zu) before the owner resumed",
+              o.name, probe, probeClears);
+        Finish(o, r);
+    }
+    // Review 5 (a): the resume owner (the wake) is stalled past the other
+    // caller's wait. A StartDevice on a present endpoint is not refused
+    // NOT READY (the single-probe driver before would have gone on), and it
+    // neither clears IntStatus nor publishes the resume itself.
+    {
+        Options o; o.name = "resume: StartDevice while the owner is stalled"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t wake = c.lines.size();
+        kern_return_t start = kIOReturnError;
+        size_t clearsBeforeOwner = 0;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 250") return;
+            c.onSleep = nullptr;
+            start = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+            clearsBeforeOwner = CountLine(c, wake, "W 0x000008 0xffffffff");
+        };
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(start != kIOReturnNotReady, "%s: StartDevice refused NOT READY on a present endpoint (0x%x)",
+              o.name, start);
+        CHECK(clearsBeforeOwner == 0, "%s: the waiting caller cleared IntStatus (%zu) before the owner resumed",
+              o.name, clearsBeforeOwner);
+        CHECK(CountLine(c, wake, "S 250") == 1, "%s: %zu resume waits (want one owner)", o.name,
+              CountLine(c, wake, "S 250"));
+        Finish(o, r);
+    }
+    // Review 5 (c): the loss is latched after the rate change's last check,
+    // between its DMA restart and its final unmute (dropped by the latch).
+    // Once the endpoint answers again and resumes, the card is unmuted.
+    {
+        Options o; o.name = "rate change: final unmute dropped by the latch, replayed after the resume";
+        o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        bool latched = false;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 10") return;
+            const char *lastBar = nullptr;
+            for (size_t i = c.lines.size(); i-- > 0;) if (IsBarAccess(c.lines[i])) { lastBar = c.lines[i].c_str(); break; }
+            uint32_t v = 0;
+            if (!lastBar || sscanf(lastBar, "W 0x000004 0x%x", &v) != 1 ||
+                (v & (kGCSR_A2HDMAEnable | kGCSR_H2ADMAEnable)) == 0) return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false;
+            Irq(r, 1);
+            c.endpointPresent = true;
+            latched = true;
+        };
+        uint32_t requests = gHostAudio.configChangeRequests;
+        r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        HostPump();
+        CHECK(latched, "%s: the rate change never reached its final unmute", o.name);
+        CHECK(OutputGate(c) != 0x70000000u, "%s: unmuted while latched (ClkCtrl=0x%08x)", o.name, c.reg[kRegClkCtrl]);
+        const size_t back = c.lines.size();
+        for (int i = 0; i < 6 && OutputGate(c) != 0x70000000u; i++) {
+            // Core Audio performs a configuration change the driver asked for.
+            if (gHostAudio.configChangeRequests != requests) {
+                requests = gHostAudio.configChangeRequests;
+                HostPerformConfigChange(r, true);
+                continue;
+            }
+            r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        }
+        CHECK(CountLine(c, back, "S 250") >= 1, "%s: no confirmed resume after the endpoint came back", o.name);
+        CHECK(OutputGate(c) == 0x70000000u, "%s: the card stayed muted after the resume (ClkCtrl=0x%08x)",
+              o.name, c.reg[kRegClkCtrl]);
         Finish(o, r);
     }
     // Finding 2: the tunnel drops between the identity read and the Command

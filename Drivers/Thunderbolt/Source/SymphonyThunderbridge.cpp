@@ -221,6 +221,10 @@ struct SymphonyThunderbridge_IVars {
     // irqGated: interrupts the IRQ handler turned away while suspended. All
     // atomic, lock-free: the IRQ handler writes them.
     bool                       resumeOwner;
+    // Fifth review: a rate change's final unmute was dropped (endpoint gone
+    // after its last check). The next StartDevice that reaches the card
+    // writes it; set and cleared on xlinkQueue, read on the control thread.
+    bool                       rateUnmutePending;
     uint32_t                   irqGated;
     // AudioDriverKit — CoreAudio device and streams (PT-07)
     IOUserAudioDevice *audioDevice;
@@ -983,8 +987,15 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
                  __atomic_load_n(&ivars->resumeOwner, __ATOMIC_ACQUIRE); waited += 10)
                 IOSleep(10);
             if (__atomic_load_n(&ivars->resumeOwner, __ATOMIC_ACQUIRE)) {
+                // Fifth review: the owner is still confirming past the wait
+                // (descheduled). Never fail where the single-probe driver
+                // before it would have gone on: one presence probe of our
+                // own decides, as it did there. Nothing is cleared or
+                // published here; the owner's resume stays the only one.
                 if (outOtherOwner) *outOtherOwner = true;   // still confirming
-                return false;
+                return !__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE) &&
+                       !EndpointLatchedGone() && PCIEndpointPresent(ivars->pciDevice);
             }
             return !__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) &&
                    !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE) &&
@@ -11063,6 +11074,7 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
     const double oldXlinkRate = ivars->xlinkRate;
     __block bool rateOk   = false;
     __block bool aborted  = false;
+    __block bool unmuteDropped = false;   // fifth review: the final unmute was dropped
 
     void (^rateTxn)(void) = ^{
         // Re-check under serialization. If Stop began after our early check
@@ -11372,8 +11384,20 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
 
         // 7. Unmute after DMA is running (legacy: unmute AFTER StartDMA + delay)
         IOSleep(10);
-        ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegClkCtrl,
-                       ClkCtrlUnmuteBits(ivars), 0);
+        if (!ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegClkCtrl,
+                            ClkCtrlUnmuteBits(ivars), 0)) {
+            // Fifth review: the endpoint went after the last check, so this
+            // unmute (and maybe the DMA restart) was dropped. Ask for an IO
+            // restart below: its StartDevice resumes BAR access once the
+            // endpoint answers twice and unmutes; while it does not, the
+            // start is refused and the link watch asks again on recovery.
+            STERR("StartDevice: unmute after rate change to %.0f Hz not written (endpoint gone) — "
+                  "asking for an IO restart", requestedRate);
+            __atomic_store_n(&ivars->rateUnmutePending, true, __ATOMIC_RELEASE);
+            unmuteDropped = true;
+            return;
+        }
+        __atomic_store_n(&ivars->rateUnmutePending, false, __ATOMIC_RELEASE);
         STLOG("StartDevice: unmuted after rate change to %.0f Hz", requestedRate);
     };
 
@@ -11399,6 +11423,7 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
     NoteStartupRateSettled(ivars, requestedRate, "Core Audio's rate programmed");
     // Optical channel names follow the rate (ADAT / SMUX / N.A.).
     ScheduleChannelNames(ivars, self);
+    if (unmuteDropped) RequestIORestartFromDefaultQueue(ivars, self, "rate change unmute dropped");
     return kIOReturnSuccess;
 }
 
@@ -11480,6 +11505,17 @@ kern_return_t SymphonyThunderbridge::StartDevice(
     if (!HardwareReachable(ivars)) {
         STLOG("StartDevice: endpoint unreachable (powering down or not answering) — NOT READY");
         return kIOReturnNotReady;
+    }
+    // Fifth review: the unmute a rate change could not write (see there).
+    if (__atomic_load_n(&ivars->rateUnmutePending, __ATOMIC_ACQUIRE) && ivars->xlinkQueue) {
+        ivars->xlinkQueue->DispatchSync(^{
+            if (__atomic_load_n(&ivars->rateUnmutePending, __ATOMIC_ACQUIRE) &&
+                ModifyRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegClkCtrl,
+                               ClkCtrlUnmuteBits(ivars), 0, ivars)) {
+                __atomic_store_n(&ivars->rateUnmutePending, false, __ATOMIC_RELEASE);
+                STLOG("StartDevice: wrote the unmute the last rate change could not");
+            }
+        });
     }
 
     // ── Handle sample rate change ───────────────────────────────────
