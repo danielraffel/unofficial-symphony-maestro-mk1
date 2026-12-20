@@ -471,8 +471,9 @@ extension HelpSection {
                 .bullet("Setup files", "**File › Save** and **Save As** save the whole unit to a file you choose, and **File › Open Preset** opens one. **Open the most recent setup file at launch** in App Settings reopens the last one you saved or opened."),
             ]),
             HelpItem(title: "Can I hide the letter before the channel names?", blocks: [
-                .text("Yes. Turn on **Hide the prefix letter in Input and Output Routing** in **App Settings › General**. The Software Inputs and Software Outputs columns then show **Line 1/2** instead of **A Line 1/2**; holding the pointer over a name still shows it in full."),
-                .text("Only Maestro's display changes. The Symphony keeps its Peripheral Prefix (**Device Settings › Naming**), and the channel names your DAW and macOS show still start with it. With two Symphony I/Os, or more than one converter, the letters stay, because they tell the units apart."),
+                .text("With one Symphony I/O (or one converter), yes. Turn on **Hide the prefix letter in Input and Output Routing** in **App Settings › General**. The Software Inputs and Software Outputs columns then show **Line 1/2** instead of **A Line 1/2**; holding the pointer over a name still shows it in full."),
+                .text("With two Symphony I/Os, or more than one converter, the setting does nothing: the letters stay even when it is on, because they tell the units apart."),
+                .text("Only Maestro's display changes. The Symphony keeps its Peripheral Prefix (**Device Settings › Naming**), and the channel names your DAW and macOS show still start with it. Turn the setting off to see the letters again."),
             ]),
             HelpItem(title: "In what order are the Mac's channels?", blocks: [
                 .text("In Apogee's order, over USB, ThunderBridge and PCIe alike: every analog input of the card in slot 1, then of the card in slot 2, then slot 1's digital inputs (AES, then optical), then slot 2's. The outputs follow the same rule. With an 8x8 with ADAT in slot 1 and an A16 in slot 2, Mac inputs 1-24 are Line 1-24 and 25-32 are ADAT 1-8."),

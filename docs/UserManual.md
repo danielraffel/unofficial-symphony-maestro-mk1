@@ -45,7 +45,7 @@ Optical channels are named after the card's optical format and the sample rate:
 
 N.A. channels stay in place but are faded, as in Apogee's original Maestro.
 
-Every name starts with the unit's peripheral prefix letter, set in Device Settings › Naming ("A Line 1"). The letter is stored in the Symphony. To show the names without it in Input and Output Routing ("Line 1/2"), turn on **Hide the prefix letter in Input and Output Routing** in App Settings › General. Only Maestro's display changes: the Symphony keeps the letter, and your DAW and macOS still show it. With two Symphony I/Os, or more than one converter, the letters stay.
+Every name starts with the unit's peripheral prefix letter, set in Device Settings › Naming ("A Line 1"). The letter is stored in the Symphony. With one Symphony I/O (or one converter), you can show the names without it in Input and Output Routing ("Line 1/2"): turn on **Hide the prefix letter in Input and Output Routing** in App Settings › General. Only Maestro's display changes: the Symphony keeps the letter, and your DAW and macOS still show it. With two Symphony I/Os, or more than one converter, the setting does nothing and the letters stay, because they tell the units apart.
 
 Over ThunderBridge and PCIe, as over USB, Mac channels are in Apogee's order by default: every analog input of the card in slot 1, then of the card in slot 2, then slot 1's digital inputs (AES, then optical), then slot 2's. With an 8x8 with ADAT in slot 1 and an A16 in slot 2, Mac inputs 1-24 are Line 1-24 and 25-32 are ADAT 1-8. Each Mac input is named after what feeds it, so a change on Input Routing renames it.
 

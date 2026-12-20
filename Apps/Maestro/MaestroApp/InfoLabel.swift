@@ -70,9 +70,9 @@ enum SettingsInfoText {
         "This is not the presets on the Input and Output Routing pages.",
     ]
     static let hideRoutingPrefix = [
-        "Shows **Line 1/2** instead of **A Line 1/2** in the Software Inputs and Software Outputs columns of Input and Output Routing, so the names are easier to read.",
-        "Only Maestro's display changes. The Symphony keeps its Peripheral Prefix (**Device Settings › Naming**), and the channel names your DAW and macOS show still start with it.",
-        "With two Symphony I/Os, or more than one converter, the letters stay: they tell the units apart.",
+        "For a setup with one Symphony I/O (or one converter): shows **Line 1/2** instead of **A Line 1/2** in the Software Inputs and Software Outputs columns of Input and Output Routing, so the names are easier to read. Hold the pointer over a name to see it in full.",
+        "With two Symphony I/Os, or more than one converter, this setting does nothing: the letters stay even when it is on, because they tell the units apart.",
+        "Only Maestro's display changes. The Symphony keeps its Peripheral Prefix (**Device Settings › Naming**), and the channel names your DAW and macOS show still start with it. Turn it off to see the letters again.",
     ]
     static let autoSwitch = [
         "When you plug the Symphony in or turn it on, Maestro makes it your Mac's sound output, so you don't have to pick it in the Sound menu. The input is left as it is.",
