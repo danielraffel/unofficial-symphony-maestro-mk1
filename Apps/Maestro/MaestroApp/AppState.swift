@@ -519,6 +519,7 @@ final class AppState: @unchecked Sendable {
     /// Active transport type (USB or Thunderbolt).
     var transportType: TransportType? = nil {
         didSet {
+            if let transportType, transportType != oldValue { LaunchLayout.remember(transportType, in: stateDefaults) }
             if transportType != .usb {
                 followFrontPanelHelperValue = false
                 followFrontPanelHelperKnown = false
@@ -3494,6 +3495,22 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var launchRevealTask: Task<Void, Never>?
     /// The longest the window waits before showing everything anyway.
     static let launchRevealLimit: Duration = .seconds(4)
+
+    /// The transport Device Settings lays its rows out for: the connected
+    /// one, or, while Maestro is still looking at launch, the one it was on
+    /// last time. Most people use one interface, so the rows that interface
+    /// has are there from the first frame and nothing moves when the unit is
+    /// found; after a switch the page changes once (owner, 2026-12-19).
+    var layoutTransport: TransportType? {
+        if let transportType { return transportType }
+        if device is ThunderboltDeviceConnection { return .thunderbolt }
+        return launchRevealed ? nil : LaunchLayout.lastTransport(in: stateDefaults)
+    }
+
+    /// Still settling: at launch, or before the connected unit's first
+    /// readings. Rows the layout transport has, not there yet, are kept
+    /// with "—" meanwhile.
+    var layoutPending: Bool { !launchRevealed || connectionMode != .hardware }
 
     /// Connected and awake.
     var launchConnectionSettled: Bool {

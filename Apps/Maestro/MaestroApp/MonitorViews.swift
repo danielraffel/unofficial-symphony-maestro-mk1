@@ -16,7 +16,7 @@ struct StatusBarClock {
     let link: PortStatusMessage.Link
 
     @MainActor
-    init(state: AppState, observedRate: Double?, observedSource: String, observedLock: Bool) {
+    init(state: AppState, observedRate: Double?, observedSource: String, observedLock: Bool?) {
         link = state.transportType == .thunderbolt ? state.thunderboltPortLink : .other
         if let unit = state.controlOnly, state.isControlOnlyUnit {
             rate = state.controlOnlyMeasuredRate.map(Double.init)
@@ -25,9 +25,14 @@ struct StatusBarClock {
         } else {
             rate = observedRate
             source = observedSource == "—" ? observedSource : state.reportedClockSourceName(sampleRate: rate) ?? observedSource
+            // Nil ("—") until the lock state has been read: before the first
+            // reading it is unknown, and showing it as unlocked put a wrong
+            // "Clock Mismatch" on the bar for a moment at every connect
+            // (owner, 2026-12-19).
+            let reported = state.reportedClockLocked ?? observedLock
             locked = state.routingHardwareAvailable
-                ? state.clockLockSuppressed || ClockStatusRule.shownLocked(isUSB: state.transportType == .usb,
-                                                                          reported: state.reportedClockLocked ?? observedLock)
+                ? (state.clockLockSuppressed ? true
+                   : reported.map { ClockStatusRule.shownLocked(isUSB: state.transportType == .usb, reported: $0) })
                 : nil
         }
     }
@@ -45,7 +50,7 @@ struct StatusBarClock {
 struct StatusBarView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
-    @State private var clockLocked: Bool = false
+    @State private var clockLocked: Bool?
     @State private var clockSourceDisplayName: String = "Internal"
     @State private var sampleRate: Double?
     @State private var showPortMessageInfo = false
@@ -276,7 +281,7 @@ struct StatusBarView: View {
               appState.connectionMode != .disconnected,
               let device = appState.device else {
             sampleRate = nil
-            clockLocked = false
+            clockLocked = nil
             clockSourceDisplayName = "—"
             return
         }
@@ -341,7 +346,7 @@ struct StatusBarView: View {
         clockSourceDisplayName = "Internal" // Avoid unstable HAL clock-source-name query during device reconnects
         // A rate change unlocks the PLL momentarily; see AppState.clockLockSuppressed.
         clockLocked = appState.clockLockSuppressed ? true : conn.isClockLocked
-        print("[Maestro] loadStatus: rate=\(sampleRate ?? 0) clockSrc=\(clockSourceDisplayName) locked=\(clockLocked)")
+        print("[Maestro] loadStatus: rate=\(sampleRate ?? 0) clockSrc=\(clockSourceDisplayName) locked=\(clockLocked.map { "\($0)" } ?? "unread")")
     }
 
 }

@@ -20,6 +20,11 @@ struct LoopSyncControls: View {
             opticalIsSPDIF: appState.unitBChannelNaming.opticalIsSPDIF), unitBFollows: true)
     }
 
+    /// "—" while the first reading is still coming, as the other rows show
+    /// while the page loads; "Not read" only once a read has failed
+    /// (owner, 2026-12-19).
+    private var unreadText: String { appState.loopSyncError == nil ? "—" : "Not read" }
+
     /// Show what the unit reports after a change, also when the change was
     /// not applied (the state did not change, so onChange does not fire).
     private func resync() {
@@ -99,13 +104,13 @@ struct LoopSyncControls: View {
             source = state.sourceKey(.b)
         }
         LabeledContent {
-            Text(appState.loopSyncState?.role(appState.activeUnit) ?? "Not read")
+            Text(appState.loopSyncState?.role(appState.activeUnit) ?? unreadText)
         } label: {
             InfoLabel(title: "Configured Role", paragraphs: SettingsInfoText.configuredRole,
                       helpSection: .clock, appState: appState)
         }
         LabeledContent {
-            Text(appState.loopSyncState?.lockText(appState.activeUnit) ?? "Not read")
+            Text(appState.loopSyncState?.lockText(appState.activeUnit) ?? unreadText)
         } label: {
             InfoLabel(title: "Clock Status", paragraphs: SettingsInfoText.clockStatus,
                       helpSection: .clock, appState: appState)

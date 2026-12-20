@@ -646,7 +646,13 @@ struct DeviceSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if appState.loopSyncVisible { LoopSyncControls(appState: appState) }
+                    if appState.loopSyncVisible {
+                        LoopSyncControls(appState: appState)
+                    } else if reservesLoopSync {
+                        LabeledContent("Use Loop Sync") { Text("—").foregroundStyle(.secondary) }
+                        LabeledContent("Configured Role") { Text("—").foregroundStyle(.secondary) }
+                        LabeledContent("Clock Status") { Text("—").foregroundStyle(.secondary) }
+                    }
 
                     if isProToolsMode {
                         Text("Clock settings are controlled by Pro Tools")
@@ -655,7 +661,7 @@ struct DeviceSettingsView: View {
                     }
 
                     // Single-unit status keeps its existing read path.
-                    if !appState.loopSyncVisible {
+                    if !appState.loopSyncVisible && !reservesLoopSync {
                         HStack {
                             // The info button beside its label, as on every
                             // other row (owner, 2026-12-17).
@@ -730,7 +736,22 @@ struct DeviceSettingsView: View {
     /// ThunderBridge with a driver that has the selector, until the driver's
     /// answer is in.
     private var reservesSymphonySource: Bool {
-        appState.transportType == .thunderbolt && appState.activeUnit == .a && isLoading
+        appState.layoutTransport == .thunderbolt && appState.activeUnit == .a && (isLoading || appState.layoutPending)
+            && (appState.servingDextBuild == nil || SymphonyExtendedSelectors.supported(by: appState.servingDextBuild))
+    }
+
+    /// ThunderBridge and PCIe rows that are not there yet are kept with "—"
+    /// while the page settles, for the transport Maestro was on last time
+    /// at launch (`AppState.layoutTransport`), so the page does not grow
+    /// and push everything down when they arrive (owner, 2026-12-19).
+    private var reservesThunderboltRows: Bool {
+        appState.layoutTransport == .thunderbolt && appState.activeUnit == .a
+            && !appState.isControlOnlyUnit && (isLoading || appState.layoutPending)
+    }
+
+    /// Loop Sync's three rows, kept until the driver's answer is in.
+    private var reservesLoopSync: Bool {
+        reservesThunderboltRows && !appState.loopSyncVisible
             && (appState.servingDextBuild == nil || SymphonyExtendedSelectors.supported(by: appState.servingDextBuild))
     }
 
@@ -856,6 +877,9 @@ struct DeviceSettingsView: View {
                 // changes. "Connecting…" as the sidebar badge says.
                 LabeledContent("Device Name", value: "—")
                 LabeledContent("Connection", value: "Connecting…")
+                if reservesSymphonySource {
+                    LabeledContent("Symphony Source") { Text("—").foregroundStyle(.secondary) }
+                }
                 Button("Rescan") {}
                     .disabled(true)
             } else {
@@ -943,6 +967,11 @@ struct DeviceSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+            }
+        } else if reservesThunderboltRows {
+            // Kept while the page settles (`reservesThunderboltRows`).
+            Section("VBus") {
+                LabeledContent("VBus") { Text("—").foregroundStyle(.secondary) }
             }
         }
     }
@@ -1102,7 +1131,11 @@ struct DeviceSettingsView: View {
 
                 // About the front panel, so it lives here (owner, 2026-12-08);
                 // it was under Volume Keys.
-                if appState.device is XPCDeviceConnection || appState.device is ThunderboltDeviceConnection {
+                // Kept while Maestro is still looking at launch, for the
+                // transport it was on last time (`AppState.layoutTransport`).
+                let followFrontPanelLive = appState.device is XPCDeviceConnection
+                    || appState.device is ThunderboltDeviceConnection
+                if followFrontPanelLive || (appState.layoutPending && appState.layoutTransport != nil) {
                     Toggle(isOn: Binding(
                         get: { appState.followFrontPanelHelperValue },
                         set: { appState.requestFollowFrontPanelChange($0) }
@@ -1123,7 +1156,7 @@ struct DeviceSettingsView: View {
                             }
                         }
                     }
-                    .disabled(!appState.followFrontPanelAvailable || appState.followFrontPanelWriteInProgress)
+                    .disabled(!followFrontPanelLive || !appState.followFrontPanelAvailable || appState.followFrontPanelWriteInProgress)
                 }
             }
         }

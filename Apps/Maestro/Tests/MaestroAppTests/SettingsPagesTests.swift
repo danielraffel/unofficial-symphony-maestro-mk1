@@ -80,7 +80,9 @@ struct SettingsPagesTests {
         let titles = try sectionTitles(view[sections.upperBound...])
         // No "Input Monitoring": Apogee had no such setting, and it was removed in 0.9.21.
         // VBus (ThunderBridge and PCIe only) comes directly after Connection.
-        let expected = ["Clock", "Connection", "VBus", "Volume Keys", "Front Panel",
+        // The second VBus is the same section kept with "—" while the page
+        // settles at launch (`reservesThunderboltRows`).
+        let expected = ["Clock", "Connection", "VBus", "VBus", "Volume Keys", "Front Panel",
                         "Cards", "Naming", "Info", "Info"]   // the second Info is the Pro Tools HD / Standalone one
         #expect(titles == expected)
         let bodyTitles = try sectionTitles(view[..<sections.lowerBound])
