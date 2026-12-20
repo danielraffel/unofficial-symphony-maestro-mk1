@@ -267,6 +267,17 @@ if grep -q 'SymphonyPortCount' "$TB_DIR/Info.plist"; then
     exit 1
 fi
 
+# The driver latches a confirmed endpoint loss in one process-wide flag
+# (sEndpointGone in Source/SymphonyThunderbridge.cpp), which is right only while
+# each card gets its own dext process: without IOUserServerOneProcess "the
+# system creates a separate process for each service" (IOKitPersonalities).
+# Setting that key would let one card's loss stop another card's BAR access.
+if grep -q 'IOUserServerOneProcess' "$TB_DIR/Info.plist"; then
+    echo "[FAIL] Drivers/Thunderbolt/Info.plist sets IOUserServerOneProcess; the driver's" >&2
+    echo "       process-wide endpoint-loss latch (sEndpointGone) assumes one card per process." >&2
+    exit 1
+fi
+
 status=0
 if $XLINK_TIMING_ONLY; then
     build_and_run "$TB_DIR/Source" "$TMP/work" "working tree"

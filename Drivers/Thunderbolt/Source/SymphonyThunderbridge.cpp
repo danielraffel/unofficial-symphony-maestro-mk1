@@ -216,12 +216,10 @@ struct SymphonyThunderbridge_IVars {
     bool                       hwSuspended;
     bool                       suspendedByProbe;   // atomic: the current suspend came from an unanswering endpoint, not from power-down
     // 2026-12-19 (review of the two-probe resume): resumes have one owner.
-    // suspendGen: bumped (SEQ_CST) by every suspend, before hwSuspended is
-    // set, so a resume whose probes began before it is discarded.
+    // The suspend generation is process-wide (sSuspendGen, with the latch).
     // resumeOwner: the caller confirming a resume (CAS); others do not wait.
     // irqGated: interrupts the IRQ handler turned away while suspended. All
     // atomic, lock-free: the IRQ handler writes them.
-    uint32_t                   suspendGen;
     bool                       resumeOwner;
     uint32_t                   irqGated;
     // AudioDriverKit — CoreAudio device and streams (PT-07)
@@ -762,14 +760,59 @@ struct SymphonyThunderbridge_IVars {
 // ── Helpers ─────────────────────────────────────────────────────────────────
 // DriverKit MemoryRead32/Write32 return void. Reads write 0xFFFFFFFF on error.
 
+// ── Process-wide endpoint-loss latch (2026-12-19, third review) ─────────────
+// One dext process serves one card: Info.plist does not set
+// IOUserServerOneProcess, and without it "the system creates a separate
+// process for each service" (Apple, IOKitPersonalities). run-tests.sh fails if
+// the key appears. So a confirmed loss can be latched process-wide, with no
+// pointer to look up, by every helper, including the ones that are given only
+// the device:
+//   sEndpointGone  set by every confirmed loss (EndpointGoneAfterAllOnes with
+//                  or without ivars, SuspendBarAccess for a probe). While set,
+//                  ReadRegister answers all-ones and WriteRegister writes
+//                  nothing (fail closed: no call site can miss it), the
+//                  device-only helpers return failure at once, and the
+//                  ivars gates (EndpointFoundGone, XLinkTxAdmissible, the IRQ)
+//                  treat it as suspended. Cleared only by the resume owner on a
+//                  confirmed two-probe answer (HardwareReachable), by a
+//                  teardown that finds the endpoint (EndpointPresentForTeardown,
+//                  Stop's writes), and at the start of Start() (a fresh card).
+//   sSuspendGen    bumped (SEQ_CST) by every suspend or latch before its flags
+//                  are stored, so a resume confirmed across one is discarded.
+// Both atomic, lock-free; the IRQ handler reads and writes them.
+static bool     sEndpointGone;
+static uint32_t sSuspendGen;
+
+static bool EndpointLatchedGone()
+{
+    return __atomic_load_n(&sEndpointGone, __ATOMIC_ACQUIRE);
+}
+
+// Returns true when the latch was clear until now.
+static bool LatchEndpointGone()
+{
+    __atomic_fetch_add(&sSuspendGen, 1u, __ATOMIC_SEQ_CST);
+    return !__atomic_exchange_n(&sEndpointGone, true, __ATOMIC_SEQ_CST);
+}
+
 static void ReadRegister(IOPCIDevice *dev, uint8_t memIndex,
                          uint64_t offset, uint32_t *value)
 {
+    if (EndpointLatchedGone()) { *value = 0xFFFFFFFFu; return; }   // what a gone endpoint returns
     dev->MemoryRead32(memIndex, offset, value);
 }
 
 static void WriteRegister(IOPCIDevice *dev, uint8_t memIndex,
                           uint64_t offset, uint32_t value)
+{
+    if (EndpointLatchedGone()) return;
+    dev->MemoryWrite32(memIndex, offset, value);
+}
+
+// Only for the resume owner's IntStatus clear, which is written while BAR
+// access is still suspended, on an endpoint just proved present twice.
+static void WriteRegisterWhileResuming(IOPCIDevice *dev, uint8_t memIndex,
+                                       uint64_t offset, uint32_t value)
 {
     dev->MemoryWrite32(memIndex, offset, value);
 }
@@ -790,12 +833,13 @@ static bool ModifyRegister(IOPCIDevice *dev, uint8_t memIndex,
                            uint64_t offset, uint32_t setBits, uint32_t clearBits,
                            SymphonyThunderbridge_IVars *ivars = nullptr)
 {
+    if (EndpointLatchedGone()) return false;
     uint32_t val = 0;
-    dev->MemoryRead32(memIndex, offset, &val);
+    ReadRegister(dev, memIndex, offset, &val);
     if (EndpointGoneAfterAllOnes(dev, val, ivars)) return false;
     val &= ~clearBits;
     val |= setBits;
-    dev->MemoryWrite32(memIndex, offset, val);
+    WriteRegister(dev, memIndex, offset, val);
     return true;
 }
 
@@ -829,15 +873,21 @@ static bool PCIEndpointPresent(IOPCIDevice *dev)
     return (cmd & 0x0002) != 0;   // Memory Space Enable
 }
 
-// Suspend BAR access (2026-12-19 review). The generation is bumped before
-// hwSuspended is set, so a resume that is being confirmed sees either the
+// Suspend BAR access (2026-12-19 review). The generation (sSuspendGen) is
+// bumped before hwSuspended is set, so a resume that is being confirmed sees either the
 // bump or a later store of the flag (see HardwareReachable). byProbe: the
 // endpoint stopped answering (not a power-down). Lock-free; the IRQ handler
 // uses it too. Returns true when access was open until now.
+// A probe-type suspend (the endpoint stopped answering) also sets the
+// process latch; a power-down does not (SetPowerState(Off) lets the work in
+// flight finish, on a card still powered).
 static bool SuspendBarAccess(SymphonyThunderbridge_IVars *ivars, bool byProbe)
 {
-    __atomic_fetch_add(&ivars->suspendGen, 1u, __ATOMIC_SEQ_CST);
-    if (byProbe) __atomic_store_n(&ivars->suspendedByProbe, true, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&sSuspendGen, 1u, __ATOMIC_SEQ_CST);
+    if (byProbe) {
+        __atomic_store_n(&ivars->suspendedByProbe, true, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&sEndpointGone, true, __ATOMIC_SEQ_CST);
+    }
     return !__atomic_exchange_n(&ivars->hwSuspended, true, __ATOMIC_SEQ_CST);
 }
 
@@ -864,7 +914,7 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
     // Taken before this call's first probe: any suspend from here on (a
     // failed probe on another queue, an all-ones read, the IRQ handler, a
     // power-down) makes a resume confirmed by this call stale.
-    const uint32_t gen = __atomic_load_n(&ivars->suspendGen, __ATOMIC_SEQ_CST);
+    const uint32_t gen = __atomic_load_n(&sSuspendGen, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE)) {
         SuspendBarAccess(ivars, false);
         return false;
@@ -874,7 +924,12 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
             STLOG("Endpoint not answering in PCI config space — BAR access suspended");
         return false;
     }
-    if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE)) {
+    // Suspended: by this instance's flag, or by the process-wide latch a
+    // device-only helper set on a confirmed loss (third review).
+    auto suspendedNow = [ivars] {
+        return __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) || EndpointLatchedGone();
+    };
+    if (suspendedNow()) {
         // Panic 2026-12-19 (LLC bus error on an NC write, our dext's thread,
         // seconds after a wake while macOS logged "unplug on primary lane"
         // every 4-5 s): one config answer is not proof the tunnel will stay.
@@ -901,13 +956,13 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
             }
             return !__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) &&
                    !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE) &&
-                   !__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE);
+                   !suspendedNow();
         }
         struct ReleaseOwner {
             SymphonyThunderbridge_IVars *iv;
             ~ReleaseOwner() { __atomic_store_n(&iv->resumeOwner, false, __ATOMIC_RELEASE); }
         } releaseOwner{ivars};
-        if (!__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE)) return true;   // resumed just before us
+        if (!suspendedNow()) return true;   // resumed just before us
         IOSleep(kResumeConfirmMs);
         if (__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE))
@@ -918,7 +973,7 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
                   kResumeConfirmMs);
             return false;
         }
-        if (__atomic_load_n(&ivars->suspendGen, __ATOMIC_SEQ_CST) != gen) {
+        if (__atomic_load_n(&sSuspendGen, __ATOMIC_SEQ_CST) != gen) {
             STLOG("Endpoint answered twice, but BAR access was suspended again meanwhile — "
                   "not resuming on these answers");
             return false;
@@ -927,29 +982,44 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
         // kRegIntStatus. Clear it now, before the gate opens, so the FPGA
         // re-raises MSI on the next wrap and the handler never takes the
         // status left from the suspend (a posted write on an endpoint just
-        // proved present; only the owner writes it).
+        // proved present; only the owner writes it, past the latch).
         const uint32_t gated = __atomic_load_n(&ivars->irqGated, __ATOMIC_SEQ_CST);
-        WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegIntStatus, 0xFFFFFFFF);
-        const bool byProbe = __atomic_exchange_n(&ivars->suspendedByProbe, false, __ATOMIC_SEQ_CST);
+        WriteRegisterWhileResuming(ivars->pciDevice, ivars->barMemoryIndex, kRegIntStatus, 0xFFFFFFFF);
+        const bool latched = EndpointLatchedGone();
+        const bool byProbe = __atomic_exchange_n(&ivars->suspendedByProbe, false, __ATOMIC_SEQ_CST) ||
+                             latched;
         __atomic_store_n(&ivars->hwSuspended, false, __ATOMIC_SEQ_CST);
         // Dekker check (review item 1, and the 2026-12-19 review): a
         // power-down (SetPowerState(Off) stores providerPowerOff, then
-        // hwSuspended) or any suspend (bumps suspendGen, then stores
-        // hwSuspended) may have come between the checks above and the clear
-        // of the flag. All SEQ_CST, so either we see it here and suspend
-        // again, or our clear is ordered before its store and loses.
+        // hwSuspended) or any suspend or latch (bumps sSuspendGen, then
+        // stores its flags) may have come between the checks above and the
+        // clear of the flag. All SEQ_CST, so either we see it here and
+        // suspend again, or our clear is ordered before its store and loses.
         if (__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_SEQ_CST) ||
-            __atomic_load_n(&ivars->suspendGen, __ATOMIC_SEQ_CST) != gen) {
+            __atomic_load_n(&sSuspendGen, __ATOMIC_SEQ_CST) != gen) {
             if (byProbe) __atomic_store_n(&ivars->suspendedByProbe, true, __ATOMIC_SEQ_CST);
             __atomic_store_n(&ivars->hwSuspended, true, __ATOMIC_SEQ_CST);
             return false;
+        }
+        // The process latch is lifted last, and the generation checked once
+        // more after it: a loss confirmed in between (it bumps sSuspendGen
+        // before it sets the latch) either sees its own store survive, or we
+        // see its bump here and set the latch again (fail closed).
+        if (latched) {
+            __atomic_store_n(&sEndpointGone, false, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&sSuspendGen, __ATOMIC_SEQ_CST) != gen) {
+                __atomic_store_n(&sEndpointGone, true, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&ivars->suspendedByProbe, true, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&ivars->hwSuspended, true, __ATOMIC_SEQ_CST);
+                return false;
+            }
         }
         // An interrupt the handler turned away between the clear and the
         // gate opening left its status unacknowledged, and the FPGA raises
         // no further MSI until it is: clear once more (the handler's own
         // re-check covers the opposite order; see InterruptOccurred).
         if (__atomic_load_n(&ivars->irqGated, __ATOMIC_SEQ_CST) != gated)
-            WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegIntStatus, 0xFFFFFFFF);
+            WriteRegisterWhileResuming(ivars->pciDevice, ivars->barMemoryIndex, kRegIntStatus, 0xFFFFFFFF);
         // Ask the next live probe to re-anchor Core Audio's timestamps (same
         // mechanism as the in-place link recovery) ONLY when the suspend
         // came from an endpoint that stopped answering (review pass 2, item
@@ -973,8 +1043,10 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars, bool *outOther
 // step of a transaction already under way stops on it. A power-down alone is
 // not this: SetPowerState(Off) drains xlinkQueue with the provider still on
 // and lets work in flight finish, as before.
+// Third review: the process-wide latch (sEndpointGone) counts too.
 static bool EndpointFoundGone(SymphonyThunderbridge_IVars *ivars)
 {
+    if (EndpointLatchedGone()) return true;
     return __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE);
 }
@@ -1034,77 +1106,18 @@ static bool SleepDuringEnumeration(SymphonyThunderbridge_IVars *ivars, unsigned 
 // WaitForLock kept loading and writing the BAR until 13.457): a BAR load that
 // returns all-ones can be the endpoint gone. Before anything is written back
 // or polled again, ask config space. True when the endpoint is not there; then
-// BAR access is suspended exactly as a failed HardwareReachable probe does.
-// Costs a config read only on that abnormal value, so normal traces are
-// unchanged. Never from the IRQ queue (it reads flags only).
-//
-// Second review of that change: about 140 call sites reach this through the
-// older helpers (SendXLinkCommand, SendVendorRequest, ReadVendorRequest,
-// ModifyRegister, XLinkInquire...) that take only the device, so a loss
-// they confirmed stopped that one call and nothing else. Rather than thread
-// the driver state through all of them, each instance registers its
-// IOPCIDevice at Start (sGoneLatch below): a confirmed loss with no ivars
-// latches the suspend for the instance that owns the device, so the IRQ
-// handler and every later transaction see it whichever helper found it.
-struct GoneLatchSlot {
-    IOPCIDevice                  *dev;     // atomic
-    SymphonyThunderbridge_IVars  *ivars;   // atomic; null while being set or cleared
-};
-static GoneLatchSlot sGoneLatch[16];
-
-// Start(), once ivars->pciDevice is held. A slot with the same device
-// pointer (an earlier instance whose device was freed and the address reused)
-// is taken over; its owner's free() then leaves it alone.
-static void RegisterGoneLatch(SymphonyThunderbridge_IVars *ivars)
-{
-    IOPCIDevice *dev = ivars->pciDevice;
-    if (!dev) return;
-    for (auto &slot : sGoneLatch) {
-        if (__atomic_load_n(&slot.dev, __ATOMIC_ACQUIRE) == dev) {
-            __atomic_store_n(&slot.ivars, ivars, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-    for (auto &slot : sGoneLatch) {
-        IOPCIDevice *expected = nullptr;
-        if (__atomic_compare_exchange_n(&slot.dev, &expected, dev, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&slot.ivars, ivars, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-    STERR("Endpoint-loss latch: no free slot (more than 16 instances?) — "
-          "losses found by the device-only helpers stop only that call");
-}
-
-// free(): before ivars is released.
-static void UnregisterGoneLatch(SymphonyThunderbridge_IVars *ivars)
-{
-    for (auto &slot : sGoneLatch) {
-        SymphonyThunderbridge_IVars *expected = ivars;
-        if (__atomic_compare_exchange_n(&slot.ivars, &expected, nullptr, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&slot.dev, nullptr, __ATOMIC_RELEASE);
-    }
-}
-
-static SymphonyThunderbridge_IVars *GoneLatchFor(IOPCIDevice *dev)
-{
-    if (!dev) return nullptr;
-    for (auto &slot : sGoneLatch)
-        if (__atomic_load_n(&slot.dev, __ATOMIC_ACQUIRE) == dev)
-            if (SymphonyThunderbridge_IVars *iv = __atomic_load_n(&slot.ivars, __ATOMIC_ACQUIRE))
-                return iv;
-    return nullptr;
-}
-
+// BAR access is suspended exactly as a failed HardwareReachable probe does;
+// without ivars (the device-only helpers) the process-wide latch alone is set
+// (sEndpointGone, see there), which every helper and gate honours. Costs a
+// config read only on that abnormal value, so normal traces are unchanged.
+// Never from the IRQ queue (it reads flags only).
 static bool EndpointGoneAfterAllOnes(IOPCIDevice *dev, uint32_t value,
                                      SymphonyThunderbridge_IVars *ivars)
 {
     if (value != 0xFFFFFFFFu) return false;
+    if (EndpointLatchedGone()) return true;   // already latched: no further probe
     if (dev && PCIEndpointPresent(dev)) return false;
-    if (!ivars) ivars = GoneLatchFor(dev);
-    if (ivars && SuspendBarAccess(ivars, true))
+    if (ivars ? SuspendBarAccess(ivars, true) : LatchEndpointGone())
         STLOG("BAR read returned all-ones and config space does not answer — BAR access suspended");
     return true;
 }
@@ -1124,6 +1137,10 @@ static bool EndpointPresentForTeardown(SymphonyThunderbridge_IVars *ivars)
         SuspendBarAccess(ivars, true);
         return false;
     }
+    // The same goes for the process-wide latch (third review): Stop's
+    // teardown writes go out when config space answers now. Nothing else
+    // runs BAR work once 'stopping' is set.
+    __atomic_store_n(&sEndpointGone, false, __ATOMIC_SEQ_CST);
     return true;
 }
 
@@ -1449,10 +1466,11 @@ static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRe
     static constexpr uint32_t kMsgByteBusyDelayUs = 100;
     const bool msgByte = cmd == kXLinkCmdMsgByte;
     const int busyPolls = msgByte ? kMsgByteBusyPolls : 100;
+    if (EndpointLatchedGone()) return false;   // third review: a confirmed loss, fail closed
     for (int i = 0; i < busyPolls; i++) {
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t txReg = 0;
-        dev->MemoryRead32(memIndex, txRegister, &txReg);
+        ReadRegister(dev, memIndex, txRegister, &txReg);
         // 2026-12-19: all-ones reads as "busy"; a gone endpoint is not polled on.
         if (EndpointGoneAfterAllOnes(dev, txReg, ivars)) return false;
         if (!(txReg & kXLinkCmdBusyBit))
@@ -1472,6 +1490,7 @@ static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRe
 
 send:
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    if (EndpointLatchedGone()) return false;
     // Format: [sym2sym:1][addr:6][cmd:8][data:8][valid:1] — all shifted left 1, bit0=0
     uint32_t val = 0;               // sym2sym = 0
     val <<= 6;
@@ -1486,10 +1505,11 @@ send:
     // Regular commands (UNMUTE, SetAddr, etc.) are written twice (legacy XLink.cpp:2281-2283).
     // MSG_BYTE commands are written ONCE (legacy SendMessageBytes XLink.cpp:1610).
     // Double-writing MSG_BYTE corrupts SimpleMessageProtocol framing on the receiver.
-    dev->MemoryWrite32(memIndex, txRegister, val);
+    WriteRegister(dev, memIndex, txRegister, val);
     if (cmd != kXLinkCmdMsgByte) {
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
-        dev->MemoryWrite32(memIndex, txRegister, val);
+        if (EndpointLatchedGone()) return false;
+        WriteRegister(dev, memIndex, txRegister, val);
     }
     return true;
 }
@@ -1570,6 +1590,7 @@ static bool SendVendorRequestOn(IOPCIDevice *dev, uint8_t memIndex,
 
     // ── Layer 1: XLink MSG_BYTE transport ────────────────────────────────
     // Matches XLink::SendMessageBytes() — each byte via XLINK_CMD_MSG_BYTE.
+    if (EndpointLatchedGone()) return false;   // third review: fail closed
     for (uint32_t i = 0; i < msgLen; i++) {
         if (!SendXLinkCommandOn(dev, memIndex, txRegister, xlinkAddr,
                                kXLinkCmdMsgByte, message[i])) {
@@ -1635,8 +1656,12 @@ static bool ReadXLinkRXWordOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t rxReg
                               bool *outGone = nullptr)
 {
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    if (EndpointLatchedGone()) {   // third review: a confirmed loss, fail closed
+        if (outGone) *outGone = true;
+        return false;
+    }
     uint32_t data = 0;
-    dev->MemoryRead32(memIndex, rxRegister, &data);       // read #1
+    ReadRegister(dev, memIndex, rxRegister, &data);       // read #1
     if (EndpointGoneAfterAllOnes(dev, data, ivars)) {
         if (outGone) *outGone = true;
         return false;
@@ -1645,14 +1670,14 @@ static bool ReadXLinkRXWordOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t rxReg
         return false;                                     // FIFO empty
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     if (pcieOrder) {
-        dev->MemoryWrite32(memIndex, rxRegister, 0);      // advance the FIFO
+        WriteRegister(dev, memIndex, rxRegister, 0);      // advance the FIFO
         *outWord = data;                                  // read #1 was the word
         return true;
     }
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
-    dev->MemoryWrite32(memIndex, rxRegister, 0);          // pop / advance FIFO
+    WriteRegister(dev, memIndex, rxRegister, 0);          // pop / advance FIFO
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
-    dev->MemoryRead32(memIndex, rxRegister, &data);       // read #2: the actual word
+    ReadRegister(dev, memIndex, rxRegister, &data);       // read #2: the actual word
     data &= ~kXLinkCmdRxEmpty;
     *outWord = data;
     return true;
@@ -1680,6 +1705,7 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
                            SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    if (EndpointLatchedGone()) return false;   // third review: fail closed
     if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, 0, ivars))
         return false;
     for (int ms = 0; ms < 20; ms++) {
@@ -1694,6 +1720,7 @@ static bool XLinkInquireOn(IOPCIDevice *dev, uint8_t memIndex,
             *outReply = (uint8_t)((word & 0x000001FEu) >> 1);
             return true;
         }
+        if (EndpointLatchedGone()) return false;   // confirmed loss: no sleep, no further read
         if (!SleepDuringEnumeration(ivars, 1, ms % 10 == 9)) return false;
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
     }
@@ -1865,8 +1892,8 @@ static bool ReadVendorRequestOn(IOPCIDevice *dev, uint8_t memIndex,
     msgLen++;
 
     // Drain any stale RX words before issuing the request.
-    bool gone = false;   // 2026-12-19 review: an RX read found the endpoint gone
-    {
+    bool gone = EndpointLatchedGone();   // 2026-12-19 review: an RX read found the endpoint gone
+    if (!gone) {
         uint32_t junk = 0;
         while (ReadXLinkRXWordOn(dev, memIndex, rxRegister, pcieOrder, &junk, nullptr, &gone)) { /* discard */ }
     }
@@ -1876,6 +1903,7 @@ static bool ReadVendorRequestOn(IOPCIDevice *dev, uint8_t memIndex,
     }
 
     // ── Layer 1: send each byte via MSG_BYTE ──
+    if (EndpointLatchedGone()) return false;   // third review: fail closed
     for (uint32_t i = 0; i < msgLen; i++) {
         if (!SendXLinkCommandOn(dev, memIndex, txRegister, xlinkAddr,
                                kXLinkCmdMsgByte, message[i])) {
@@ -2026,7 +2054,7 @@ static void SetDDSSampleRate(IOPCIDevice *dev, uint8_t memIndex, double rate, bo
     uint32_t ddsValue = legacyPCIe ? kGCSR_DDS_Off : SampleRateToDDS(rate);
     // 2026-12-19 review: the IRQ can suspend BAR access during the rate
     // change's 10 ms DMA settle (an all-ones status); do not load GCSR then.
-    if (goneIvars && EndpointFoundGone(goneIvars)) {
+    if (EndpointLatchedGone() || (goneIvars && EndpointFoundGone(goneIvars))) {
         STERR("DDS rate %.0f Hz not set: endpoint gone (BAR access suspended)", rate);
         return;
     }
@@ -2055,6 +2083,7 @@ static void AlignXLinkPhase(SymphonyThunderbridge_IVars *ivars);  // below
 // ThunderBridge, so converter bring-up uses this pulse on either card.
 static void PulseFrameSyncLegacyPCIe(IOPCIDevice *dev, uint8_t memIndex, const char *where)
 {
+    if (EndpointLatchedGone()) return;   // third review: fail closed
     uint32_t before = 0, after = 0;
     ReadRegister(dev, memIndex, kRegClkCtrl, &before);
     ModifyRegister(dev, memIndex, kRegClkCtrl, kClkCtrl_UseExternal, 0);
@@ -2080,10 +2109,14 @@ static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusReg
     if (maxPasses < 1) maxPasses = 1;
 
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    // Third review: entered after a confirmed loss (here, or in an earlier
+    // step of the same transaction): no status write, no 50 ms polls.
+    if (EndpointLatchedGone() || (goneIvars && EndpointFoundGone(goneIvars))) return false;
     WriteRegister(dev, memIndex, statusRegister, kXLinkDataSlipSticky);
     for (int pass = 0; pass < maxPasses; pass++) {
         bool slipFree = true;
         for (int i = 0; i < 5; i++) {
+            if (EndpointLatchedGone()) return false;
             if (!SleepDuringEnumeration(ivars, 50)) return false;
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             uint32_t status = 0;
@@ -2129,6 +2162,10 @@ static uint32_t GetActualClockRate(IOPCIDevice *dev, uint8_t memIndex,
                                    bool *outAllOnes = nullptr)
 {
     if (ivars && !XLinkTxAdmissible(ivars, false)) return 0;
+    if (EndpointLatchedGone()) {   // third review: what the read would have given
+        if (outAllOnes) *outAllOnes = true;
+        return 0;
+    }
     uint32_t clockReg = 0;
     ReadRegister(dev, memIndex, kRegXLinkClocking, &clockReg);
     if (outAllOnes) *outAllOnes = clockReg == 0xFFFFFFFFu;
@@ -2198,6 +2235,7 @@ static uint32_t GetActualClockRatePort2(IOPCIDevice *dev, uint8_t memIndex,
                                         SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     if (ivars && !XLinkTxAdmissible(ivars, false)) return 0;
+    if (EndpointLatchedGone()) return 0;   // third review
     uint32_t clockReg = 0;
     ReadRegister(dev, memIndex, kRegXLinkClocking, &clockReg);
     if (!(clockReg & kXLinkRX2ClockDetect))
@@ -2221,6 +2259,7 @@ static void Port2RateBefore(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_
     p2->attempted = true;
     bool clock = false;
     uint32_t clk = 0;
+    if (EndpointLatchedGone()) return;   // third review: nothing sent
     for (int n = 0; n < 5 && !clock; n++) {
         ReadRegister(dev, mi, kRegXLinkClocking, &clk);
         // 2026-12-19 review 2: all-ones has port 2's clock and rate bits set.
@@ -2788,6 +2827,7 @@ static bool XLinkQueryOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister
                          uint8_t addr, uint8_t cmd, uint8_t data, uint8_t *outReply, bool pcieOrder,
                          SymphonyThunderbridge_IVars *ivars = nullptr)
 {
+    if (EndpointLatchedGone()) return false;   // third review: fail closed
     if (!SendXLinkCommandOn(dev, memIndex, txRegister, addr, cmd, data, ivars))
         return false;
     for (int ms = 0; ms < 20; ms++) {
@@ -2802,6 +2842,7 @@ static bool XLinkQueryOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRegister
             *outReply = (uint8_t)((word & 0x000001FEu) >> 1);
             return true;
         }
+        if (EndpointLatchedGone()) return false;   // confirmed loss: no sleep, no further read
         if (!SleepDuringEnumeration(ivars, 1, ms % 10 == 9)) return false;
     }
     return false;
@@ -3526,8 +3567,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             for (uint32_t n = 0; n < kMaxChannelsPerPort; n += 8) {
                 uint32_t r[8] = {};
                 for (uint32_t k = 0; k < 8; k++)
-                    ivars->pciDevice->MemoryRead32(ivars->barMemoryIndex,
-                                                   kRegOutputRouting + (n + k) * 4, &r[k]);
+                    ReadRegister(ivars->pciDevice, ivars->barMemoryIndex,
+                                 kRegOutputRouting + (n + k) * 4, &r[k]);
                 STLOG("Unit probe: output routes %u-%u: %03x %03x %03x %03x %03x %03x %03x %03x",
                       n, n + 7, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
             }
@@ -4264,12 +4305,15 @@ static bool WaitForPort2Lock(IOPCIDevice *dev, uint8_t mi, int timeoutMs,
                              SymphonyThunderbridge_IVars *ivars = nullptr)
 {
     const int passes = timeoutMs <= 1000 ? 4 : 20;
+    if (EndpointLatchedGone()) return false;   // third review: no status write, no polls
     IOSleep(50);
     if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
+    if (EndpointLatchedGone()) return false;
     WriteRegister(dev, mi, kRegXLink2Status, kXLinkDataSlipSticky);
     for (int pass = 0; pass < passes; pass++) {
         bool slipFree = true;
         for (int i = 0; i < 5; i++) {
+            if (EndpointLatchedGone()) return false;
             IOSleep(50);
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             uint32_t status = 0;
@@ -5089,7 +5133,8 @@ static bool LinkRecoveryAborted(SymphonyThunderbridge_IVars *ivars)
     return __atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&ivars->txShutdown, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE);
+           __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) ||
+           EndpointLatchedGone();
 }
 
 // Ask Core Audio to re-evaluate the device. Must never run on xlinkQueue (the
@@ -5169,6 +5214,7 @@ static void Port2SetCardMode(SymphonyThunderbridge_IVars *ivars, uint32_t mode)
 // until the next start sorts the clock out), and then nothing here may start it.
 static bool Port2StopBothEngines(IOPCIDevice *dev, uint8_t mi)
 {
+    if (EndpointLatchedGone()) return false;   // third review: nothing to stop on a gone card
     ModifyRegister(dev, mi, kRegClkCtrl,
                    0, kClkCtrl_Unmute | kClkCtrl_InputUnmute | kClkCtrl_OutputUnmute);
     uint32_t gcsr = 0;
@@ -7113,7 +7159,7 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
     uint64_t next = kLinkWatchFastNs;
     do {
         if (__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE)) break;
-        if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) || EndpointLatchedGone()) {
             // Suspended by a failed presence check: HardwareReachable is the only
             // thing that may clear it (two config-space reads, no BAR load). If it
             // does, the next tick takes the normal path.
@@ -7343,7 +7389,8 @@ kern_return_t SymphonyThunderbridge::ReadLinkState(uint32_t *outWords)
     outWords[4]  = (uint32_t)(irq & 0xFFFFFFFFu);
     outWords[5]  = (uint32_t)(irq >> 32);
     outWords[6]  = (uint32_t)ivars->linkRecoveryCount;
-    outWords[7]  = __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    outWords[7]  = (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) ||
+                    EndpointLatchedGone()) ? 1u : 0u;
     outWords[8]  = ivars->symphonyLinkConfigured ? 1u : 0u;
     outWords[9]  = ivars->lastWatchClockReg;
     outWords[10] = (uint32_t)(ivars->linkWatchTicks & 0xFFFFFFFFu);
@@ -8473,7 +8520,6 @@ void SymphonyThunderbridge::free()
             IOLockFree(ivars->portPublishLock);
             ivars->portPublishLock = nullptr;
         }
-        UnregisterGoneLatch(ivars);
         IOSafeDeleteNULL(ivars, SymphonyThunderbridge_IVars, 1);
     }
     super::free();
@@ -8511,6 +8557,11 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
         return kIOReturnNoDevice;
     };
 
+    // A fresh card: one dext process serves one service (see sEndpointGone),
+    // so a latch left by an earlier instance in this process is not this
+    // card's. Before any BAR access.
+    __atomic_store_n(&sEndpointGone, false, __ATOMIC_SEQ_CST);
+
     STLOG("Start() — Apogee ThunderBridge DriverKit driver");
 
     ret = Start(provider, SUPERDISPATCH);
@@ -8536,7 +8587,6 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
         return kIOReturnUnsupported;
     }
     ivars->pciDevice->retain();
-    RegisterGoneLatch(ivars);   // 2026-12-19 review 2: see EndpointGoneAfterAllOnes
 
     // ── 2. Open a session to the PCIe device ────────────────────────────────
 
@@ -10729,7 +10779,8 @@ void IMPL(SymphonyThunderbridge, InterruptOccurred)
     // endpoint is not answering (see PCIEndpointPresent). The status read below
     // would be a fatal load on a vanished unit. Flag-only here — RT path.
     if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE)) {
+        __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE) ||
+        EndpointLatchedGone()) {
         // 2026-12-19 review: a resume clears IntStatus before it opens this
         // gate. Count the interrupt, then look again (all SEQ_CST, lock-free):
         // either the resume sees the count and clears once more, or the gate
@@ -10737,7 +10788,8 @@ void IMPL(SymphonyThunderbridge, InterruptOccurred)
         // below as usual. Either way its status is acknowledged.
         __atomic_fetch_add(&ivars->irqGated, 1u, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_SEQ_CST) ||
-            __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_SEQ_CST)) return;
+            __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_SEQ_CST) ||
+            __atomic_load_n(&sEndpointGone, __ATOMIC_SEQ_CST)) return;
     }
 
     // ── METERING FIX — read interrupt status BEFORE clearing it (do NOT remove) ──
@@ -12064,7 +12116,8 @@ kern_return_t IMPL(SymphonyThunderbridge, SetPowerState)
             // tunnel was lost or the card shows a fault. A clean ordinary wake does
             // nothing audible.
             __atomic_store_n(&ivars->wakeFoundEndpointAbsent,
-                             __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) && !otherOwnerConfirming,
+                             (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) ||
+                              EndpointLatchedGone()) && !otherOwnerConfirming,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&ivars->linkNeedsRevalidation, true, __ATOMIC_RELEASE);
             ArmLinkWatch(ivars, kLinkWatchWakeNs);

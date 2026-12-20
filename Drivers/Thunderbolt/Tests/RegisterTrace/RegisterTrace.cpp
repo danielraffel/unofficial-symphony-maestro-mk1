@@ -8271,6 +8271,104 @@ static void RunEndpointGoneReviewChecks()
         CHECK(removal != SIZE_MAX, "%s: the reply poll never slept", o.name);
         CHECK(rc != kIOReturnSuccess, "%s: the read succeeded", o.name);
         if (removal != SIZE_MAX) CheckStoppedAndLatched(o.name, r, removal);
+        // Review 3: a second top-level request after that loss touches nothing.
+        const size_t second = c.lines.size();
+        const kern_return_t rc2 = r.drv->ReadVendorCommand(0x28, 1, observation, 12);
+        CHECK(rc2 != kIOReturnSuccess && BarSince(c, second) == 0 && SleptMsSince(c, second) == 0,
+              "%s: a second vendor read after the loss touched the card (%zu accesses, %llu ms)", o.name,
+              BarSince(c, second), (unsigned long long)SleptMsSince(c, second));
+        Finish(o, r);
+    }
+    // Review 3: the same loss, with the endpoint back before anything probes
+    // it (only the process-wide latch is set). Only a confirmed two-probe
+    // resume lifts the latch, IntStatus clear first; then BAR access is open.
+    {
+        Options o; o.name = "user-client vendor read: latched loss, then the endpoint returns"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        c.port[0].dropVendorReads = 1;
+        bool removed = false;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 1") return;
+            c.onSleep = nullptr;
+            c.endpointPresent = false; removed = true;
+        };
+        uint8_t observation[12] = {};
+        const kern_return_t rc = r.drv->ReadVendorCommand(0x28, 1, observation, 12);
+        CHECK(removed && rc != kIOReturnSuccess, "%s: the read did not meet the loss", o.name);
+        CHECK(BarSuspended(r), "%s: the loss was not latched", o.name);
+        c.endpointPresent = true;
+        const size_t back = c.lines.size();
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        size_t first = SIZE_MAX;
+        for (size_t i = back; i < c.lines.size(); i++) if (IsBarAccess(c.lines[i])) { first = i; break; }
+        CHECK(CountLine(c, back, "S 250") == 1 && first != SIZE_MAX && c.lines[first] == "W 0x000008 0xffffffff",
+              "%s: the returning endpoint was not resumed by one confirmed probe with the IntStatus clear first",
+              o.name);
+        CHECK(!BarSuspended(r), "%s: BAR access still suspended after the endpoint came back", o.name);
+        Finish(o, r);
+    }
+    // Review 3: a loss found by a device-only helper (no driver state) holds
+    // for every helper after it. Start(), the endpoint goes just before the
+    // first reply read after a command with code `cmd` (0x05 INQUIRE on a
+    // cable of converters; 0x10 MSG_BYTE, a Symphony I/O's first vendor read).
+    for (int symphony = 0; symphony < 2; symphony++) {
+        Options o; o.shortFlow = true; o.noIoStart = true;
+        o.name = symphony ? "Start: gone in the first vendor reply; later requests touch nothing"
+                          : "Start: gone in the first INQUIRE reply; the next INQUIRE touches nothing";
+        o.port1 = symphony ? Port::Symphony : Port::Converters;
+        const unsigned cmd = symphony ? 0x10 : 0x05;
+        Run r;
+        o.beforeStart = [cmd](FakeCard &c) {
+            c.beforeAccess = [&c, cmd](char kind, uint64_t off) {
+                if (kind != 'R' || off != kRegXLink1RX || c.lines.empty()) return;
+                unsigned long long o2 = 0; unsigned v = 0;
+                if (sscanf(c.lines.back().c_str(), "W 0x%llx 0x%x", &o2, &v) != 2 || o2 != kRegXLink1TX ||
+                    ((v >> 9) & 0xFF) != cmd) return;
+                c.beforeAccess = nullptr;
+                c.endpointPresent = false;
+            };
+        };
+        RunScenario(o, r);
+        CHECK(r.card.beforeAccess == nullptr, "%s: no reply was read after that command", o.name);
+        CHECK(r.startResult != kIOReturnSuccess, "%s: Start succeeded on a gone endpoint", o.name);
+        CheckStoppedAndLatched(o.name, r, 0, false);
+        FinishFailedStart(r);
+    }
+    // Review 3: WaitForLock entered after the loss was latched elsewhere. The
+    // endpoint goes as the rate command is written, and the interrupt that
+    // follows reads all-ones (BAR access suspended). The lock wait that comes
+    // next must not write its status clear.
+    {
+        Options o; o.name = "rate change: lock wait after a latched loss"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        const size_t mark = c.lines.size();
+        size_t latched = SIZE_MAX;
+        c.beforeAccess = [&](char kind, uint64_t off) {
+            if (kind != 'W' || off != kRegXLink1TX || RateCommands(c, mark, kRegXLink1TX).size() != 1) return;
+            c.beforeAccess = nullptr;
+            c.endpointPresent = false;
+            Irq(r, 1);
+            latched = c.lines.size();
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(latched != SIZE_MAX, "%s: the rate command was never written", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint", o.name);
+        if (latched != SIZE_MAX) {
+            // The rate command's second write was already under way.
+            CHECK(BarSince(c, latched) == 1 && c.lines[latched].rfind("W 0x000038 ", 0) == 0,
+                  "%s: %zu BAR accesses after the loss was latched (want the TX write in flight only); "
+                  "second: '%s'", o.name, BarSince(c, latched),
+                  [&]{ size_t n = 0; for (size_t i = latched; i < c.lines.size(); i++)
+                           if (IsBarAccess(c.lines[i]) && ++n == 2) return c.lines[i].c_str(); return ""; }());
+            CHECK(SleptMsSince(c, latched) == 0, "%s: %llu ms of waiting after the loss was latched", o.name,
+                  (unsigned long long)SleptMsSince(c, latched));
+        }
         Finish(o, r);
     }
     // Finding 5: a vendor read whose reply never comes because the endpoint
