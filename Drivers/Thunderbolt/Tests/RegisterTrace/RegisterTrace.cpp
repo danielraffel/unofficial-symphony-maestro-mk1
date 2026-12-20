@@ -37,6 +37,12 @@
 #include <thread>
 #include <chrono>
 
+#ifdef TRACE_HAVE_LATCH_TEST
+extern "C" bool SymphonyTestModifyRegister(IOPCIDevice *dev, uint8_t memIndex, uint64_t offset,
+                                           uint32_t setBits, uint32_t clearBits);
+extern "C" void SymphonyTestSetEndpointLatch(bool on);
+#endif
+
 #ifdef TRACE_XLINK_TIMING_TEST
 extern "C" bool SymphonyTestSendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex,
                                                  uint64_t txRegister, uint8_t addr,
@@ -91,6 +97,7 @@ uint64_t gHostPortSearchNs = 0;
 bool gHostTimedSearch = false;
 uint64_t gHostMicPreClockOffsetNs = 0;
 uint64_t gHostStartupOutputHoldNs = 0;
+void (*gHostReadGateHook)(int phase) = nullptr;
 HostAudioRegistry gHostAudio;
 std::deque<HostBlock> gHostCompletions;
 static std::vector<std::deque<HostBlock> *> gQueues;
@@ -8427,6 +8434,70 @@ static void RunEndpointGoneReviewChecks()
               o.name, c.reg[kRegClkCtrl]);
         Finish(o, r);
     }
+    // Review 4, B: the loss is latched process-wide between the unmute's
+    // ClkCtrl read (a real value) and its write, which the gate drops. The
+    // unmute must stay pending, and be done once the endpoint resumes.
+    {
+        gHostStartupOutputHoldNs = 3000000000ull;
+        struct Restore { ~Restore() { gHostStartupOutputHoldNs = 0; } } restore;
+        Options o; o.name = "startup unmute: write dropped by the latch, retried after the resume";
+        o.shortFlow = true; o.noIoStart = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        gHostAudio.device->SetSampleRate(48000.0);
+        SymphonySyncHardwareRate(gHostAudio.device, 48000.0, 0, "test, Core Audio restores 48 kHz");
+        HostPump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        bool latched = false;
+        c.beforeAccess = [&](char kind, uint64_t off) {
+            if (kind != 'R' || off != kRegClkCtrl) return;
+            c.beforeAccess = nullptr;
+            // The read itself already passed the gate. An interrupt on the
+            // gone endpoint latches the loss; the endpoint is back at once.
+            c.endpointPresent = false;
+            Irq(r, 1);
+            c.endpointPresent = true;
+            latched = true;
+        };
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        CHECK(latched, "%s: the release never read ClkCtrl", o.name);
+        CHECK(OutputGate(c) == 0x60000000u, "%s: output released while latched (ClkCtrl=0x%08x)", o.name,
+              c.reg[kRegClkCtrl]);
+        const size_t back = c.lines.size();
+        for (int i = 0; i < 4 && OutputGate(c) != 0x70000000u; i++) {
+            r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        }
+        CHECK(CountLine(c, back, "S 250") >= 1, "%s: no confirmed resume after the endpoint came back", o.name);
+        CHECK(OutputGate(c) == 0x70000000u, "%s: the dropped unmute was not retried after the resume (ClkCtrl=0x%08x)",
+              o.name, c.reg[kRegClkCtrl]);
+        Finish(o, r);
+    }
+#ifdef TRACE_HAVE_LATCH_TEST
+    // Review 4, A: the latch is set as ModifyRegister reads (the read is
+    // answered all-ones by the gate) and cleared, by a resume, before the
+    // all-ones check. Nothing derived from the synthetic value is written.
+    {
+        FakeCard card;
+        Attach(card.port[0], Port::Symphony);
+        IOPCIDevice pci;
+        gHostBackend = &card;
+        card.reg[kRegClkCtrl] = 0x12345678u;
+        card.pciCommand = 0x0006;   // Memory Space and Bus Master on: config space answers
+        gHostReadGateHook = [](int phase) {
+            SymphonyTestSetEndpointLatch(phase == 0);   // 0: another queue latches; 1: a resume lifts it
+        };
+        struct ClearHook { ~ClearHook() { gHostReadGateHook = nullptr; SymphonyTestSetEndpointLatch(false); } } clearHook;
+        const size_t mark = card.lines.size();
+        const bool ok = SymphonyTestModifyRegister(&pci, 0, kRegClkCtrl, kClkCtrl_OutputUnmute, 0);
+        gHostReadGateHook = nullptr;
+        CHECK(!ok, "RMW across a latch and resume: reported success on a suppressed read");
+        CHECK(BarSince(card, mark, 'W') == 0 && card.reg[kRegClkCtrl] == 0x12345678u,
+              "RMW across a latch and resume: wrote back bits from the synthetic all-ones read "
+              "(%zu writes, ClkCtrl=0x%08x)", BarSince(card, mark, 'W'), card.reg[kRegClkCtrl]);
+        gHostBackend = nullptr;
+    }
+#endif
 }
 
 int main(int argc, char **argv)

@@ -180,6 +180,9 @@ build_and_run() {
     if grep -q 'ReadUnitBState' "$src/SymphonyThunderbridge.cpp"; then
         defs+=(-DTRACE_HAVE_UNITB)
     fi
+    if grep -q 'SymphonyTestModifyRegister' "$src/SymphonyThunderbridge.cpp"; then
+        defs+=(-DTRACE_HAVE_LATCH_TEST)
+    fi
     if $XLINK_TIMING_ONLY && [[ "$label" == working* ]]; then
         defs+=(-DTRACE_XLINK_TIMING_TEST)
     fi

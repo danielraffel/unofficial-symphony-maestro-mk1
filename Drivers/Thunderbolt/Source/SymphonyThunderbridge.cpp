@@ -795,18 +795,35 @@ static bool LatchEndpointGone()
     return !__atomic_exchange_n(&sEndpointGone, true, __ATOMIC_SEQ_CST);
 }
 
-static void ReadRegister(IOPCIDevice *dev, uint8_t memIndex,
+// Host register-trace test only: lets a check change the latch between the
+// steps of a gated read, as another queue could. Nothing in the dext.
+#ifndef SYMPHONY_TEST_READ_GATE
+#define SYMPHONY_TEST_READ_GATE(phase) ((void)0)
+#endif
+
+// Returns false when the latch answered instead of the card (*value is then
+// a synthetic all-ones that must never be written back; fourth review).
+static bool ReadRegister(IOPCIDevice *dev, uint8_t memIndex,
                          uint64_t offset, uint32_t *value)
 {
-    if (EndpointLatchedGone()) { *value = 0xFFFFFFFFu; return; }   // what a gone endpoint returns
+    SYMPHONY_TEST_READ_GATE(0);
+    if (EndpointLatchedGone()) {   // what a gone endpoint returns
+        *value = 0xFFFFFFFFu;
+        SYMPHONY_TEST_READ_GATE(1);
+        return false;
+    }
     dev->MemoryRead32(memIndex, offset, value);
+    return true;
 }
 
-static void WriteRegister(IOPCIDevice *dev, uint8_t memIndex,
+// Returns false when the latch dropped the write (fourth review: callers that
+// report success must not count a dropped write as done).
+static bool WriteRegister(IOPCIDevice *dev, uint8_t memIndex,
                           uint64_t offset, uint32_t value)
 {
-    if (EndpointLatchedGone()) return;
+    if (EndpointLatchedGone()) return false;
     dev->MemoryWrite32(memIndex, offset, value);
+    return true;
 }
 
 // Only for the resume owner's IntStatus clear, which is written while BAR
@@ -835,13 +852,28 @@ static bool ModifyRegister(IOPCIDevice *dev, uint8_t memIndex,
 {
     if (EndpointLatchedGone()) return false;
     uint32_t val = 0;
-    ReadRegister(dev, memIndex, offset, &val);
+    // Fourth review: a read the latch answered is never written back, even
+    // if a resume lifts the latch before the all-ones check below.
+    if (!ReadRegister(dev, memIndex, offset, &val)) return false;
     if (EndpointGoneAfterAllOnes(dev, val, ivars)) return false;
     val &= ~clearBits;
     val |= setBits;
-    WriteRegister(dev, memIndex, offset, val);
-    return true;
+    return WriteRegister(dev, memIndex, offset, val);   // false: dropped by the latch
 }
+
+#ifdef TRACE_HAVE_LATCH_TEST
+// Host register-trace test only (fourth review): the RMW and the latch.
+extern "C" bool SymphonyTestModifyRegister(IOPCIDevice *dev, uint8_t memIndex, uint64_t offset,
+                                           uint32_t setBits, uint32_t clearBits)
+{
+    return ModifyRegister(dev, memIndex, offset, setBits, clearBits, nullptr);
+}
+extern "C" void SymphonyTestSetEndpointLatch(bool on)
+{
+    if (on) LatchEndpointGone();
+    else __atomic_store_n(&sEndpointGone, false, __ATOMIC_SEQ_CST);
+}
+#endif
 
 // ── Endpoint reachability (dext 112) ─────────────────────────────────────────
 // A ThunderBridge behind a Thunderbolt tunnel can lose power without the PCI
@@ -1505,11 +1537,11 @@ send:
     // Regular commands (UNMUTE, SetAddr, etc.) are written twice (legacy XLink.cpp:2281-2283).
     // MSG_BYTE commands are written ONCE (legacy SendMessageBytes XLink.cpp:1610).
     // Double-writing MSG_BYTE corrupts SimpleMessageProtocol framing on the receiver.
-    WriteRegister(dev, memIndex, txRegister, val);
+    if (!WriteRegister(dev, memIndex, txRegister, val)) return false;   // dropped by the latch
     if (cmd != kXLinkCmdMsgByte) {
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         if (EndpointLatchedGone()) return false;
-        WriteRegister(dev, memIndex, txRegister, val);
+        if (!WriteRegister(dev, memIndex, txRegister, val)) return false;
     }
     return true;
 }

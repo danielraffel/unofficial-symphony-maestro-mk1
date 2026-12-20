@@ -67,6 +67,11 @@ extern uint64_t gHostStartupOutputHoldNs;
 #define SYMPHONY_STARTUP_OUTPUT_HOLD_NS() gHostStartupOutputHoldNs
 extern uint64_t gHostPortSearchNs;
 extern bool gHostTimedSearch;
+// The driver's gated BAR read calls this (SYMPHONY_TEST_READ_GATE): phase 0
+// before it looks at the endpoint-loss latch, 1 after it answered all-ones
+// for a latched loss without touching the card.
+extern void (*gHostReadGateHook)(int phase);
+#define SYMPHONY_TEST_READ_GATE(phase) do { if (gHostReadGateHook) gHostReadGateHook(phase); } while (0)
 inline uint64_t HostClockNow(clockid_t clock) {
     return gHostTimedSearch && clock == CLOCK_MONOTONIC_RAW ? gHostPortSearchNs : clock_gettime_nsec_np(clock);
 }
