@@ -69,6 +69,11 @@ enum SettingsInfoText {
         "With this on, Maestro reopens the last setup file you saved or opened when it starts, once the unit is ready. Speaker and headphone level and mute stay as they are.",
         "This is not the presets on the Input and Output Routing pages.",
     ]
+    static let hideRoutingPrefix = [
+        "Shows **Line 1/2** instead of **A Line 1/2** in the Software Inputs and Software Outputs columns of Input and Output Routing, so the names are easier to read.",
+        "Only Maestro's display changes. The Symphony keeps its Peripheral Prefix (**Device Settings › Naming**), and the channel names your DAW and macOS show still start with it.",
+        "With two Symphony I/Os, or more than one converter, the letters stay: they tell the units apart.",
+    ]
     static let autoSwitch = [
         "When you plug the Symphony in or turn it on, Maestro makes it your Mac's sound output, so you don't have to pick it in the Sound menu. The input is left as it is.",
         "**ThunderBridge or PCIe**: the Symphony's device, once the unit answers. **USB**: the device chosen in **Preferred USB output** below.",

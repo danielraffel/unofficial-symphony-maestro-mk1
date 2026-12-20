@@ -102,7 +102,8 @@ public enum PortSelection: UInt32, CaseIterable, Sendable, Identifiable {
                 + "With a Symphony I/O on port 1, the unit on port 2 is channels 33–64. With converters on port 1, "
                 + "channels are counted unit by unit and Device Settings › Info lists them. \(apogeeNamesSentence)",
             "If the unit on port 2 hasn’t answered, audio stays at 32 channels. "
-                + "With a driver that reports the search, Device Settings shows 64 channels while the driver looks for up to 10 minutes and 30 seconds. "
+                + "When you choose 64 channels in Maestro and nothing is on port 2 (no clock), the choice returns to 32 within a few seconds and a message tells you what to check. "
+                + "When port 2 has a clock but the unit isn’t ready yet, or 64 channels were already chosen when the ThunderBridge connected, Device Settings shows 64 channels while the driver looks for up to 10 minutes and 30 seconds. "
                 + "If the search ends, the choice returns to 32 and a message tells you what to check. Choose 64 again to retry.",
         ]
     }
@@ -148,6 +149,22 @@ public struct PortSelectionModel: Sendable, Equatable {
     private var hasReport = false
     public private(set) var supportsSearch = false
     public private(set) var driverSearching = false
+    /// 64 channels were asked for in Maestro and the driver has not answered
+    /// yet. Only such a request goes back to 32 at the first miss; 64 that was
+    /// already set when the ThunderBridge connected keeps the driver's long
+    /// search, so a second unit that powers up later is still found.
+    private var requestedHere = false
+    /// The first look on port 2 found nothing for Maestro's own request:
+    /// write 32 (`fallBackTo32Requested`). Owner, 2026-12-20: picking 64 with
+    /// one unit goes back to 32, as it did before build 160.
+    public private(set) var fallBackDue = false
+    /// Why that request went back to 32, shown under the picker until the
+    /// next choice.
+    private var fallBackNotice: String?
+    /// 32 was written for that reason and the driver may still report its
+    /// search until it reads it. The selector already says 32 then, so
+    /// nothing is pending and the picker stays usable.
+    private var fallingBack = false
 
     public init() {}
 
@@ -172,12 +189,28 @@ public struct PortSelectionModel: Sendable, Equatable {
         guard canChoose, displayedSelection != choice else { return nil }
         pending = choice
         inheritedProblemAudio = nil   // whatever comes back now answers this request
+        requestedHere = choice == .ports1And2
+        fallBackDue = false
+        fallBackNotice = nil
+        fallingBack = false
         return choice.rawValue
     }
 
     /// The write to the device failed: nothing changed.
     public mutating func writeFailed() {
         pending = nil
+        requestedHere = false
+    }
+
+    /// Maestro's own 64-channel request found nothing on port 2: the
+    /// data-source ID for 32 to write, which also ends the driver's search.
+    public mutating func fallBackTo32Requested() -> UInt32 {
+        fallBackDue = false
+        fallingBack = true
+        pending = nil
+        selection = .port1
+        notice = fallBackNotice
+        return PortSelection.port1.rawValue
     }
 
     /// The device's current data-source ID (read after a property-listener
@@ -198,9 +231,27 @@ public struct PortSelectionModel: Sendable, Equatable {
             hasReport = false
             return
         }
+        // Only "no clock": nothing on port 2, or it is off. A clock with the
+        // link or the unit not ready yet keeps the driver looking, so a
+        // second unit that is slow to answer does not cost two-unit owners 64.
+        if requestedHere, driverSearching, let miss = state?.lastMiss, miss == .noClock {
+            requestedHere = false
+            fallBackDue = true
+            fallBackNotice = miss.message
+        }
+        if selection == .ports1And2, state?.audioActive == true { requestedHere = false }
+        if !driverSearching { fallingBack = false }
         if driverSearching {
             // HAL can echo the request before it publishes the new streams.
             self.selection = .port1
+            // Going back to 32 (`fallBackTo32Requested`): the driver may
+            // still report the search until it has read that write.
+            if fallingBack {
+                pending = nil
+                notice = fallBackNotice
+                hasReport = true
+                return
+            }
             pending = .ports1And2
             notice = nil
             inheritedProblemAudio = nil
@@ -224,7 +275,7 @@ public struct PortSelectionModel: Sendable, Equatable {
             let problem = state.plainProblemText(card: card)
             if firstReport, problem != nil, pending == nil { inheritedProblemAudio = state.audio }
             if inheritedProblemAudio != state.audio { inheritedProblemAudio = nil }
-            notice = inheritedProblemAudio == nil ? problem : nil
+            notice = fallBackNotice ?? (inheritedProblemAudio == nil ? problem : nil)
             // A refusal is the answer to the pending request.
             if state.audioRefused || state.audioFellBack { pending = nil }
         } else {

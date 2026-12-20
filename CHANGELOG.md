@@ -24,6 +24,9 @@ A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe
 - App Settings: Diagnostics has its own section, and Report a Bug and Gearspace are under Feedback & Support. Discuss on Gearspace is a button like Report a Bug, and the line under Report a Bug now says that without diagnostics we can't investigate.
 - Device Settings no longer redraws in stages as Maestro opens. While it is still looking for the Symphony, the page already has the rows of the connection you used last time (ThunderBridge or USB), with "—" in them, and only the values appear when the Symphony is found. After you switch connections the page changes once.
 - The status bar shows "—" until the clock has been read, instead of a brief "Clock Mismatch", and Loop Sync's rows show "—" while they load instead of "Not read".
+- Device Settings: a menu such as Sample Rate closes at once when you pick an entry. Before, it hung half-faded for a moment while the page updated.
+- App Settings › General: **Hide the prefix letter in Input and Output Routing** shows "Line 1/2" instead of "A Line 1/2" in the Software Inputs and Software Outputs columns. It is off by default and changes only Maestro's display: the Symphony keeps its Peripheral Prefix, and your DAW and macOS still show it. With two Symphony I/Os, or more than one converter, the letters stay.
+- ThunderBridge and PCIe: choosing **64 channels (two units)** in Maestro with nothing on port 2 goes back to 32 channels within a few seconds, with the reason under the menu, instead of looking for a second unit for up to ten minutes. When port 2 has a clock (a unit that is on but not ready yet), or 64 was already set when the ThunderBridge connected, Maestro keeps looking as before.
 
 ## 0.9.58 (beta)
 

@@ -395,7 +395,7 @@ struct DeviceSettingsView: View {
 
     private func settingsPicker<Value: Hashable>(_ title: String, selection: Binding<Value>,
                                                  choices: [(Value, String)]) -> some View {
-        Picker(title, selection: selection) {
+        Picker(title, selection: selection.appliedAfterMenuCloses()) {
             ForEach(choices, id: \.0) { value, name in Text(name).tag(value) }
         }
     }
@@ -540,7 +540,7 @@ struct DeviceSettingsView: View {
             } else {
                 Group {
                     // Sample Rate first, then Clock Source, then Loop Sync.
-                    Picker("Sample Rate", selection: $sampleRate) {
+                    Picker("Sample Rate", selection: $sampleRate.appliedAfterMenuCloses()) {
                         if availableRates.isEmpty {
                             // Keep the initial 0-valued selection valid while the
                             // asynchronous device query is still in flight.
@@ -596,7 +596,7 @@ struct DeviceSettingsView: View {
                                     .foregroundStyle(.secondary)
                                     .maestroHelp("Over USB the Symphony runs on its internal clock.")
                             } else {
-                                Picker("Clock Source", selection: $clockSource) {
+                                Picker("Clock Source", selection: $clockSource.appliedAfterMenuCloses()) {
                                     ForEach(clockSourceChoices) { choice in
                                         Text(choice.name).tag(choice.id)
                                     }
@@ -903,7 +903,7 @@ struct DeviceSettingsView: View {
                     Picker("VBus", selection: Binding(
                         get: { reason == nil ? choice : VBusChannels.none },
                         set: { appState.chooseVBus($0) }
-                    )) {
+                    ).appliedAfterMenuCloses()) {
                         ForEach(VBusChannels.allCases) { entry in
                             Text(entry.label).tag(entry)
                         }
@@ -1006,7 +1006,7 @@ struct DeviceSettingsView: View {
                         appState.chooseMonitorDevice(unit)
                         appState.markSetupEdited(.deviceSettings)
                     }
-                )) {
+                ).appliedAfterMenuCloses()) {
                     Text(KeyboardVolumeOutput.peripheralName(prefix: appState.peripheralPrefix, name: "Symphony I/O"))
                         .tag(DeviceUnit.a)
                     Text(KeyboardVolumeOutput.peripheralName(prefix: appState.unitBPeripheralPrefix, name: "Symphony I/O"))
@@ -1023,7 +1023,7 @@ struct DeviceSettingsView: View {
                         appState.chooseKeyboardVolumeOutput(output, unit: unit)
                         appState.markSetupEdited(.deviceSettings)
                     }
-                )) {
+                ).appliedAfterMenuCloses()) {
                     ForEach(appState.keyboardVolumeEntries(for: unit), id: \.self) { entry in
                         Text(entry.label(speakerMode: speakerMode)).tag(entry)
                     }
@@ -1197,7 +1197,7 @@ struct DeviceSettingsView: View {
                 } else if hasOptical {
                     Group {
                         if layout.hasOpticalPorts(slot: 0) {
-                            Picker("Card 1", selection: opticalFormatSelection(card: 0)) {
+                            Picker("Card 1", selection: opticalFormatSelection(card: 0).appliedAfterMenuCloses()) {
                                 if opticalFormatCard1 == nil {
                                     Text("Unavailable").tag(nil as UInt32?)
                                 }
@@ -1210,7 +1210,7 @@ struct DeviceSettingsView: View {
                         }
 
                         if layout.hasOpticalPorts(slot: 1) {
-                            Picker("Card 2", selection: opticalFormatSelection(card: 1)) {
+                            Picker("Card 2", selection: opticalFormatSelection(card: 1).appliedAfterMenuCloses()) {
                                 if opticalFormatCard2 == nil {
                                     Text("Unavailable").tag(nil as UInt32?)
                                 }
@@ -1244,7 +1244,7 @@ struct DeviceSettingsView: View {
 
     @ViewBuilder private var namingSection: some View {
         Section("Naming") {
-            Picker("Peripheral Prefix", selection: $peripheralPrefix) {
+            Picker("Peripheral Prefix", selection: $peripheralPrefix.appliedAfterMenuCloses()) {
                 ForEach(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ").map(String.init), id: \.self) { letter in
                     Text(letter).tag(letter)
                 }
@@ -2506,7 +2506,7 @@ struct ConverterUnitRows: View {
             if let current = unit.deviceType, !unit.deviceTypeChoices.isEmpty {
                 Picker("Device Type, port \(unit.port + 1) unit \(unit.address)", selection: Binding(
                     get: { current },
-                    set: { appState.setConverterDeviceType($0, port: unit.port, address: unit.address) })) {
+                    set: { appState.setConverterDeviceType($0, port: unit.port, address: unit.address) }).appliedAfterMenuCloses()) {
                     ForEach(unit.deviceTypeChoices) { Text($0.label).tag($0) }
                 }
                 .maestroHelp("Routing 0x0" + String(unit.routing, radix: 16, uppercase: true)
@@ -2569,6 +2569,12 @@ struct AppSettingsView: View {
                     InfoLabel(title: "Open the most recent setup file at launch",
                               paragraphs: SettingsInfoText.openRecentSetup,
                               // Help's presets and setup files answer is under Routing.
+                              helpSection: .routing, appState: appState)
+                }
+
+                Toggle(isOn: $mutableAppState.hideRoutingNamePrefix) {
+                    InfoLabel(title: "Hide the prefix letter in Input and Output Routing",
+                              paragraphs: SettingsInfoText.hideRoutingPrefix,
                               helpSection: .routing, appState: appState)
                 }
 

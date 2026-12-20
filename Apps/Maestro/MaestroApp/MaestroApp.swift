@@ -75,6 +75,7 @@ struct MaestroApp: App {
         Window("Maestro", id: "main") {
             ContentView()
                 .environment(appState)
+                .environment(\.hidesRoutingNamePrefix, appState.hideRoutingNamePrefix && !appState.unitBOnCard)
                 .environmentObject(updates)
                 .onReceive(updates.$effectiveChannel) { appState.updateChannel = $0 }
                 .environment(diagnostics)

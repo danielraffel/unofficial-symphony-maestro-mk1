@@ -91,14 +91,19 @@ struct ConverterTwoPortTests {
             driver.port2 = try #require(SecondPortState.decode(wire))
             app.applyPortSelection(id: connection.portSelectionID())
             let waiting = try presentation()
-            #expect(waiting.isChecking == (build == 160))
-            #expect(waiting.shownSelection == (build == 160 ? .ports1And2 : .port1))
             #expect(app.thunderboltHardwareChannels == 32)
-            if build == 160 {
+            if build == 160 && reason != .noClock {
+                // A clock on port 2: keep looking, as before.
+                #expect(waiting.isChecking && waiting.shownSelection == .ports1And2)
                 #expect(waiting.statusLine == "Looking for a unit on port 2…")
                 #expect(!waiting.statusIsRefusal && app.portSelection.canChoose)
             } else {
+                // 64 picked here with nothing on port 2 (no clock): back to
+                // 32 with the reason (owner, 2026-12-20).
+                #expect(!waiting.isChecking && waiting.shownSelection == .port1)
+                #expect(connection.portSelectionID() == PortSelection.port1.rawValue)
                 #expect(waiting.statusIsRefusal && app.portSelection.canChoose)
+                if build == 160 { #expect(waiting.statusLine == reason.message) }
             }
             wire[16] = 2
             driver.port2 = try #require(SecondPortState.decode(wire))
@@ -129,6 +134,61 @@ struct ConverterTwoPortTests {
         #expect(app.portSelection.canChoose)
         app.choosePortSelection(.port1)
         #expect(connection.portSelectionID() == PortSelection.port1.rawValue)
+    }
+
+    @Test("64 picked in Maestro with no clock on port 2 goes back to 32 at the first miss, with the reason")
+    func portSearchFirstMissFallsBack() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        driver.port2 = SecondPortState(portCount: 2, search: .idle)
+        app.applyPortSelection(id: connection.portSelectionID())
+        app.choosePortSelection(.ports1And2)
+        #expect(connection.portSelectionID() == PortSelection.ports1And2.rawValue)
+
+        // The driver looks (search pending, no miss yet): keep showing 64.
+        driver.port2 = SecondPortState(portCount: 2, search: .pending)
+        app.applyPortSelection(id: PortSelection.port1.rawValue)
+        #expect(app.portSelection.displayedSelection == .ports1And2)
+
+        // Its first look found no clock: Maestro writes 32.
+        driver.port2 = SecondPortState(portCount: 2, search: .pending, lastMiss: .noClock)
+        app.applyPortSelection(id: PortSelection.port1.rawValue)
+        #expect(connection.portSelectionID() == PortSelection.port1.rawValue)
+        #expect(app.portSelection.displayedSelection == .port1)
+        #expect(app.portSelection.notice == SecondPortState.Miss.noClock.message)
+
+        // The driver ends its search: 32, the reason stays until the next choice.
+        driver.port2 = SecondPortState(portCount: 2, search: .idle)
+        app.applyPortSelection(id: PortSelection.port1.rawValue)
+        #expect(app.portSelection.displayedSelection == .port1 && app.portSelection.canChoose)
+        #expect(app.portSelection.notice == SecondPortState.Miss.noClock.message)
+    }
+
+    @Test("64 picked in Maestro keeps looking when port 2 has a clock but the unit is not ready")
+    func portSearchClockKeepsLooking() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        driver.port2 = SecondPortState(portCount: 2, search: .idle)
+        app.applyPortSelection(id: connection.portSelectionID())
+        app.choosePortSelection(.ports1And2)
+        for miss in [SecondPortState.Miss.linkDown, .noReply] {
+            driver.port2 = SecondPortState(portCount: 2, search: .pending, lastMiss: miss)
+            app.applyPortSelection(id: PortSelection.port1.rawValue)
+            #expect(app.portSelection.displayedSelection == .ports1And2 && !app.portSelection.fallBackDue)
+            #expect(connection.portSelectionID() == PortSelection.ports1And2.rawValue)
+        }
+    }
+
+    @Test("64 already set at connect keeps the driver's long search after a miss")
+    func portSearchInheritedKeepsLooking() throws {
+        let (app, connection, driver, _) = try hardwareState(build: 160)
+        driver.portSelectionOverride = PortSelection.port1.rawValue
+        driver.port2 = SecondPortState(portCount: 2, search: .pending, lastMiss: .noClock)
+        app.applyPortSelection(id: connection.portSelectionID())
+        #expect(app.portSelection.displayedSelection == .ports1And2)
+        #expect(!app.portSelection.fallBackDue)
+        #expect(connection.portSelectionID() == PortSelection.port1.rawValue)  // nothing written
+        #expect(app.portSelection.driverSearching)
     }
 
     @Test("An expired search inherited at launch stays quiet on repeated reads")

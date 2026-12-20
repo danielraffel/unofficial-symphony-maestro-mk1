@@ -1757,6 +1757,10 @@ private struct RackCardRoundingKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// App Settings › "Hide the prefix letter in Input and Output Routing",
+    /// off with two Symphony I/Os (`RoutingGridView`).
+    @Entry var hidesRoutingNamePrefix: Bool = false
+
     var rackCardRounding: RackCardRounding {
         get { self[RackCardRoundingKey.self] }
         set { self[RackCardRoundingKey.self] = newValue }

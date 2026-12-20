@@ -696,6 +696,12 @@ final class AppState: @unchecked Sendable {
     }
     /// Whether idle meter segments show muted zone coloring (green/yellow/red gradient).
     /// Disabled by default — when enabled, unlit segments show a dim version of their zone color.
+    /// App Settings › "Hide the prefix letter in Input and Output Routing"
+    /// (owner, 2026-12-20). Display only, per Mac, off by default.
+    var hideRoutingNamePrefix: Bool = UserDefaults.standard.bool(forKey: "hideRoutingNamePrefix") {
+        didSet { UserDefaults.standard.set(hideRoutingNamePrefix, forKey: "hideRoutingNamePrefix") }
+    }
+
     var showMeterZoneColoring: Bool = UserDefaults.standard.bool(forKey: "meterZoneColoring") {
         didSet { UserDefaults.standard.set(showMeterZoneColoring, forKey: "meterZoneColoring") }
     }
@@ -2505,6 +2511,21 @@ final class AppState: @unchecked Sendable {
             portSelection = model
             print("[Maestro] Port selection: \(model.selection?.name ?? "none")"
                   + (model.notice.map { " (\($0))" } ?? ""))
+        }
+        if portSelection.fallBackDue, let connection {
+            // 64 was picked here with nothing on port 2: back to 32, with the
+            // reason under the picker (owner, 2026-12-20).
+            var fallBack = portSelection
+            let id = fallBack.fallBackTo32Requested()
+            portSelection = fallBack
+            do {
+                try connection.setPortSelection(PortSelection(dataSourceID: id) ?? .port1)
+                print("[Maestro] Port selection: nothing found on port 2, back to 32 channels")
+            } catch {
+                print("[Maestro] Port selection: going back to 32 failed: \(error)")
+                fallBack.writeFailed()
+                portSelection = fallBack
+            }
         }
         if model.driverSearching, let connection {
             schedulePortSearchRead(connection)

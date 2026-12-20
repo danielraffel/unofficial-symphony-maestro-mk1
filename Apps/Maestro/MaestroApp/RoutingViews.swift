@@ -1578,6 +1578,16 @@ struct RoutingGridView: View {
 
     var labelWidth: CGFloat { Self.labelColumnWidth }
 
+    @Environment(\.hidesRoutingNamePrefix) private var hidesNamePrefix
+
+    /// The row names as drawn: without the unit's prefix letter when App
+    /// Settings hides it (`CardLayout.namesWithoutSharedPrefix`). The tooltip
+    /// keeps the full name.
+    private var shownNames: [String] {
+        let names = rowLabels.map(\.name)
+        return hidesNamePrefix ? CardLayout.namesWithoutSharedPrefix(names) : names
+    }
+
     /// A header cell with its top outer corners rounded like the strip racks.
     static func headerShape(leading: Bool, trailing: Bool) -> UnevenRoundedRectangle {
         UnevenRoundedRectangle(topLeadingRadius: leading ? ChannelRackStyle.cornerRadius : 0,
@@ -1683,7 +1693,7 @@ struct RoutingGridView: View {
                         .background(row % 2 == 0 ? RackPalette.gridLabel : RackPalette.gridLabelAlt)
 
                     // Name cell — secondary style. Interior padding keeps width = nameWidth.
-                    Text(row < rowLabels.count ? rowLabels[row].name : "")
+                    Text(row < shownNames.count ? shownNames[row] : "")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
