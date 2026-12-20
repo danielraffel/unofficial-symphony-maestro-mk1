@@ -208,7 +208,7 @@ struct SettingsPagesTests {
         let text = try source("MaestroApp/SettingsViews.swift")
         let view = try declaration("struct AppSettingsView: View {", in: text)
         let titles = try sectionTitles(view)
-        let expected = ["General", "When a Device Connects", "Updates", "Diagnostics & Feedback", "About"]
+        let expected = ["General", "When a Device Connects", "Updates", "Diagnostics", "Feedback & Support", "About"]
         #expect(titles == expected)
         let forms = view.components(separatedBy: "Form {").count - 1
         #expect(forms == 1)
@@ -230,6 +230,18 @@ struct SettingsPagesTests {
         // The Help menu opens the GitHub bug form directly (2026-11-22, no email).
         #expect(app.contains("Button(\"Report a Bug…\") { NSWorkspace.shared.open(appState.reportBugURL) }"))
         #expect(app.contains("Button(\"Discuss on Gearspace…\") { NSWorkspace.shared.open(FeedbackLinks.discussion) }"))
+    }
+
+    @Test("App Settings: one row under Update channel; Gearspace is a button like Report a Bug")
+    func updatesAndFeedbackRows() throws {
+        let settings = try source("MaestroApp/SettingsViews.swift")
+        let channel = try source("MaestroApp/UpdateChannelViews.swift")
+        #expect(!settings.contains("Updates download from the"))
+        #expect(channel.contains("+ \"\\n\" + UpdateChannelCopy.downloadSource"))
+        #expect(channel.contains("static let downloadSource = \"Updates download from the [Unofficial Symphony Maestro GitHub repository](https://github.com/danielraffel/unofficial-symphony-maestro-mk1).\""))
+        #expect(settings.contains("Button(\"Report a Bug ↗\")"))
+        #expect(settings.contains("Button(\"Discuss on Gearspace ↗\") { NSWorkspace.shared.open(FeedbackLinks.discussion) }"))
+        #expect(!settings.contains("Link(\"Discuss on Gearspace"))
     }
 
     @Test("No user-facing text names a retired page")

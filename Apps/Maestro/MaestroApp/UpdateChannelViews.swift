@@ -26,6 +26,9 @@ enum UpdateChannelDialog: Identifiable, Equatable {
 enum UpdateChannelCopy {
     static let pickerHelp = "Stable is recommended. Beta versions are for testers: they arrive earlier and may have bugs."
     static let sessionBusy = "Finish or close the update first."
+    /// Under the picker, after the help line, in the same row (owner,
+    /// 2026-12-19: one row under Update channel, not two).
+    static let downloadSource = "Updates download from the [Unofficial Symphony Maestro GitHub repository](https://github.com/danielraffel/unofficial-symphony-maestro-mk1)."
     static let automaticCheckHelp = "On by default. Turn this off to stop scheduled update checks; Maestro then only connects when you choose Check for Updates or change the update channel."
     static let betaTitle = "Switch to beta updates?"
     static let betaBody = "Beta versions are for testing. They arrive before they are finished, have had less testing, and may have bugs. A beta can replace the ThunderBridge driver."
@@ -105,7 +108,8 @@ struct UpdateChannelSettings: View {
             UpdateChannelSheet(dialog: dialog, stillOnBetaNote: $stillOnBetaNote) { self.dialog = nil }
                 .environmentObject(updates)
         }
-        Text(updates.sessionInProgress ? UpdateChannelCopy.sessionBusy : UpdateChannelCopy.pickerHelp)
+        Text(LocalizedStringKey((updates.sessionInProgress ? UpdateChannelCopy.sessionBusy : UpdateChannelCopy.pickerHelp)
+                                + "\n" + UpdateChannelCopy.downloadSource))
             .font(.caption)
             .foregroundStyle(.secondary)
 

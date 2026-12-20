@@ -7,6 +7,8 @@ Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the T
 ### Changed
 
 - The connection badge in the sidebar fades in whole when it changes, as the status bar does, instead of seeming to unroll from "Connecting…".
+- App Settings › Updates: one line under the update channel, and "Updates are never installed automatically." under the automatic check.
+- App Settings: Diagnostics has its own section, and Report a Bug and Gearspace are under Feedback & Support. Discuss on Gearspace is a button like Report a Bug, and the line under Report a Bug now says that without diagnostics we can't investigate.
 
 ## 0.9.58 (beta)
 

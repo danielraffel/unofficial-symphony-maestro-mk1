@@ -2493,7 +2493,7 @@ private extension ConverterUnit {
 }
 
 /// App Settings — Maestro itself, not the hardware: General, When a Device
-/// Connects, Updates, Diagnostics & Feedback and About. Everything here is
+/// Connects, Updates, Diagnostics, Feedback & Support and About. Everything here is
 /// stored on the Mac; nothing on this page reads or writes the Symphony I/O.
 struct AppSettingsView: View {
     @Environment(AppState.self) private var appState
@@ -2567,32 +2567,37 @@ struct AppSettingsView: View {
             }
 
             Section("Updates") {
-                Toggle("Automatically check for updates", isOn: $updates.automaticallyChecksForUpdates)
+                Toggle(isOn: $updates.automaticallyChecksForUpdates) {
+                    Text("Automatically check for updates")
+                    Text("Updates are never installed automatically.")
+                }
                     .maestroHelp(UpdateChannelCopy.automaticCheckHelp)
                     .unredacted()
                 Button("Check for Updates…", action: updates.checkForUpdates)
                     .disabled(!updates.canCheckForUpdates)
                     .unredacted()
                 UpdateChannelSettings()
-                Text("Updates download from the [Unofficial Symphony Maestro GitHub repository](https://github.com/danielraffel/unofficial-symphony-maestro-mk1). Installing an update may briefly interrupt audio and require an administrator password. Updates are never installed automatically.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Section("Diagnostics & Feedback") {
-                // Diagnostics is offered on Stable and Beta
-                // (DiagnosticsAvailability.showOnStable).
-                if appState.controlOnlySimulation == nil, DiagnosticsAvailability.showsSwitch(betaChannel: updates.effectiveChannel == .beta,
-                                                       recording: diagnostics.isRecording) {
+            // Diagnostics is offered on Stable and Beta
+            // (DiagnosticsAvailability.showOnStable). Its own section: a
+            // setting, where Feedback & Support holds ways to reach people
+            // (owner, 2026-12-19). Left out, not shown empty, when hidden.
+            if appState.controlOnlySimulation == nil, DiagnosticsAvailability.showsSwitch(betaChannel: updates.effectiveChannel == .beta,
+                                                   recording: diagnostics.isRecording) {
+                Section("Diagnostics") {
                     DiagnosticsSettingsRow()
                         .unredacted()
                 }
+            }
+
+            Section("Feedback & Support") {
                 // One row each, so the form draws a separator between them.
                 VStack(alignment: .leading, spacing: 4) {
                     Button("Report a Bug ↗") { NSWorkspace.shared.open(appState.reportBugURL) }
                         .maestroHelp("Open a new issue in the project's GitHub repository in your browser.")
                     HStack(spacing: 4) {
-                        Text("Then send diagnostics with the issue link, so we can investigate.")
+                        Text("Enable diagnostics, reproduce the problem and share it. Without it, we can't investigate.")
                             .foregroundStyle(.secondary)
                         SeeHelpLink(section: .feedback, appState: appState, popover: .constant(false))
                     }
@@ -2600,7 +2605,7 @@ struct AppSettingsView: View {
                 }
                 .unredacted()
                 VStack(alignment: .leading, spacing: 4) {
-                    Link("Discuss on Gearspace ↗", destination: FeedbackLinks.discussion)
+                    Button("Discuss on Gearspace ↗") { NSWorkspace.shared.open(FeedbackLinks.discussion) }
                         .maestroHelp("Open the Symphony I/O thread on Gearspace in your browser to ask questions and share tips.")
                     Text("Community support from fellow Apogee users.")
                         .font(.caption)

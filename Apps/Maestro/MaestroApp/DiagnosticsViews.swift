@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Where the Diagnostics switch appears in App Settings › Diagnostics & Feedback.
+/// Where the Diagnostics switch appears in App Settings › Diagnostics.
 ///
 /// Decision (2026-11-21): shown on Stable and Beta, so every bug report can
 /// come with diagnostics. (It was Beta only from 2026-11-18 until 0.9.21.)
@@ -37,7 +37,7 @@ enum DiagnosticsCopy {
     }
 }
 
-/// App Settings › Diagnostics & Feedback: the on/off switch.
+/// App Settings › Diagnostics: the on/off switch.
 struct DiagnosticsSettingsRow: View {
     @Environment(DiagnosticsRecorder.self) private var diagnostics
     @State private var askConsent = false
