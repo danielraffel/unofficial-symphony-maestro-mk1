@@ -6,6 +6,7 @@ A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe
 
 ### Changes that may affect your setup
 
+- **The update replaces the ThunderBridge and PCIe driver (0.11.23, build 169).** After installing, unplug the ThunderBridge and plug it in again, or restart the Mac, so the new driver is the one running.
 - **ThunderBridge and PCIe: audio comes back about a quarter of a second later after the Mac wakes.** The driver now waits until the card has answered twice, 250 ms apart, before it talks to it again.
 
 ### Fixed
