@@ -466,10 +466,31 @@ if $USE_REF; then
                 rm -f "$f"
             done
         fi
-        if compgen -G "$TMP/ref/p1-*.trace" > /dev/null; then
-            compare_dir 'p1-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+        # Panic 2026-12-19: a resume from a BAR-access suspend (every wake)
+        # needs a second config-space answer kResumeConfirmMs later. Against a
+        # base without it, each resume is exactly "S 250", "CR32 0x00 ..",
+        # "CR16 0x04 .." inserted before the IntStatus clear; those four-line
+        # groups are reduced to the clear and everything else stays exact.
+        # The goldens above are compared unfiltered.
+        WORK_CMP="$TMP/work"
+        if ! grep -q 'kResumeConfirmMs' "$TMP/ref-src/Drivers/Thunderbolt/Source/SymphonyThunderbridge.cpp" \
+           && grep -q 'kResumeConfirmMs = 250' "$TB_DIR/Source/SymphonyThunderbridge.cpp"; then
+            WORK_CMP="$TMP/work-resume-confirm"
+            mkdir -p "$WORK_CMP"
+            for f in "$TMP/work"/p1-*.trace "$TMP/work"/p2-*.trace; do
+                awk '{ l[NR] = $0 } END {
+                    for (i = 1; i <= NR; i++) {
+                        if (i + 3 <= NR && l[i] == "S 250" && l[i+1] ~ /^CR32 0x00 0x[0-9a-f]+$/ &&
+                            l[i+2] ~ /^CR16 0x04 0x[0-9a-f]+$/ && l[i+3] == "W 0x000008 0xffffffff") { i += 2; continue }
+                        print l[i]
+                    } }' "$f" > "$WORK_CMP/$(basename "$f")"
+            done
+            echo "[trace] note: resume confirmation probes (S 250 + config read) removed for the $BASE_REF comparison"
         fi
-        compare_dir 'p2-*.trace' "$TMP/ref" "$TMP/work" "driver source at $BASE_REF" || status=1
+        if compgen -G "$TMP/ref/p1-*.trace" > /dev/null; then
+            compare_dir 'p1-*.trace' "$TMP/ref" "$WORK_CMP" "driver source at $BASE_REF" || status=1
+        fi
+        compare_dir 'p2-*.trace' "$TMP/ref" "$WORK_CMP" "driver source at $BASE_REF" || status=1
     else
         echo "[trace] note: base ref '$BASE_REF' not available; compared with golden files only"
     fi

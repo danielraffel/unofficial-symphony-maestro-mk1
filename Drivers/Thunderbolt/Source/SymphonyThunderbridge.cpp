@@ -771,11 +771,16 @@ static void WriteRegister(IOPCIDevice *dev, uint8_t memIndex,
 // silently zeroes any field where the set value overlaps the clear mask. This
 // affects DDS rate, clock source, frame size, and DMA channel count — all get
 // written as 0 in the legacy code. Fixing the order here ensures correct values.
+static bool EndpointGoneAfterAllOnes(IOPCIDevice *dev, uint32_t value,
+                                     SymphonyThunderbridge_IVars *ivars = nullptr);   // below
+
 static void ModifyRegister(IOPCIDevice *dev, uint8_t memIndex,
                            uint64_t offset, uint32_t setBits, uint32_t clearBits)
 {
     uint32_t val = 0;
     dev->MemoryRead32(memIndex, offset, &val);
+    // 2026-12-19: never write back what a vanished endpoint returned.
+    if (EndpointGoneAfterAllOnes(dev, val)) return;
     val &= ~clearBits;
     val |= setBits;
     dev->MemoryWrite32(memIndex, offset, val);
@@ -808,12 +813,19 @@ static bool PCIEndpointPresent(IOPCIDevice *dev)
     return (cmd & 0x0002) != 0;   // Memory Space Enable
 }
 
+// 2026-12-19: the gap between the two config-space answers HardwareReachable
+// needs before it lifts a suspend (see there). 250 ms: well inside the
+// up-time of the 4-5 s flap seen that day, long enough to see a tunnel that
+// drops right after it comes back, and short against a wake's audio restart.
+static constexpr unsigned kResumeConfirmMs = 250;
+
 // True when BAR access is allowed right now. Maintains hwSuspended: sets it
 // when the provider is powering down or the endpoint has stopped answering,
 // clears it once the endpoint answers again with the provider on — so a wake
 // whose SetPowerState(On) arrived before the tunnel came back self-heals on
-// the next probe. Costs two kernel round-trips; never call it from the IRQ
-// queue (that path reads hwSuspended only).
+// the next probe. Costs two kernel round-trips (a resume: four, and
+// kResumeConfirmMs of sleep); never call it from the IRQ queue (that path
+// reads hwSuspended only).
 static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars)
 {
     if (!ivars || !ivars->pciDevice) return false;
@@ -829,6 +841,23 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars)
         return false;
     }
     if (__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE)) {
+        // Panic 2026-12-19 (LLC bus error on an NC write, our dext's thread,
+        // seconds after a wake while macOS logged "unplug on primary lane"
+        // every 4-5 s): one config answer is not proof the tunnel will stay.
+        // Resume only when the endpoint answers twice, kResumeConfirmMs apart,
+        // with nothing powering down or stopping in between. The wait is on
+        // the caller's queue (default, xlinkQueue or the control thread);
+        // the IRQ queue never comes here and keeps reading the flag only.
+        IOSleep(kResumeConfirmMs);
+        if (__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE))
+            return false;
+        if (!PCIEndpointPresent(ivars->pciDevice)) {
+            ivars->suspendedByProbe = true;
+            STLOG("Endpoint answered, then not %u ms later — BAR access stays suspended",
+                  kResumeConfirmMs);
+            return false;
+        }
         __atomic_store_n(&ivars->hwSuspended, false, __ATOMIC_SEQ_CST);
         // Dekker check (review item 1): SetPowerState(Off) may have stored
         // providerPowerOff=true, hwSuspended=true between our load at the top and
@@ -862,6 +891,17 @@ static bool HardwareReachable(SymphonyThunderbridge_IVars *ivars)
 #define SYMPHONY_PORT_SEARCH_NOW_NS() clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
 #endif
 
+// 2026-12-19: true once a probe on any queue (or an all-ones read) found the
+// endpoint gone and suspended BAR access; flags only, no bus access. Every
+// step of a transaction already under way stops on it. A power-down alone is
+// not this: SetPowerState(Off) drains xlinkQueue with the provider still on
+// and lets work in flight finish, as before.
+static bool EndpointFoundGone(SymphonyThunderbridge_IVars *ivars)
+{
+    return __atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&ivars->providerPowerOff, __ATOMIC_ACQUIRE);
+}
+
 // Admission check for every block on the serial xlinkQueue (and the rate
 // transaction) that touches the card. Replaces the former
 // txShutdown/stopping/pciDevice triple with the same checks plus reachability.
@@ -879,6 +919,7 @@ static bool XLinkTxAdmissible(SymphonyThunderbridge_IVars *ivars, bool probeEndp
     // register sequence remains byte-for-byte unchanged.
     if (!probeEndpoint && ivars->port2SearchProbing &&
         SYMPHONY_PORT_SEARCH_NOW_NS() >= ivars->port2SearchDeadline) return false;
+    if (!probeEndpoint && EndpointFoundGone(ivars)) return false;   // 2026-12-19
     if (!probeEndpoint) return !ivars->recoveringConverterPort ||
         (!ivars->converterRecoveryAborted &&
          !__atomic_load_n(&ivars->hwSuspended, __ATOMIC_ACQUIRE) &&
@@ -909,6 +950,28 @@ static bool SleepDuringEnumeration(SymphonyThunderbridge_IVars *ivars, unsigned 
         !(status & kXLinkDataDownCurrent)) return true;
     ivars->converterRecoveryAborted = true;
     return false;
+}
+
+// Panic 2026-12-19 (an NC write to a ThunderBridge whose tunnel was gone) and
+// the rate change at 17:50 the same day (the link went at 12.446 and
+// WaitForLock kept loading and writing the BAR until 13.457): a BAR load that
+// returns all-ones can be the endpoint gone. Before anything is written back
+// or polled again, ask config space. True when the endpoint is not there; then
+// BAR access is suspended exactly as a failed HardwareReachable probe does
+// (ivars may be null on the older helpers: the caller only stops). Costs a
+// config read only on that abnormal value, so normal traces are unchanged.
+// Never from the IRQ queue (it reads flags only).
+static bool EndpointGoneAfterAllOnes(IOPCIDevice *dev, uint32_t value,
+                                     SymphonyThunderbridge_IVars *ivars)
+{
+    if (value != 0xFFFFFFFFu) return false;
+    if (dev && PCIEndpointPresent(dev)) return false;
+    if (ivars) {
+        ivars->suspendedByProbe = true;
+        if (!__atomic_exchange_n(&ivars->hwSuspended, true, __ATOMIC_ACQ_REL))
+            STLOG("BAR read returned all-ones and config space does not answer — BAR access suspended");
+    }
+    return true;
 }
 
 // Stop()-time variant: 'stopping' is already set, so ask only whether the
@@ -1256,6 +1319,8 @@ static bool SendXLinkCommandOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t txRe
         if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
         uint32_t txReg = 0;
         dev->MemoryRead32(memIndex, txRegister, &txReg);
+        // 2026-12-19: all-ones reads as "busy"; a gone endpoint is not polled on.
+        if (EndpointGoneAfterAllOnes(dev, txReg, ivars)) return false;
         if (!(txReg & kXLinkCmdBusyBit))
             goto send;
         if (msgByte) {
@@ -1802,12 +1867,17 @@ static uint32_t SampleRateToDDS(double rate)
 // 2977-2988). A Symphony I/O clocks the bus, so the original runs with DDS off.
 // On the ThunderBridge these bits do not hold (GCSR reads back without them), so
 // it keeps this driver's behaviour; on the PCIe card they hold.
-static void SetDDSSampleRate(IOPCIDevice *dev, uint8_t memIndex, double rate, bool legacyPCIe = false)
+static void SetDDSSampleRate(IOPCIDevice *dev, uint8_t memIndex, double rate, bool legacyPCIe = false,
+                             SymphonyThunderbridge_IVars *goneIvars = nullptr)
 {
     uint32_t ddsValue = legacyPCIe ? kGCSR_DDS_Off : SampleRateToDDS(rate);
     // Must use explicit RMW to re-assert write-only DMA channel count bits
     uint32_t gcsr = 0;
     ReadRegister(dev, memIndex, kRegGCSR, &gcsr);
+    if (EndpointGoneAfterAllOnes(dev, gcsr, goneIvars)) {   // 2026-12-19: nothing written to a gone endpoint
+        STERR("DDS rate %.0f Hz not set: endpoint gone (GCSR all-ones)", rate);
+        return;
+    }
     gcsr &= ~(kGCSR_DDSMask | kGCSR_DMAMask);  // Clear DDS + DMA fields
     gcsr |= ddsValue;                            // Set new DDS rate
     gcsr |= (kGCSR_DMAOutSize32 | kGCSR_DMAInSize32);  // Re-assert DMA ch count
@@ -1841,8 +1911,11 @@ static void PulseFrameSyncLegacyPCIe(IOPCIDevice *dev, uint8_t memIndex, const c
 // Returns true if 250ms of clean (no-slip) samples observed.
 // statusRegister is kRegXLink1Status, or kRegXLink2Status in the two-port
 // experiment only (port-2 rate change).
+// goneIvars: where an all-ones status that config space confirms is recorded
+// when ivars is null (ChangeSampleRate's calls keep their admission checks off).
 static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusRegister,
-                          int timeoutMs, SymphonyThunderbridge_IVars *ivars = nullptr)
+                          int timeoutMs, SymphonyThunderbridge_IVars *ivars = nullptr,
+                          SymphonyThunderbridge_IVars *goneIvars = nullptr)
 {
     int maxPasses = timeoutMs / 250;
     if (maxPasses < 1) maxPasses = 1;
@@ -1857,6 +1930,14 @@ static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusReg
             uint32_t status = 0;
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             ReadRegister(dev, memIndex, statusRegister, &status);
+            // 2026-12-19: all-ones has the slip bit set too; on a gone endpoint
+            // the clear below would be a write to it, every 50 ms until the
+            // timeout. Stop at the first such read instead.
+            if (EndpointGoneAfterAllOnes(dev, status, ivars ? ivars : goneIvars)) {
+                STERR("WaitForLock(port %d): endpoint gone (status all-ones, no config answer)",
+                      statusRegister == kRegXLink1Status ? 1 : 2);
+                return false;
+            }
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
                 if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
@@ -1875,20 +1956,23 @@ static bool WaitForLockOn(IOPCIDevice *dev, uint8_t memIndex, uint64_t statusReg
 
 // Port 1. Everything the driver did before the two-port experiment.
 static bool WaitForLock(IOPCIDevice *dev, uint8_t memIndex, int timeoutMs,
-                        SymphonyThunderbridge_IVars *ivars = nullptr)
+                        SymphonyThunderbridge_IVars *ivars = nullptr,
+                        SymphonyThunderbridge_IVars *goneIvars = nullptr)
 {
-    return WaitForLockOn(dev, memIndex, kRegXLink1Status, timeoutMs, ivars);
+    return WaitForLockOn(dev, memIndex, kRegXLink1Status, timeoutMs, ivars, goneIvars);
 }
 
 // Read the actual detected clock rate from the XLink Clocking register.
 // Returns the detected rate in Hz, or 0 if no clock / unrecognized.
 // Legacy: XLink.cpp:2763 — reads SM_REG_XLINK_CLOCKING, decodes SR1 bits.
 static uint32_t GetActualClockRate(IOPCIDevice *dev, uint8_t memIndex,
-                                   SymphonyThunderbridge_IVars *ivars = nullptr)
+                                   SymphonyThunderbridge_IVars *ivars = nullptr,
+                                   bool *outAllOnes = nullptr)
 {
     if (ivars && !XLinkTxAdmissible(ivars, false)) return 0;
     uint32_t clockReg = 0;
     ReadRegister(dev, memIndex, kRegXLinkClocking, &clockReg);
+    if (outAllOnes) *outAllOnes = clockReg == 0xFFFFFFFFu;
 
     // Check if RX1 clock is present
     if (!(clockReg & kXLinkRX1ClockDetect))
@@ -1988,7 +2072,7 @@ static void Port2RateBefore(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_
         return;
     }
     p2->clock = true;
-    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs)) {
+    if (!WaitForLockOn(dev, mi, kRegXLink2Status, kPort2LockRateChangeMs, nullptr, p2->ivars)) {
         STERR("ChangeSampleRate: port 2 data link slipping before the change — "
               "port 2 will be told after port 1 instead");
         return;
@@ -2066,9 +2150,12 @@ static void Port2RateAfter(IOPCIDevice *dev, uint8_t mi, double newRate, uint8_t
 // later lock/verify failure leaves DDS and XLink both at newRate = consistent). The
 // caller uses this to decide whether to roll DDS back to the old rate on failure.
 // port2 (EXPERIMENT): null with one port, and then nothing below touches port 2.
+// goneIvars (2026-12-19): only where an endpoint found gone in a poll is
+// recorded (hwSuspended); the steps keep their admission checks as before.
 static bool ChangeSampleRate(IOPCIDevice *dev, uint8_t memIndex, double newRate,
                              bool *outCommandIssued, Port2RateChange *port2 = nullptr,
-                             bool legacyPCIe = false)
+                             bool legacyPCIe = false,
+                             SymphonyThunderbridge_IVars *goneIvars = nullptr)
 {
     if (outCommandIssued) *outCommandIssued = false;
 
@@ -2083,7 +2170,8 @@ static bool ChangeSampleRate(IOPCIDevice *dev, uint8_t memIndex, double newRate,
     // 0. Set DDS rate FIRST (legacy: SetDDSSampleRate before SetSampleRate)
     // The DDS provides the FPGA's internal clock reference and must match the
     // sample rate for the FPGA's TDM timing to align with the XLink data.
-    SetDDSSampleRate(dev, memIndex, newRate, legacyPCIe);
+    SetDDSSampleRate(dev, memIndex, newRate, legacyPCIe, goneIvars);
+    if (goneIvars && EndpointFoundGone(goneIvars)) return false;   // 2026-12-19: command not issued
 
     // EXPERIMENT: the original told port 2 first (XLink.cpp:991-1012).
     if (port2) Port2RateBefore(dev, memIndex, newRate, rateCode, port2);
@@ -2115,7 +2203,7 @@ static bool ChangeSampleRate(IOPCIDevice *dev, uint8_t memIndex, double newRate,
     // rate change, so we keep the full legacy 5000ms budget. WaitForLock returns as soon
     // as it observes one clean 250ms pass — the timeout is only the failure ceiling — so
     // the common (locks quickly) path still returns after ~250ms regardless.
-    if (!WaitForLock(dev, memIndex, 5000)) {
+    if (!WaitForLock(dev, memIndex, 5000, nullptr, goneIvars)) {
         STERR("ChangeSampleRate: WaitForLock TIMEOUT after rate command");
         return false;
     }
@@ -2133,7 +2221,14 @@ static bool ChangeSampleRate(IOPCIDevice *dev, uint8_t memIndex, double newRate,
     uint32_t expectedRate = (uint32_t)newRate;
     bool rateMatched = false;
     for (int i = 0; i < 100; i++) {  // 100 × 10ms = 1 second max
-        uint32_t actualRate = GetActualClockRate(dev, memIndex);
+        bool allOnes = false;
+        uint32_t actualRate = GetActualClockRate(dev, memIndex, nullptr, &allOnes);
+        // 2026-12-19: a gone endpoint reads all-ones (rate 0); do not poll it
+        // for the rest of the second.
+        if (allOnes && EndpointGoneAfterAllOnes(dev, 0xFFFFFFFFu, goneIvars)) {
+            STERR("ChangeSampleRate: endpoint gone during the rate check");
+            return false;
+        }
         if (actualRate == expectedRate) {
             rateMatched = true;
             STLOG("ChangeSampleRate: rate verified — actual=%u Hz (after %d ms)",
@@ -2157,7 +2252,7 @@ static bool ChangeSampleRate(IOPCIDevice *dev, uint8_t memIndex, double newRate,
     // an unstable clock. WaitForLock returns as soon as it observes one clean 250ms
     // pass, so the common case still returns quickly; the 5000ms ceiling is only the
     // failure bound (kept for 4x PLL settling margin, same rationale as step 2).
-    if (!WaitForLock(dev, memIndex, 5000)) {
+    if (!WaitForLock(dev, memIndex, 5000, nullptr, goneIvars)) {
         STERR("ChangeSampleRate: final stability lock FAILED (FATAL)");
         return false;
     }
@@ -2814,6 +2909,12 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
     //   5. Set sample rate + WaitForLock
     //   6. Unmute
 
+    // 2026-12-19: in a recovery this follows the entry probe by a card
+    // re-init (about 1,100 writes); stop if BAR access was suspended since.
+    if (EndpointFoundGone(ivars)) {
+        STLOG("XLink bus init: endpoint gone — not started");
+        return false;
+    }
     // 12a. Clear status registers + reset
     WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1Status, 0xFFFFFFFF);
     WriteRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1TX, kXLinkResetCmd);
@@ -2839,6 +2940,11 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         if (rxClockDetected)
             break;
         IOSleep(50);
+    }
+    // 2026-12-19: all-ones has the clock and rate bits set; it is not a unit.
+    if (EndpointGoneAfterAllOnes(ivars->pciDevice, xlinkClk, ivars)) {
+        STLOG("XLink bus init: endpoint gone (XLinkClocking all-ones)");
+        return false;
     }
     bool sampleRateDetected = (xlinkClk & kXLinkSR1Mask) != 0;
     STLOG("XLink clock detect: reg=0x%08x, RX1_clock=%u, SR_bits=0x%02x",
@@ -2891,6 +2997,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             uint32_t status = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex,
                          kRegXLink1Status, &status);
+            if (EndpointGoneAfterAllOnes(ivars->pciDevice, status, ivars)) return false;   // 2026-12-19
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
                 // Clear the sticky bit and retry
@@ -2953,6 +3060,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             uint32_t status = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex,
                          kRegXLink1Status, &status);
+            if (EndpointGoneAfterAllOnes(ivars->pciDevice, status, ivars)) return false;   // 2026-12-19
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
@@ -2997,6 +3105,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
             uint32_t status = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex,
                          kRegXLink1Status, &status);
+            if (EndpointGoneAfterAllOnes(ivars->pciDevice, status, ivars)) return false;   // 2026-12-19
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
@@ -3975,6 +4084,7 @@ static bool WaitForPort2Lock(IOPCIDevice *dev, uint8_t mi, int timeoutMs,
             uint32_t status = 0;
             if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
             ReadRegister(dev, mi, kRegXLink2Status, &status);
+            if (EndpointGoneAfterAllOnes(dev, status, ivars)) return false;   // 2026-12-19
             if (status & kXLinkDataSlipSticky) {
                 slipFree = false;
                 if (ivars && !XLinkTxAdmissible(ivars, false)) return false;
@@ -6401,7 +6511,15 @@ static void RunLinkRecoveryOnQueue(SymphonyThunderbridge_IVars *ivars, SymphonyT
     bool cardReprogrammed = false;
     {
         uint32_t gcsr = 0;
-        if (CardLostConfiguration(ivars, &gcsr)) {
+        const bool lost = CardLostConfiguration(ivars, &gcsr);
+        // 2026-12-19: all-ones is "not a reset" to CardLostConfiguration, but
+        // the bus init below starts with writes. Stop if the endpoint is gone.
+        if (!lost && EndpointGoneAfterAllOnes(ivars->pciDevice, gcsr, ivars)) {
+            STLOG("Link recovery: endpoint gone (GCSR all-ones) — not re-initializing");
+            __atomic_store_n(&ivars->linkRecoveryInFlight, false, __ATOMIC_RELEASE);
+            return;
+        }
+        if (lost) {
             // Drop the converter solos before reprogramming can restart DMA.
             const bool converters = (__atomic_load_n(&ivars->convFlags, __ATOMIC_ACQUIRE)
                                      & kSymphonyConvPort2Converters) != 0;
@@ -6894,6 +7012,15 @@ void IMPL(SymphonyThunderbridge, LinkWatchTimerOccurred)
             uint32_t xs = 0;
             ReadRegister(ivars->pciDevice, ivars->barMemoryIndex, kRegXLink1Status, &xs);
             ivars->lastWatchXlinkStatus = xs;
+            // 2026-12-19: gone between the clocking read and this one. Suspend
+            // as the clocking read does, rather than revalidating or queueing
+            // a recovery that would write to it.
+            if (xs == 0xFFFFFFFFu) {
+                ivars->suspendedByProbe = true;
+                __atomic_store_n(&ivars->hwSuspended, true, __ATOMIC_RELEASE);
+                STLOG("Link watch: XLink1Status read returned all-ones — BAR access suspended");
+                break;
+            }
             if (xs != 0xFFFFFFFFu && (xs & kDownStickyMask) != 0) {
                 STLOG("Link watch: XLink down-sticky bits set (status=0x%08x) — the Symphony link "
                       "dropped between samples; re-locking", xs);
@@ -8249,6 +8376,16 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
         ivars->pciDevice->ConfigurationRead16(0x04, &cmdReg);
         STLOG("PCI Command register before: 0x%04x (MemSpace=%u, BusMaster=%u)",
               cmdReg, (cmdReg >> 1) & 1, (cmdReg >> 2) & 1);
+        // 2026-12-19: a re-match on a flapping tunnel can lose the endpoint
+        // between the identity read and this one; the quiesce below writes
+        // the BAR straight away.
+        if (cmdReg == 0xFFFF) {
+            STERR("PCI Command register unreadable (0xFFFF) — endpoint gone, not starting");
+            ivars->pciDevice->Close(this, 0);
+            OSSafeReleaseNULL(ivars->pciDevice);
+            Stop(provider, SUPERDISPATCH);
+            return kIOReturnNoDevice;
+        }
 
         uint16_t needed = cmdReg | 0x0006; // bit1=MemSpace, bit2=BusMaster
         if (needed != cmdReg) {
@@ -8284,12 +8421,14 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
             uint32_t gcsr = 0;
             ivars->pciDevice->MemoryRead32(tmpMemIdx, kRegGCSR, &gcsr);
             gcsr &= ~kGCSR_DMAEnableMask;
-            ivars->pciDevice->MemoryWrite32(tmpMemIdx, kRegGCSR, gcsr);
+            if (!EndpointGoneAfterAllOnes(ivars->pciDevice, gcsr | kGCSR_DMAEnableMask))   // 2026-12-19
+                ivars->pciDevice->MemoryWrite32(tmpMemIdx, kRegGCSR, gcsr);
             // Disable DMA enable bits in GCSR2 (Port 2)
             uint32_t gcsr2 = 0;
             ivars->pciDevice->MemoryRead32(tmpMemIdx, kRegGCSR2, &gcsr2);
             gcsr2 &= ~kGCSR2_DMAEnableMask;
-            ivars->pciDevice->MemoryWrite32(tmpMemIdx, kRegGCSR2, gcsr2);
+            if (!EndpointGoneAfterAllOnes(ivars->pciDevice, gcsr2 | kGCSR2_DMAEnableMask))   // 2026-12-19
+                ivars->pciDevice->MemoryWrite32(tmpMemIdx, kRegGCSR2, gcsr2);
             IOSleep(5);  // Let FPGA settle
             STLOG("Start: FPGA quiesced (DMA+IRQ disabled — dirty-state protection)");
         }
@@ -8332,6 +8471,14 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
                      kRegScratch, &scratchValue);
         if (scratchValue == kScratchTestPattern) {
             scratchOK = true;
+        }
+        // 2026-12-19: not 100 more writes to an endpoint that has gone.
+        if (!scratchOK && EndpointGoneAfterAllOnes(ivars->pciDevice, scratchValue)) {
+            STERR("Scratch register test: endpoint gone (all-ones, no config answer) — not starting");
+            ivars->pciDevice->Close(this, 0);
+            OSSafeReleaseNULL(ivars->pciDevice);
+            Stop(provider, SUPERDISPATCH);
+            return kIOReturnNoDevice;
         }
         nTimeout--;
     }
@@ -10388,6 +10535,16 @@ void IMPL(SymphonyThunderbridge, InterruptOccurred)
     // audio wrap represented by `count`.
     const bool hasAudioWrap = (intStatusAck & kInt_A2HWrap) != 0;
 
+    // 2026-12-19: all-ones is not a status this FPGA reports; it is what a
+    // load from a gone endpoint can return. Do not write the clear to it.
+    // Flags only (no config probe on this queue): the link watch's
+    // HardwareReachable decides, with its two-probe resume.
+    if (intStatusAck == 0xFFFFFFFFu) {
+        ivars->suspendedByProbe = true;
+        __atomic_store_n(&ivars->hwSuspended, true, __ATOMIC_RELEASE);
+        return;
+    }
+
     // Clear all interrupt status bits (legacy clears with 0xFFFFFFFF)
     WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
                   kRegIntStatus, 0xFFFFFFFF);
@@ -10647,7 +10804,7 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
         Port2RateChange *port2 = Port2TakesRateChanges(ivars) ? &port2Rate : nullptr;
         rateOk = ChangeSampleRate(ivars->pciDevice,
                                   ivars->barMemoryIndex, requestedRate, &cmdIssued,
-                                  port2, ivars->isLegacyPCIe2100);
+                                  port2, ivars->isLegacyPCIe2100, ivars);
         if (port2)
             FinishPort2RateChange(ivars, requestedRate, oldXlinkRate, cmdIssued, port2Rate);
         // Stage 2: port 1 changed rate but port 2 did not follow while it
@@ -10691,12 +10848,23 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
         // Either way the device is muted/stopped/offline until the next StartDevice
         // performs a full clean reconfiguration.
         if (!rateOk) {
-            if (!cmdIssued) {
+            // 2026-12-19: not when a poll above found the endpoint gone.
+            if (!cmdIssued && !EndpointFoundGone(ivars)) {
                 SetDDSSampleRate(ivars->pciDevice, ivars->barMemoryIndex, oldXlinkRate,
                                  ivars->isLegacyPCIe2100);
             }
             STERR("StartDevice: rate change FAILED (cmdIssued=%d) — DMA stopped, outputs "
                   "muted, DDS+XLink consistent (offline pending reinit)", cmdIssued);
+            return;
+        }
+
+        // 2026-12-19: ChangeSampleRate polls for up to ~11 s after the entry
+        // probe; if another queue's probe found the endpoint gone meanwhile,
+        // leave the card muted and stopped (as a stop does).
+        if (EndpointFoundGone(ivars)) {
+            aborted = true;
+            STERR("StartDevice: endpoint gone during the rate change — "
+                  "leaving DMA stopped + muted");
             return;
         }
 
@@ -10810,9 +10978,9 @@ static kern_return_t ApplyRequestedSampleRate(SymphonyThunderbridge_IVars *ivars
         // already be true (ChangeSampleRate succeeded), but 'aborted' is checked
         // first by the caller and returns offline.
         if (__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) ||
-            !ivars->pciDevice) {
+            !ivars->pciDevice || EndpointFoundGone(ivars)) {
             aborted = true;
-            STERR("StartDevice: stop began during rate change — leaving DMA "
+            STERR("StartDevice: stop began (or endpoint gone) during rate change — leaving DMA "
                   "stopped + muted for teardown");
             return;
         }
@@ -11049,6 +11217,7 @@ kern_return_t SymphonyThunderbridge::StartDevice(
         ivars->xlinkQueue->DispatchSync(^{
             IOPCIDevice *dev = ivars->pciDevice;
             if (!dev || __atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE)) return;
+            if (EndpointFoundGone(ivars)) return;   // 2026-12-19: suspended since the probe
             const uint8_t mi = ivars->barMemoryIndex;
             uint32_t cha1 = 0, cha2 = 0;
             ReadRegister(dev, mi, kRegA2HCHA, &cha1);
@@ -11605,10 +11774,17 @@ kern_return_t IMPL(SymphonyThunderbridge, SetPowerState)
     if (ivars) {
         if (!on) {
             // A3: silence the card mixers while the card can still be reached.
-            if (!__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) && ivars->xlinkQueue &&
-                HardwareReachable(ivars)) {
-                ivars->xlinkQueue->DispatchSync(^{ SilenceCardMixersForSleep(ivars); });
-                STLOG("SetPowerState: card mixers silenced for sleep");
+            // 2026-12-19: the presence probe runs inside the block, after any
+            // queued XLink work (a rate change or recovery can be seconds long),
+            // not before it, so the 1024 writes follow it directly.
+            if (!__atomic_load_n(&ivars->stopping, __ATOMIC_ACQUIRE) && ivars->xlinkQueue) {
+                __block bool silenced = false;
+                ivars->xlinkQueue->DispatchSync(^{
+                    if (!HardwareReachable(ivars)) return;
+                    SilenceCardMixersForSleep(ivars);
+                    silenced = true;
+                });
+                if (silenced) STLOG("SetPowerState: card mixers silenced for sleep");
             }
             // SEQ_CST pairs with the Dekker re-check in HardwareReachable().
             __atomic_store_n(&ivars->linkState, kLinkStateRecovering, __ATOMIC_RELEASE);
@@ -11913,6 +12089,9 @@ static void SilenceCardMixersForSleep(SymphonyThunderbridge_IVars *ivars)
 static void RestoreCardMixersAfterSleep(SymphonyThunderbridge_IVars *ivars)
 {
     if (!ivars->mixersSilencedForSleep || !ivars->pciDevice) return;
+    // 2026-12-19: a separate block from the tick's probe; if BAR access was
+    // suspended since, leave the flag set for the next clean tick.
+    if (EndpointFoundGone(ivars)) return;
     ivars->mixersSilencedForSleep = false;
     for (uint16_t mixerID = 1; mixerID <= 2; mixerID++) {
         if (ivars->mixerStateValid[mixerID - 1]) {

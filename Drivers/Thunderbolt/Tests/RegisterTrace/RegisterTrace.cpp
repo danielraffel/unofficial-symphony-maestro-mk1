@@ -7741,6 +7741,175 @@ static void RunXLinkTiming()
 }
 #endif
 
+// ── Endpoint gone mid-transaction and flapping after a wake (2026-12-19) ─────
+// The kernel panic of 2026-12-19 was a BAR write (NC Write, LLC bus error)
+// from this dext seconds after a wake while the Thunderbolt link flapped; at
+// 17:50 the same day the link vanished in a rate change and WaitForLock kept
+// polling and clearing the status register for a second. These checks do not
+// record traces: the fake card returns all-ones for every load and config read
+// while it is absent and records every access.
+static bool IsBarAccess(const std::string &l)
+{
+    return l.compare(0, 2, "R ") == 0 || l.compare(0, 2, "W ") == 0 || l.compare(0, 3, "W* ") == 0;
+}
+static size_t BarSince(const FakeCard &c, size_t mark, char kind = 0)
+{
+    size_t n = 0;
+    for (size_t i = mark; i < c.lines.size(); i++) {
+        const std::string &l = c.lines[i];
+        if (!IsBarAccess(l)) continue;
+        if (!kind || l[0] == kind) n++;
+    }
+    return n;
+}
+static uint64_t SleptMsSince(const FakeCard &c, size_t mark)
+{
+    uint64_t ms = 0;
+    for (size_t i = mark; i < c.lines.size(); i++) {
+        unsigned long long v = 0;
+        if (sscanf(c.lines[i].c_str(), "S %llu", &v) == 1) ms += v;
+    }
+    return ms;
+}
+
+static void RunEndpointGoneChecks()
+{
+    // (a) The endpoint goes between the rate transaction's presence probe and
+    // the rate change itself (during the 10 ms after DMA is stopped). Nothing
+    // may be written to it; one load (the one that read all-ones) is allowed.
+    {
+        Options o; o.name = "endpoint gone after the rate probe"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        size_t removal = SIZE_MAX;
+        c.onSleep = [&] {
+            if (c.lines.back() != "S 10") return;
+            c.endpointPresent = false; removal = c.lines.size(); c.onSleep = nullptr;
+        };
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(removal != SIZE_MAX, "%s: the endpoint was never removed", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint (0x%x)", o.name, rc);
+        CHECK(BarSince(c, removal, 'W') == 0, "%s: %zu BAR writes after the endpoint went", o.name,
+              BarSince(c, removal, 'W'));
+        CHECK(BarSince(c, removal, 'R') <= 1, "%s: %zu BAR loads after the endpoint went (want the one all-ones read)",
+              o.name, BarSince(c, removal, 'R'));
+        CHECK(SleptMsSince(c, removal) == 0, "%s: %llu ms of polling after the endpoint went", o.name,
+              (unsigned long long)SleptMsSince(c, removal));
+        // BAR access is now suspended: the interrupt handler reads flags only.
+        const size_t irq = c.lines.size();
+        Irq(r, 1);
+        CHECK(c.lines.size() == irq, "%s: the IRQ touched the card after the endpoint was found gone", o.name);
+        // A wake-up interrupt that arrives before anything has noticed:
+        // the status load reads all-ones, and the clear is not written.
+        Finish(o, r);
+    }
+    {
+        Options o; o.name = "IRQ on a gone endpoint"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        c.endpointPresent = false;
+        const size_t mark = c.lines.size();
+        Irq(r, 1);
+        CHECK(BarSince(c, mark, 'W') == 0 && BarSince(c, mark, 'R') == 1,
+              "%s: want one status load and no clear (%zu loads, %zu writes)", o.name,
+              BarSince(c, mark, 'R'), BarSince(c, mark, 'W'));
+        const size_t again = c.lines.size();
+        Irq(r, 1);
+        CHECK(c.lines.size() == again, "%s: the next IRQ still touched the card", o.name);
+        Finish(o, r);
+    }
+    // (b) The endpoint goes while the rate change waits for lock (17:50 that
+    // day). WaitForLock must give up at the first all-ones status, within the
+    // one 50 ms poll it was in, and nothing after it may touch the card.
+    {
+        Options o; o.name = "endpoint gone during WaitForLock"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        gHostAudio.device->SetSampleRate(96000.0);
+        size_t removal = SIZE_MAX;
+        bool afterSettle = false;
+        c.onSleep = [&] {
+            if (c.lines.back() == "S 10") { afterSettle = true; return; }
+            if (!afterSettle || c.lines.back() != "S 50") return;
+            c.endpointPresent = false; removal = c.lines.size(); c.onSleep = nullptr;
+        };
+        const uint64_t tx = (uint64_t)c.port[0].commandsSeen;
+        const kern_return_t rc = r.drv->StartDevice(1, IOUserAudioStartStopFlags::None);
+        CHECK(removal != SIZE_MAX, "%s: the endpoint was never removed", o.name);
+        CHECK(c.port[0].commandsSeen > tx, "%s: SET_SAMPLE_RATE was not sent before the wait", o.name);
+        CHECK(rc != kIOReturnSuccess, "%s: rate change succeeded on a gone endpoint (0x%x)", o.name, rc);
+        CHECK(BarSince(c, removal, 'W') == 0, "%s: %zu BAR writes after the endpoint went (the slip clear)",
+              o.name, BarSince(c, removal, 'W'));
+        CHECK(BarSince(c, removal, 'R') == 1, "%s: %zu BAR loads after the endpoint went (want one poll)",
+              o.name, BarSince(c, removal, 'R'));
+        CHECK(SleptMsSince(c, removal) == 0, "%s: kept polling for %llu ms", o.name,
+              (unsigned long long)SleptMsSince(c, removal));
+        const size_t irq = c.lines.size();
+        Irq(r, 1);
+        CHECK(c.lines.size() == irq, "%s: BAR access not suspended after WaitForLock found it gone", o.name);
+        Finish(o, r);
+    }
+    // (c) A link that flaps after SetPowerState(On): present, then gone 250 ms
+    // later; gone; present and gone again; then present twice. No BAR access
+    // (above all no write) until two answers 250 ms apart, and the first one
+    // after that is the IntStatus clear.
+    {
+        Options o; o.name = "flapping link after wake"; o.shortFlow = true;
+        Run r;
+        RunScenario(o, r);
+        FakeCard &c = r.card;
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t wake = c.lines.size();
+        // Present for the first probe of each pair, gone for the second.
+        auto flapOnConfirm = [&] {
+            c.onSleep = [&] { if (c.lines.back() == "S 250") { c.endpointPresent = false; c.onSleep = nullptr; } };
+        };
+        c.endpointPresent = true;
+        flapOnConfirm();
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(BarSince(c, wake) == 0, "%s: BAR access after the wake's second probe failed", o.name);
+        Irq(r, 1);
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();   // gone at the first probe
+        CHECK(BarSince(c, wake) == 0, "%s: BAR access while the endpoint was gone", o.name);
+        c.endpointPresent = true;
+        flapOnConfirm();
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();   // present, gone 250 ms later
+        Irq(r, 1);
+        { uint32_t w[16] = {}; r.drv->ReadTimingHealth(w); }  // the app's 1 Hz probe: gone
+        HostPump();
+        CHECK(BarSince(c, wake) == 0, "%s: BAR access during the flap", o.name);
+        c.endpointPresent = true;
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();   // present twice: resume
+        size_t first = SIZE_MAX;
+        for (size_t i = wake; i < c.lines.size(); i++) if (IsBarAccess(c.lines[i])) { first = i; break; }
+        CHECK(first != SIZE_MAX, "%s: BAR access never resumed on a steady endpoint", o.name);
+        if (first != SIZE_MAX) {
+            CHECK(c.lines[first] == "W 0x000008 0xffffffff", "%s: first access after the wake is '%s', not the IntStatus clear",
+                  o.name, c.lines[first].c_str());
+            CHECK(first >= wake + 5 && c.lines[first - 3] == "S 250" &&
+                  c.lines[first - 2].rfind("CR32 0x00 0x2", 0) == 0 && c.lines[first - 1] == "CR16 0x04 0x0006" &&
+                  c.lines[first - 5].rfind("CR32 0x00 0x2", 0) == 0 && c.lines[first - 4] == "CR16 0x04 0x0006",
+                  "%s: BAR access resumed without two answers 250 ms apart", o.name);
+        }
+        // A clean wake: exactly one extra 250 ms and one extra probe.
+        r.drv->SetPowerState(kIOServicePowerCapabilityOff);
+        const size_t clean = c.lines.size();
+        const uint64_t before = c.elapsedMs;
+        r.drv->SetPowerState(kIOServicePowerCapabilityOn);
+        CHECK(c.elapsedMs - before == 250, "%s: a clean wake waited %llu ms (want 250)", o.name,
+              (unsigned long long)(c.elapsedMs - before));
+        CHECK(c.lines.size() > clean && c.lines.back() == "W 0x000008 0xffffffff",
+              "%s: a clean wake did not resume in SetPowerState", o.name);
+        Finish(o, r);
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::string outDir;
@@ -7767,6 +7936,7 @@ int main(int argc, char **argv)
     RunPreampHostRoutes();
     RunStartupOutputMuteChecks();
     RunSameValueChecks();
+    RunEndpointGoneChecks();
 #ifdef TRACE_HAVE_MIC_PRE_DAW
     RunMicPreDAWControls();
 #endif
