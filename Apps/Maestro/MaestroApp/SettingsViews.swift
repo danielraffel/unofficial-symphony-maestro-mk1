@@ -1354,16 +1354,20 @@ struct DeviceSettingsView: View {
                             }
                         }
                         if appState.connectedUnit == nil {
-                            LabeledContent("Firmware") {
-                                VersionValue(text: DeviceInfoReport.versionText(info.firmwareVersion),
+                            LabeledContent {
+                                Text(DeviceInfoReport.versionText(info.firmwareVersion))
+                            } label: {
+                                VersionLabel(title: "Firmware",
                                              component: .overall, versions: appState.cachedUnitVersions)
                             }
                             // A version the unit does not report on this connection
                             // is left out, not shown as "Unknown". Copy and
                             // Diagnostics still state it.
                             if DeviceInfoReport.versionText(info.fpgaVersion) != "Unknown" {
-                                LabeledContent("FPGA Version") {
-                                    VersionValue(text: DeviceInfoReport.versionText(info.fpgaVersion),
+                                LabeledContent {
+                                    Text(DeviceInfoReport.versionText(info.fpgaVersion))
+                                } label: {
+                                    VersionLabel(title: "FPGA Version",
                                                  component: .mainFPGA, versions: appState.cachedUnitVersions)
                                 }
                             }
@@ -1377,20 +1381,24 @@ struct DeviceSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            LabeledContent("IOBoard 1") {
-                                VersionValue(text: DeviceInfoReport.boardLine(
+                            LabeledContent {
+                                Text(DeviceInfoReport.boardLine(
                                     board1Reading, version: info.ioBoard1Version,
                                     hardwareVersion: report.board1HardwareVersion)
-                                    .replacingOccurrences(of: ", Version: Unknown", with: ""),
+                                    .replacingOccurrences(of: ", Version: Unknown", with: ""))
+                            } label: {
+                                VersionLabel(title: "IOBoard 1",
                                     component: .primaryFPGA, card: board1Reading.card,
                                     versions: appState.cachedUnitVersions)
                             }
                             .maestroHelp(board1Reading.detailedText)
-                            LabeledContent("IOBoard 2") {
-                                VersionValue(text: DeviceInfoReport.boardLine(
+                            LabeledContent {
+                                Text(DeviceInfoReport.boardLine(
                                     board2Reading, version: info.ioBoard2Version,
                                     hardwareVersion: report.board2HardwareVersion)
-                                    .replacingOccurrences(of: ", Version: Unknown", with: ""),
+                                    .replacingOccurrences(of: ", Version: Unknown", with: ""))
+                            } label: {
+                                VersionLabel(title: "IOBoard 2",
                                     component: .secondaryFPGA, card: board2Reading.card,
                                     versions: appState.cachedUnitVersions)
                             }
@@ -2768,25 +2776,43 @@ final class DeviceSettingsLateValues {
 /// A Device Info version, with an orange warning icon when the unit reports a
 /// version that is not the one in Apogee's last firmware release. The icon
 /// links to the unofficial firmware updater's page.
-private struct VersionValue: View {
-    let text: String
+private struct VersionLabel: View {
+    let title: String
     let component: SymphonyVersionComponent
     var card: IOCardType? = nil
     let versions: SymphonyVersions?
+    @State private var showInfo = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            Text(text)
-            if SymphonyLatestFirmware.isNotLatest(component, versions?.replies[component], card: card),
+        HStack(spacing: 6) {
+            Text(title)
+            // In the place of an info icon, and opened the same way: a popover
+            // that explains, with the link to the updater inside it.
+            if let reply = versions?.replies[component],
+               SymphonyLatestFirmware.isNotLatest(component, reply, card: card),
                let latest = SymphonyLatestFirmware.latestText(component, card: card) {
-                let note = "A newer version (\(latest)) is available. Click to open the Symphony I/O MK1 Firmware Updater."
-                Link(destination: SymphonyLatestFirmware.updaterURL) {
+                Button { showInfo.toggle() } label: {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(RackPalette.warningText)
                 }
                 .buttonStyle(.plain)
-                .maestroHelp(note)
-                .accessibilityLabel(note)
+                .maestroHelp("A newer version is available.")
+                .accessibilityLabel("\(title): a newer version is available")
+                .popover(isPresented: $showInfo, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("\(title) is at version \(component.displayText(reply)). The latest, "
+                             + "from Apogee's last release (5.4c), is \(latest).")
+                        Text("You can update it with the unofficial Symphony I/O MK1 Firmware "
+                             + "Updater. Read its warnings first: use it at your own risk.")
+                            .foregroundStyle(.secondary)
+                        Link("Open the firmware updater's page", destination: SymphonyLatestFirmware.updaterURL)
+                    }
+                    .font(.callout)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 300, alignment: .leading)
+                    .padding(14)
+                }
             }
         }
     }
