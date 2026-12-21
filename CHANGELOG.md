@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0 (beta)
+
+Maestro 1.0. It is the same code as 0.9.65, under the 1.0 number; the release notes list everything since the last stable release, 0.9.33. It includes the ThunderBridge and PCIe driver 0.11.23, build 170, so anyone updating from before 0.9.65 gets the driver replaced: after installing, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
 ## 0.9.65 (beta)
 
 A fix for the 8MicPre's line-level trims when a DAW changes an input's level over ThunderBridge or PCIe. The Maestro app and the ThunderBridge and PCIe driver (build 170) change.
