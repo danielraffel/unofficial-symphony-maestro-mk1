@@ -7,6 +7,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.63</title>
+      <pubDate>Mon, 21 Dec 2026 02:57:20 GMT</pubDate>
+      <sparkle:version>0.9.63</sparkle:version>
+      <sparkle:shortVersionString>0.9.63</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.63</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+Device Info shows the firmware and module versions over USB, and marks any that are not the latest. Only the Maestro app changes.
+
+### Added
+
+- **Device Settings › Info shows the Symphony I/O's firmware, main FPGA and module versions over USB too,** as Apogee's software did. Before, they showed only over ThunderBridge and PCIe. They are read when Device Settings opens and when Diagnostics starts, never in the background. Not in Pro Tools HD or Standalone mode.
+- **An orange warning triangle next to a version that is not the one in Apogee's last release (5.4c).** Click it to open the unofficial firmware updater's page. Up-to-date versions have no icon. Device Info's Copy and Diagnostics include a "Firmware check" line that says the same.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.63/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="iTinv979tRWnv2LnKXED8RSKvdXCFqCpcZCajtvdiFCqZEgUnqk+hOk0tHyFf8WlQfT22haGAD4gwvTtZqhuDA==" length="7832321" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.62</title>
       <pubDate>Mon, 21 Dec 2026 01:26:52 GMT</pubDate>
       <sparkle:version>0.9.62</sparkle:version>
@@ -2790,6 +2809,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: ksuezggisuJbtndltX3N6iSj0VxsG0C1QREs9KDMcvNHBX4+Pmi0WOgfpAZkpqblQ/8hG5cK85SEVNpIBMwgDw==
-length: 297587
+edSignature: OxU8S+3zvEiVTScKz67RlSgtjI6D6IinebvtujNf603M4aUnNYzn/AZK/h4JScUHWA6DXCP4QfW2S9iiNpZbCw==
+length: 299341
 -->
