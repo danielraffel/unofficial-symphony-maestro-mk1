@@ -60,6 +60,10 @@ BETA_ONLY = [
     re.compile(r"[;,]?\s*if you rely on your setup, stay on Stable\.?", re.I),
 ]
 HEADING = re.compile(r"^## (\d+\.\d+\.\d+)(.*)$")
+# Every release's notes start with this line (publish-release.sh and
+# promote-beta.sh refuse notes without it).
+DONATION = ("If you find this useful and you’re motivated to support it, please consider making a donation "
+            "to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).")
 
 
 def parse(text):
@@ -137,10 +141,12 @@ def draft(text):
     out = ["<!-- Draft from the beta sections " + ", ".join(r["version"] for r in betas)
            + f" (since stable {stable}). Write the introduction from these, then delete this comment:"]
     for r in betas:
-        intro = " ".join(clean(l) for l in r["intro"] if l.strip()).strip()
+        intro = " ".join(clean(l) for l in r["intro"] if l.strip() and "sfmfoodbank.org" not in l).strip()
         if intro:
             out.append(f"{r['version']}: {intro}")
     out.append("-->")
+    out.append("")
+    out.append(DONATION)
     out.append("")
     for key in ORDER + extra:
         if merged.get(key):
@@ -166,7 +172,8 @@ def apply(changelog, version, notes):
     if re.search(rf"^## {re.escape(version)}\s*$", text, re.M):
         raise SystemExit(f"CHANGELOG.md already has a stable ## {version} section")
     body = re.sub(r"<!--.*?-->\n*", "", notes, flags=re.S)
-    section = f"## {version}\n\nINTRODUCTION: write one or two sentences.\n\n{body}\n"
+    body = body.replace(DONATION + "\n\n", "", 1)
+    section = f"## {version}\n\n{DONATION}\n\nINTRODUCTION: write one or two sentences.\n\n{body}\n"
     first = re.search(r"^## ", text, re.M)
     changelog.write_text(text[:first.start()] + section + text[first.start():])
 
@@ -174,6 +181,8 @@ def apply(changelog, version, notes):
 SAMPLE = """# Changelog
 
 ## 0.9.2 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Mixer fixes. It contains everything in 0.9.1.
 
@@ -222,6 +231,8 @@ def self_test():
     assert "contains everything" not in notes and "Betas may have bugs" not in notes, notes
     assert "stay on Stable" not in notes, notes
     assert body.index("updates nothing") < body.index("updates the driver"), "newest beta first"
+    assert body.lstrip().startswith(DONATION + "\n"), "notes start with the donation line"
+    assert notes.count("sfmfoodbank.org") == 1, "donation line once, not repeated from the betas"
     print("stable-notes self-test: ok")
 
 

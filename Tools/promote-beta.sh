@@ -37,6 +37,7 @@ done
 [ -n "$FEED" ] || die "--feed is required (there is no default)"
 [ -f "$FEED" ] || die "no feed at $FEED"
 [ -f "$NOTES" ] || die "--notes <stable notes> is required"
+require_donation_line "$NOTES"
 require_sparkle_key
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/maestro-promote.XXXXXX")"

@@ -151,6 +151,9 @@ What goes where:
   beta re-labels the same package as stable, with new notes.
 - A release whose behaviour differs from the previous one says so at the top of
   its notes, under "Changes that may affect your setup".
+- Every release's notes, and every section of CHANGELOG.md, start with the
+  SF-Marin Food Bank donation line. `publish-release.sh` and
+  `promote-beta.sh` refuse notes without it.
 
 Tools (each explains itself with `--help` or in its header):
 

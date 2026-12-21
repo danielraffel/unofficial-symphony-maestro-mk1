@@ -20,6 +20,13 @@ export SPARKLE_SIGN_UPDATE="$SIGN_UPDATE"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# Every release's notes start by asking for a donation to the SF-Marin Food
+# Bank (CHANGELOG.md has the line at the top of each section).
+require_donation_line() {  # $1 = notes file
+    grep -q 'https://www.sfmfoodbank.org/' "$1" \
+        || die "--notes: $1 has no donation line. Start the notes with the SF-Marin Food Bank line from CHANGELOG.md."
+}
+
 # Removes a scratch directory this script made with mktemp, and nothing else:
 # the path must be one mktemp returned under $TMPDIR (or /tmp). No rm -rf.
 remove_scratch() {  # $1 = directory from mktemp -d

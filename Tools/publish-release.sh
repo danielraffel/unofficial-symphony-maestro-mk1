@@ -46,6 +46,7 @@ case "$CHANNEL" in stable|beta) ;; *) die "--channel stable|beta is required" ;;
 [ -f "$FEED" ] || die "no feed at $FEED"
 [ -f "$PKG" ] || die "--pkg: no package at ${PKG:-<none>}"
 [ -f "$NOTES" ] || die "--notes: no notes file at ${NOTES:-<none>}"
+require_donation_line "$NOTES"
 if [ "$GITHUB" = true ] && [ -n "$LOCAL_BASE" ]; then die "--github and --local-base-url exclude each other"; fi
 if [ "$GITHUB" = false ] && [ -z "$LOCAL_BASE" ]; then
     die "say where the package goes: --github (creates a GitHub release) or --local-base-url <url> (rehearsal)"

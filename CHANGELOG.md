@@ -90,9 +90,13 @@ Maestro 1.0 is the same code as beta 0.9.65, under the 1.0 number. Since 0.9.33 
 
 ## 1.0.0 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Maestro 1.0. It is the same code as 0.9.65, under the 1.0 number; the release notes list everything since the last stable release, 0.9.33. It includes the ThunderBridge and PCIe driver 0.11.23, build 170, so anyone updating from before 0.9.65 gets the driver replaced: after installing, unplug the ThunderBridge and plug it in again, or restart the Mac.
 
 ## 0.9.65 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 A fix for the 8MicPre's line-level trims when a DAW changes an input's level over ThunderBridge or PCIe. The Maestro app and the ThunderBridge and PCIe driver (build 170) change.
 
@@ -106,6 +110,8 @@ A fix for the 8MicPre's line-level trims when a DAW changes an input's level ove
 
 ## 0.9.64 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A small change to the firmware version warning in Device Info. Only the Maestro app changes.
 
 ### Changed
@@ -113,6 +119,8 @@ A small change to the firmware version warning in Device Info. Only the Maestro 
 - **The orange warning triangle now sits next to the row's name, where an info icon would, and clicking it explains.** It shows the version the Symphony I/O reports, the latest from Apogee's last release (5.4c), and a link to the unofficial firmware updater's page. Before, it sat after the version and opened the page directly.
 
 ## 0.9.63 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Device Info shows the firmware and module versions over USB, and marks any that are not the latest. Only the Maestro app changes.
 
@@ -122,6 +130,8 @@ Device Info shows the firmware and module versions over USB, and marks any that 
 - **An orange warning triangle next to a version that is not the one in Apogee's last release (5.4c).** Click it to open the unofficial firmware updater's page. Up-to-date versions have no icon. Device Info's Copy and Diagnostics include a "Firmware check" line that says the same.
 
 ## 0.9.62 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Changing an analog level in Maestro now sends the Symphony what Apogee's software sends, in USB, ThunderBridge, Pro Tools HD and Standalone modes. Only the Maestro app changes.
 
@@ -138,6 +148,8 @@ Changing an analog level in Maestro now sends the Symphony what Apogee's softwar
 
 ## 0.9.61 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Two additions to Help and the user guide. Only the Maestro app changes.
 
 ### Changed
@@ -147,6 +159,8 @@ Two additions to Help and the user guide. Only the Maestro app changes.
 
 ## 0.9.60 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A small fix to typing a value. Only the Maestro app changes.
 
 ### Fixed
@@ -154,6 +168,8 @@ A small fix to typing a value. Only the Maestro app changes.
 - Double-clicking a knob or level to type a value could briefly open an empty panel under it. It was a macOS text panel (Writing Tools or text suggestions) with nothing to offer for a number. Maestro's type-in fields no longer open it. With tooltips off, this also explains the "empty tooltip" flash that 0.9.57 tried to fix.
 
 ## 0.9.59 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe driver when the card disappears, and small App Settings and Device Settings changes. The Maestro app, the USB helper and the ThunderBridge and PCIe driver (build 169) all change.
 
@@ -186,6 +202,8 @@ A fix for a Symphony on USB that stops answering, a safer ThunderBridge and PCIe
 
 ## 0.9.58 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A calmer launch, and the background restore now covers two Symphony I/Os at 64 channels. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
 
 ### Changes that may affect your setup
@@ -205,6 +223,8 @@ A calmer launch, and the background restore now covers two Symphony I/Os at 64 c
 
 ## 0.9.57 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Small display fixes. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
 
 ### Changed
@@ -215,6 +235,8 @@ Small display fixes. Only the Maestro app changes. The USB helper is the same as
 
 ## 0.9.56 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 One USB fix: opening Maestro could briefly silence an output fed by a mixer. Only the Maestro app changes. The USB helper is the same as in 0.9.55, and the ThunderBridge and PCIe driver the same as in 0.9.48.
 
 ### Fixed
@@ -222,6 +244,8 @@ One USB fix: opening Maestro could briefly silence an output fed by a mixer. Onl
 - **USB: opening Maestro could silence Line 1/2 (or any output or headphone fed by a mixer) for a few seconds.** When the Symphony already holds this Mac's settings, Maestro leaves it alone at launch. It could only tell that after the USB helper had restored the settings itself, at the Mac's start; after Maestro restored them (after an update, or a reconnection), it never could, because analog channel settings it found already on the Symphony were not counted. So every later launch restored again, and took mixer-fed outputs off their mixer while it did. Those settings now count; a headphone that follows the Symphony's own Output Source no longer makes the saved settings look different at each launch; the routing Maestro sends again just after a restore no longer stops it from confirming that the Symphony has the settings; and quitting Maestro within a couple of seconds of changing a setting no longer leaves that confirmation unsent. The first launch after updating still restores the settings once, so a mixer-fed output can go quiet briefly that one time.
 
 ## 0.9.55 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Two USB fixes from testing, a note on the clock, and a clearer Master label in the Mixer. Both the Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
 
@@ -238,6 +262,8 @@ Two USB fixes from testing, a note on the clock, and a clearer Master label in t
 
 ## 0.9.54 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A fix for Maestro USB at 88.2 and 96 kHz, and clearer column lines in the routing grids. The ThunderBridge and PCIe driver is the same as in 0.9.48.
 
 ### Fixed
@@ -250,6 +276,8 @@ A fix for Maestro USB at 88.2 and 96 kHz, and clearer column lines in the routin
 
 ## 0.9.53 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A small follow-up to 0.9.52, the new paint and the move to the macOS 27 SDK on the way to version 1.0. If you are updating from 0.9.51 or earlier, see [what 0.9.52 changed](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.52). Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
 
 ### Changed
@@ -257,6 +285,8 @@ A small follow-up to 0.9.52, the new paint and the move to the macOS 27 SDK on t
 - **Device Settings › Clock: the Clock Status info button is beside its label,** as on the other rows, instead of after Ready.
 
 ## 0.9.52 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Getting ready for version 1.0, after which changes are likely to be frozen. This beta is a coat of new paint: calmer colours in dark and light, with tidier Input, Output, Mixer and routing pages, and a faster Mixer. Maestro is now built with the latest macOS SDK (macOS 27) and still runs on macOS 26 and later. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 0.9.48, and the USB helper the same as in 0.9.51.
 
@@ -329,6 +359,8 @@ Getting ready for version 1.0, after which changes are likely to be frozen. This
 
 ## 0.9.51 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A fix for Pro Tools HD and Standalone modes, and more detail in Diagnostics. The Maestro app and the USB helper change. The ThunderBridge and PCIe driver is the same as in 0.9.48.
 
 ### Fixed
@@ -347,6 +379,8 @@ A fix for Pro Tools HD and Standalone modes, and more detail in Diagnostics. The
 
 ## 0.9.50 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Two more small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48 and 0.9.49.
 
 ### Changed
@@ -360,6 +394,8 @@ Two more small changes to how Maestro looks. Only the Maestro app changes. The T
 
 ## 0.9.49 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Two small changes to how Maestro looks. Only the Maestro app changes. The ThunderBridge and PCIe driver and the USB helper are the same as in 0.9.48.
 
 ### Changed
@@ -372,6 +408,8 @@ Two small changes to how Maestro looks. Only the Maestro app changes. The Thunde
 - The same as 0.9.48, below.
 
 ## 0.9.48 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's software, and your ThunderBridge and PCIe routing and mixers come back after a restart, or after the Symphony is switched off and on, without opening Maestro. The Maestro app and the ThunderBridge and PCIe driver change in this beta. The USB helper is the same as in 0.9.47.
 
@@ -408,6 +446,8 @@ Meters on ThunderBridge and PCIe now keep up with the sound, as in Apogee's soft
 
 ## 0.9.47 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A small update on top of 0.9.46 with fixes found in review. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45 and 0.9.46.
 
 ### Changes that may affect your setup
@@ -426,6 +466,8 @@ A small update on top of 0.9.46 with fixes found in review. This beta updates th
 - The same as 0.9.46, below.
 
 ## 0.9.46 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Fixes from the first test of Pro Tools HD mode on a real Avid system, meters that move like Apogee's, and fuller Diagnostics reports. This beta updates the USB helper. The ThunderBridge and PCIe driver is the same as in 0.9.45.
 
@@ -463,6 +505,8 @@ Fixes from the first test of Pro Tools HD mode on a real Avid system, meters tha
 - **If your Software Return or Master level changes by itself after you quit and reopen Maestro:** turn on Diagnostics (App Settings › Diagnostics & Feedback), set the level you want, quit Maestro, open it again, and send the report.
 
 ## 0.9.45 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Three things: over USB your mix now comes back by itself after the Symphony is switched off and on; Maestro works with a Symphony I/O in Pro Tools HD mode; and Apogee's older converters are found more reliably after re-cabling. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 160) and the USB helper, so macOS may ask you to allow the driver again.
 
@@ -503,6 +547,8 @@ Three things: over USB your mix now comes back by itself after the Symphony is s
 
 ## 0.9.44 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Two things: routing for Apogee converters behind a Symphony I/O, and a change to what happens over USB when the Symphony is switched off and on. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 159) and the USB helper, so macOS may ask you to allow the driver again.
 
 ### Changes that may affect your setup
@@ -535,6 +581,8 @@ Two things: routing for Apogee converters behind a Symphony I/O, and a change to
 - **Symphony I/O on port 1, converters on port 2, 64 channels:** on Output Routing, send a DAW output or a mixer to a converter output; on Input Routing, change which converter input feeds a DAW input. Does the sound follow? After switching to 32 channels and back to 64, are your routes still as you set them?
 
 ## 0.9.43 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 More for Apogee's older converters on a ThunderBridge or Symphony 64 PCIe card, and two fixes for headphones over USB. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 156), so macOS may ask you to allow it again.
 
@@ -569,6 +617,8 @@ More for Apogee's older converters on a ThunderBridge or Symphony 64 PCIe card, 
 - **Two converters:** on the Input page, is it clear which strips and DAW inputs belong to the second unit?
 
 ## 0.9.42 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 For Apogee's older converters (AD-16X, DA-16X, Rosetta) on a ThunderBridge or Symphony 64 PCIe card, alone, linked, on both ports, or behind a Symphony I/O. This beta updates the ThunderBridge and PCIe driver (0.11.23, build 155), so macOS may ask you to allow it again.
 
@@ -606,6 +656,8 @@ For Apogee's older converters (AD-16X, DA-16X, Rosetta) on a ThunderBridge or Sy
 
 ## 0.9.41 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A fix for the older Apogee converters (AD-16X, DA-16X) on ThunderBridge.
 
 ### Fixed
@@ -630,6 +682,8 @@ A fix for the older Apogee converters (AD-16X, DA-16X) on ThunderBridge.
 
 ## 0.9.40 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Over USB with Maestro open, the Symphony now stays silent after it is switched on until Maestro has put its routing and mixers back, as Apogee's software did.
 
 ### Changes that may affect your setup
@@ -652,6 +706,8 @@ Over USB with Maestro open, the Symphony now stays silent after it is switched o
 
 ## 0.9.39 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 A small fix for the Mixer, and two improvements to Diagnostics.
 
 ### Fixed
@@ -673,6 +729,8 @@ A small fix for the Mixer, and two improvements to Diagnostics.
 
 ## 0.9.38 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta fixes two things that happened over USB when the Symphony was switched off and on while Maestro was open.
 
 ### Fixed
@@ -692,6 +750,8 @@ This beta fixes two things that happened over USB when the Symphony was switched
 - If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
 
 ## 0.9.37 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta adds an optional setting for people who use the Symphony's front-panel knobs while Maestro is closed. Nothing changes unless you turn it on.
 
@@ -717,6 +777,8 @@ This beta adds an optional setting for people who use the Symphony's front-panel
 - If a step fails, start Diagnostics, repeat that step and send the report, saying which step it was.
 
 ## 0.9.36 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Over USB, this beta puts your headphone level and mute back when the Symphony is switched off and on, before any sound is let through, and also when Maestro is not open.
 
@@ -744,6 +806,8 @@ Over USB, this beta puts your headphone level and mute back when the Symphony is
 
 ## 0.9.35 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta keeps a muted headphone or speaker muted when the Symphony is switched off and on, or reconnected.
 
 ### Changes that may affect your setup
@@ -765,6 +829,8 @@ This beta keeps a muted headphone or speaker muted when the Symphony is switched
 
 ## 0.9.34 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes Logic and other DAWs follow an 8MicPre input type chosen in Maestro, on ThunderBridge and the Symphony 64 PCIe card.
 
 ### Changes that may affect your setup
@@ -781,6 +847,8 @@ This beta makes Logic and other DAWs follow an 8MicPre input type chosen in Maes
 - **An 8MicPre with Logic or another DAW:** change an input's type in Maestro (Mic, Instrument, +4 dBu, -10 dBV, Variable). Does the DAW show the new type each time, including between +4 dBu and -10 dBV? Does the input's name follow (Mic, Inst, Line)? If not, start Diagnostics, repeat the change and send the report.
 
 ## 0.9.33
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This release makes Maestro's meters work when no audio application is open, on ThunderBridge and the Symphony 64 PCIe card.
 
@@ -799,6 +867,8 @@ This release makes Maestro's meters work when no audio application is open, on T
 
 ## 0.9.33 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes Maestro's meters work when no audio application is open, on ThunderBridge and the Symphony 64 PCIe card.
 
 ### Changes that may affect your setup
@@ -816,6 +886,8 @@ This beta makes Maestro's meters work when no audio application is open, on Thun
 
 ## 0.9.32
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This release makes the warning about Apogee's original drivers clearer.
 
 ### Changed
@@ -824,6 +896,8 @@ This release makes the warning about Apogee's original drivers clearer.
 
 ## 0.9.32 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes the warning about Apogee's original drivers clearer.
 
 ### Changed
@@ -831,6 +905,8 @@ This beta makes the warning about Apogee's original drivers clearer.
 - When Apogee's original Symphony I/O drivers are found alongside Maestro's, the banner at the top of the window now says to remove them before using Maestro, and why, and a Show Steps button opens the removal steps in Device Settings.
 
 ## 0.9.31
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This release fixes the Symphony's speaker and headphone level over USB.
 
@@ -841,6 +917,8 @@ This release fixes the Symphony's speaker and headphone level over USB.
 
 ## 0.9.31 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta fixes the Symphony's speaker and headphone level over USB.
 
 ### Fixed
@@ -849,6 +927,8 @@ This beta fixes the Symphony's speaker and headphone level over USB.
 - Over USB, the Mac's volume keys again move Maestro's level, and Maestro's level again reaches the Mac's volume, when Maestro opens right after an install or update. Before, this needed Maestro to be quit and opened again.
 
 ## 0.9.30
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This release brings Maestro much closer to Apogee's own software. On ThunderBridge and the Symphony 64 PCIe card, the Mac's channels now come in Apogee's order, the Mixer sounds and behaves as it did in Apogee's software, and the meters and clock status are right. It adds VBus for sending audio between applications, a choice of which output the Mac's volume keys control, two Symphony I/Os at 64 channels, support for Apogee's older converters, the PCIe card, and 8MicPre controls in your DAW. Over USB, latency drops from about 39 ms to about 13 ms and audio no longer cuts out. Several things now work differently from 0.8.40, so please read the first section before you play anything loud.
 
@@ -984,6 +1064,8 @@ These work differently from 0.8.40. Most match Apogee's original software; check
 
 ## 0.9.30 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta simplifies the version lines in App Settings › Updates.
 
 ### What's new
@@ -992,11 +1074,15 @@ This beta simplifies the version lines in App Settings › Updates.
 
 ## 0.9.29 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 ### What's new
 
 - App Settings › Updates shows the newest Stable and Beta versions with their dates and release notes, and marks the newer one.
 
 ## 0.9.28 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta makes ThunderBridge connect faster after a replug or after the Symphony is switched off and on, and makes the 8MicPre's input type and 48V show correctly in your DAW and in Maestro. It includes 0.9.27, which was not released separately.
 
@@ -1017,6 +1103,8 @@ This beta makes ThunderBridge connect faster after a replug or after the Symphon
 - **Mixer 1 and Mixer 2 are restored in under a second after a replug.**
 
 ## 0.9.26 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta fixes Maestro USB audio cutting out and dropping when the Symphony connects, and makes the Software Return and Master faders always move together.
 
@@ -1039,6 +1127,8 @@ This beta fixes Maestro USB audio cutting out and dropping when the Symphony con
 
 ## 0.9.25 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta puts the Mac's channels on ThunderBridge and the Symphony 64 PCIe card in Apogee's order, the same order Maestro USB and Apogee's own software use: every analog channel first, then the digital ones.
 
 ### Changes that may affect your setup
@@ -1056,6 +1146,8 @@ This beta puts the Mac's channels on ThunderBridge and the Symphony 64 PCIe card
 - **Use Loop Sync no longer flashes in Device Settings.** Its switch and info button greyed out and came back every two seconds while Maestro checked the clock; they now stay steady and only grey out while a change you made is being applied.
 
 ## 0.9.24 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta makes the Mixer on ThunderBridge and the Symphony 64 PCIe card sound as it did in Apogee's software, fixes the meters, cuts Maestro USB's latency from about 39 ms to about 13 ms, and adds Use Loop Sync with one Symphony I/O. It contains everything in 0.9.21; 0.9.22 and 0.9.23 were never released, and their changes are listed here.
 
@@ -1155,6 +1247,8 @@ Thanks to the testers who reported that the AES meters did not move while music 
 - **With the Output page open:** do the knobs, Mute, Dim and the Mac's volume keys still respond as quickly as before?
 
 ## 0.9.21 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta removes Input Monitoring and puts Output Routing, Input Routing and the mixer back to how Apogee's software worked. It lets you choose which output the Mac's volume and mute keys control, adds VBus, Apogee's virtual channels for sending audio from one application to another, and updates the ThunderBridge and PCIe driver. It contains everything in 0.9.18.
 
@@ -1259,6 +1353,8 @@ Symphony 64 PCIe card:
 
 ## 0.9.18 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes the Symphony I/O take a new sample rate the moment it is set, on ThunderBridge and PCIe. It contains everything in 0.9.17.
 
 Thanks to the tester whose diagnostics reports showed why Word Clock kept blinking after a restart.
@@ -1282,6 +1378,8 @@ Thanks to the tester whose diagnostics reports showed why Word Clock kept blinki
 
 ## 0.9.17 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta gives Mixer 1 and Mixer 2 their own Software Return mute and solo. It contains everything in 0.9.16.
 
 ### Changes that may affect your setup
@@ -1303,6 +1401,8 @@ This beta gives Mixer 1 and Mixer 2 their own Software Return mute and solo. It 
 
 ## 0.9.16 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta fixes a crash when stopping a diagnostics recording. It contains everything in 0.9.15.
 
 ### Fixed
@@ -1318,6 +1418,8 @@ This beta fixes a crash when stopping a diagnostics recording. It contains every
 - The ThunderBridge and PCIe driver is unchanged from 0.9.13 (0.11.14, build 140), so there is no need to reconnect anything after updating.
 
 ## 0.9.15 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta makes Clock Status tell the truth on ThunderBridge and PCIe. It contains everything in 0.9.14.
 
@@ -1342,6 +1444,8 @@ This beta makes Clock Status tell the truth on ThunderBridge and PCIe. It contai
 
 ## 0.9.14 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes Maestro show the clock source the Symphony I/O is actually using, and removes two controls that did nothing. It contains everything in 0.9.13.
 
 ### Changes that may affect your setup
@@ -1360,6 +1464,8 @@ This beta makes Maestro show the clock source the Symphony I/O is actually using
 - Maestro does a little less background work: Device Settings no longer repeats a check the app already makes, and the Loop Sync status is only refreshed with two Symphony I/Os at 64 channels.
 
 ## 0.9.13 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta keeps your chosen clock source through restarts and reconnects, and makes it easier to get past a blocked install. It contains everything in 0.9.12.
 
@@ -1386,6 +1492,8 @@ Thanks to the tester who reported Word Clock blinking after every restart.
 
 ## 0.9.12 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 This beta makes the warning about Apogee's original drivers accurate when macOS has kept its own copy of them. It contains everything in 0.9.11.
 
 Thanks to the tester who found Apogee's kernel extensions still loading from a folder Maestro wasn't checking.
@@ -1400,6 +1508,8 @@ Thanks to the tester who found Apogee's kernel extensions still loading from a f
 - The ThunderBridge and PCIe driver is unchanged from 0.9.11 (0.11.13, build 139), so there is no need to reconnect anything after updating.
 
 ## 0.9.11 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta fixes a second Symphony I/O being mistaken for a DD-16X converter. It contains everything in 0.9.10.
 
@@ -1426,6 +1536,8 @@ Thanks to the tester with two Symphony I/Os who sent the diagnostics report that
 - Diagnostics show the second unit's device type and, if its set-up is incomplete, which step failed.
 
 ## 0.9.10 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 This beta brings Maestro closer to what Apogee's software did: a second Symphony I/O at 64 channels gets its own input routing, outputs, mixer, Loop Sync and presets; an 8MicPre's polarity, high-pass and input type can be set from your DAW; Identify; and settings that stay with each physical unit. Maestro now also behaves when the Mac sleeps, restores the card mixer after the driver restarts, and fixes Software Return mute over USB. Settings are reorganised into Device Settings and App Settings. It contains everything in 0.9.9; please share diagnostics if anything behaves differently.
 
@@ -1509,6 +1621,8 @@ If you have any of these, a Diagnostics report helps a lot (turn on **Diagnostic
 
 ## 0.9.9 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Apogee's older converters and a second Symphony I/O now work the way they did with Apogee's software, on the ThunderBridge and the Symphony 64 PCIe card. It contains everything in 0.9.8. With one Symphony I/O, little changes for you; see "Changes that may affect your setup".
 
 Thanks to the people who reported converters showing only four units, a tone repeating after quitting a DAW on the PCIe card, and input levels that looked reversed.
@@ -1572,6 +1686,8 @@ More is on the way in the following betas:
 
 ## 0.9.8 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Maestro opens straight away, even when macOS audio is slow. It contains everything in 0.9.7.
 
 ### Changes that may affect your setup
@@ -1583,6 +1699,8 @@ Maestro opens straight away, even when macOS audio is slow. It contains everythi
 - The ThunderBridge and PCIe driver is unchanged from 0.9.6 (0.11.4, build 130), so there is no need to reconnect anything after updating.
 
 ## 0.9.7 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Reset Routing now matches Apogee's software over ThunderBridge and PCIe. It contains everything in 0.9.6. Over USB nothing changes.
 
@@ -1602,6 +1720,8 @@ Thanks to the PCIe tester who confirmed audio now works on the Symphony 64 PCIe 
 
 ## 0.9.6 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 The next step for the Symphony 64 PCIe card, and a clearer diagnostics report. It contains everything in 0.9.5. If you use USB or a ThunderBridge, nothing changes for you.
 
 Thanks to the PCIe tester whose diagnostics report showed exactly where audio stopped: 0.9.5 picked the right interrupt on the card, but the card's audio engine never started.
@@ -1617,6 +1737,8 @@ Thanks to the PCIe tester whose diagnostics report showed exactly where audio st
 - **Diagnostics reports say more about the PCIe card and the volume controls.** The driver now records whether the card's audio engine started, whether the card reaches the Mac's memory, and the card's error state, and repeats this summary in every report even when the driver started long before. Each snapshot also shows the speaker and headphone levels in Maestro and in macOS, so a volume problem can be checked against both.
 
 ## 0.9.5 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 A likely fix for the Symphony 64 PCIe card, a USB reconnect fix, and a new Diagnostics option for sending the developer a report. It contains everything in 0.9.4.
 
@@ -1642,6 +1764,8 @@ Thanks to the testers with Symphony 64 PCIe cards whose careful reports, and who
 
 ## 0.9.4 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Small changes that make it easier to tell which version you are on. It contains everything in 0.9.3.
 
 ### What's new
@@ -1658,6 +1782,8 @@ Small changes that make it easier to tell which version you are on. It contains 
 - The ThunderBridge driver is unchanged from 0.9.3, so there is no need to unplug and reconnect the ThunderBridge after updating.
 
 ## 0.9.3 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 For people using Apogee's older converters (AD-16X, DA-16X, DD-16X or Rosetta 800) on a ThunderBridge or Symphony 64 PCIe card without a Symphony I/O. It contains everything in 0.9.2. If you have a Symphony I/O, nothing changes for you.
 
@@ -1679,6 +1805,8 @@ Thanks to the tester with a DA-16X on a ThunderBridge whose report showed that t
 - With a Symphony I/O connected, the speaker knob, headphone knobs and volume keys work exactly as before.
 
 ## 0.9.2 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Over USB, the Mixer's Software Return and Master controls now work the way they did in Apogee's Maestro. It contains everything in 0.9.1.
 
@@ -1706,6 +1834,8 @@ The first two apply over USB only. Turn your monitors down before the first play
 
 ## 0.9.1 (beta)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 The first beta, for people helping to test two Symphony I/O units on one ThunderBridge (64 channels), or a Symphony I/O on a Symphony 64 PCIe card. It contains everything in 0.8.40. Betas may have bugs; if you rely on your setup, stay on Stable.
 
 ### Changes that may affect your setup
@@ -1726,6 +1856,8 @@ The first beta, for people helping to test two Symphony I/O units on one Thunder
 - To leave the beta, choose Stable under Update channel in App Settings › Updates; Maestro offers to reinstall the latest stable version.
 
 ## 0.8.40
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 Every option card now behaves the way it did in Apogee's original Maestro: the optical format, the S/PDIF coax settings, the clock choices and the channel names.
 
@@ -1784,6 +1916,8 @@ These work differently from 0.8.39. Most match Apogee's original; check them aft
 
 ## 0.8.39 (build 1035)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Fixes for people using the AES port on an 8x8 card, following a user report.
 
 ### What's better
@@ -1804,6 +1938,8 @@ The 8x8 AES/OPT card sends its 8 digital channels to either the AES connector or
 
 ## 0.8.38 (build 1034)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 Three small changes from user feedback, each matching Apogee's original Maestro.
 
 ### What's better
@@ -1819,6 +1955,8 @@ Three small changes from user feedback, each matching Apogee's original Maestro.
 
 ## 0.8.37 (build 1033)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 ### Fixed
 
 - **No sound through "Symphony I/O : Maestro USB" after updating to 0.8.36.** The 0.8.36 installer skipped a restart of macOS's audio system that the USB audio path depends on. If you updated to 0.8.36 and have no sound through Maestro USB, installing 0.8.37 fixes it; restarting your Mac also does.
@@ -1829,6 +1967,8 @@ Three small changes from user feedback, each matching Apogee's original Maestro.
 - The ThunderBridge driver is unchanged from 0.8.36 (build 121).
 
 ## 0.8.36 (build 1032)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 ### What's new (experimental)
 
@@ -1862,6 +2002,8 @@ Choose Maestro > About Maestro and click the copy button next to the version num
 
 ## 0.8.35 (build 1031)
 
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
 ### What's better
 
 - **Your settings stay put.** Maestro used to forget some settings when you switched tabs or reopened the app, even though the Symphony itself still had them. It now remembers them on your Mac and sets them on the Symphony again each time it connects, which is how Apogee's original software worked. They survive switching tabs, quitting Maestro, and turning the Symphony off and on. This covers the speaker mode, speaker set, dim and mono on the Output tab; dim, mono and source for each headphone; the front panel meter sources; Peak Hold and Over Hold; and the peripheral prefix.
@@ -1886,6 +2028,8 @@ Choose Maestro > About Maestro and click the copy button next to the version num
 - Installing briefly interrupts audio while the USB audio helper is replaced.
 
 ## 0.8.34 (build 1030)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
 ### Fixed
 

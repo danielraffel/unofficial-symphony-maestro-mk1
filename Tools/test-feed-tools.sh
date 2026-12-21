@@ -202,6 +202,11 @@ ok "the tracked feed's $COUNT_BEFORE items are byte-identical after add, promote
 # (unsigned) product packages, and stubs for gh, ghapp and spctl. Downloads
 # come from a local web server standing in for GitHub.
 R="$WORK/repo"
+# Release notes must ask for a donation; give the fixtures the line.
+for n in n-0.8.40 n-0.9.0 stable-notes; do
+    printf '\nIf you find this useful, please consider making a donation to the [SF-Marin Food Bank](https://www.sfmfoodbank.org/).\n' >> "$F/$n.md"
+done
+printf '## 0.8.40\n\n- No donation line.\n' > "$F/no-donation.md"
 mkdir -p "$R/Tools/lib" "$R/Apps/Maestro/MaestroCore" "$R/Apps/Maestro/MaestroApp/Resources" "$R/Drivers/Thunderbolt"
 cp "$REPO_ROOT/Tools/feed.py" "$REPO_ROOT/Tools/check-versions.py" "$REPO_ROOT/Tools/publish-release.sh" \
    "$REPO_ROOT/Tools/promote-beta.sh" "$REPO_ROOT/Tools/verify-sparkle-feed.sh" "$R/Tools/"
@@ -309,6 +314,11 @@ make_pkg 0.8.40 "$WORK/otherkey.pkg" "$COMMIT" "AAAA"
 if "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/otherkey.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github >/dev/null 2>&1; then fail "published a package with another Sparkle key"; fi
 if SPCTL_BIN="$S/spctl-reject" "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github >/dev/null 2>&1; then fail "published a package spctl rejects"; fi
 if "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --github >/dev/null 2>&1; then fail "ran without --feed"; fi
+# Notes without the donation line are refused, by both tools.
+if "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/no-donation.md" --feed "$FEED" --github > "$WORK/nodonate.out" 2>&1; then fail "published notes without the donation line"; fi
+grep -q 'donation line' "$WORK/nodonate.out" || fail "the refusal does not name the donation line: $(cat "$WORK/nodonate.out")"
+if "$R/Tools/promote-beta.sh" 0.9.0 --notes "$F/no-donation.md" --feed "$FEED" --github > "$WORK/nodonate2.out" 2>&1; then fail "promoted with notes without the donation line"; fi
+grep -q 'donation line' "$WORK/nodonate2.out" || fail "promote's refusal does not name the donation line: $(cat "$WORK/nodonate2.out")"
 # Where the package goes must be said; there is no default.
 if "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" > "$WORK/nomode.out" 2>&1; then fail "published with neither --github nor --local-base-url"; fi
 grep -q -- '--github' "$WORK/nomode.out" || fail "the refusal does not name the two modes: $(cat "$WORK/nomode.out")"
