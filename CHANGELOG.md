@@ -4,6 +4,8 @@
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
+Maestro reached 1.0 through the testing and feedback of the people using it. Special thanks to Jeff Dykhouse and Minnie Hutchings for their especially detailed testing and thoughtful feedback. Thank you as well to @kiwimartin, @MarioMolinari67, @andrzejgiegiel-stack, @knrz5g8v99-ops, @valentinaka-maker, @serhio70037-dev, @tweek52, @Arola47, @happyFish, @spencer-kin, @vjandrea, @santilini, @GeorgeMalamas, @huseyinaytac, @hyeon980322, @zhangliyin126 and @Labsubs, and to everyone who reported problems, sent diagnostics and tested the betas.
+
 Maestro 1.0 is the same code as beta 0.9.65, under the 1.0 number. Since 0.9.33 it adds Pro Tools HD and Standalone modes over USB, routing and Mixer strips for Apogee converters behind a Symphony I/O, and a background restore that puts your ThunderBridge and PCIe routing and mixers back without opening Maestro. Over USB, mutes, headphone levels and your mix now survive the Symphony being switched off and on, and the app has a calmer new look. It replaces the ThunderBridge and PCIe driver (build 170).
 
 ### Changes that may affect your setup
