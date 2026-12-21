@@ -64,7 +64,7 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 - Appearance controls with **Auto**, **Light**, and **Dark** modes
 - Support for Apogee Converters with up to four units on each port, in cable order with the nearest first: [AD-16X](https://www.apogeedigital.com/pdf/ad16x_usersguide.pdf), [DA-16X](https://apogeedigital.com/pdf/da16x_usersguide.pdf) and [Rosetta 800](https://apogeedigital.com/pdf/rosetta800_usersguide.pdf) converters.
 - Support for up two Symphony I/O units (64 channels), over [ThunderBridge or the Symphony 64 PCIe card](https://knowledge.apogeedigital.com/symphony64-pcie-thundebridge-users-guide-documentation-and-downloads).
-- Control of a Symphony I/O in **Pro Tools HD** or **Standalone** mode over USB (beta; see [Pro Tools HD and Standalone modes](#pro-tools-hd-and-standalone-modes))
+- Control of a Symphony I/O in **Pro Tools HD** or **Standalone** mode over USB (see [Pro Tools HD and Standalone modes](#pro-tools-hd-and-standalone-modes))
 - Optional in-app updates through Sparkle, with **Stable** and **Beta** channels: stay on a stable build, or choose Beta to get updates before they reach Stable (see [Beta versions](#beta-versions))
 
 ### Connecting over USB and ThunderBridge
@@ -75,7 +75,7 @@ Over USB the Mac sees two devices. Use **Symphony I/O : Maestro USB** for the Ma
 
 ### Pro Tools HD and Standalone modes
 
-*In beta from 0.9.45.* A Symphony I/O set to **Pro Tools HD** on its front panel sends its audio over the PC-32 (DigiLink) cable to an Avid card, where each I/O module appears to Pro Tools as an Avid HD I/O. USB then carries control only, and Maestro works as a control panel for the Symphony, as Apogee's software did:
+A Symphony I/O set to **Pro Tools HD** on its front panel sends its audio over the PC-32 (DigiLink) cable to an Avid card, where each I/O module appears to Pro Tools as an Avid HD I/O. USB then carries control only, and Maestro works as a control panel for the Symphony, as Apogee's software did:
 
 - **In Maestro:** input and output meters, speaker and headphone levels, Mute, Dim, Sum to Mono, reference levels and trim (calibration), Soft Limit, the Main Output format (speaker or Line), headphone sources, mic preamp settings with an 8MicPre (48 V, polarity, high pass, Group, Insert), meter banks and Peak/Over Hold, optical format and S/PDIF coax assignment, and Loop Sync.
 - **In Pro Tools:** clock source, sample rate and all routing. Maestro shows no Routing or Mixer pages in this mode.
@@ -186,7 +186,7 @@ The source is available for community maintenance, learning and further developm
 
 Many thanks to Apogee for their cooperation during development, for trusting me and for making it possible to explore restoring support for this hardware on modern versions of macOS. “Apogee”, “Symphony”, “Maestro”, “AD-16X”, “DA-16X” and “Rosetta 800” are trademarks of their respective owners, used here only for identification and compatibility.
 
-Thanks also to the testers who have filed detailed reports on GitHub and in the Gearspace thread; most of the fixes since the first beta came directly from them.
+Thanks also to the testers who have filed detailed reports on GitHub and in the Gearspace thread; most of the fixes since the first release came directly from them.
 
 During development I sent countless commands that could easily have bricked my device, while I did have to reboot my machine a lot I never encountered a single unrecoverable issue. That’s a real testament to the engineering and care that went into the Apogee firmware. The team clearly designed it to guard against invalid states, preventing me from ever putting the hardware into a bad or unrecoverable condition. Respect.
 

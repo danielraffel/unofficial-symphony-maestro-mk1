@@ -67,7 +67,7 @@ In Maestro the same setting is **Ports** in Device Settings › Connection, with
 
 ## Pro Tools HD and Standalone modes
 
-In beta from 0.9.45; verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
+Verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
 
 In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. Connect USB and open Maestro: the sidebar says **Pro Tools HD mode**, and the Input, Output and Device Settings pages show what the Symphony reports.
 
