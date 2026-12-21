@@ -11,7 +11,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
       <pubDate>Mon, 21 Dec 2026 18:50:25 GMT</pubDate>
       <sparkle:version>1.0.0</sparkle:version>
       <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
-      <sparkle:channel>beta</sparkle:channel>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
       <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.0</sparkle:fullReleaseNotesLink>
@@ -2945,6 +2944,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: n+Q2qTeUNmZYzJtheRVtpWsiVQipVweSXJsEK7kSfseF5I4xuUX6CnvSeyFwHbp9ElQ2terzMdEMgYBa86VaDg==
-length: 312173
+edSignature: PIOmqezXS0OIoMEvsQXY2xHeHpzpfkUz3p3H3A3/49Fvf0Ho6vQju40/ADfsfwbVYtLuP58dlq8caDUq0mRzCQ==
+length: 312127
 -->
