@@ -32,22 +32,23 @@ struct DeviceInfoAppTests {
         text.components(separatedBy: needle).count - 1
     }
 
-    /// The 0xA0 version reads have one trigger: Device Settings' properties load.
+    /// The 0xA0 version reads have two triggers: Device Settings' properties
+    /// load and the start of Diagnostics. Never connect, recovery or a timer.
     @Test func versionReadsOnlyFromTheDeviceSettingsLoad() throws {
         var readCallers: [String] = []
         var loadCallers: [String] = []
         for file in try swiftSources() {
             let reads = occurrences(of: ".readSymphonyVersions(", in: file.text)
             if reads > 0 { readCallers.append("\(file.name)×\(reads)") }
-            let loads = occurrences(of: ".loadThunderboltVersions(", in: file.text)
+            let loads = occurrences(of: ".loadUnitVersions(", in: file.text)
             if loads > 0 { loadCallers.append("\(file.name)×\(loads)") }
         }
-        #expect(readCallers == ["MaestroApp/AppState+DeviceVersions.swift×1"])
-        #expect(loadCallers == ["MaestroApp/SettingsViews.swift×1"])
+        #expect(readCallers == ["MaestroApp/AppState+DeviceVersions.swift×2"])
+        #expect(loadCallers.sorted() == ["MaestroApp/DiagnosticsRecorder.swift×1", "MaestroApp/SettingsViews.swift×1"])
 
         let settings = try source("MaestroApp/SettingsViews.swift")
         let load = try #require(settings.range(of: "private func loadProperties() async {"))
-        let call = try #require(settings.range(of: ".loadThunderboltVersions("))
+        let call = try #require(settings.range(of: ".loadUnitVersions("))
         let after = settings[load.upperBound...]
         let nextFunction = after.range(of: "\n    private func ")?.lowerBound ?? settings.endIndex
         #expect(call.lowerBound > load.upperBound)
@@ -58,7 +59,7 @@ struct DeviceInfoAppTests {
 
         // Nothing on the connect, recovery or timer paths names it.
         let appState = try source("MaestroApp/AppState.swift")
-        #expect(!appState.contains("loadThunderboltVersions"))
+        #expect(!appState.contains("loadUnitVersions"))
         #expect(!appState.contains("readSymphonyVersions"))
     }
 

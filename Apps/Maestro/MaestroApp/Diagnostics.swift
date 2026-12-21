@@ -157,12 +157,20 @@ extension AppState {
                 channelCount: thunderbolt ? (portSelection.selection?.channelCount ?? 32)
                     : device.identifier.mode.channelCount
             )
-            if thunderbolt {
-                report.showsXMOS = false
-                report.board1HardwareVersion = DeviceInfoReport.hardwareVersionText(primaryBoardReading)
-                report.board2HardwareVersion = DeviceInfoReport.hardwareVersionText(secondaryBoardReading)
+            report.showsXMOS = false
+            report.board1HardwareVersion = DeviceInfoReport.hardwareVersionText(primaryBoardReading)
+            report.board2HardwareVersion = DeviceInfoReport.hardwareVersionText(secondaryBoardReading)
+            // The versions Diagnostics or Device Settings read on this connection.
+            if let versions = cachedUnitVersions {
+                report.firmwareVersion = versions.text(.overall)
+                report.fpgaVersion = versions.text(.mainFPGA)
+                report.board1Version = versions.text(.primaryFPGA)
+                report.board2Version = versions.text(.secondaryFPGA)
             }
         }
+        // Read now, so a snapshot from before the versions were read still gets it.
+        report.firmwareCheckLine = SymphonyLatestFirmware.checkLine(
+            cachedUnitVersions, card1: primaryBoardReading.card, card2: secondaryBoardReading.card)
         // The identity read at connect, whichever source the report came from:
         // the snapshot can predate it.
         if let id = unitAHardwareIDText, connectedUnit == nil { report.hardwareID = id }

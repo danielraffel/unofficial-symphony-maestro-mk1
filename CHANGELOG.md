@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.63 (beta)
+
+Device Info shows the firmware and module versions over USB, and marks any that are not the latest. Only the Maestro app changes.
+
+### Added
+
+- **Device Settings › Info shows the Symphony I/O's firmware, main FPGA and module versions over USB too,** as Apogee's software did. Before, they showed only over ThunderBridge and PCIe. They are read when Device Settings opens and when Diagnostics starts, never in the background. Not in Pro Tools HD or Standalone mode.
+- **An orange warning triangle next to a version that is not the one in Apogee's last release (5.4c).** Click it to open the unofficial firmware updater's page. Up-to-date versions have no icon. Device Info's Copy and Diagnostics include a "Firmware check" line that says the same.
+
 ## 0.9.62 (beta)
 
 Changing an analog level in Maestro now sends the Symphony what Apogee's software sends, in USB, ThunderBridge, Pro Tools HD and Standalone modes. Only the Maestro app changes.

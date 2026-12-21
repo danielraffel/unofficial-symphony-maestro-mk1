@@ -125,3 +125,73 @@ public enum SymphonyHardwareID {
         String(identity & mask, radix: 16, uppercase: true)
     }
 }
+
+/// The versions in Apogee's last firmware release for the Symphony I/O mk1
+/// (the 5.4c installer), which the unofficial firmware updater carries
+/// (its `VersionRules`, and `UpdateVersionsList.plist` in Apogee's image set).
+/// Device Info marks a component that has neither the normal nor the Safe
+/// image, so it never flags a unit that is current: which of the two a unit
+/// takes depends on its flash, which Maestro does not read.
+public enum SymphonyLatestFirmware {
+    /// The updater's page, where its README offers the latest download.
+    public static let updaterURL = URL(string: "https://github.com/danielraffel/unofficial-symphony-io-mk1-firmware-updater")!
+
+    /// Firmware 1.6.48, one BCD byte per field.
+    static let firmware = SymphonyVersionReply(major: 0x01, minor: 0x06, build: 0x48)
+
+    /// The FPGA versions (normal and Safe) for the main board or a card.
+    /// Nil when there is no image for it (empty slot, Mic Pre).
+    static func fpgaVersions(_ component: SymphonyVersionComponent, card: IOCardType?) -> Set<UInt8>? {
+        switch component {
+        case .mainFPGA: return [0x73, 0x74]
+        case .primaryFPGA, .secondaryFPGA:
+            switch card ?? IOCardType.none {
+            case .analogAES, .optical: return [0x33, 0x31]
+            case .analogAD16: return [0x0F, 0x0E]
+            case .analogDA16: return [0x0A, 0x09]
+            case .analogADDA16: return [0x0A, 0x08]
+            case .twoBySix: return [0x06, 0x05]
+            case .none, .micPre8: return nil
+            }
+        default: return nil
+        }
+    }
+
+    /// True when the unit reports a version that is not the latest for this
+    /// component: firmware other than 1.6.48, or an FPGA with neither image.
+    /// `card` is the slot's card, for a card's FPGA.
+    public static func isNotLatest(_ component: SymphonyVersionComponent, _ reply: SymphonyVersionReply?,
+                                   card: IOCardType? = nil) -> Bool {
+        guard let reply else { return false }
+        if component == .overall { return reply != firmware }
+        guard let versions = fpgaVersions(component, card: card) else { return false }
+        return !versions.contains(reply.major)
+    }
+
+    /// The latest version as Device Info shows it, for the icon's help text.
+    public static func latestText(_ component: SymphonyVersionComponent, card: IOCardType? = nil) -> String? {
+        if component == .overall { return component.displayText(firmware) }
+        // The normal image is the higher number, except the main FPGA's (73, Safe 74).
+        guard let versions = fpgaVersions(component, card: card), let highest = versions.max() else { return nil }
+        let major: UInt8 = component == .mainFPGA ? 0x73 : highest
+        return component.displayText(SymphonyVersionReply(major: major, minor: 0, build: 0))
+    }
+
+    /// The Firmware check line for Device Info's Copy and Diagnostics: which
+    /// read versions are not the latest, or that all of them are. Nil when
+    /// nothing was read.
+    public static func checkLine(_ versions: SymphonyVersions?, card1: IOCardType?, card2: IOCardType?) -> String? {
+        guard let versions, !versions.replies.isEmpty else { return nil }
+        let parts: [(SymphonyVersionComponent, IOCardType?, String)] = [
+            (.overall, nil, "Firmware"), (.mainFPGA, nil, "FPGA"),
+            (.primaryFPGA, card1, "IOBoard1"), (.secondaryFPGA, card2, "IOBoard2"),
+        ]
+        let old = parts.compactMap { component, card, name -> String? in
+            guard let reply = versions.replies[component], isNotLatest(component, reply, card: card),
+                  let latest = latestText(component, card: card) else { return nil }
+            return "\(name) \(component.displayText(reply)) (latest \(latest))"
+        }
+        return old.isEmpty ? "Firmware check: every version read is the latest"
+                           : "Firmware check: not the latest: " + old.joined(separator: ", ")
+    }
+}

@@ -87,7 +87,15 @@ final class DiagnosticsRecorder {
 
         let report = appState?.diagnosticsText ?? ""
         append(section("Maestro and device (at start)", report))
-        Task { await runChecks() }
+        Task {
+            // The firmware and card versions (0xA0), so the report carries them
+            // even when Device Settings was not opened; the end block shows them.
+            if let appState {
+                let cards = appState.installedCards
+                _ = await appState.loadUnitVersions(slot1: cards.0, slot2: cards.1)
+            }
+            await runChecks()
+        }
         meterWordsTask = Task { [weak self] in
             while !Task.isCancelled {
                 if let self {

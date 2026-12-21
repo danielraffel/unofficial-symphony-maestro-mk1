@@ -1354,12 +1354,18 @@ struct DeviceSettingsView: View {
                             }
                         }
                         if appState.connectedUnit == nil {
-                            LabeledContent("Firmware", value: DeviceInfoReport.versionText(info.firmwareVersion))
+                            LabeledContent("Firmware") {
+                                VersionValue(text: DeviceInfoReport.versionText(info.firmwareVersion),
+                                             component: .overall, versions: appState.cachedUnitVersions)
+                            }
                             // A version the unit does not report on this connection
-                            // (USB) is left out, not shown as "Unknown". Copy and
+                            // is left out, not shown as "Unknown". Copy and
                             // Diagnostics still state it.
                             if DeviceInfoReport.versionText(info.fpgaVersion) != "Unknown" {
-                                LabeledContent("FPGA Version", value: DeviceInfoReport.versionText(info.fpgaVersion))
+                                LabeledContent("FPGA Version") {
+                                    VersionValue(text: DeviceInfoReport.versionText(info.fpgaVersion),
+                                                 component: .mainFPGA, versions: appState.cachedUnitVersions)
+                                }
                             }
                         }
                         // Board types, with provenance. Never present a cached
@@ -1371,16 +1377,24 @@ struct DeviceSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            LabeledContent("IOBoard 1", value: DeviceInfoReport.boardLine(
-                                board1Reading, version: info.ioBoard1Version,
-                                hardwareVersion: report.board1HardwareVersion)
-                                .replacingOccurrences(of: ", Version: Unknown", with: ""))
-                                .maestroHelp(board1Reading.detailedText)
-                            LabeledContent("IOBoard 2", value: DeviceInfoReport.boardLine(
-                                board2Reading, version: info.ioBoard2Version,
-                                hardwareVersion: report.board2HardwareVersion)
-                                .replacingOccurrences(of: ", Version: Unknown", with: ""))
-                                .maestroHelp(board2Reading.detailedText)
+                            LabeledContent("IOBoard 1") {
+                                VersionValue(text: DeviceInfoReport.boardLine(
+                                    board1Reading, version: info.ioBoard1Version,
+                                    hardwareVersion: report.board1HardwareVersion)
+                                    .replacingOccurrences(of: ", Version: Unknown", with: ""),
+                                    component: .primaryFPGA, card: board1Reading.card,
+                                    versions: appState.cachedUnitVersions)
+                            }
+                            .maestroHelp(board1Reading.detailedText)
+                            LabeledContent("IOBoard 2") {
+                                VersionValue(text: DeviceInfoReport.boardLine(
+                                    board2Reading, version: info.ioBoard2Version,
+                                    hardwareVersion: report.board2HardwareVersion)
+                                    .replacingOccurrences(of: ", Version: Unknown", with: ""),
+                                    component: .secondaryFPGA, card: board2Reading.card,
+                                    versions: appState.cachedUnitVersions)
+                            }
+                            .maestroHelp(board2Reading.detailedText)
                         }
                         if appState.connectedUnit == nil, let notice = boardDetectionNotice {
                             Label(notice, systemImage: "exclamationmark.triangle")
@@ -1966,11 +1980,13 @@ struct DeviceSettingsView: View {
             connectedUnitModel: appState.connectedUnit?.modelName
         )
         report.hardwareID = appState.unitAHardwareIDText ?? report.hardwareID
-        if appState.transportType == .thunderbolt {
-            report.showsXMOS = false
-            report.board1HardwareVersion = DeviceInfoReport.hardwareVersionText(board1Reading)
-            report.board2HardwareVersion = DeviceInfoReport.hardwareVersionText(board2Reading)
-        }
+        // The XMOS version is the unit's Overall firmware reading, which the
+        // Firmware line shows; over USB the daemon XML that gave it is gone.
+        report.showsXMOS = appState.transportType != .thunderbolt && report.xmosVersion != nil
+        report.board1HardwareVersion = DeviceInfoReport.hardwareVersionText(board1Reading)
+        report.board2HardwareVersion = DeviceInfoReport.hardwareVersionText(board2Reading)
+        report.firmwareCheckLine = SymphonyLatestFirmware.checkLine(
+            appState.cachedUnitVersions, card1: board1Reading.card, card2: board2Reading.card)
         report.connectedUnitLines = appState.converterSystem?.reportLines(
                 twoPortDriver: appState.secondPortState != nil)
             ?? appState.connectedUnit?.unitRows.map { "\($0.label): \($0.value)" } ?? []
@@ -2195,24 +2211,29 @@ struct DeviceSettingsView: View {
         // the versions); set it now so it does not change twice.
         if appState.transportType == .thunderbolt { readFirmware?.deviceName = "Symphony I/O" }
         let (readBoard1, readBoard2) = await loadBoardReadings(device: device, firmware: readFirmware)
-        // ThunderBridge has no daemon XML and no `.version` property: read the
-        // components with 0xA0 as the original did (SymphonyIO.cpp:756, 807,
-        // 981, 990), here and nowhere else. 2-4 bounded reads, skipped for
-        // converters and while hardware access is suspended. A component that
-        // was not read stays nil and shows "Unknown".
-        if appState.transportType == .thunderbolt {
+        // ThunderBridge has no daemon XML and no `.version` property, and over
+        // USB the daemon that gave the XML is gone: read the components with
+        // 0xA0 as the original did (SymphonyIO.cpp:756, 807, 981, 990). 2-4
+        // bounded reads, skipped for converters and while hardware access is
+        // suspended. A component that was not read stays nil and shows "Unknown".
+        if appState.transportType == .thunderbolt || appState.usbVersionReadsAllowed {
             func installed(_ reading: BoardTypeReading) -> IOCardType? {
                 reading.source == .detected || reading.source == .cached ? reading.card : nil
             }
-            let versions = await appState.loadThunderboltVersions(
+            let versions = await appState.loadUnitVersions(
                 slot1: installed(readBoard1), slot2: installed(readBoard2))
             guard propertiesLoadGeneration == generation, appState.device === device else { return }
             var info = readFirmware ?? FirmwareInfo()
-            info.deviceName = "Symphony I/O"
-            info.firmwareVersion = versions?.text(.overall)
-            info.fpgaVersion = versions?.text(.mainFPGA)
-            info.ioBoard1Version = versions?.text(.primaryFPGA)
-            info.ioBoard2Version = versions?.text(.secondaryFPGA)
+            if appState.transportType == .thunderbolt {
+                info.deviceName = "Symphony I/O"
+                info.firmwareVersion = versions?.text(.overall)
+            } else if let overall = versions?.text(.overall) {
+                info.firmwareVersion = overall
+                readVersion = overall
+            }
+            info.fpgaVersion = versions?.text(.mainFPGA) ?? info.fpgaVersion
+            info.ioBoard1Version = versions?.text(.primaryFPGA) ?? info.ioBoard1Version
+            info.ioBoard2Version = versions?.text(.secondaryFPGA) ?? info.ioBoard2Version
             readFirmware = info
         }
         // Set together with the other load's values (`lateValues`), in one change.
@@ -2740,5 +2761,33 @@ final class DeviceSettingsLateValues {
         held = [:]
         for values in all.values { values() }
         return true
+    }
+}
+
+
+/// A Device Info version, with an orange warning icon when the unit reports a
+/// version that is not the one in Apogee's last firmware release. The icon
+/// links to the unofficial firmware updater's page.
+private struct VersionValue: View {
+    let text: String
+    let component: SymphonyVersionComponent
+    var card: IOCardType? = nil
+    let versions: SymphonyVersions?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(text)
+            if SymphonyLatestFirmware.isNotLatest(component, versions?.replies[component], card: card),
+               let latest = SymphonyLatestFirmware.latestText(component, card: card) {
+                let note = "A newer version (\(latest)) is available. Click to open the Symphony I/O MK1 Firmware Updater."
+                Link(destination: SymphonyLatestFirmware.updaterURL) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(RackPalette.warningText)
+                }
+                .buttonStyle(.plain)
+                .maestroHelp(note)
+                .accessibilityLabel(note)
+            }
+        }
     }
 }

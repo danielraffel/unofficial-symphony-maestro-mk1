@@ -941,6 +941,8 @@ public struct DeviceInfoReport: Sendable, Equatable {
     /// Each slot's board hardware version (0xA0 types 5 and 6), when read.
     public var board1HardwareVersion: String?
     public var board2HardwareVersion: String?
+    /// `SymphonyLatestFirmware.checkLine`, when versions were read.
+    public var firmwareCheckLine: String?
 
     public init(
         deviceName: String = "Symphony I/O",
@@ -1025,6 +1027,7 @@ public struct DeviceInfoReport: Sendable, Equatable {
             lines.append("IOBoard1: \(Self.boardLine(board1, version: board1Version, hardwareVersion: board1HardwareVersion))")
             lines.append("IOBoard2: \(Self.boardLine(board2, version: board2Version, hardwareVersion: board2HardwareVersion))")
             if showsXMOS { lines.append("XMOS Version: \(Self.versionText(xmosVersion))") }
+            if let firmwareCheckLine { lines.append(firmwareCheckLine) }
         }
         if !connectedUnitLines.isEmpty {
             lines.append(contentsOf: connectedUnitLines)

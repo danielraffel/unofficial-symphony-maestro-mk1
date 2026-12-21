@@ -1524,6 +1524,26 @@ public final class XPCDeviceConnection: DeviceConnection, @unchecked Sendable {
 
     static let readFromUnitWhenPossible: Set<AudioPropertySelector> = [.peakHoldMode, .oversHoldMode]
 
+    /// The component versions (firmware, main FPGA, each card's FPGA) with
+    /// `SymphonyIOVersion` (0xA0), one read each, as the original read them
+    /// (SymphonyIO.cpp:756, 807, 981, 990). The component is nValue, which
+    /// the USB transport puts in wIndex, as for `readBoardHardwareMajor`.
+    /// The first unanswered read ends the attempt; what was read is returned.
+    public func readSymphonyVersions(_ components: [SymphonyVersionComponent]) async -> SymphonyVersions {
+        var result = SymphonyVersions()
+        for component in components {
+            guard transport.isConnected else { break }
+            await readGate.acquire()
+            let reply = try? await transport.sendGetProperty(
+                bRequest: SymphonyIOCommand.symphonyIOVersion.rawValue, wValue: 0,
+                wIndex: UInt16(component.rawValue), dataLength: UInt16(SymphonyVersionReply.byteCount))
+            await readGate.release()
+            guard let reply, reply.status == 0, let version = SymphonyVersionReply(data: reply.data) else { break }
+            result.replies[component] = version
+        }
+        return result
+    }
+
     private func readFromUnit(_ address: PropertyAddress) async throws -> PropertyValue {
 
         // The mapper is shared with ThunderBridge, so USB's own strip numbers

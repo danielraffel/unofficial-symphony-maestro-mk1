@@ -78,6 +78,25 @@ struct OriginalWireParityTests {
         #expect(await conn.readBoardHardwareMajor(slot: 0) == nil)
     }
 
+    /// The component versions over USB: 0xA0 with the component in wIndex,
+    /// 3 bytes, one read each, stopping at the first unanswered one
+    /// (SymphonyIO.cpp:756, 807, 981, 990).
+    @Test("component versions read 0xA0 with the component in wIndex")
+    func componentVersions() async {
+        let transport = MockXPCTransport()
+        transport.nextReply = XPCPropertyReply(status: 0, data: Data([0x01, 0x06, 0x48]))
+        let id = USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 0x0010, deviceUID: "parity")!
+        let conn = XPCDeviceConnection(identifier: id, transport: transport)
+        let all = await conn.readSymphonyVersions([.overall, .mainFPGA, .primaryFPGA])
+        #expect(transport.getPropertyCalls.map { [$0.bRequest, UInt8($0.wValue), UInt8($0.wIndex), UInt8($0.dataLength)] }
+                == [[0xA0, 0, 0, 3], [0xA0, 0, 1, 3], [0xA0, 0, 2, 3]])
+        #expect(all.text(.overall) == "1.6.48" && all.replies.count == 3)
+        transport.nextReply = XPCPropertyReply(status: -1, data: Data())
+        let before = transport.getPropertyCalls.count
+        let none = await conn.readSymphonyVersions([.overall, .mainFPGA])
+        #expect(none.replies.isEmpty && transport.getPropertyCalls.count == before + 1)
+    }
+
     // MARK: Clock source over ThunderBridge, per card
 
     /// Symphony mode lists Internal, Word Clock, then each board's sources; an
