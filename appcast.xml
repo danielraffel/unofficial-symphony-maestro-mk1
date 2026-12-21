@@ -7,6 +7,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.64</title>
+      <pubDate>Mon, 21 Dec 2026 04:56:27 GMT</pubDate>
+      <sparkle:version>0.9.64</sparkle:version>
+      <sparkle:shortVersionString>0.9.64</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.64</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+A small change to the firmware version warning in Device Info. Only the Maestro app changes.
+
+### Changed
+
+- **The orange warning triangle now sits next to the row's name, where an info icon would, and clicking it explains.** It shows the version the Symphony I/O reports, the latest from Apogee's last release (5.4c), and a link to the unofficial firmware updater's page. Before, it sat after the version and opened the page directly.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.64/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="PEBhPvp6oxCpdwscjzG7iUwXM9hqBEMyo+pBXQdpYMfqaprkYdfYB8siVmkec/OuYxM9AqGpuKBnIlQ8lWRGCQ==" length="7835304" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.63</title>
       <pubDate>Mon, 21 Dec 2026 02:57:20 GMT</pubDate>
       <sparkle:version>0.9.63</sparkle:version>
@@ -2809,6 +2827,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: OxU8S+3zvEiVTScKz67RlSgtjI6D6IinebvtujNf603M4aUnNYzn/AZK/h4JScUHWA6DXCP4QfW2S9iiNpZbCw==
-length: 299341
+edSignature: Pgnj34bZzsW9hVFZu2c+XLstU1OxHhqLVNi6x8tJ60VAJwTKwcKyhl0izkGiYVzCshNKjtGzdY7o+he0zkfGBQ==
+length: 300782
 -->
