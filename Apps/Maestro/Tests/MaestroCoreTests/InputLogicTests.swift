@@ -297,9 +297,15 @@ struct InputLogicTests {
         #expect((negative >> 8) & 0xFF == UInt32(UInt8(bitPattern: -20)))
     }
 
-    @Test func trimClampedOnLevelChange() {
-        // Variable trim of 20 dB is illegal at +4 dBu (±2.0).
+    @Test func trimRecalledAndClampedOnLevelChange() {
+        // A Variable trim is not carried to +4 dBu: +4 dBu recalls its own
+        // (AnalogIn_SymphonyIO_Stream.cpp:380-391), and a stored one out of
+        // range is clamped (±2.0).
         var state = InputChannelState(inputType: AnalogInputLevel.variable.rawValue, trim: 20)
+        InputChannelLogic.applyLevelChange(&state, to: .plus4dBu)
+        #expect(state.trim == 0)
+        state.inputType = AnalogInputLevel.variable.rawValue
+        state.trimPlus4 = 3
         InputChannelLogic.applyLevelChange(&state, to: .plus4dBu)
         #expect(state.trim == 2.0)
 

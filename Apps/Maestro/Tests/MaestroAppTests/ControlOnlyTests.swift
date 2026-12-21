@@ -68,6 +68,14 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     var hpDims: [UInt8] = [1, 0], hpSums: [UInt8] = [0, 1]
     var speakerSet: UInt8 = 3
     var inputTrims: [UInt16: UInt8] = [:], outputTrims: [UInt16: UInt8] = [:]
+    /// The trim the firmware stores per channel and level, keyed by
+    /// `typeTrimKey`. Like the firmware it keeps whatever byte[1] said, 127 included.
+    var typeTrims: [UInt32: UInt8] = [:]
+    static func typeTrimKey(_ value: UInt16, _ index: UInt16) -> UInt32 { UInt32(value) << 16 | UInt32(index) }
+    func currentType(_ value: UInt16, _ index: UInt16) -> UInt16 {
+        guard value & 0x8000 != 0 else { return UInt16(outputLevel) }
+        return UInt16(index == 0 ? inputType : index == 1 ? 4 : 1)
+    }
     var supportsClears = true
     var supportsFormat = true
     var supportsHeadphonesAndInserts = true
@@ -119,6 +127,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         if omitGainOnce && op == 0xc3 { omitGainOnce = false; throw DeviceConnectionError.notConnected }
         let bytes: [UInt8]
         switch (op, value, index) {
+        case (0x20, _, _) where value & 0xff != currentType(value, index) && typeTrims[Self.typeTrimKey(value, index)] != nil:
+            bytes = [0, typeTrims[Self.typeTrimKey(value, index)]!]
         case (0xa1, 0, 0...1): bytes = [cards[Int(index)]]
         case (0x51, 0, 0): bytes = clockBytes
         case (0x28, 0, 1): bytes = (updatesRate ?? Array(clockBytes.suffix(4))) + [externalLock, clockSource, 0, 0, 0, 20, 0, 0]
@@ -143,6 +153,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         case (0x20, 0x8001, 2..<8): bytes = [1, inputTrims[index] ?? 0xf7]
         case (0x20, 1...2, 0..<8): bytes = [1, outputTrims[index] ?? 0xf7]
         case (0x21, 0x8000, 2..<8), (0x21, 0, 0..<8): bytes = [3]
+        case (0x20, _, _): bytes = [0, 0] // a level's stored trim, never set
         case (0x22, 0, 0..<8): bytes = [2]
         case (0x34, 0, 0): bytes = [1]
         case (0x35, 0, 0), (0x36, 0, 0): bytes = [2]
@@ -164,6 +175,9 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         if refuse || failWrite == bRequest || (bRequest == 0x31 && failRouteDestination == data.first) {
             refusalCount += 1
             throw DeviceConnectionError.notConnected
+        }
+        if bRequest == 0x20, data.count == 2 {
+            typeTrims[Self.typeTrimKey(wValue | UInt16(data[0]), wIndex)] = data[1]
         }
         if bRequest == 0x20, data.count == 2, data[1] != 127 {
             if wValue == 0x8000 { inputTrims[wIndex] = data[1] }
@@ -1348,11 +1362,12 @@ struct ControlOnlyTests {
         try await check(Transfer(0xc7, [5])) { try input(0).onGroupChange?(5) }
         try await check(Transfer(0xc8, [0])) { try input(0).onInsertChange?(4) }
         try await check(Transfer(0xc9, [0])) { try input(0).onInsertReturnChange?(false) }
-        try await check(Transfer(0x20, 0x8000, 2, [2, 127])) { try input(2).onInputTypeChange?(2) }
+        // Input 3 is on the Mic Pre: the refused insert release ends the level edit.
+        try await check(Transfer(0xc8, 0, 0, [0])) { try input(2).onInputTypeChange?(2) }
         try await check(Transfer(0x21, 0x8000, 2, [5])) { try input(2).onDigitalRefChange?(5) }
         try await check(Transfer(0x22, 0, 2, [1])) { try input(2).onSoftLimitChange?(1) }
         try await check(Transfer(0x20, 0x8000, 2, [1, 0xf9])) { try input(2).onTrimChange?(-0.7) }
-        try await check(Transfer(0x20, [2, 127])) { try output().onAnalogRefChange?(2) }
+        try await check(Transfer(0x20, [2, 0xf7])) { try output().onAnalogRefChange?(2) }
         try await check(Transfer(0x21, [4])) { try output().onDigitalRefChange?(4) }
         try await check(Transfer(0x20, [1, 9])) { try output().onTrimChange?(0.9) }
     }
@@ -1825,9 +1840,10 @@ struct ControlOnlyTests {
             await state.editControlOnly(row, to: 1, on: unit)
             let off = Transfer(0xc6, 0, 0, [0])
             let cleanup = insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
-                + [Transfer(0x20, 0x8000, 0, [1,127])]
+                + [Transfer(0x20, 0x8000, 0, [1, 0])]
             #expect(fixture.writes == (stuck ? [off] : [off] + cleanup))
-            #expect(Array(fixture.events.prefix(2)) == [.set(off), .get(Transfer(0xc6, [1]))])
+            // The new level's trim is read first, before anything is written.
+            #expect(Array(fixture.events.prefix(3)) == [.get(Transfer(0x20, 0x8001, 0, [2])), .set(off), .get(Transfer(0xc6, [1]))])
             let current = try #require(state.controlOnlyRows.first { $0.id == row.id })
             #expect(current.value == (stuck ? 3 : 1))
             if !stuck { await state.editControlOnly(current, to: 3, on: unit) }
@@ -1846,7 +1862,7 @@ struct ControlOnlyTests {
         fixture.phantom = 1
         await state.editControlOnly(row, to: 2, on: unit)
         #expect(fixture.writes == [Transfer(0xc6, [0])] + insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
-                + [Transfer(0x20, 0x8000, 0, [2,127])])
+                + [Transfer(0x20, 0x8000, 0, [2, 0])])
         #expect(fixture.phantom == 0)
     }
 
@@ -1987,7 +2003,7 @@ struct ControlOnlyTests {
         #expect(f.writes.isEmpty && !f.readOps.contains(0x54) && !f.readOps.contains(0xc8) && !f.readOps.contains(0xc9))
         let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
         await state.editControlOnly(level, to: 1, on: try #require(state.controlOnly))
-        #expect(f.writes == [Transfer(0xc6, [0]), Transfer(0x20, 0x8000, 0, [1, 127])])
+        #expect(f.writes == [Transfer(0xc6, [0]), Transfer(0x20, 0x8000, 0, [1, 0])])
     }
 
     @Test func incompleteInsertTableCannotClearOtherChannels() async throws {
@@ -2020,7 +2036,81 @@ struct ControlOnlyTests {
         let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
         await state.editControlOnly(level, to: 2, on: try #require(state.controlOnly))
         #expect(f.writes == insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
-                + [Transfer(0x20, 0x8000, 0, [2,127])])
+                + [Transfer(0x20, 0x8000, 0, [2, 0])])
+    }
+
+    /// The original frees the insert on every change to a line level and sends
+    /// the trim stored for the new level; the firmware stores a 127 as a trim.
+    @Test func lineLevelChangeFreesInsertAndCarriesStoredTrim() async throws {
+        let key = ControlFixture.typeTrimKey
+        let cases: [(stored: UInt8?, target: UInt8, sent: UInt8)] = [
+            (5, 2, 5),        // -10 dBV with +0.5 dB stored keeps it
+            (127, 2, 0),      // a 127 an earlier Maestro left becomes 0 dB
+            (0xec, 2, 0xec),  // -2.0 dB, the lowest trim, is kept
+            (21, 2, 0),       // +2.1 dB is out of range
+            (40, 0, 40),      // Variable 20 dB is kept
+            (nil, 2, 0),      // nothing stored
+        ]
+        for c in cases {
+            let f = ControlFixture()
+            f.inputType = 1 // +4 dBu, with insert 2 still assigned to channel 1
+            if let stored = c.stored { f.typeTrims[key(0x8000 | UInt16(c.target), 0)] = stored }
+            let state = await launch(f)
+            let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+            f.writes = []
+            await state.editControlOnly(level, to: c.target, on: try #require(state.controlOnly))
+            #expect(f.writes == insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0)
+                    + [Transfer(0x20, 0x8000, 0, [c.target, c.sent])], "\(c)")
+        }
+
+        // Mic still sends the do-not-set byte; outputs carry their stored trim.
+        let f = ControlFixture()
+        f.inputType = 1
+        f.typeTrims[key(0x0002, 1)] = 127
+        f.typeTrims[key(0x0002, 2)] = 0x14
+        let state = await launch(f)
+        let unit = try #require(state.controlOnly)
+        f.writes = []
+        await state.editControlOnly(try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" }), to: 3, on: unit)
+        #expect(f.writes == [Transfer(0x20, 0x8000, 0, [3, 127]), Transfer(0xc7, [0])])
+        for (number, sent) in [(2, UInt8(0)), (3, 0x14)] {
+            f.writes = []
+            let row = try #require(state.controlOnlyRows.first { $0.id == "Output \(number) analog level" })
+            await state.editControlOnly(row, to: 2, on: unit)
+            #expect(f.writes == [Transfer(0x20, 0, UInt16(number - 1), [2, sent])])
+        }
+    }
+
+    /// As the original, a change to Mic or Instrument from another level takes
+    /// the channel out of its gain group after the type write; a change to a
+    /// line level does not.
+    @Test func preampTargetsLeaveTheGainGroup() async throws {
+        for (from, to, expected) in [
+            (UInt8(3), UInt8(4), [Transfer(0xc6, [0]), Transfer(0x20, 0x8000, 0, [4, 127]), Transfer(0xc7, [0])]),
+            (4, 3, [Transfer(0x20, 0x8000, 0, [3, 127]), Transfer(0xc7, [0])]),
+            (4, 1, insertWrites([0, 0, 0, 0, 2, 0, 0, 128], enabled: 0) + [Transfer(0x20, 0x8000, 0, [1, 0])]),
+        ] {
+            let f = ControlFixture()
+            f.inputType = from
+            let state = await launch(f)
+            f.writes = []
+            let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+            await state.editControlOnly(level, to: to, on: try #require(state.controlOnly))
+            #expect(f.writes == expected, "\(from) to \(to)")
+        }
+    }
+
+    /// The new level's trim is read before anything is written, so a failed
+    /// read leaves 48 V, the insert and the level as they were.
+    @Test func failedTrimReadChangesNothing() async throws {
+        let f = ControlFixture()
+        f.phantom = 1
+        let state = await launch(f)
+        f.writes = []
+        f.failRead = 0x20
+        let level = try #require(state.controlOnlyRows.first { $0.id == "Input 1 analog level" })
+        await state.editControlOnly(level, to: 2, on: try #require(state.controlOnly))
+        #expect(f.writes.isEmpty && f.phantom == 1 && f.inputType == 3)
     }
 
     @Test func sameIDBridgeReturn() async throws {
@@ -2085,28 +2175,30 @@ struct ControlOnlyTests {
         let unit = try #require(state.controlOnly)
         #expect(state.controlOnlyRows.first { $0.id == "Peak hold" }?.value == 1)
         // Expected bytes are independent of the property mapper and request builders.
-        let edits: [(String, UInt8, Transfer)] = [
-            ("Peak hold", 2, Transfer(0x11, 0, 0, [2])),
-            ("Over hold", 1, Transfer(0x12, 0, 0, [1])),
-            ("Meter bank 1", 3, Transfer(0x10, 0, 0, [3])),
-            ("Meter bank 2", 1, Transfer(0x10, 0, 1, [1])),
-            ("Module 1 optical format", 0, Transfer(0x34, 0, 0, [0])),
-            ("Module 1 coax replaces", 3, Transfer(0x35, 0, 0, [3])),
-            ("Module 1 coax mirrors", 3, Transfer(0x36, 0, 0, [3])),
-            ("Input 3 analog level", 2, Transfer(0x20, 0x8000, 2, [2, 127])),
-            ("Output 2 analog level", 2, Transfer(0x20, 0, 1, [2, 127])),
-            ("Input 3 trim", 0xf6, Transfer(0x20, 0x8000, 2, [1, 0xf6])),
-            ("Output 2 trim", 5, Transfer(0x20, 0, 1, [1, 5])),
-            ("Input 3 digital reference", 4, Transfer(0x21, 0x8000, 2, [4])),
-            ("Output 2 digital reference", 4, Transfer(0x21, 0, 1, [4])),
-            ("Input 3 soft limit", 1, Transfer(0x22, 0, 2, [1])),
-            ("Input 1 gain", 42, Transfer(0xc3, 0, 0, [42])),
-            ("Input 2 gain", 43, Transfer(0xc4, 0, 1, [43])),
-            ("Input 2 polarity invert", 1, Transfer(0xc5, 0, 1, [1])),
-            ("Input 1 phantom power", 1, Transfer(0xc6, 0, 0, [1])),
-            ("Input 1 high-pass filter", 1, Transfer(0xca, 0, 0, [1])),
-            ("Input 2 gain group", 3, Transfer(0xc7, 0, 1, [3])),
-            ("Use Loop Sync", 0, Transfer(0x53, 0, 0, [0]))
+        let edits: [(String, UInt8, [Transfer])] = [
+            ("Peak hold", 2, [Transfer(0x11, 0, 0, [2])]),
+            ("Over hold", 1, [Transfer(0x12, 0, 0, [1])]),
+            ("Meter bank 1", 3, [Transfer(0x10, 0, 0, [3])]),
+            ("Meter bank 2", 1, [Transfer(0x10, 0, 1, [1])]),
+            ("Module 1 optical format", 0, [Transfer(0x34, 0, 0, [0])]),
+            ("Module 1 coax replaces", 3, [Transfer(0x35, 0, 0, [3])]),
+            ("Module 1 coax mirrors", 3, [Transfer(0x36, 0, 0, [3])]),
+            // Input 3 is on the Mic Pre: a line level frees its insert first.
+            ("Input 3 analog level", 2, insertWrites([0, 1, 0, 0, 2, 0, 0, 128], channel: 2, enabled: 0)
+                + [Transfer(0x20, 0x8000, 2, [2, 0])]),
+            ("Output 2 analog level", 2, [Transfer(0x20, 0, 1, [2, 0xf7])]),
+            ("Input 3 trim", 0xf6, [Transfer(0x20, 0x8000, 2, [1, 0xf6])]),
+            ("Output 2 trim", 5, [Transfer(0x20, 0, 1, [1, 5])]),
+            ("Input 3 digital reference", 4, [Transfer(0x21, 0x8000, 2, [4])]),
+            ("Output 2 digital reference", 4, [Transfer(0x21, 0, 1, [4])]),
+            ("Input 3 soft limit", 1, [Transfer(0x22, 0, 2, [1])]),
+            ("Input 1 gain", 42, [Transfer(0xc3, 0, 0, [42])]),
+            ("Input 2 gain", 43, [Transfer(0xc4, 0, 1, [43])]),
+            ("Input 2 polarity invert", 1, [Transfer(0xc5, 0, 1, [1])]),
+            ("Input 1 phantom power", 1, [Transfer(0xc6, 0, 0, [1])]),
+            ("Input 1 high-pass filter", 1, [Transfer(0xca, 0, 0, [1])]),
+            ("Input 2 gain group", 3, [Transfer(0xc7, 0, 1, [3])]),
+            ("Use Loop Sync", 0, [Transfer(0x53, 0, 0, [0])])
         ]
         fixture.refuse = true
         for (name, value, expected) in edits {
@@ -2115,9 +2207,10 @@ struct ControlOnlyTests {
             fixture.events = []
             await state.editControlOnly(row, to: value, on: unit)
             let actual = try #require(ControlOnlyPage(state)?.settings[row.key])
-            #expect(Array(fixture.writes.dropFirst(before)) == [expected])
+            let refused = try #require(expected.first) // the first refusal ends the edit
+            #expect(Array(fixture.writes.dropFirst(before)) == [refused], "\(name)")
             #expect(actual.value == row.value && actual.revision != row.revision)
-            #expect(fixture.events.contains(.set(expected)) && fixture.events.last != .set(expected))
+            #expect(fixture.events.contains(.set(refused)) && fixture.events.last != .set(refused))
         }
         fixture.refuse = false
         fixture.refusalCount = 0
@@ -2125,7 +2218,7 @@ struct ControlOnlyTests {
             let row = try #require(state.controlOnlyRows.first { $0.id == name }, "\(name)")
             let count = fixture.writes.count
             await state.editControlOnly(row, to: value, on: unit)
-            #expect(Array(fixture.writes.dropFirst(count)) == [expected], "\(name)")
+            #expect(Array(fixture.writes.dropFirst(count)) == expected, "\(name)")
         }
         #expect(fixture.legacy.isEmpty)
         #expect(defaults.data(forKey: key) == savedAudio)

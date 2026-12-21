@@ -416,8 +416,8 @@ private struct AudioInputControlsView: View {
                                 gainDragActive = dragging
                                 if !dragging, micPreDAWReload.dragEnded() { initializeChannels() }
                             },
-                            onInputTypeChange: { _ in
-                                applyInputTypeChange(i)
+                            onInputTypeChange: { value in
+                                applyInputTypeChange(i, to: value)
                             },
                             onDigitalRefChange: { level in
                                 applyDigitalRefChange(i, level: level)
@@ -822,10 +822,9 @@ private struct AudioInputControlsView: View {
     /// Legacy left phantom latched here (`fTurnOffPhantomPower` was assigned and
     /// never read), so `ApplySettingsToHardware` re-pushed +48 V onto a channel now
     /// set to Instrument or Line. We clear it instead.
-    private func applyInputTypeChange(_ index: Int) {
+    private func applyInputTypeChange(_ index: Int, to value: UInt32) {
         guard canEditPreferences else { return }
-        guard index < channels.count else { return }
-        let level = AnalogInputLevel(rawValue: channels[index].inputType) ?? .plus4dBu
+        guard index < channels.count, let level = AnalogInputLevel(rawValue: value) else { return }
         InputChannelLogic.applyLevelChange(&channels[index], to: level)
         var changed = [index]
         if Self.optionKeyIsDown {
@@ -1636,7 +1635,9 @@ struct InputChannelStripView: View {
                         options: inputTypeLabels.map { val, name in
                             // The parent runs the full transition (clamp gain/trim,
                             // clear phantom when leaving Mic, push to hardware).
-                            (name, { channel.inputType = val; onInputTypeChange(val) })
+                            // The channel still has its old level here, so
+                            // the parent can keep that level's trim.
+                            (name, { onInputTypeChange(val) })
                         }
                     )
                     .inputCaptionAnchor(.analogLevel, enabled: providesCaptionAnchors)

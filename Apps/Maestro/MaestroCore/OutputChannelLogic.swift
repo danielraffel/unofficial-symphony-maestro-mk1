@@ -77,6 +77,14 @@ public enum OutputChannelLogic {
         return (trimMinimum...upper, trimStep)
     }
 
+    /// The trim byte a Pro Tools HD output level change carries: the trim the
+    /// unit reports for the new level when it is a real output trim, else 0 dB.
+    /// See `InputChannelLogic.carriedTrimByte(stored:level:)`; the original's
+    /// output path sends the stored trim too (`AnalogOut_SymphonyIO_Stream.cpp:327-340`).
+    public static func carriedTrimByte(stored: UInt8) -> UInt8 {
+        InputChannelLogic.trimByte(stored, within: (trimMinimum...trimMaximum, trimStep))
+    }
+
     /// Whether an analog output strip has a trim value that can be typed into:
     /// the trim fader is showing and is not inert on converters.
     public static func hasEditableTrimReadout(showTrims: Bool, convertersOnly: Bool) -> Bool {
@@ -120,7 +128,12 @@ public enum OutputChannelLogic {
     ) -> Bool {
         guard channels.indices.contains(index), offersAnalogRef(level) else { return false }
         guard channels[index].analogRefLevel != level else { return false }
-        channels[index].analogRefLevel = level
+        // Each level keeps its own trim, as the original's analog output stream
+        // does (AnalogOut_SymphonyIO_Stream.cpp:310-340): keep the old level's,
+        // recall the new one's, within what the digital reference allows.
+        var next = channels[index].switchingTrimReference(to: level)
+        next.trim = clampTrim(next.trim, digitalRefLevel: next.digitalRefLevel)
+        channels[index] = next
         return true
     }
 

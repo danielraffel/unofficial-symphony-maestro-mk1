@@ -47,8 +47,9 @@ public struct InputChannelState: Codable, Sendable, Equatable {
     /// Sent as part of the analog ref level USB command (byte[1]).
     /// Evidence: `SymphonyIOVendorSpecific.h` — DO_NOT_SET_TRIM_VALUE = 127
     public var trim: Double = 0
-    /// Stored calibration for each analog reference. The existing live callers
-    /// still own `trim`; `switchingTrimReference` binds it to these values.
+    /// Stored calibration for each analog reference. `trim` is the current
+    /// level's; a level change keeps it here and recalls the new level's
+    /// (`InputChannelLogic.applyLevelChange` via `switchingTrimReference`).
     public var trimPlus4: Double = 0
     public var trimMinus10: Double = 0
     public var trimVariable: Double = 0
@@ -781,6 +782,28 @@ public enum InputChannelLogic {
         return UInt8(bitPattern: Int8(encoded))
     }
 
+    /// The trim byte a Pro Tools HD level change carries for `level`, given the
+    /// trim the unit reports it has stored for that level on that channel.
+    ///
+    /// The original always sends the stored trim with a line level and the
+    /// do-not-set sentinel only with Mic/Instrument
+    /// (`AnalogIn_SymphonyIO_Stream.cpp:380-391`, `SymphonyIOControl.cpp:576-635`).
+    /// The firmware does not treat 127 as "leave it": it stores the byte as the
+    /// trim (`SymphonyIOStateData.cpp:341-358`, `:2740-2763`). A stored value
+    /// outside the level's range, such as a 127 an earlier Maestro sent, is
+    /// replaced with 0 dB.
+    public static func carriedTrimByte(stored: UInt8, level: AnalogInputLevel) -> UInt8 {
+        guard let spec = trimRange(for: level) else { return doNotSetTrimByte }
+        return trimByte(stored, within: spec)
+    }
+
+    /// `stored` when it encodes a value inside `spec`, otherwise 0 dB.
+    public static func trimByte(_ stored: UInt8, within spec: (range: ClosedRange<Double>, step: Double)) -> UInt8 {
+        let low = Int((spec.range.lowerBound / spec.step).rounded())
+        let high = Int((spec.range.upperBound / spec.step).rounded())
+        return (low...high).contains(Int(Int8(bitPattern: stored))) ? stored : 0
+    }
+
     /// Pack analog level + trim into the single UInt32 the property mapper expects:
     /// bits[7:0] = wire level, bits[15:8] = trim byte.
     public static func analogIOTypeWithTrim(level: AnalogInputLevel, trim: Double) -> UInt32 {
@@ -833,7 +856,11 @@ public enum InputChannelLogic {
     ///   knows it must also push `AEph = false` to the hardware.
     @discardableResult
     public static func applyLevelChange(_ state: inout InputChannelState, to level: AnalogInputLevel) -> Bool {
-        state.inputType = level.rawValue
+        // Each line level keeps its own trim, as the original's analog input
+        // stream does (m_aflTrimPlus4/Min10/Variable, AnalogIn_SymphonyIO_Stream.cpp:200-221,
+        // sent with the new level at :380-391): keep the old level's, recall the new one's.
+        // `state.inputType` must still be the old level here.
+        state = state.switchingTrimReference(to: level)
 
         // Phantom is Mic-only. Any transition out of Mic drops it.
         var clearedPhantom = false
@@ -846,9 +873,13 @@ public enum InputChannelLogic {
         state.gain = clampGain(state.gain, level: level)
         state.trim = clampTrim(state.trim, level: level)
 
-        // Setting the analog level ALWAYS drops the channel out of its gain group
-        // — unconditionally, even Mic → Instrument.
-        // Evidence: `SymphonyIOBoard_MicPre8ch.cpp:513-526`.
+        // Setting the analog level drops the channel out of its gain group, even
+        // Mic → Instrument (`SymphonyIOBoard_MicPre8ch.cpp:513-526`). The original
+        // reaches that reset only for Mic and Instrument; a change to a line
+        // level returns earlier (:447-466) and leaves the group set until the
+        // channel goes back to Mic or Instrument, which then clears it. A gain
+        // group does nothing on a line level, so clearing it now ends the same.
+        // Pro Tools HD mode follows the original exactly (ControlOnlySettings.changeType).
         state.group = groupOff
 
         // Leaving Mic/Instrument frees the insert and disables its return: the

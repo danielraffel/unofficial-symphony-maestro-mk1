@@ -17,8 +17,9 @@ public struct OutputChannelState: Codable, Sendable, Equatable {
     /// Calibration trim in dB. Range ±2.0, 0.1 step.
     /// Sent as part of the analog ref level USB command (byte[1]).
     public var trim: Double = 0.0
-    /// Stored calibration for each analog reference. The existing live callers
-    /// still own `trim`; `switchingTrimReference` binds it to these values.
+    /// Stored calibration for each analog reference. `trim` is the current
+    /// level's; a level change keeps it here and recalls the new level's
+    /// (`OutputChannelLogic.applyAnalogRefChange` via `switchingTrimReference`).
     public var trimPlus4: Double = 0
     public var trimMinus10: Double = 0
 

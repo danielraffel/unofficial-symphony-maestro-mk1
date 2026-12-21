@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.62 (beta)
+
+Changing an analog level in Maestro now sends the Symphony what Apogee's software sends, in USB, ThunderBridge, Pro Tools HD and Standalone modes. Only the Maestro app changes.
+
+### Changes that may affect your setup
+
+- **Each analog level keeps its own trim.** When you change an input between +4 dBu, −10 dBV and Variable, or an output between +4 dBu and −10 dBV, the channel goes back to the trim it last had at that level (0 dB if it never had one), as in Apogee's software. Before, Maestro kept the current trim and fitted it into the new level's range. Check your trims after the update if you switch levels.
+- **Pro Tools HD and Standalone modes: a channel an earlier Maestro changed to a line level may sound quieter after its next level change.** Earlier versions could leave it with a much higher trim than the ±2 dB a trim allows (see below). The next level change puts back the trim the channel had, or 0 dB.
+
+### Fixed
+
+- **Pro Tools HD and Standalone modes: changing an analog level could leave the channel with the wrong trim.** With the new level, Maestro sent a value meaning "leave the trim as it is". Apogee's software sends that value only for Mic and Instrument; for +4 dBu, −10 dBV and Variable it sends the trim the channel last had at that level, because the Symphony's firmware stores the value as the trim, which by our reading of it is 12.7 dB. Maestro now sends the stored trim too, or 0 dB if the stored one is out of range. If anything fails before the change, nothing is changed.
+- **Pro Tools HD and Standalone modes, Mic Pre card: changing a channel between line levels now always releases its insert,** as Apogee's software does. Before, Maestro released it only when the channel left Mic or Instrument. USB and ThunderBridge modes already did this.
+- **Pro Tools HD and Standalone modes, Mic Pre card: changing a channel to Mic or Instrument now takes it out of its gain group,** as Apogee's software and Maestro's other modes do.
+
 ## 0.9.61 (beta)
 
 Two additions to Help and the user guide. Only the Maestro app changes.

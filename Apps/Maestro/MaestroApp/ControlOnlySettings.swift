@@ -111,9 +111,18 @@ struct ControlOnlyEdit {
         let mic = UInt8(AnalogInputLevel.mic.rawValue)
         let instrument = UInt8(AnalogInputLevel.instrument.rawValue)
         let target = request.data[0]
-        if preamp, target != mic {
-            let address = PropertyAddress(selector: .analogIOType, scope: .input, element: UInt32(channel))
-            let old = previous == mic ? mic : try await unit.read(SymphonyIOPropertyMapper.buildReadRequest(for: address))[0]
+        // Read the new level's stored trim before anything is written, so a
+        // failed read leaves the channel as it was.
+        let levelWrite = try await withCarriedTrim(request)
+        guard preamp else { return try await write(levelWrite) }
+        let address = PropertyAddress(selector: .analogIOType, scope: .input, element: UInt32(channel))
+        let old = previous == mic && target != mic
+            ? mic : try await unit.read(SymphonyIOPropertyMapper.buildReadRequest(for: address))[0]
+        if target != mic {
+            // Safety departure, as in the USB and ThunderBridge pages
+            // (InputViews.applyInputTypeChange): the original never turned
+            // 48 V off here (fTurnOffPhantomPower is set and never read,
+            // SymphonyIOBoard_MicPre8ch.cpp:403,423). Maestro does, and confirms it.
             if old == mic {
                 let phantom = PropertyAddress(selector: .phantom, element: UInt32(channel))
                 try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: phantom, value: .bool(false)))
@@ -121,15 +130,45 @@ struct ControlOnlyEdit {
                     throw DeviceConnectionError.transportError("48 V could not be confirmed off.")
                 }
             }
-            if unit.supportsHeadphonesAndInserts, target != instrument, old == mic || old == instrument {
+            if unit.supportsHeadphonesAndInserts, target != instrument {
                 guard let inserts else { throw DeviceConnectionError.transportError("Insert assignments are unavailable.") }
-                // As the original: free the insert, then the type write. Its
-                // line-type branch returns before the group reset
-                // (SymphonyIOBoard_MicPre8ch.cpp:454-466), so no group write here.
+                // As the original: every change to a line level frees the
+                // insert and disables its return, whatever the old level, then
+                // the type write. Its line-type branch returns before the group
+                // reset (SymphonyIOBoard_MicPre8ch.cpp:447-466), so no group write.
                 try await setInsert(0, channel: Int(channel), assignments: inserts)
             }
         }
-        try await write(request)
+        try await write(levelWrite)
+        // As the original: a change to Mic or Instrument from another level
+        // takes the channel out of its gain group after the type write
+        // (SymphonyIOBoard_MicPre8ch.cpp:513-521). The firmware keeps the group
+        // otherwise (SymphonyIOStateData.cpp:460-465). The original also re-sends
+        // the stage's cached gain (UpdateMicPreGain); the unit keeps Mic and
+        // Instrument gains apart, so Maestro does not.
+        if target == mic || target == instrument, old != target {
+            let group = PropertyAddress(selector: .groupID, element: UInt32(channel))
+            try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: group, value: .uint32(0)))
+        }
+    }
+
+    /// The level write with the trim the unit has stored for the new level, as
+    /// the original sends it, instead of the do-not-set byte (which the
+    /// firmware would store as a 12.7 dB trim). Mic and Instrument keep 127.
+    private func withCarriedTrim(_ request: USBControlRequest) async throws -> USBControlRequest {
+        let target = request.data[0]
+        let output = request.value & 0x8000 == 0
+        guard output ? (target == 1 || target == 2)
+                     : AnalogInputLevel(rawValue: UInt32(target))?.isPreampLevel == false else { return request }
+        let query = USBControlRequest(direction: .read, request: request.request,
+                                      value: request.value | UInt16(target), index: request.index, data: Data(count: 2))
+        let reply = try await unit.read(query)
+        guard reply.count == 2, current() else { throw DeviceConnectionError.notConnected }
+        let trim = output ? OutputChannelLogic.carriedTrimByte(stored: reply[1])
+                          : InputChannelLogic.carriedTrimByte(stored: reply[1],
+                                                              level: AnalogInputLevel(rawValue: UInt32(target))!)
+        return USBControlRequest(direction: .write, request: request.request, value: request.value,
+                                 index: request.index, data: Data([target, trim]))
     }
 
     func setInsert(_ value: UInt8, channel: Int, assignments: [UInt32]) async throws {

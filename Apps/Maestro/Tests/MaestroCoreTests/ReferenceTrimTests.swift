@@ -53,4 +53,43 @@ struct ReferenceTrimTests {
         #expect(plus4.trim == -1.2 && plus4.trimMinus10 == -0.4 && plus4.digitalRefLevel == 0)
         #expect(plus4.switchingTrimReference(to: 2).trim == -0.4)
     }
+
+    /// The level changes the app makes keep each level's trim, as the original's
+    /// analog streams do, instead of carrying one trim across levels.
+    @Test func levelChangesRecallEachLevelsTrim() {
+        var input = InputChannelState(phantom: false, inputType: AnalogInputLevel.plus4dBu.rawValue, trim: 1.0)
+        InputChannelLogic.applyLevelChange(&input, to: .minus10dBV)
+        #expect(input.trim == 0 && input.trimPlus4 == 1.0)
+        input.trim = -0.5
+        InputChannelLogic.applyLevelChange(&input, to: .variable)
+        #expect(input.trim == 0)
+        input.trim = 20
+        InputChannelLogic.applyLevelChange(&input, to: .mic)
+        #expect(input.trim == 0)
+        InputChannelLogic.applyLevelChange(&input, to: .plus4dBu)
+        #expect(input.trim == 1.0)
+        InputChannelLogic.applyLevelChange(&input, to: .minus10dBV)
+        #expect(input.trim == -0.5)
+        InputChannelLogic.applyLevelChange(&input, to: .variable)
+        #expect(input.trim == 20)
+
+        // Option-click applies the same per-channel recall.
+        var all = [InputChannelState(inputType: 1, trim: 1.0), InputChannelState(inputType: 1, trim: 0.7)]
+        all[1].trimMinus10 = -0.3
+        _ = InputChannelLogic.applyLevelToAll(&all, to: .minus10dBV, micPreInstalled: false,
+                                              hostAnalogInputChannels: 16, excluding: 0)
+        #expect(all[1].trim == -0.3 && all[1].trimPlus4 == 0.7)
+
+        var outputs = [OutputChannelState(analogRefLevel: OutputChannelLogic.plus4dBu, trim: 1.5)]
+        OutputChannelLogic.applyAnalogRefChange(&outputs, channel: 0, to: OutputChannelLogic.minus10dBV)
+        #expect(outputs[0].trim == 0 && outputs[0].trimPlus4 == 1.5)
+        outputs[0].trim = -0.8
+        OutputChannelLogic.applyAnalogRefChange(&outputs, channel: 0, to: OutputChannelLogic.plus4dBu)
+        #expect(outputs[0].trim == 1.5 && outputs[0].trimMinus10 == -0.8)
+        // At -20 dBFS a positive trim is out of range, so the recalled one is capped.
+        outputs[0].digitalRefLevel = OutputChannelLogic.digitalRefMinus20dBfs
+        OutputChannelLogic.applyAnalogRefChange(&outputs, channel: 0, to: OutputChannelLogic.minus10dBV)
+        OutputChannelLogic.applyAnalogRefChange(&outputs, channel: 0, to: OutputChannelLogic.plus4dBu)
+        #expect(outputs[0].trim == 0)
+    }
 }

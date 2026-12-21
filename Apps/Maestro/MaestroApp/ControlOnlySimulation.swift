@@ -149,9 +149,10 @@ actor SimulatedControlOnlyTransport: XPCTransport {
             }
         case (.analogReferenceLevel, _, _):
             let direction = wValue & 0x8000
+            // As the firmware: any level's stored trim, flagged when it is the current one.
             guard let type = types[Register(.currentAnalogInputType, direction, wIndex)],
-                  wValue == direction | UInt16(type) else { throw DeviceConnectionError.notConnected }
-            bytes = [1, trims[key] ?? 0]
+                  wValue & 0x7f00 == 0 else { throw DeviceConnectionError.notConnected }
+            bytes = [wValue == direction | UInt16(type) ? 1 : 0, trims[key] ?? 0]
         default:
             guard let byte = types[key] ?? settings[key] else { throw DeviceConnectionError.notConnected }
             bytes = [byte]
@@ -173,9 +174,9 @@ actor SimulatedControlOnlyTransport: XPCTransport {
             let level = Register(.currentAnalogInputType, wValue, wIndex)
             guard types[level] != nil else { throw DeviceConnectionError.notConnected }
             types[level] = byte
-            if data[1] != SymphonyIOConstants.doNotSetTrimValue {
-                trims[Register(command, wValue | UInt16(byte), wIndex)] = data[1]
-            }
+            // The firmware stores byte[1] as the trim even when it is 127
+            // (SymphonyIOStateData.cpp:341-358).
+            trims[Register(command, wValue | UInt16(byte), wIndex)] = data[1]
         case (.audioRouting, 0, 0, 2) where report.controlOnlyMode == .proToolsHD:
             guard SymphonyIOHeadphoneRouting.Headphone.allCases.contains(where: {
                 $0.destinations.left == byte || $0.destinations.right == byte
