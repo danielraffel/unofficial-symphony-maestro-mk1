@@ -21,19 +21,19 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 <table>
 <tr>
 <td width="50%"><a href="docs/screenshots/input.png"><img src="docs/screenshots/input.png" alt="Input"></a><br><sub><b>Input</b> — a strip per installed converter: analog and digital reference, soft limiter, meters, and trims on demand.</sub></td>
-<td width="50%"><a href="docs/screenshots/output.png"><img src="docs/screenshots/output.png" alt="Output"></a><br><sub><b>Output</b> — the same per channel on the way out, plus the monitor section to the right.</sub></td>
+<td width="50%"><a href="docs/screenshots/output.png"><img src="docs/screenshots/output.png" alt="Output"></a><br><sub><b>Output</b> — the same per channel on the way out, plus the monitor section: speaker and headphone level, Mute / Dim / Sum, and what each output listens to.</sub></td>
 </tr>
 <tr>
-<td width="50%"><a href="docs/screenshots/headphones-speakers.png"><img src="docs/screenshots/headphones-speakers.png" alt="Speaker and headphone outputs"></a><br><sub><b>Speaker and headphones</b> — the monitor section: level, Mute / Dim / Sum, and what each output listens to.</sub></td>
 <td width="50%"><a href="docs/screenshots/mixer.png"><img src="docs/screenshots/mixer.png" alt="Mixer"></a><br><sub><b>Mixer</b> — two low-latency mixes, each with pan, fader, mute and solo.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/input-routing.png"><img src="docs/screenshots/input-routing.png" alt="Input Routing"></a><br><sub><b>Input Routing</b> — which hardware input feeds which software input.</sub></td>
-<td width="50%"><a href="docs/screenshots/output-routing.png"><img src="docs/screenshots/output-routing.png" alt="Output Routing"></a><br><sub><b>Output Routing</b> — which software output or mix feeds which hardware output.</sub></td>
 </tr>
 <tr>
-<td width="50%"><a href="docs/screenshots/device-settings.png"><img src="docs/screenshots/device-settings.png" alt="Device Settings"></a><br><sub><b>Device Settings</b> — front-panel meter banks, peripheral prefix, and editable insert labels.</sub></td>
-<td width="50%"><a href="docs/screenshots/system-setup.png"><img src="docs/screenshots/system-setup.png" alt="Device Settings"></a><br><sub><b>Device Settings</b> — clock and sample rate, word clock divide, meter hold behaviour, and device info.</sub></td>
+<td width="50%"><a href="docs/screenshots/output-routing.png"><img src="docs/screenshots/output-routing.png" alt="Output Routing"></a><br><sub><b>Output Routing</b> — which software output or mix feeds which hardware output.</sub></td>
+<td width="50%"><a href="docs/screenshots/device-settings.png"><img src="docs/screenshots/device-settings.png" alt="Device Settings"></a><br><sub><b>Device Settings</b> — clock and sample rate, Loop Sync, connection, volume keys, front-panel meters, and device info.</sub></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/screenshots/app-settings.png"><img src="docs/screenshots/app-settings.png" alt="App Settings"></a><br><sub><b>App Settings</b> — appearance, what happens when a device connects, Stable or Beta updates, and Diagnostics.</sub></td>
+<td width="50%"><a href="docs/screenshots/firmware-update.png"><img src="docs/screenshots/firmware-update.png" alt="Firmware warning"></a><br><sub><b>Firmware check</b> — an orange triangle marks a card whose firmware is older than Apogee's last release (5.4c), with a link to the unofficial firmware updater for Apple silicon Macs.</sub></td>
 </tr>
 <tr>
 <td width="50%"><a href="docs/screenshots/usb-connection.png"><img src="docs/screenshots/usb-connection.png" alt="USB connection"></a><br><sub><b>USB connection</b> — USB supports up to 96 kHz; ThunderBridge supports up to 192 kHz where the hardware supports it.</sub></td>

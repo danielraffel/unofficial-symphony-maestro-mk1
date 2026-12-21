@@ -3,12 +3,11 @@
 const screenshots = [
   ['input', 'Input'],
   ['output', 'Output'],
-  ['headphones-speakers', 'Speaker and headphone outputs'],
   ['mixer', 'Low-latency mixers'],
   ['input-routing', 'Input routing'],
   ['output-routing', 'Output routing'],
   ['device-settings', 'Device settings'],
-  ['system-setup', 'System setup'],
+  ['app-settings', 'App settings'],
   ['appearance-light', 'Light appearance'],
   ['usb-connection', 'USB connection — up to 96 kHz'],
   ['maestro-help', 'Built-in Maestro Help'],
@@ -20,6 +19,7 @@ const screenshots = [
   ['diagnostics-on', 'Diagnostics recording, with a Stop Diagnostics button'],
   ['diagnostics-form', 'Send diagnostics privately, with optional details'],
   ['diagnostics-sent', 'Diagnostics sent, with a reference to quote'],
+  ['firmware-update', 'Firmware check — a card behind the latest firmware, with a link to the unofficial updater'],
 ].map(([name, caption]) => ({src: `screenshots/${name}.png`, caption}));
 const hero = document.getElementById('heroShot');
 const box = document.getElementById('lightbox');
@@ -66,7 +66,7 @@ function closeGallery(restoreKeyboardFocus = false) {
 function move(step) { index = (index + step + screenshots.length) % screenshots.length; show(); }
 hero.setAttribute('role', 'button');
 hero.setAttribute('tabindex', '0');
-hero.setAttribute('aria-label', 'View all 14 Maestro screenshots');
+hero.setAttribute('aria-label', `View all ${screenshots.length} Maestro screenshots`);
 hero.setAttribute('aria-haspopup', 'dialog');
 hero.onclick = openGallery;
 hero.onkeydown = event => {
