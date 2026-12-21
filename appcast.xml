@@ -7,6 +7,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.61</title>
+      <pubDate>Mon, 21 Dec 2026 00:14:45 GMT</pubDate>
+      <sparkle:version>0.9.61</sparkle:version>
+      <sparkle:shortVersionString>0.9.61</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.61</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+Two additions to Help and the user guide. Only the Maestro app changes.
+
+### Changed
+
+- Help › Troubleshooting: what to do when the Symphony isn't found over USB after a Mac restart but appears once it is switched off and on. The Mac didn't detect it during the restart, as some Macs (Mac minis in particular) do with other audio interfaces too; a powered USB hub, another port or a cable without adapters usually stops it. Thanks to a tester who tracked this down.
+- Help › Pro Tools HD mode: Pro Tools asks to be quit and reopened when you change its Playback Engine. That is Pro Tools' own behaviour, and Maestro's pages stay as they are while it switches.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.61/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="7ItEaPXoQxiw+7i/vjp3NudJIHUeidFb2ULa9TbAsckR/HuAL/szKx2EZUXwy908C8a6N9xRwHETnLdwpRM6Ag==" length="7814519" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.60</title>
       <pubDate>Sun, 20 Dec 2026 21:03:52 GMT</pubDate>
       <sparkle:version>0.9.60</sparkle:version>
@@ -2746,6 +2765,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: eofvW5doIUYB94rZ4i/PRQQG1KXq0jDT4jzeQKSTlEwdnt9BW8u3aOlUPlkUcUPru663jhdh6qMKX+mxPW70DA==
-length: 292940
+edSignature: PPwWq3mxMUNqURq8lunBzYye6u3u6Lf7T5C0T9bxqwHTWL7NSktUOrPceguITTQ+Il6CSls77Y6ZAi+8a8WcCA==
+length: 294609
 -->
