@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.64 (beta)
+
+A small change to the firmware version warning in Device Info. Only the Maestro app changes.
+
+### Changed
+
+- **The orange warning triangle now sits next to the row's name, where an info icon would, and clicking it explains.** It shows the version the Symphony I/O reports, the latest from Apogee's last release (5.4c), and a link to the unofficial firmware updater's page. Before, it sat after the version and opened the page directly.
+
 ## 0.9.63 (beta)
 
 Device Info shows the firmware and module versions over USB, and marks any that are not the latest. Only the Maestro app changes.
