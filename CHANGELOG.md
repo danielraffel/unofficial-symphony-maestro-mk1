@@ -1,5 +1,91 @@
 # Changelog
 
+## 1.0.0
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Maestro 1.0 is the same code as beta 0.9.65, under the 1.0 number. Since 0.9.33 it adds Pro Tools HD and Standalone modes over USB, routing and Mixer strips for Apogee converters behind a Symphony I/O, and a background restore that puts your ThunderBridge and PCIe routing and mixers back without opening Maestro. Over USB, mutes, headphone levels and your mix now survive the Symphony being switched off and on, and the app has a calmer new look. It replaces the ThunderBridge and PCIe driver (build 170).
+
+### Changes that may affect your setup
+
+- **The update replaces the ThunderBridge and PCIe driver (0.11.23, build 170).** After installing, unplug the ThunderBridge and plug it in again, or restart the Mac. macOS may ask you to allow the driver again.
+- **Each analog level keeps its own trim.** Changing an input or output between +4 dBu, −10 dBV and Variable puts back the trim the channel last had at that level (0 dB if it never had one), as in Apogee's software, also when a DAW changes the level. Check your trims if you switch levels.
+- **8MicPre inputs set to Mic or Instrument are named "A Mic 1" or "A Inst 1" in your DAW** and Audio MIDI Setup, instead of "A Line 1", as Apogee's driver named them.
+- **Maestro remembers which outputs you muted and mutes them again when the Symphony comes back,** also after you quit Maestro or restart the Mac. It only ever mutes or turns a level down, never unmutes or turns up.
+- **Over USB, headphone levels and mutes are put back when the Symphony is switched on,** also with Maestro closed. A headphone you turned up or unmuted on the front panel while Maestro was closed is turned back down or muted, unless you turn on the new front-panel setting (see What's new).
+- **USB, Maestro open: after the Symphony is switched off and on, sound returns a few seconds later,** once your routing, mixers and levels are back.
+- **USB, Maestro closed: your saved mix comes back by itself a few seconds later.** In a few cases (just after a change, a Mic Pre card fitted, a headphone or Software Return saved muted, an output on a non-default software pair) mixer-fed outputs stay silent until you open Maestro.
+- **USB: right after the Symphony is switched on, sound can start about 2 seconds later,** to prevent a lock-up.
+- **ThunderBridge and PCIe: your routing, mixers and settings now come back after a Mac restart or a power cycle without opening Maestro.** A background **Maestro** item in System Settings › General › Login Items & Extensions does this. It does not cover Apogee converters.
+- **Two Symphony I/Os at 64 channels: open Maestro once with both units connected after installing,** so the background restore knows them.
+- **ThunderBridge and PCIe: when Maestro moved the Mac's sound to its speakers because the Symphony was unplugged, the sound goes back to the Symphony when you plug it in again,** also with Maestro closed.
+- **ThunderBridge and PCIe: audio comes back about a quarter of a second later after the Mac wakes.**
+- **Meters are faster and fall like Apogee's.** On ThunderBridge and PCIe the Input and Output pages get about twenty readings a second instead of about two. In every mode bars fall at a steady 40 dB per second.
+- **New look,** built with the macOS 27 SDK. Maestro still runs on macOS 26.
+- **Double-clicking a Mixer pan knob, or a Speaker or Headphone knob on the Output page, opens it for typing.** It no longer centres the pan or jumps the level to −20 dB.
+- **The level overlay is removed** from App Settings.
+- **USB: the first time you open Maestro after updating,** a mixer-fed output may go quiet briefly while it restores your settings.
+
+### What's new
+
+- **Pro Tools HD and Standalone modes over USB.** Maestro shows and changes levels, trims, mic preamp settings, meters and speaker and headphone controls. Pro Tools (or the front panel) sets the clock, sample rate and routing. Not yet in Standalone mode: routing, clock source, sample rate and headphone source.
+- **Apogee converters behind a Symphony I/O (64 channels):** the port-2 converters appear on the Input and Output pages, in their own group on the routing pages, and in the Mixer. New Mixer strips start muted.
+- **Converters are labelled by unit,** and Help has Apogee's connection rules for them.
+- **Device Settings › Info shows firmware, FPGA and module versions over USB too,** with an orange warning triangle on any that are not the latest from Apogee (5.4c). Click it for a link to the unofficial firmware updater.
+- **Device Settings › Volume Keys › Follow the front panel while Maestro is closed** (USB only, off by default) keeps front-panel level and mute changes you make while Maestro is closed.
+- **App Settings › General › Hide the prefix letter in Input and Output Routing** shows "Line 1/2" instead of "A Line 1/2" with one Symphony I/O or one converter.
+- **Help** covers a Symphony not found over USB after a Mac restart, Pro Tools HD mode, presets and clock sources.
+
+### What's fixed
+
+**USB**
+
+- A Symphony could stop answering until it was switched off and on, or show as disconnected after the Mac started.
+- Opening Maestro could silence a mixer-fed output for a few seconds.
+- Maestro USB could go silent at 88.2 or 96 kHz.
+- The output could end up on "USB Audio" instead of "Maestro USB" after a power cycle.
+- Headphones could come back unmuted, at -20 dB, on the wrong source, or with a short burst of sound after a power cycle.
+
+**ThunderBridge and PCIe**
+
+- The Mac could restart (kernel panic) when the card disappeared just after a wake. If the ThunderBridge then keeps dropping off Thunderbolt, unplug its power for ten seconds.
+- A sample-rate change just as the card disappeared could crash macOS's audio service.
+- 8MicPre: a level change from a DAW could set the wrong trim. Check the trim of any level that was affected.
+- 8MicPre: an input type chosen in Maestro now shows in Logic and other DAWs.
+- A muted output could come back unmuted after a power cycle or restart.
+- Maestro could freeze with Device Settings open while a unit connected, and opening it could interrupt the sound for a moment.
+
+**Pro Tools HD and Standalone modes**
+
+- A level change could leave the wrong trim, insert or gain group.
+- The Input and Output pages could stay empty after a power cycle, or take 15 seconds to appear after a mode switch.
+- The status row could show Clock Mismatch or a stale sample rate.
+
+**Converters**
+
+- A linked converter was sometimes not found, and a converter on ThunderBridge could be silent after start-up. (Not all confirmed on hardware yet.)
+- A DA-16X was called "DD-16X", Device Settings showed the wrong DAW channels for port 2, and with converters on both ports outputs 33 to 64 had no meters.
+
+**App**
+
+- Option-clicking a Mixer fader to 0 dB now changes the sound.
+- A Speaker or Headphone level typed on the Output page now reaches the Symphony.
+- The Input and Mixer pages now have a scroll bar when macOS always shows them.
+- Typing a value no longer flashes an empty panel.
+
+### What's better
+
+- **Calmer colours in dark and light,** slimmer faders, clearer meters and tidier Input, Output, Mixer and routing pages.
+- **A faster Mixer, and a calmer launch:** pages no longer flash or redraw in stages while Maestro connects.
+- **Fuller Diagnostics reports.**
+
+### Known issues
+
+- An output you disconnected on Output Routing (no source) plays its default software pair again over USB after the Symphony is switched off and on, and over ThunderBridge or PCIe after the Mac restarts.
+- Converter routes are written by Maestro: after the Mac restarts, converter outputs play one-to-one until you open Maestro. The background restore does not cover converters.
+- With Apogee converters behind a Symphony I/O, a mix's Software Return offers DAW outputs 1–32 only.
+- With only Apogee converters connected (no Symphony I/O), an output's meter shows the software output of the same number, not what Output Routing sends to it.
+
 ## 1.0.0 (beta)
 
 Maestro 1.0. It is the same code as 0.9.65, under the 1.0 number; the release notes list everything since the last stable release, 0.9.33. It includes the ThunderBridge and PCIe driver 0.11.23, build 170, so anyone updating from before 0.9.65 gets the driver replaced: after installing, unplug the ThunderBridge and plug it in again, or restart the Mac.
