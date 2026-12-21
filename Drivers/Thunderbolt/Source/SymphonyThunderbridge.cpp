@@ -378,11 +378,6 @@ struct SymphonyThunderbridge_IVars {
     // or a value that was sent since.
     bool      micPrePhaseKnown[2][8];
     bool      micPreHighPassKnown[2][8];
-    // The trim Maestro last sent with 0x20 for a line type, in 0.1 dB, so a
-    // HAL type change can send it in the new type's encoding (the original
-    // sent its stored per-channel trim, AnalogIn_SymphonyIO_Stream.cpp:383-393).
-    int16_t   micPreTrimTenths[2][8];
-    bool      micPreTrimKnown[2][8];
     // Insert assignment table (0xC8: nValue = insert, payload = channel mask),
     // from Maestro's writes or a read when it is needed.
     uint8_t   micPreInsertMask[2][8];
@@ -1420,8 +1415,6 @@ static void FillMicPreTypeDescriptions(IOUserAudioSelectorValueDescription (&out
 static void PublishAllMicPreControls(SymphonyThunderbridge_IVars *iv);
 static void SetMicPrePhantom(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch, bool on);
 static void ClearHalMicPreEdit(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch, uint32_t validBit);
-static void RecordMicPreTrim(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch,
-                             uint8_t type, uint8_t byte);
 static void ArmMicPreSettle(SymphonyThunderbridge_IVars *iv);
 static bool MicPreSettling(SymphonyThunderbridge_IVars *iv);
 static bool MicPreTypeKnownOn(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch);
@@ -1884,7 +1877,7 @@ struct SmpResponseParser {
 static bool ReplyMatchesValue(uint8_t command)
 {
     return command == 0x30 || command == 0x23 || command == 0x24
-        || command == 0xA1 || command == 0x60;
+        || command == 0xA1 || command == 0x60 || command == 0x20;
 }
 static uint8_t  sReplySkipTimeouts[256];
 static bool     sReplyMatchFallback[256];
@@ -13036,7 +13029,6 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             if (!(payload[0] == 3 && micPreWasMic))
                 __atomic_store_n(&ivars->halMicTypeStamp[port][value & 7u], 0, __ATOMIC_RELEASE);
             ClearHalMicPreEdit(ivars, port, value & 7u, kMicPreEditTypeValid);
-            RecordMicPreTrim(ivars, port, value & 7u, payload[0], payload[1]);
         }
         if (port <= 1 && (command == kSIOCmd_MicGain || command == kSIOCmd_InstrumentGain) &&
             payload && payloadLen == 1 && value < 8)
@@ -13899,7 +13891,6 @@ static void ResetMicPreUnitCaches(SymphonyThunderbridge_IVars *iv, uint32_t port
             __atomic_store_n(&iv->halMicPreEditStamp[port * 8 + ch], 0, __ATOMIC_RELEASE);
         }
         iv->micPreInsertMaskKnown[port][ch] = false;
-        iv->micPreTrimKnown[port][ch] = false;
         iv->micPrePhaseKnown[port][ch] = false;
         iv->micPreHighPassKnown[port][ch] = false;
         // Maybe another unit: its phantom is not the one the driver sent.
@@ -14126,35 +14117,33 @@ static void RefuseHalPhantom(SymphonyThunderbridge_IVars *iv, uint32_t host, boo
     }
 }
 
-// Maestro's 0x20 trim byte as 0.1 dB: +4/-10 carry 0.1 dB, Variable 0.5 dB
-// (Apps/Maestro/MaestroCore/InputChannelState.swift trimRange/trimByte).
-static void RecordMicPreTrim(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch,
-                             uint8_t type, uint8_t byte)
+// The trim byte for a HAL change to a line type: the trim the unit has stored
+// for that level on that channel, as the original sent it (its per-level
+// m_aflTrimPlus4/Min10/Variable, AnalogIn_SymphonyIO_Stream.cpp:60-90,380-391).
+// The firmware has no "leave it" value: it stores whatever byte comes with a
+// line type (SymphonyIOStateData.cpp:341-358), so the do-not-set sentinel
+// (127) there would become a 12.7 dB trim. Read with the level in bits 16-30
+// (SymphonyIOControl.cpp getAnalogIOType; SymphonyIOCore3MainController.cpp
+// 0x20 read); the reply is [is current, stored]. A stored value outside the
+// level's range (+4/-10: -20..20 in 0.1 dB; Variable: 0..50 in 0.5 dB) gives
+// 0 dB, as Maestro does (InputChannelState.swift trimByte(_:within:)). False
+// when the unit did not answer: the caller sends nothing.
+static bool ReadMicPreLineTrim(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch,
+                               uint8_t type, uint8_t &trim)
 {
-    if (type > 2 || byte == kSIOTrimDoNotSet) return;
-    const int8_t b = static_cast<int8_t>(byte);
-    iv->micPreTrimTenths[port][ch] = static_cast<int16_t>(type == 0 ? b * 5 : b);
-    iv->micPreTrimKnown[port][ch] = true;
-}
-
-// The trim byte for a HAL type change: the stored trim clamped and encoded
-// for the new line type, as Maestro would encode it; Mic/Instrument and an
-// unknown trim send DO_NOT_SET, which leaves the unit's own trim alone.
-static uint8_t MicPreTrimByte(SymphonyThunderbridge_IVars *iv, uint32_t port, uint32_t ch,
-                              uint8_t type)
-{
-    if (type > 2 || !iv->micPreTrimKnown[port][ch]) return kSIOTrimDoNotSet;
-    int t = iv->micPreTrimTenths[port][ch];
-    if (type == 0) {                       // Variable: 0..25 dB in 0.5 dB steps
-        if (t < 0) t = 0;
-        if (t > 250) t = 250;
-        int b = (t + 2) / 5;
-        if (b == kSIOTrimDoNotSet) b = kSIOTrimDoNotSet - 1;
-        return static_cast<uint8_t>(b);
-    }
-    if (t < -20) t = -20;                  // +4 dBu / -10 dBV: ±2 dB in 0.1 dB steps
-    if (t > 20) t = 20;
-    return static_cast<uint8_t>(static_cast<int8_t>(t));
+    uint8_t reply[2] = {};
+    const uint32_t value = 0x80000000u | (static_cast<uint32_t>(type) << 16) | ch;
+    if (!ReadVendorRequestOn(iv->pciDevice, iv->barMemoryIndex,
+                             port ? kRegXLink2TX : kRegXLink1TX,
+                             port ? kRegXLink2RX : kRegXLink1RX,
+                             port ? 1 : iv->symphonyAddr, kSIOCmd_AnalogReferenceLevel, value, reply, 2,
+                             port ? iv->runtimeTxSeq2 : iv->runtimeTxSeq,
+                             iv->isLegacyPCIe2100))
+        return false;
+    const int stored = static_cast<int8_t>(reply[1]);
+    const bool inRange = type == 0 ? (stored >= 0 && stored <= 50) : (stored >= -20 && stored <= 20);
+    trim = inRange ? reply[1] : 0;
+    return true;
 }
 
 // Release this channel's insert assignment as the original's SetInsert(off)
@@ -14218,8 +14207,10 @@ static void ApplyMicPreSwitch(SymphonyThunderbridge_IVars *iv, uint32_t kind, ui
 //  2. For a line type, unless the channel is known to be on a line type
 //     already: release the insert, then insert return OFF
 //     (SymphonyIOBoard_MicPre8ch.cpp:455-461).
-//  3. Only if every OFF went out: the type, with the stored trim
-//     (MicPreTrimByte) or DO_NOT_SET.
+//  3. Only if every OFF went out: the type, with the unit's stored trim
+//     for a line type (ReadMicPreLineTrim, read before anything is sent;
+//     no answer, nothing sent) or DO_NOT_SET for Mic/Instrument, as the
+//     original (SymphonyIOBoard_MicPre8ch.cpp:441, setAnalogIOType NULL).
 //  4. Mic/Instrument only, as the original (its line branch returns at
 //     SymphonyIOBoard_MicPre8ch.cpp:465): the stored gain for the new stage
 //     (:472-482), then group Off if the type changed (:513-521).
@@ -14249,6 +14240,12 @@ static void ApplyMicPreInputType(SymphonyThunderbridge_IVars *iv, uint32_t port,
         PublishMicPreControls(iv, port, ch);
         return;
     }
+    uint8_t trim = kSIOTrimDoNotSet;
+    if (!toPreamp && !ReadMicPreLineTrim(iv, port, ch, type, trim)) {
+        STERR("MicPre type: stored trim not read (port %u ch%u), type unchanged", port, ch);
+        RepublishMicPreHost(iv, host);
+        return;
+    }
     bool insertReleased = false;
     auto reportInsertLoss = [&]() {
         if (insertReleased) StampHalMicPreEdit(iv, port, ch, kMicPreEditInsertOff, 0);
@@ -14275,7 +14272,7 @@ static void ApplyMicPreInputType(SymphonyThunderbridge_IVars *iv, uint32_t port,
         }
         insertReleased = true;   // return OFF went out: the insert is gone either way
     }
-    const uint8_t payload[2] = { type, MicPreTrimByte(iv, port, ch, type) };
+    const uint8_t payload[2] = { type, trim };
     if (!SendMicPre(iv, port, kSIOCmd_AnalogReferenceLevel, 0x80000000u | ch, payload, 2)) {
         STERR("MicPre type: 0x20 failed (port %u ch%u)%{public}s", port, ch,
               insertReleased ? " after the insert was released" : "");

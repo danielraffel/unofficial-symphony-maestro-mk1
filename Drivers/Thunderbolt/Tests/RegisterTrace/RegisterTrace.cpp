@@ -261,6 +261,11 @@ struct Port {
     std::vector<uint8_t> frame;       // Symphony: request frame being received
     uint8_t  devSeq = 0;
     std::map<uint64_t, std::vector<uint8_t>> stored;   // Symphony: written values
+    // 0x20 input levels as the firmware keeps them (SymphonyIOStateData.cpp
+    // 341-358): the current type per channel, and one trim byte per line
+    // level, stored as sent (127 included). Key: (channel << 8) | wire type.
+    std::map<uint32_t, uint8_t> inputType;
+    std::map<uint32_t, uint8_t> levelTrim;
     std::vector<uint8_t> vendorWrites;                // command IDs, for fault-path assertions
     // dext 150 (selector 17 checks; no golden uses these): every AudioRouting
     // (0x31) payload received, in order (stored keeps only the last, as every
@@ -352,6 +357,14 @@ struct Port {
     std::vector<uint8_t> vendorValue(uint8_t cmd, uint32_t nValue, uint16_t len) {
         auto it = stored.find(((uint64_t)cmd << 32) | nValue);
         std::vector<uint8_t> v;
+        if (cmd == 0x20) {   // [is current, stored trim] for the level in bits 16-30
+            const uint32_t ch = nValue & 0xFFFFu, level = (nValue >> 16) & 0x7FFFu;
+            auto t = inputType.find(ch);
+            auto l = levelTrim.find((ch << 8) | level);
+            v = { (uint8_t)(t != inputType.end() && t->second == level), l != levelTrim.end() ? l->second : (uint8_t)0 };
+            v.resize(len, 0);
+            return v;
+        }
         if (lineFirmware && (cmd == 0x26 || cmd == 0x27)) {
             auto m = stored.find((uint64_t)0x25 << 32);
             if (m != stored.end() && !m->second.empty() && m->second[0] == 0) {
@@ -405,6 +418,11 @@ struct Port {
             }
             if (cmd == 0x50 && len >= 1) clockModes.push_back(c[8]);
             if (cmd == 0x31) routingWrites.emplace_back(c + 8, c + 8 + len);
+            if (cmd == 0x20 && len == 2 && (nValue & 0x80000000u)) {
+                const uint32_t ch = nValue & 0xFFFFu;
+                inputType[ch] = c[8];
+                if (c[8] <= 2) levelTrim[(ch << 8) | c[8]] = c[9];
+            }
             stored[((uint64_t)cmd << 32) | nValue] = std::vector<uint8_t>(c + 8, c + 8 + len);
             return;
         }
@@ -6207,6 +6225,7 @@ static void RunMicPreDAWControls()
 
     // Finding 3: Mic -> +4 with phantom on and an insert held.
     a[key(0xC8, 2)] = {0x01};   // insert 3 holds MicPre 1
+    pa.levelTrim[(0u << 8) | 1u] = 12;   // the unit has +1.2 dB stored for +4 on MicPre 1
     phantoms[0]->SetControlValue(true);
     w = pa.vendorWrites.size();
     size_t reads = pa.vendorReads.size();
@@ -6222,9 +6241,10 @@ static void RunMicPreDAWControls()
           "B12: Mic -> +4 sends phantom OFF, insert release, insert return OFF, then the type");
     CHECK(a[key(0xC6, 0)] == std::vector<uint8_t>({0}) && a[key(0xC8, 2)] == std::vector<uint8_t>({0}) &&
           a[key(0xC9, 0)] == std::vector<uint8_t>({0}) &&
-          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({1, 127}),
-          "B12: OFF payloads, released mask, +4 with trim left alone (none known)");
+          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({1, 12}),
+          "B12: OFF payloads, released mask, +4 with the unit's stored +4 trim (never 127)");
     CHECK(ReadsSince(pa, reads, 0xC8) == 8, "B12: insert slots Maestro never wrote are read once");
+    CHECK(ReadsSince(pa, reads, 0x20) == 1, "B12: one 0x20 read for the target level's trim");
     CHECK(types[0]->selected == plus4 && !phantoms[0]->GetControlValue(),
           "B12: type and phantom controls published after the sends");
     // Finding 2: the OFF leaves the same receipt as RequestPhantom's.
@@ -6236,23 +6256,45 @@ static void RunMicPreDAWControls()
     CHECK((edits[2] & (kMicPreEditTypeValid | kMicPreEditTypeMask)) == (kMicPreEditTypeValid | 1u),
           "B12: the HAL type is recorded as wire +4");
 
-    // Line -> line: no OFFs; Maestro's trim in the new type's encoding.
+    // Line -> line: no OFFs; each level's own stored trim, as the original
+    // kept one per level (AnalogIn_SymphonyIO_Stream.cpp:60-90,380-391).
     uint8_t maestroPlus4[] = {1, 15};   // +4 dBu, trim +1.5 dB
     CHECK(drv->SendVendorCommand(0x20, 0x80000000u, maestroPlus4, 2) == kIOReturnSuccess, "B12: Maestro +4 with trim");
     drv->ReadMicPreEdits(edits);
     CHECK(!(edits[2] & kMicPreEditTypeValid), "B12: Maestro's type write clears the HAL type edit");
+    pa.levelTrim[(0u << 8) | 0u] = 7;     // Variable: 3.5 dB stored
+    pa.levelTrim[(0u << 8) | 2u] = 127;   // -10: what the old driver left (12.7 dB, out of range)
     w = pa.vendorWrites.size();
     types[0]->HandleChangeSelectedValues(&variable, 1);
     HostPump();
     CHECK(WritesSince(pa, w) == std::vector<uint8_t>({0x20}) &&
-          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({0, 3}),
-          "B12: +4 -> Variable sends only the type, trim 1.5 dB in 0.5 dB steps");
+          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({0, 7}),
+          "B12: +4 -> Variable sends only the type, with Variable's own stored trim");
     w = pa.vendorWrites.size();
     types[0]->HandleChangeSelectedValues(&minus10, 1);
     HostPump();
     CHECK(WritesSince(pa, w) == std::vector<uint8_t>({0x20}) &&
-          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({2, 15}),
-          "B12: Variable -> -10 sends the stored trim in 0.1 dB steps");
+          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({2, 0}),
+          "B12: Variable -> -10: a stored trim outside -10's range is sent as 0 dB");
+    w = pa.vendorWrites.size();
+    types[0]->HandleChangeSelectedValues(&plus4, 1);
+    HostPump();
+    CHECK(WritesSince(pa, w) == std::vector<uint8_t>({0x20}) &&
+          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({1, 15}),
+          "B12: -10 -> +4 gets +4's trim back (Maestro's +1.5 dB), not -10's");
+    // No answer to the trim read: nothing is sent and the control shows the real type.
+    pa.dropVendorReads = 1;
+    w = pa.vendorWrites.size();
+    types[0]->HandleChangeSelectedValues(&minus10, 1);
+    HostPump();
+    CHECK(WritesSince(pa, w).empty() && types[0]->selected == plus4,
+          "B12: an unanswered trim read sends nothing and republishes the real type");
+    w = pa.vendorWrites.size();
+    types[0]->HandleChangeSelectedValues(&minus10, 1);
+    HostPump();
+    CHECK(WritesSince(pa, w) == std::vector<uint8_t>({0x20}) &&
+          a[key(0x20, 0x80000000u)] == std::vector<uint8_t>({2, 0}),
+          "B12: the same change goes through once the unit answers");
     // Line -> Mic: type, stored gain for the stage (OG:472-482), group Off (OG:513-521).
     w = pa.vendorWrites.size();
     types[0]->HandleChangeSelectedValues(&mic, 1);

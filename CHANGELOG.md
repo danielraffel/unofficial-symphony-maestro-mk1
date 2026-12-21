@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.65 (beta)
+
+A fix for the 8MicPre's line-level trims when a DAW changes an input's level over ThunderBridge or PCIe. The Maestro app and the ThunderBridge and PCIe driver (build 170) change.
+
+### Changes that may affect your setup
+
+- **The update replaces the ThunderBridge and PCIe driver (0.11.23, build 170).** After installing, unplug the ThunderBridge and plug it in again, or restart the Mac, so the new driver is the one running.
+
+### Fixed
+
+- **ThunderBridge and PCIe, 8MicPre: changing an input to +4 dBu, -10 dBV or Variable from a DAW (or Audio MIDI Setup) could set the wrong trim.** When Maestro had not set that input's trim since the driver started, the driver sent a value the Symphony stores as a 12.7 dB trim (+4 dBu and -10 dBV; for Variable, a different wrong value). Otherwise it carried the trim of the level the input came from. The driver now sends the trim the Symphony has stored for the new level, as Apogee's software did, and as Maestro does since 0.9.62. A level that was left with that wrong trim gets 0 dB the next time an input is changed to it from a DAW; check its trim on the Input page. If the Symphony does not answer when the driver asks for the stored trim, the level is not changed and the DAW shows the level the input still has.
+
 ## 0.9.64 (beta)
 
 A small change to the firmware version warning in Device Info. Only the Maestro app changes.
