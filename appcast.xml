@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 0.9.62</title>
+      <pubDate>Mon, 21 Dec 2026 01:26:52 GMT</pubDate>
+      <sparkle:version>0.9.62</sparkle:version>
+      <sparkle:shortVersionString>0.9.62</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v0.9.62</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+Changing an analog level in Maestro now sends the Symphony what Apogee's software sends, in USB, ThunderBridge, Pro Tools HD and Standalone modes. Only the Maestro app changes.
+
+### Changes that may affect your setup
+
+- **Each analog level keeps its own trim.** When you change an input between +4 dBu, −10 dBV and Variable, or an output between +4 dBu and −10 dBV, the channel goes back to the trim it last had at that level (0 dB if it never had one), as in Apogee's software. Before, Maestro kept the current trim and fitted it into the new level's range. Check your trims after the update if you switch levels.
+- **Pro Tools HD and Standalone modes: a channel an earlier Maestro changed to a line level may sound quieter after its next level change.** Earlier versions could leave it with a much higher trim than the ±2 dB a trim allows (see below). The next level change puts back the trim the channel had, or 0 dB.
+
+### Fixed
+
+- **Pro Tools HD and Standalone modes: changing an analog level could leave the channel with the wrong trim.** With the new level, Maestro sent a value meaning "leave the trim as it is". Apogee's software sends that value only for Mic and Instrument; for +4 dBu, −10 dBV and Variable it sends the trim the channel last had at that level, because the Symphony's firmware stores the value as the trim, which by our reading of it is 12.7 dB. Maestro now sends the stored trim too, or 0 dB if the stored one is out of range. If anything fails before the change, nothing is changed.
+- **Pro Tools HD and Standalone modes, Mic Pre card: changing a channel between line levels now always releases its insert,** as Apogee's software does. Before, Maestro released it only when the channel left Mic or Instrument. USB and ThunderBridge modes already did this.
+- **Pro Tools HD and Standalone modes, Mic Pre card: changing a channel to Mic or Instrument now takes it out of its gain group,** as Apogee's software and Maestro's other modes do.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v0.9.62/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="LrAdSXxu0rEZfCNuS0IODaDnr3NyPed7C3Tz83kK605otHuoCs+tJYR7u0FS+BIWnTzPt4BGpL903L83Ec0/DQ==" length="7816367" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 0.9.61</title>
       <pubDate>Mon, 21 Dec 2026 00:14:45 GMT</pubDate>
       <sparkle:version>0.9.61</sparkle:version>
@@ -2765,6 +2790,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: PPwWq3mxMUNqURq8lunBzYye6u3u6Lf7T5C0T9bxqwHTWL7NSktUOrPceguITTQ+Il6CSls77Y6ZAi+8a8WcCA==
-length: 294609
+edSignature: ksuezggisuJbtndltX3N6iSj0VxsG0C1QREs9KDMcvNHBX4+Pmi0WOgfpAZkpqblQ/8hG5cK85SEVNpIBMwgDw==
+length: 297587
 -->
