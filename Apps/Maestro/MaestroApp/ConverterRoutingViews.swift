@@ -40,8 +40,6 @@ struct ConverterOutputRoutingView: View {
     var showPresets: Bool = true
     var pageTitle: String = "Output Routing"
 
-    @State private var hoverRow: Int?
-    @State private var hoverCol: Int?
     @State private var errorMessage: String?
     @State private var resetPrompt: RoutingResetPrompt?
     @State private var resetTarget: ConverterResetTarget?
@@ -110,8 +108,6 @@ struct ConverterOutputRoutingView: View {
                         rowGroupLabel: "Software Outputs",
                         colGroupLabel: "Converter Outputs",
                         isActiveCell: { row, col in layout.outputCellActive(row: row, column: col, sources: sources) },
-                        hoverRow: $hoverRow,
-                        hoverCol: $hoverCol,
                         isEnabled: appState.routingHardwareAvailable,
                         onCellTap: { row, col in
                             guard layout == appState.converterRoutingLayout,
@@ -148,8 +144,6 @@ struct ConverterInputRoutingView: View {
     var showPresets: Bool = true
     var pageTitle: String = "Input Routing"
 
-    @State private var hoverRow: Int?
-    @State private var hoverCol: Int?
     @State private var errorMessage: String?
     @State private var resetPrompt: RoutingResetPrompt?
     @State private var resetTarget: ConverterResetTarget?
@@ -210,8 +204,6 @@ struct ConverterInputRoutingView: View {
                         rowGroupLabel: "Software Inputs",
                         colGroupLabel: "Converter Inputs",
                         isActiveCell: { row, col in layout.inputColumn(row: row, sources: sources) == col },
-                        hoverRow: $hoverRow,
-                        hoverCol: $hoverCol,
                         isEnabled: appState.routingHardwareAvailable,
                         onCellTap: { row, col in
                             guard layout == appState.converterRoutingLayout,

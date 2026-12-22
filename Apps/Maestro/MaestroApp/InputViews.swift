@@ -114,7 +114,7 @@ private struct AudioInputControlsView: View {
             return LevelEntry.neighbour(of: current, in: strips, forward: forward) { strip in
                 InputChannelLogic.hasEditableTrimReadout(
                     level: AnalogInputLevel(rawValue: channels[strip].inputType) ?? .plus4dBu,
-                    showTrims: appState.showInputTrims,
+                    showTrims: showTrims,
                     convertersOnly: appState.converterRoutingSurface)
                 // A Mic or Instrument strip's typed gain takes part too.
                 || InputChannelLogic.hasEditableGainReadout(
@@ -221,11 +221,14 @@ private struct AudioInputControlsView: View {
         }
     }
 
+    /// Converters have no trims, whatever was last chosen for a Symphony I/O.
+    private var showTrims: Bool { appState.showInputTrims && !appState.converterRoutingSurface }
+
     private var visibleRowCaptions: [InputRowCaption] {
         let levels = channels.prefix(analogInputStripCount).map {
             AnalogInputLevel(rawValue: $0.inputType) ?? .plus4dBu
         }
-        return InputRowCaption.visible(levels: levels, showTrims: appState.showInputTrims)
+        return InputRowCaption.visible(levels: levels, showTrims: showTrims)
     }
 
     private let rowCaptionWidth: CGFloat = 68
@@ -251,7 +254,7 @@ private struct AudioInputControlsView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .maestroHelp("Show or hide the Trim faders on every analog input strip.")
-                .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
+                .symphonyOnly(appState.converterRoutingSurface)
 
                 // Reset Trims is NOT gated on trims being visible — legacy only
                 // hides the button when no channel supports trim at all
@@ -262,7 +265,7 @@ private struct AudioInputControlsView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .maestroHelp("Reset Trims — sets every analog input trim to 0.0 dB and nothing else")
-                .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
+                .symphonyOnly(appState.converterRoutingSurface)
 
                 // Two scopes, matching SymphonyIOResetRequestType, and the same
                 // shape as the Output page. The default offered first preserves
@@ -281,17 +284,8 @@ private struct AudioInputControlsView: View {
                 .borderedDropdownMenuStyle()
                 .maestroHelp("Restore the input channel settings to the factory defaults. "
                       + "Routing is not touched.")
-                .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
+                .symphonyOnly(appState.converterRoutingSurface)
 
-                if let summary = appState.converterSystem?.summaryText(input: true),
-                   (appState.converterSystem?.channelRanges(input: true).count ?? 0) > 1 {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
                 Spacer()
             }
             .frame(height: PageToolbarRow.height)
@@ -350,11 +344,15 @@ private struct AudioInputControlsView: View {
                         (layout.converterLayout?.channelRanges(input: true) ?? []).map { ($0.first, $0) },
                         uniquingKeysWith: { first, _ in first })
                     AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init),
-                                        sectionFollows: hasDigitalIO && didInitializeChannels,
-                                        startsSection: { unitRanges[$0.strip + 1] != nil }) { item in
+                                        sectionFollows: (hasDigitalIO && didInitializeChannels) || appState.port2ConverterSection != nil,
+                                        startsSection: { unitRanges[$0.strip + 1] != nil },
+                                        openingOffset: rememberControlTabScrollPositions
+                                            ? appState.controlTabScrollOffset(for: .input) : 0,
+                                        stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
                         if let range = unitRanges[item.strip + 1] {
                             ConverterUnitLabelColumn(range: range, input: true,
-                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
+                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                                     isFirst: item.strip == 0)
                         }
                     } strip: { item in
                         let i = item.strip
@@ -363,7 +361,7 @@ private struct AudioInputControlsView: View {
                             label: i < labels.count ? labels[i] : "In \(i + 1)",
                             appState: appState,
                             meterIndex: i,
-                            showTrims: appState.showInputTrims,
+                            showTrims: showTrims,
                             providesCaptionAnchors: i == 0,
                             phantomObserved: appState.phantomObserved(unit: appState.activeUnit, channel: i),
                             onPhantomChange: { enabled in
@@ -513,11 +511,11 @@ private struct AudioInputControlsView: View {
                                     onClear: appState.clearMeters
                                 )
                             }
-                            .rackCardRounding(leading: index == 0)
+                            .rackCardRounding(leading: index == 0,
+                                              trailing: index == digPairs.count - 1 && appState.port2ConverterSection != nil)
                         }
                     }
                     if let section = appState.port2ConverterSection {
-                        RackDivider()
                         MeterScope { _ in
                             Port2ConverterSectionView(
                                 section: section,
@@ -1701,7 +1699,7 @@ struct InputChannelStripView: View {
                 }
             }
             // Analog Ref, Digital Ref and Soft Limit are Symphony I/O settings.
-            .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
+            .symphonyOnly(convertersOnly)
 
             // Constant breathing room so toggling trims doesn't shift vertically
             Spacer().frame(height: 16)
@@ -1766,7 +1764,7 @@ struct InputChannelStripView: View {
                     )
                     .onDisappear { stripKnob.end() }
                     .maestroHelp("Trim — precisely trims the A/D conversion level once the reference levels have been chosen.")
-                    .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
+                    .symphonyOnly(convertersOnly)
                     .transition(.opacity)
                 }
 

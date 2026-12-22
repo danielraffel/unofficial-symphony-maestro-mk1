@@ -38,13 +38,10 @@ struct RoutingDisconnectedTests {
 struct RoutingGridDisconnectedTests {
     @Test func gridIgnoresClicksWhenDisabled() throws {
         var taps = 0
-        var hoverRow: Int? = nil, hoverCol: Int? = nil
         let grid = RoutingGridView(
             rowCount: 1, columnCount: 1, rowLabels: [(number: "1-2", name: "A")],
             columnLabels: [(type: "Analog", channels: "1-2")], rowGroupLabel: "R", colGroupLabel: "C",
             isActiveCell: { _, _ in false },
-            hoverRow: .init(get: { hoverRow }, set: { hoverRow = $0 }),
-            hoverCol: .init(get: { hoverCol }, set: { hoverCol = $0 }),
             isEnabled: AppState.routingHardwareAvailable(mode: .disconnected, hasDevice: true),
             onCellTap: { _, _ in taps += 1 })
         #expect(!grid.isEnabled)
@@ -96,7 +93,6 @@ struct PagesDisconnectedTests {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("MaestroApp/RoutingViews.swift")
         let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(text.contains("let isHovered = isEnabled && (hoverRow == row || hoverCol == col)"))
-        #expect(text.contains("if hovering, isEnabled {"))
+        #expect(text.contains("guard isEnabled, case .active(let point) = phase"))
     }
 }

@@ -154,7 +154,7 @@ struct AudioOutputControlsView: View {
         LevelReadoutEntry(id: index, editing: $editingTrim, focus: $focusedTrim) { current, forward in
             let strips = Array(0..<min(channels.count, analogOutputStripCount))
             let enabled = OutputChannelLogic.hasEditableTrimReadout(
-                showTrims: appState.showOutputTrims,
+                showTrims: showTrims,
                 convertersOnly: appState.converterRoutingSurface)
             return LevelEntry.neighbour(of: current, in: strips, forward: forward) { _ in enabled }
         }
@@ -291,6 +291,9 @@ struct AudioOutputControlsView: View {
         OutputChannelLogic.mirrorOptions(layout.spdifOptions(slot: 1, isInput: false))
     }
 
+    /// Converters have no trims, whatever was last chosen for a Symphony I/O.
+    private var showTrims: Bool { appState.showOutputTrims && !appState.converterRoutingSurface }
+
     /// Number of analog output strips to show — based on detected board types,
     /// falls back to USB channel count when boards aren't detected yet.
     ///
@@ -340,7 +343,7 @@ struct AudioOutputControlsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .maestroHelp("Show or hide the Trim faders on every analog output strip.")
-                    .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
+                    .symphonyOnly(appState.converterRoutingSurface)
 
                     // NOT gated on the faders being visible — legacy's Reset
                     // Trims works either way (`:120-129`).
@@ -351,7 +354,7 @@ struct AudioOutputControlsView: View {
                     .controlSize(.small)
                     .maestroHelp("Reset Trims — sets every analog output trim to 0.0 dB "
                           + "and changes nothing else.")
-                    .symphonyOnly(appState.converterRoutingSurface, help: ConverterMonitorText.channelSetting)
+                    .symphonyOnly(appState.converterRoutingSurface)
                 }
 
                 // Two scopes, matching SymphonyIOResetRequestType. The default
@@ -374,15 +377,6 @@ struct AudioOutputControlsView: View {
                 .disabled(appState.activeUnit == .b)
                 .symphonyOnly(appState.converterRoutingSurface)
 
-                if let summary = appState.converterSystem?.summaryText(input: false),
-                   (appState.converterSystem?.channelRanges(input: false).count ?? 0) > 1 {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
                 Spacer()
             }
             .frame(height: PageToolbarRow.height)
@@ -432,10 +426,14 @@ struct AudioOutputControlsView: View {
                         uniquingKeysWith: { first, _ in first })
                     AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init),
                                         sectionFollows: true,
-                                        startsSection: { unitRanges[$0.strip + 1] != nil }) { item in
+                                        startsSection: { unitRanges[$0.strip + 1] != nil },
+                                        openingOffset: rememberControlTabScrollPositions
+                                            ? appState.controlTabScrollOffset(for: .output) : 0,
+                                        stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
                         if let range = unitRanges[item.strip + 1] {
                             ConverterUnitLabelColumn(range: range, input: false,
-                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
+                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                                     isFirst: item.strip == 0)
                         }
                     } strip: { item in
                         let i = item.strip
@@ -444,7 +442,7 @@ struct AudioOutputControlsView: View {
                             label: i < labels.count ? labels[i] : "Out \(i + 1)",
                             appState: appState,
                             meterIndex: i,
-                            showTrims: appState.showOutputTrims,
+                            showTrims: showTrims,
                             onAnalogRefChange: { level in
                                 applyAnalogRefChange(i, level: level)
                             },
@@ -513,11 +511,11 @@ struct AudioOutputControlsView: View {
                                     onClear: appState.clearMeters
                                 )
                             }
-                            .rackCardRounding(leading: index == 0)
+                            .rackCardRounding(leading: index == 0,
+                                              trailing: index == digOutPairs.count - 1 && appState.port2ConverterSection != nil)
                         }
                     }
                     if let section = appState.port2ConverterSection {
-                        RackDivider()
                         MeterScope { _ in
                             Port2ConverterSectionView(
                                 section: section,
@@ -876,7 +874,7 @@ struct AudioOutputControlsView: View {
         VStack(spacing: 6) {
             if controlPage == nil || analogOutputStripCount > 0 {
                 speakerMonitorSection
-                RackDivider(color: RackPalette.panelDivider)
+                RackDivider(color: RackPalette.panelDivider).symphonyOnly(converterVolumeKeys)
             }
 
             // Headphone 1 section — level/mute via AppState for monitor panel sync
@@ -944,7 +942,7 @@ struct AudioOutputControlsView: View {
             }
             .symphonyOnly(converterVolumeKeys)
 
-            RackDivider(color: RackPalette.panelDivider)
+            RackDivider(color: RackPalette.panelDivider).symphonyOnly(converterVolumeKeys)
 
             // Headphone 2 section — level/mute via AppState for monitor panel sync
             VStack(spacing: 4) {
@@ -2007,7 +2005,7 @@ struct OutputChannelStripView: View {
                 }
             }
             // Analog and Digital Ref are Symphony I/O settings.
-            .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
+            .symphonyOnly(convertersOnly)
 
             // Constant breathing room (same as input — prevents vertical shift on trim toggle)
             Spacer().frame(height: 16)
@@ -2033,7 +2031,7 @@ struct OutputChannelStripView: View {
                           + "(\(Self.rangeText(trimSpec.range))). The D/A meter shows the "
                           + "signal BEFORE conversion, so calibrate against an external "
                           + "voltmeter on the analog output, not against the meter.")
-                    .symphonyOnly(convertersOnly, help: ConverterMonitorText.channelSetting)
+                    .symphonyOnly(convertersOnly)
                 }
 
                 // Scale always on left side of meter

@@ -493,7 +493,7 @@ struct MonitorToolbarView: View {
                 .opacity(speakerDimmed ? 0.4 : 1)
             }
 
-            Divider().frame(height: 20)
+            Divider().frame(height: 20).symphonyOnly(convertersOnly)
 
             // HP1: mute icon + knob
             HStack(spacing: 4) {
@@ -547,7 +547,7 @@ struct MonitorToolbarView: View {
             }
             .symphonyOnly(convertersOnly)
 
-            Divider().frame(height: 20)
+            Divider().frame(height: 20).symphonyOnly(convertersOnly)
 
             // HP2: mute icon + knob
             HStack(spacing: 4) {
@@ -737,11 +737,6 @@ struct MonitorToolbarView: View {
 /// AD-16X, DA-16X, DD-16X and Rosetta 800 have no speaker or headphone outputs
 /// (their user guides; Apogee's software had no monitor controls for them).
 enum ConverterMonitorText {
-    static let unsupported = "Not supported on converters. Speaker and headphone "
-        + "controls need a Symphony I/O; these converters have no speaker or headphone outputs."
-    /// Input and output strip settings (reference levels, Soft Limit, trims).
-    static let channelSetting = "Not supported on converters. This is a Symphony I/O setting; "
-        + "set levels on the converter's front panel."
     static let volume = "Volume — what the Mac's volume keys control on converters: "
         + "the level of Mixer 1, which reaches the converters only where Output Routing sends it "
         + "(by default every DAW output goes straight to its converter output). "
@@ -750,18 +745,12 @@ enum ConverterMonitorText {
 }
 
 extension View {
-    /// Greys out a Symphony I/O-only control when the cable has converters
-    /// only. The tooltip sits on an overlay because macOS does not show the
-    /// tooltip of a disabled control. Unchanged on a Symphony I/O.
+    /// Leaves out a Symphony I/O-only control when the cable has converters
+    /// only (owner, 2026-12-22: it was greyed out). Unchanged with a Symphony
+    /// I/O connected.
     @ViewBuilder
-    func symphonyOnly(_ convertersOnly: Bool, help: String = ConverterMonitorText.unsupported) -> some View {
-        if convertersOnly {
-            self.disabled(true)
-                .opacity(0.4)
-                .overlay(Color.clear.contentShape(Rectangle()).maestroHelp(help))
-        } else {
-            self
-        }
+    func symphonyOnly(_ convertersOnly: Bool) -> some View {
+        if !convertersOnly { self }
     }
 }
 

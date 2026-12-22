@@ -93,8 +93,6 @@ struct InputRoutingView: View {
     /// Rows the user actually chose, as opposed to rows drawn from the default
     /// table. Only these are persisted — see ``RoutingStateCache``.
     @State private var userChosenRows: Set<Int> = []
-    @State private var hoverRow: Int? = nil
-    @State private var hoverCol: Int? = nil
     @State private var errorMessage: String?
     @State private var isLoadingRoutes = true
     @State private var showLoadingIndicator = false
@@ -302,8 +300,6 @@ struct InputRoutingView: View {
                         rowGroupLabel: "Software Inputs",
                         colGroupLabel: "Hardware Inputs",
                         isActiveCell: { row, col in routes[row] == col },
-                        hoverRow: $hoverRow,
-                        hoverCol: $hoverCol,
                         isEnabled: appState.routingHardwareAvailable,
                         onCellTap: { row, col in
                             guard !isLoadingRoutes, canWrite, routes[row] != col else { return }
@@ -662,8 +658,6 @@ struct OutputRoutingView: View {
     /// ``RoutingStateCache``. The output grid has never been seen poisoned the way
     /// the input grid was, but it cached the same way, so it could be.
     @State private var userChosenRows: Set<Int> = []
-    @State private var hoverRow: Int? = nil
-    @State private var hoverCol: Int? = nil
     @State private var errorMessage: String?
     @State private var isLoadingRoutes = true
     @State private var showLoadingIndicator = false
@@ -869,8 +863,6 @@ struct OutputRoutingView: View {
                             guard let cell = grid.cell(gridRow: row, column: col) else { return false }
                             return (cell.unit == .b ? unitBRoutes : routes)[cell.row]?.contains(cell.column) == true
                         },
-                        hoverRow: $hoverRow,
-                        hoverCol: $hoverCol,
                         columnMeterLevels: [],
                         columnGroups: grid.columnGroups,
                         isEnabled: appState.routingHardwareAvailable,
@@ -1542,8 +1534,11 @@ struct RoutingGridView: View {
     let rowGroupLabel: String   // e.g. "Software Inputs"
     let colGroupLabel: String   // e.g. "Hardware Inputs"
     let isActiveCell: (Int, Int) -> Bool  // (row, col) → active?
-    @Binding var hoverRow: Int?
-    @Binding var hoverCol: Int?
+    /// The cell under the pointer. Only the crosshair reads it: held by the
+    /// page, it rebuilt every cell for each row that scrolled past the pointer
+    /// (owner, 2026-12-22: vertical scrolling was sluggish).
+    @State var hover = RoutingHover()
+    @State private var tap = RoutingTap()
     /// Per-column dBFS meter level (-60..0). Empty array = no meters shown.
     var columnMeterLevels: [Double] = []
     /// Headers over runs of columns (two Symphony I/Os: one per unit), in
@@ -1679,88 +1674,199 @@ struct RoutingGridView: View {
 
             // ── Grid rows ───────────────────────────────────────────────
             // Bottom outer corners rounded like the top ones (owner, 2026-12-17).
-            VStack(spacing: 0) {
-            ForEach(0..<rowCount, id: \.self) { row in
-                HStack(spacing: 0) {
-                    // Number cell — bold, slightly darker background.
-                    // numWidth=40 gives ~36pt of text space; .lineLimit(1) prevents wrapping.
-                    Text(row < rowLabels.count ? rowLabels[row].number : "\(row)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .padding(.trailing, 4)
-                        .frame(width: numWidth, height: cellHeight, alignment: .trailing)
-                        .background(row % 2 == 0 ? RackPalette.gridLabel : RackPalette.gridLabelAlt)
-
-                    // Name cell — secondary style. Interior padding keeps width = nameWidth.
-                    Text(row < shownNames.count ? shownNames[row] : "")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .opacity(row < rowLabels.count && CardLayout.isNotApplicable(rowLabels[row].name)
-                                 ? Self.notApplicableOpacity : 1)
-                        .maestroHelp(row < rowLabels.count ? rowLabels[row].name : "")
-                        .padding(.trailing, 4)
-                        .frame(width: nameWidth, height: cellHeight, alignment: .trailing)
-                        .background(row % 2 == 0 ? RackPalette.gridLabel : RackPalette.gridLabelAlt)
-
-                    // Routing cells
-                    ForEach(0..<columnCount, id: \.self) { col in
-                        let isActive = isActiveCell(row, col)
-                        let isHovered = isEnabled && (hoverRow == row || hoverCol == col)
-
-                        Button {
-                            guard isEnabled else { return }
-                            onCellTap(row, col)
-                        } label: {
-                            ZStack {
-                                Rectangle()
-                                    .fill(cellBackground(isActive: isActive, isHovered: isHovered, row: row, col: col))
-                                    // A routed cell on the hover line: its grey
-                                    // over the line's purple, so the line runs
-                                    // through faintly (owner, 2026-12-17).
-                                    .background(isActive && isHovered ? RackPalette.routeHover : .clear)
-                                    .frame(width: cellSize, height: cellHeight)
-                                    .border(RackPalette.gridLine, width: 0.5)
-
-                                if isActive {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .accessibilityLabel("Routed")
-                                        .foregroundStyle(.white)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!isEnabled)
-                        .contentShape(Rectangle())
-                        .onHover { hovering in
-                            // No crosshair on a read-only grid (no Symphony
-                            // connected): it looked clickable (owner, 2026-11-24).
-                            if hovering, isEnabled {
-                                hoverRow = row
-                                hoverCol = col
-                            } else if hoverRow == row && hoverCol == col {
-                                hoverRow = nil
-                                hoverCol = nil
-                            }
-                        }
-                    }
+            HStack(alignment: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    ForEach(0..<rowCount, id: \.self) { row in rowLabel(row) }
                 }
-            }
+                cells
             }
             .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: ChannelRackStyle.cornerRadius,
                                               bottomTrailingRadius: ChannelRackStyle.cornerRadius))
         }
     }
 
-    private func cellBackground(isActive: Bool, isHovered: Bool, row: Int, col: Int) -> Color {
-        if isActive { return Color.gray.opacity(0.7) }
-        if isHovered { return RackPalette.routeHover }
-        // The same phase as the labels, so a row reads straight across
-        // (owner, 2026-12-17: the stripes flipped where the labels met the grid).
-        return row % 2 == 0 ? RackPalette.gridRow : RackPalette.gridRowAlt
+    private func rowLabel(_ row: Int) -> some View {
+        HStack(spacing: 0) {
+            // Number cell — bold, slightly darker background.
+            // numWidth=40 gives ~36pt of text space; .lineLimit(1) prevents wrapping.
+            Text(row < rowLabels.count ? rowLabels[row].number : "\(row)")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.trailing, 4)
+                .frame(width: numWidth, height: cellHeight, alignment: .trailing)
+                .background(row % 2 == 0 ? RackPalette.gridLabel : RackPalette.gridLabelAlt)
+
+            // Name cell — secondary style. Interior padding keeps width = nameWidth.
+            Text(row < shownNames.count ? shownNames[row] : "")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .opacity(row < rowLabels.count && CardLayout.isNotApplicable(rowLabels[row].name)
+                         ? Self.notApplicableOpacity : 1)
+                .maestroHelp(row < rowLabels.count ? rowLabels[row].name : "")
+                .padding(.trailing, 4)
+                .frame(width: nameWidth, height: cellHeight, alignment: .trailing)
+                .background(row % 2 == 0 ? RackPalette.gridLabel : RackPalette.gridLabelAlt)
+        }
+    }
+
+    /// Back to front: the row stripes, the crosshair, the routed cells (which
+    /// are buttons, as every cell is) and the grid lines.
+    private var cells: some View {
+        let active = (0..<rowCount).map { row in (0..<columnCount).filter { isActiveCell(row, $0) } }
+        // Rows that did not change keep their view, so their taps go through
+        // here to the page's current action.
+        tap.action = onCellTap
+        let cell = CGSize(width: cellSize, height: cellHeight)
+        return VStack(spacing: 0) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                RoutingCellRow(row: row, columnCount: columnCount, active: active[row], isEnabled: isEnabled,
+                               cell: cell, tap: tap)
+                    .equatable()
+            }
+        }
+        .background(RoutingCrosshair(hover: hover, cell: cell))
+        .background(RoutingStripes(active: active, columnCount: columnCount, cell: cell).equatable())
+        .overlay(RoutingLines(rowCount: rowCount, columnCount: columnCount, cell: cell).equatable()
+            .allowsHitTesting(false))
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            // No crosshair on a read-only grid (no Symphony connected): it
+            // looked clickable (owner, 2026-11-24).
+            guard isEnabled, case .active(let point) = phase else { return hover.move(row: nil, column: nil) }
+            hover.move(row: min(max(0, Int(point.y / cellHeight)), rowCount - 1),
+                       column: min(max(0, Int(point.x / cellSize)), columnCount - 1))
+        }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { hover.move(row: nil, column: nil) } }
+    }
+}
+
+/// The routing grid's cell under the pointer.
+@MainActor @Observable
+final class RoutingHover {
+    private(set) var row: Int?
+    private(set) var column: Int?
+
+    nonisolated init() {}
+
+    func move(row: Int?, column: Int?) {
+        if self.row != row { self.row = row }
+        if self.column != column { self.column = column }
+    }
+}
+
+@MainActor private final class RoutingTap {
+    var action: (Int, Int) -> Void = { _, _ in }
+    nonisolated init() {}
+}
+
+private struct RoutingCellRow: View, Equatable {
+    let row: Int
+    let columnCount: Int
+    let active: [Int]
+    let isEnabled: Bool
+    let cell: CGSize
+    let tap: RoutingTap
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.row == b.row && a.columnCount == b.columnCount && a.active == b.active
+            && a.isEnabled == b.isEnabled && a.cell == b.cell && a.tap === b.tap
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<columnCount, id: \.self) { column in
+                let isActive = active.contains(column)
+                Button {
+                    guard isEnabled else { return }
+                    tap.action(row, column)
+                } label: {
+                    ZStack {
+                        // Over the crosshair, whose purple shows through
+                        // faintly (owner, 2026-12-17).
+                        Rectangle().fill(isActive ? Color.gray.opacity(0.7) : .clear)
+                        if isActive {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .accessibilityLabel("Routed")
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: cell.width, height: cell.height)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+            }
+        }
+    }
+}
+
+/// The row and column of the cell under the pointer.
+private struct RoutingCrosshair: View {
+    let hover: RoutingHover
+    let cell: CGSize
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            if let row = hover.row {
+                Rectangle().fill(RackPalette.routeHover)
+                    .frame(height: cell.height).offset(y: CGFloat(row) * cell.height)
+            }
+            if let column = hover.column {
+                Rectangle().fill(RackPalette.routeHover)
+                    .frame(width: cell.width).offset(x: CGFloat(column) * cell.width)
+            }
+        }
+    }
+}
+
+/// The background of the cells that are not routed. The same phase as the
+/// labels, so a row reads straight across (owner, 2026-12-17: the stripes
+/// flipped where the labels met the grid).
+private struct RoutingStripes: View, Equatable {
+    let active: [[Int]]
+    let columnCount: Int
+    let cell: CGSize
+
+    var body: some View {
+        Canvas { context, _ in
+            for (row, routed) in active.enumerated() {
+                let color = row % 2 == 0 ? RackPalette.gridRow : RackPalette.gridRowAlt
+                var start = 0
+                for end in routed + [columnCount] {
+                    if end > start {
+                        context.fill(Path(CGRect(x: CGFloat(start) * cell.width, y: CGFloat(row) * cell.height,
+                                                 width: CGFloat(end - start) * cell.width, height: cell.height)),
+                                     with: .color(color))
+                    }
+                    start = end + 1
+                }
+            }
+        }
+    }
+}
+
+/// Half a point inside every cell's edge, so 1 pt between cells.
+private struct RoutingLines: View, Equatable {
+    let rowCount: Int
+    let columnCount: Int
+    let cell: CGSize
+
+    var body: some View {
+        Canvas { context, size in
+            var lines = Path()
+            for row in 0...rowCount {
+                lines.addRect(CGRect(x: 0, y: CGFloat(row) * cell.height - 0.5, width: size.width, height: 1))
+            }
+            for column in 0...columnCount {
+                lines.addRect(CGRect(x: CGFloat(column) * cell.width - 0.5, y: 0, width: 1, height: size.height))
+            }
+            context.fill(lines, with: .color(RackPalette.gridLine))
+        }
     }
 }
 

@@ -7,8 +7,6 @@ import MaestroDevice
 /// App/Controllers/APInputRoutingTabRowViewController.m:155-231,423-470.
 struct SymphonyCardInputRoutingView: View {
     let appState: AppState
-    @State private var hoverRow: Int?
-    @State private var hoverColumn: Int?
     @State private var writing = false
     @State private var errorMessage: String?
     @State private var presetNames: [String] = []
@@ -99,7 +97,6 @@ struct SymphonyCardInputRoutingView: View {
                         return routing.source(host: row * 2, edits: appState.symphonyCardInputEdits) == source
                             && routing.source(host: row * 2 + 1, edits: appState.symphonyCardInputEdits) == source + 1
                     },
-                    hoverRow: $hoverRow, hoverCol: $hoverColumn,
                     isEnabled: appState.routingHardwareAvailable,
                     onCellTap: { row, column in
                         guard !writing else { return }

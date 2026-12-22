@@ -585,13 +585,6 @@ public struct ConverterSystem: Sendable, Equatable {
         }
     }
 
-    public func summaryText(input: Bool) -> String {
-        let noun = input ? "DAW inputs" : "DAW outputs"
-        return channelRanges(input: input).map {
-            "\($0.prefix) \($0.unit.modelName): \(noun) \($0.rangeText)"
-        }.joined(separator: " · ")
-    }
-
     /// The names of the used host channels, "A Line 1" or "N.A.".
     public func hostChannelNames(input: Bool) -> [String] {
         let chain = self.chain

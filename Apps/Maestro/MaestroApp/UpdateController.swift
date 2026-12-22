@@ -75,9 +75,14 @@ final class UpdateController: ObservableObject {
             .store(in: &subscriptions)
         controller.updater.publisher(for: \.automaticallyChecksForUpdates)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.automaticallyChecksForUpdates != value else { return }
-                self.automaticallyChecksForUpdates = value
+            .sink { [weak self] _ in
+                // The updater's value now, not the delivered one: two changes
+                // in a row (the first launch's default, below) arrive late, and
+                // writing an old value back made the two flip each other for
+                // ever, rebuilding the whole app each time.
+                guard let self else { return }
+                let current = self.controller.updater.automaticallyChecksForUpdates
+                if self.automaticallyChecksForUpdates != current { self.automaticallyChecksForUpdates = current }
             }
             .store(in: &subscriptions)
         // Sparkle may have persisted the old pre-release default (off) from an

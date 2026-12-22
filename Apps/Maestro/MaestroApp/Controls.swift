@@ -1634,6 +1634,60 @@ enum StripRackSizing {
     }
 }
 
+/// A long rack opens with the strips in view; the others hold their exact
+/// place and are built a few at a time right after. Everything is built within
+/// moments, so scrolling never has to build a strip.
+enum StripBuildOrder {
+    /// A strip with its card: 112 and 5 on each side.
+    static let stripWidth: CGFloat = 122
+    /// Racks up to this long are built at once.
+    static let deferAbove = 24
+    static let batch = 2
+    /// Milliseconds between batches.
+    static let interval = 20
+
+    /// The build step of each strip that waits; one that is absent is built at once.
+    @MainActor static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat) -> [ID: Int] {
+        let width = (NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.width ?? 1440
+        return steps(ids, openingOffset: openingOffset, viewportWidth: width)
+    }
+
+    static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat, viewportWidth: CGFloat) -> [ID: Int] {
+        guard ids.count > deferAbove else { return [:] }
+        // Unit labels and dividers push strips right, so the first one in view
+        // can be a few before this.
+        let last = min(ids.count, Int(((openingOffset + viewportWidth) / stripWidth).rounded(.up)))
+        let first = max(0, min(Int(openingOffset / stripWidth) - 5, last - 1))
+        let waiting = Array(ids[last...]) + ids[..<first].reversed()
+        return Dictionary(uniqueKeysWithValues: waiting.enumerated().map { ($1, $0 / batch + 1) })
+    }
+}
+
+/// A strip that waits is drawn over a frame of the strip's exact size, so
+/// building it does not lay out the rack again.
+private struct DeferredStrip<Content: View>: View {
+    let step: Int?
+    let height: CGFloat?
+    @ViewBuilder let content: () -> Content
+    @State private var built = false
+
+    var body: some View {
+        if let step {
+            Color.clear
+                .frame(width: StripBuildOrder.stripWidth, height: height)
+                .overlay(alignment: .top) { if built { content() } }
+                .task {
+                    guard !built else { return }
+                    try? await Task.sleep(for: .milliseconds(60 + StripBuildOrder.interval * step))
+                    guard !Task.isCancelled else { return }
+                    built = true
+                }
+        } else {
+            content()
+        }
+    }
+}
+
 /// Analog strips and the intervening unit labels share one grid on both I/O pages.
 struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View {
     let indices: [Item]
@@ -1644,16 +1698,35 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     /// converter unit). The strips on both sides of the label are rounded and
     /// take no divider, as at every other section boundary.
     var startsSection: (Item) -> Bool = { _ in false }
+    /// Where the page opens scrolled to; those strips are built first.
+    var openingOffset: CGFloat = 0
+    /// The measured height of the strips built first.
+    var stripHeight: CGFloat?
     @ViewBuilder var before: (Item) -> Before
     @ViewBuilder var strip: (Item) -> Strip
+    /// Decided once: a later redraw, after scrolling, must not send a built
+    /// strip back to waiting.
+    @State private var order = Order()
+
+    @MainActor private final class Order {
+        private var steps: [Item.ID: Int]?
+        func steps(_ ids: [Item.ID], openingOffset: CGFloat) -> [Item.ID: Int] {
+            if let steps { return steps }
+            guard ids.count > StripBuildOrder.deferAbove else { return [:] }
+            let steps = StripBuildOrder.steps(ids, openingOffset: openingOffset)
+            self.steps = steps
+            return steps
+        }
+    }
 
     var body: some View {
         let starts = Set(indices.filter(startsSection).map(\.id))
+        let steps = order.steps(indices.map(\.id), openingOffset: openingOffset)
         let beforeStart = Set(zip(indices, indices.dropFirst()).filter { starts.contains($1.id) }.map(\.0.id))
         ForEach(indices) { item in
             before(item)
             if item.id != indices.first?.id, !starts.contains(item.id) { RackDivider() }
-            strip(item)
+            DeferredStrip(step: steps[item.id], height: stripHeight) { strip(item) }
                 .rackCardRounding(leading: starts.contains(item.id),
                                   trailing: beforeStart.contains(item.id)
                                       || (sectionFollows && item.id == indices.last?.id))
@@ -1901,6 +1974,8 @@ struct RackDivider: View {
 /// the rack's corner radius and the dividers' colour and weight, so those
 /// controls do not float on the page (owner, 2026-12-17).
 private struct RackSectionOutline: ViewModifier {
+    /// False for the rack's first column, which starts at the page margin.
+    var leadingGap = true
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
@@ -1912,12 +1987,15 @@ private struct RackSectionOutline: ViewModifier {
                         in: RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius))
             .overlay(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)
                 .strokeBorder(RackPalette.outline.opacity(0.5), lineWidth: 0.5))
-            .padding(.horizontal, ChannelRackStyle.sectionGap)
+            .padding(.leading, leadingGap ? ChannelRackStyle.sectionGap : 0)
+            .padding(.trailing, ChannelRackStyle.sectionGap)
     }
 }
 
 extension View {
-    func rackSectionOutline() -> some View { modifier(RackSectionOutline()) }
+    func rackSectionOutline(leadingGap: Bool = true) -> some View {
+        modifier(RackSectionOutline(leadingGap: leadingGap))
+    }
 }
 
 /// "Show Trims" / "Hide Trims" at the width of the wider of the two, so the

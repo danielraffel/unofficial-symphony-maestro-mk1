@@ -5,27 +5,44 @@ struct ConverterUnitLabelColumn: View {
     let range: ConverterSystem.UnitChannelRange
     let input: Bool
     var matchHeight: CGFloat?
+    var isFirst = false
 
     var body: some View {
-        VStack(spacing: 8) {
-            Text("UNIT \(range.prefix) · PORT \(range.unit.port + 1)")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+        ConverterUnitPanel(title: "Unit \(range.prefix) · Port \(range.unit.port + 1)", model: range.unit.modelName,
+                           channels: "\(input ? "DAW inputs" : "DAW outputs") \(range.rangeText)",
+                           matchHeight: matchHeight, isFirst: isFirst)
+    }
+}
+
+/// What a converter is and which DAW channels it carries, in the same panel as
+/// the Speaker and Digital columns (owner, 2026-12-22).
+private struct ConverterUnitPanel: View {
+    let title: String
+    let model: String
+    let channels: String
+    var matchHeight: CGFloat?
+    var isFirst = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(ControlPanelTitle.font)
+                .foregroundStyle(ControlPanelTitle.color)
                 .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
             VStack(alignment: .leading, spacing: 4) {
-                Text(range.unit.modelName)
-                Text("\(input ? "DAW inputs" : "DAW outputs") \(range.rangeText)")
+                Text(model)
+                Text(channels)
             }
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 96)
-        .padding(.vertical, 4)
-        .padding(.horizontal, 5)
+        // As the Digital column: the same title, edges and insets.
+        .frame(width: 100, alignment: .leading)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
         .frame(height: matchHeight, alignment: .top)
+        .rackSectionOutline(leadingGap: !isFirst)
     }
 }
 
@@ -68,34 +85,18 @@ struct Port2ConverterSectionView: View {
                 ForEach(Array(unitGroups.enumerated()), id: \.offset) { _, group in
                     let first = group.first?.unitIndex ?? 0
                     let offset = channels.firstIndex(where: { $0.unitIndex == first }) ?? 0
-                    VStack(spacing: 8) {
-                        Text("UNIT \(Character(UnicodeScalar(65 + first + 1)!)) · PORT 2")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(section.units.indices.contains(first) ? section.units[first] : "Converter")
-                            let firstHost = group.first?.hostChannel ?? 0
-                            let lastHost = group.last?.hostChannel ?? firstHost
-                            let noun = direction == .input ? "DAW inputs" : "DAW outputs"
-                            Text(firstHost == lastHost ? "\(noun) \(firstHost)" : "\(noun) \(firstHost)–\(lastHost)")
-                        }
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(width: 96)
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 5)
-                    .frame(height: matchHeight, alignment: .top)
+                    let firstHost = group.first?.hostChannel ?? 0
+                    let lastHost = group.last?.hostChannel ?? firstHost
+                    let noun = direction == .input ? "DAW inputs" : "DAW outputs"
+                    ConverterUnitPanel(
+                        title: "Unit \(Character(UnicodeScalar(65 + first + 1)!)) · Port 2",
+                        model: section.units.indices.contains(first) ? section.units[first] : "Converter",
+                        channels: firstHost == lastHost ? "\(noun) \(firstHost)" : "\(noun) \(firstHost)–\(lastHost)",
+                        matchHeight: matchHeight)
 
                     ForEach(Array(stride(from: 0, to: group.count, by: 2)), id: \.self) { local in
                         let left = offset + local
-                        Divider().opacity(0.4)
+                        if local > 0 { RackDivider() }
                         ADATStereoPairView(
                             label: local + 1 < group.count
                                 ? CardLayout.stereoName(left: channels[left].name, right: channels[left + 1].name)
@@ -107,6 +108,8 @@ struct Port2ConverterSectionView: View {
                             alignOutputMeter: direction == .output,
                             showZoneColoring: showZoneColoring,
                             onClear: onClear)
+                        .rackCardRounding(leading: local == 0,
+                                          trailing: local + 2 >= group.count && group.last != channels.last)
                     }
                 }
             }

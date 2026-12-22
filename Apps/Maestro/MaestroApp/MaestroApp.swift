@@ -174,7 +174,7 @@ struct MaestroApp: App {
 
             // View menu — toggle monitor panel, trims, clear meters
             CommandGroup(after: .toolbar) {
-                if !appState.isControlOnlyUnit {
+                if !appState.isControlOnlyUnit, !appState.converterRoutingSurface {
                     Button({
                         switch appState.selectedArea {
                         case .output: return appState.showOutputTrims ? "Hide Trims" : "Show Trims"
