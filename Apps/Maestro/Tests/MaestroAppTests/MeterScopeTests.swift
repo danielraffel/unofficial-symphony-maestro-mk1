@@ -28,12 +28,20 @@ struct MeterScopeTests {
         }
     }
 
-    private func settle(_ host: NSView, _ seconds: Double = 0.3) {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+    private func runLoopSlice() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+
+    /// In short slices, so tests with time limits running beside this one get
+    /// the main actor too.
+    private func settle(_ host: NSView, _ seconds: Double = 0.3) async {
+        let end = Date(timeIntervalSinceNow: seconds)
+        repeat {
+            runLoopSlice()
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < end
         host.layoutSubtreeIfNeeded()
     }
 
-    @Test func updatesStayInsideVisibleMeters() throws {
+    @Test func updatesStayInsideVisibleMeters() async throws {
         let bank = Bank(), counts = Counts()
         let host = NSHostingView(rootView: ScrollView(.horizontal) {
             HStack(spacing: 0) { ForEach(0..<48, id: \.self) { Strip(index: $0, bank: bank, counts: counts) } }
@@ -44,16 +52,16 @@ struct MeterScopeTests {
         window.contentView = host
         window.orderFrontRegardless()
         defer { window.close() }
-        settle(host)
+        await settle(host)
         #expect(counts.live[0] == true)
         #expect(counts.live[47] == false)
 
         // Every meter starts live, so one that is out of view answers the
         // first change after that and none from then on.
         bank.levels[0] = -50
-        settle(host, 0.05)
+        await settle(host, 0.05)
         let strips = counts.strips, first = counts.meters[0]!, last = counts.meters[47]!
-        for i in 0..<5 { bank.levels[0] = -40 + Double(i); settle(host, 0.03) }
+        for i in 0..<5 { bank.levels[0] = -40 + Double(i); await settle(host, 0.03) }
         #expect(counts.strips == strips, "a level change rebuilt a strip")
         #expect(counts.meters[0]! > first)
         #expect(counts.meters[47]! == last, "a meter out of view was updated")
@@ -66,17 +74,17 @@ struct MeterScopeTests {
         let end = scroll.documentView!.frame.width - scroll.contentView.bounds.width
         scroll.contentView.scroll(to: NSPoint(x: end, y: 0))
         scroll.reflectScrolledClipView(scroll.contentView)
-        settle(host)
+        await settle(host)
         #expect(counts.live[47] == true)
         #expect(counts.live[0] == false)
         let shown = counts.meters[47]!
         bank.levels[47] = -10
-        settle(host, 0.05)
+        await settle(host, 0.05)
         #expect(counts.meters[47]! > shown)
     }
 
     @Test("Meters revealed by a wider window come alive")
-    func windowResizeRevivesMeters() throws {
+    func windowResizeRevivesMeters() async throws {
         let bank = Bank(), counts = Counts()
         let host = NSHostingView(rootView: ScrollView(.horizontal) {
             HStack(spacing: 0) { ForEach(0..<16, id: \.self) { Strip(index: $0, bank: bank, counts: counts) } }
@@ -87,32 +95,32 @@ struct MeterScopeTests {
         window.contentView = host
         window.orderFrontRegardless()
         defer { window.close() }
-        settle(host)
+        await settle(host)
         #expect(counts.live[15] == false)
 
         // Wide enough for the whole rack: nothing is left to scroll.
         window.setContentSize(NSSize(width: 2000, height: 400))
-        settle(host)
+        await settle(host)
         for i in 0..<16 { #expect(counts.live[i] == true, "strip \(i) stayed dark") }
         let shown = counts.meters[15]!
         bank.levels[15] = -10
-        settle(host, 0.05)
+        await settle(host, 0.05)
         #expect(counts.meters[15]! > shown)
 
         window.setContentSize(NSSize(width: 560, height: 400))
-        settle(host)
+        await settle(host)
         #expect(counts.live[0] == true)
         #expect(counts.live[15] == false)
     }
 
     @Test("A resting meter follows a switch between light and dark")
-    func meterFollowsAppearance() throws {
+    func meterFollowsAppearance() async throws {
         func picture(_ view: NSView) throws -> Data {
             let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: rep)
             return try #require(rep.tiffRepresentation)
         }
-        func meter(_ name: NSAppearance.Name) -> (NSWindow, NSView) {
+        func meter(_ name: NSAppearance.Name) async -> (NSWindow, NSView) {
             let host = NSHostingView(rootView: LEDMeterView(level: -10, peak: -10, label: "", height: 200, width: 20))
             let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: 240),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
@@ -120,15 +128,15 @@ struct MeterScopeTests {
             window.appearance = NSAppearance(named: name)
             window.contentView = host
             window.orderFrontRegardless()
-            settle(host)
+            await settle(host)
             return (window, host)
         }
-        let (window, host) = meter(.darkAqua), (lightWindow, lightHost) = meter(.aqua)
+        let (window, host) = await meter(.darkAqua), (lightWindow, lightHost) = await meter(.aqua)
         defer { window.close(); lightWindow.close() }
         let dark = try picture(host), light = try picture(lightHost)
         #expect(dark != light)
         window.appearance = NSAppearance(named: .aqua)
-        settle(host)
+        await settle(host)
         #expect(try picture(host) == light, "the meter kept its dark colours")
     }
 
