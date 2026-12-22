@@ -7,6 +7,53 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.1</title>
+      <pubDate>Tue, 22 Dec 2026 22:13:01 GMT</pubDate>
+      <sparkle:version>1.0.1</sparkle:version>
+      <sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.1</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+The Input, Output and Mixer pages stay fast while audio plays, however many channels you have. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 (build 170), so there is nothing to unplug if you already run 1.0.0 or beta 0.9.65. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's fixed
+
+- **The Input, Output and Mixer pages were slow to scroll, and their meters lagged, while audio was playing.** It was worst with many channels, such as several Apogee converters on a ThunderBridge. The pages now scroll smoothly, the meters keep moving at full speed, and Maestro uses far less of your Mac's processor.
+- **The Input Routing and Output Routing pages scroll smoothly with the pointer over the grid.**
+- **The Input and Output pages open faster,** most of all with many channels.
+- **Maestro could keep a processor core busy, and feel slow everywhere, after it was opened for the first time on a Mac.**
+- **With only Apogee converters connected (no Symphony I/O), an output's meter now shows what Output Routing sends to that output,** as in Apogee's software. Before, it always showed the DAW output of the same number.
+
+### What's changed
+
+- **With only Apogee converters connected, the Input and Output pages no longer show controls the converters do not have:** Show Trims, Reset Trims, Reset Defaults, and the level and Soft Limit menus. Set a converter's levels on its front panel. The controls are there as before whenever a Symphony I/O is connected.
+- Each converter now has a panel with its name and channels, in the same style as the Speaker and Digital panels, and its channel strips have rounded corners like the rest of the app.
+
+### How much faster
+
+Measured on the same Mac, 1.0.0 against 1.0.1, with audio on every channel of five simulated Apogee converters (32 inputs, 48 outputs):
+
+- **Processor use while the meters move,** as a share of one core: Output 1% instead of 38%, Input 1% instead of 38%, Mixer 3% instead of 41%.
+- **Scrolling:** 95% of frames take about 2 ms or less on all three pages. Before, it was up to 44 ms on Output, 31 ms on Input and 49 ms on the Mixer. A frame has to take less than 17 ms to look smooth at 60 frames a second.
+- **Routing pages:** scrolling with the pointer over the grid takes about 4 ms a frame instead of 37.
+- **Opening a page:** Output appears in about 60 ms instead of 450, and Input in about 35 ms instead of 260. The Mixer takes about 180 ms, a little less than before.
+- **Meters** update 20 times a second. Before, it was 16 at best, and about 6 on one tester's Mac with music playing.
+
+Scrolling and opening times are from a development build, so yours will differ.
+
+### Known issues
+
+- An output you disconnected on Output Routing (no source) plays its default software pair again over USB after the Symphony is switched off and on, and over ThunderBridge or PCIe after the Mac restarts.
+- Converter routes are written by Maestro: after the Mac restarts, converter outputs play one-to-one until you open Maestro. The background restore does not cover converters.
+- With Apogee converters behind a Symphony I/O, a mix's Software Return offers DAW outputs 1–32 only.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.1/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="wWmrt+HLBSnekRIjnbLKZW3lbaGgxO9rQZ/tiLOhTgtaenLzgZwhoj/hcosFredEr3IEnQruhVpz8wM9/XgoCQ==" length="7851892" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.0</title>
       <pubDate>Mon, 21 Dec 2026 18:50:25 GMT</pubDate>
       <sparkle:version>1.0.0</sparkle:version>
@@ -2944,6 +2991,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: PIOmqezXS0OIoMEvsQXY2xHeHpzpfkUz3p3H3A3/49Fvf0Ho6vQju40/ADfsfwbVYtLuP58dlq8caDUq0mRzCQ==
-length: 312127
+edSignature: GznJ1vFttqrVdEqEmSwdn/BQzW+733SlYb3sLUQ8x0BklNsy2+KY+FiOQhuIFftVLI7T6e61L5Q+ezM7Wf4lAw==
+length: 316572
 -->
