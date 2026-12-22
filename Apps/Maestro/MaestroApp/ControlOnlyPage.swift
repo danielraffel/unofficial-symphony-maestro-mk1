@@ -327,18 +327,20 @@ private struct ControlOnlyDigitalMeter: View {
     let height: CGFloat
 
     var body: some View {
-        let levels = input ? state.digitalInputMeterLevels : state.digitalOutputMeterLevels
-        let peaks = input ? state.digitalInputPeakHold : state.digitalOutputPeakHold
         let bank: DisplayMeterBank = input ? .digitalInput : .digitalOutput
-        func sample(_ values: [Double], _ offset: Int) -> Double {
-            guard let i = pair.meterIndex, values.indices.contains(i + offset) else { return -60 }
-            return values[i + offset]
+        func reading(_ offset: Int) -> LevelReading {
+            { [state, pair, input] in
+                let levels = input ? state.digitalInputMeterLevels : state.digitalOutputMeterLevels
+                let peaks = input ? state.digitalInputPeakHold : state.digitalOutputPeakHold
+                guard let i = pair.meterIndex.map({ $0 + offset }) else { return (-60, -60) }
+                return (levels.indices.contains(i) ? levels[i] : -60, peaks.indices.contains(i) ? peaks[i] : -60)
+            }
         }
-        return ADATStereoPairView(label: pair.label, leftLevel: sample(levels, 0), rightLevel: sample(levels, 1),
-                                  leftPeak: sample(peaks, 0), rightPeak: sample(peaks, 1), matchHeight: height,
+        return ADATStereoPairView(label: pair.label, left: reading(0), right: reading(1), matchHeight: height,
                                   alignInputMeter: input, alignOutputMeter: !input,
                                   showZoneColoring: state.showMeterZoneColoring,
-                                  leftOver: state.meterIsOver(bank, pair.meterIndex),
-                                  rightOver: state.meterIsOver(bank, pair.meterIndex, offset: 1), onClear: state.clearMeters)
+                                  leftOver: { state.meterIsOver(bank, pair.meterIndex) },
+                                  rightOver: { state.meterIsOver(bank, pair.meterIndex, offset: 1) },
+                                  onClear: state.clearMeters)
     }
 }

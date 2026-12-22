@@ -98,26 +98,41 @@ extension AppState {
         return meterIsOver(bank, index, offset: offset)
     }
 
-    func mixerInputMeterPresentation(strip: Int) -> (level: Double, peak: Double, over: Bool) {
-        var index = strip
-        var bank = DisplayMeterBank.input
-        var levels = inputMeterLevels
-        var peaks = inputPeakHold
+    /// One of the card mixers' own outputs, silent if the unit has fewer.
+    func mixerMeterReading(_ index: Int) -> (level: Double, peak: Double) {
+        (mixerMeterLevels.indices.contains(index) ? mixerMeterLevels[index] : -60,
+         mixerPeakHold.indices.contains(index) ? mixerPeakHold[index] : -60)
+    }
+
+    func mixerInputMeterPresentation(strip: Int) -> (level: Double, peak: Double) {
+        mixerInputMeterReading(mixerInputMeterSource(strip: strip))
+    }
+
+    func mixerInputMeterReading(_ source: (bank: DisplayMeterBank, index: Int)) -> (level: Double, peak: Double) {
+        let (bank, index) = source
+        let levels: [Double], peaks: [Double]
+        switch bank {
+        case .port2ConverterMixer: (levels, peaks) = (port2ConverterMixerMeterLevels, port2ConverterMixerPeakHold)
+        case .unitBInput: (levels, peaks) = (unitBInputMeterLevels, unitBInputPeakHold)
+        case .digitalInput: (levels, peaks) = (digitalInputMeterLevels, digitalInputPeakHold)
+        default: (levels, peaks) = (inputMeterLevels, inputPeakHold)
+        }
+        return (levels.indices.contains(index) ? levels[index] : -60,
+                peaks.indices.contains(index) ? peaks[index] : -60)
+    }
+
+    /// Where a mixer input strip's meter comes from. It works through the unit's
+    /// channel layout and reads no levels: find it once, not at every update.
+    func mixerInputMeterSource(strip: Int) -> (bank: DisplayMeterBank, index: Int) {
         let converterStart = cardLayout.mixerChannels.count + (unitBOnCard ? (unitBLayout?.mixerChannels.count ?? 0) : 0)
         if port2ConverterMixerChannels.indices.contains(strip - converterStart) {
             // The dedicated converter bank follows the counted port-2 mixer
             // channels for every converter topology. Port2ConverterSection is
             // only a read-only Device Info surface for Symphony-plus-
             // converters, so it cannot be the bank's gate.
-            index = strip - converterStart
-            levels = port2ConverterMixerMeterLevels
-            peaks = port2ConverterMixerPeakHold
-            bank = .port2ConverterMixer
+            return (.port2ConverterMixer, strip - converterStart)
         } else if unitBOnCard, strip >= cardLayout.mixerChannels.count {
-            index -= cardLayout.mixerChannels.count
-            bank = .unitBInput
-            levels = unitBInputMeterLevels
-            peaks = unitBInputPeakHold
+            return (.unitBInput, strip - cardLayout.mixerChannels.count)
         } else if transportType == .usb {
             let layout = cardLayout
             if layout.isKnown {
@@ -126,16 +141,12 @@ extension AppState {
                     let channel = channels[strip]
                     let digitalChannel = channel.channelOnBoard - layout.slots[channel.boardIndex].analogInputChannels
                     if digitalChannel >= 0 {
-                        index = channel.boardIndex * CardLayout.digitalMeterChannelsPerBoard + digitalChannel
-                        bank = .digitalInput
-                        levels = digitalInputMeterLevels
-                        peaks = digitalInputPeakHold
+                        return (.digitalInput,
+                                channel.boardIndex * CardLayout.digitalMeterChannelsPerBoard + digitalChannel)
                     }
                 }
             }
         }
-        return (levels.indices.contains(index) ? levels[index] : -60,
-                peaks.indices.contains(index) ? peaks[index] : -60,
-                meterIsOver(bank, index))
+        return (.input, strip)
     }
 }

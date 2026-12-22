@@ -1726,25 +1726,16 @@ struct MixerView: View {
     }
 }
 
-/// Master meters observe only the mixer meter slots they render. Keeping this
-/// separate from MixerView prevents each 20 Hz meter sample from rebuilding
-/// the full horizontal strip collection.
+/// The master strip's pair of meters.
 private struct MixerMasterMetersView: View {
     let appState: AppState
     let mixerIndex: Int
 
     var body: some View {
-        let baseIndex = 4 + mixerIndex * 2
-        let levels = appState.mixerMeterLevels
-        let left = baseIndex < levels.count ? levels[baseIndex] : -60.0
-        let right = baseIndex + 1 < levels.count ? levels[baseIndex + 1] : -60.0
-        let peaks = appState.mixerPeakHold
-        let leftPeak = peaks.indices.contains(baseIndex) ? peaks[baseIndex] : -60
-        let rightPeak = peaks.indices.contains(baseIndex + 1) ? peaks[baseIndex + 1] : -60
+        let left = 4 + mixerIndex * 2
         HStack(alignment: .top, spacing: 4) {
             LEDMeterView(
-                level: left,
-                peak: leftPeak,
+                read: { appState.mixerMeterReading(left) },
                 label: "L",
                 height: 200,
                 width: ChannelStripStandard.meterBarWidth,
@@ -1753,18 +1744,17 @@ private struct MixerMasterMetersView: View {
                 rangeDB: 48,
                 showZoneColoring: appState.showMeterZoneColoring,
                 labelOffsetY: -10,
-                isOver: appState.meterIsOver(.mixer, baseIndex),
+                isOver: { appState.meterIsOver(.mixer, left) },
                 onClear: appState.clearMeters
             )
             LEDMeterView(
-                level: right,
-                peak: rightPeak,
+                read: { appState.mixerMeterReading(left + 1) },
                 label: "R",
                 height: 200,
                 width: ChannelStripStandard.meterBarWidth,
                 rangeDB: 48,
                 showZoneColoring: appState.showMeterZoneColoring,
-                isOver: appState.meterIsOver(.mixer, baseIndex, offset: 1),
+                isOver: { appState.meterIsOver(.mixer, left + 1) },
                 onClear: appState.clearMeters
             )
         }
@@ -1837,35 +1827,42 @@ struct MixerChannelStripView: View {
     /// Height for the fader+meter area (matches Input/Output strip meter height).
     private let faderHeight: CGFloat = 200
 
-    private func resolvedMeterLevels(live: Bool)
-        -> (left: Double, right: Double?, leftPeak: Double, rightPeak: Double, leftOver: Bool, rightOver: Bool) {
-        // Out of view: silence, without reading the levels.
-        guard live else { return (-60, hasStereoMeter ? -60 : nil, -60, -60, false, false) }
+    /// What the left (or only) meter, or the right one, shows. The strip's
+    /// values are taken now; the levels are read as the meter draws.
+    private func meterReading(right: Bool = false) -> LevelReading {
         if let appState, let index = inputMeterIndex {
-            let input = appState.mixerInputMeterPresentation(strip: index)
-            // Match the strip's existing pre-/post-mute setting for the peak mark.
+            // The strip's pre-/post-mute setting applies to the level and to
+            // the peak mark.
+            let preMute = preMuteMetering, muted = channel.isMuted, fader = channel.level
             func displayed(_ value: Double) -> Double {
-                if preMuteMetering { return max(value, -60) }
-                guard !channel.isMuted, value > -60 else { return -60 }
-                return max(value + channel.level, -60)
+                if preMute { return max(value, -60) }
+                guard !muted, value > -60 else { return -60 }
+                return max(value + fader, -60)
             }
-            let level = preMuteMetering ? max(input.level, -60)
-                : (channel.isMuted ? -60 : max(input.level + channel.level, -60))
-            return (level, nil, displayed(input.peak), -60, input.over, false)
+            let source = appState.mixerInputMeterSource(strip: index)
+            return {
+                let input = appState.mixerInputMeterReading(source)
+                return (displayed(input.level), displayed(input.peak))
+            }
         }
-        if let appState, let baseIndex = mixerMeterBaseIndex {
-            let levels = appState.mixerMeterLevels
-            let peaks = appState.mixerPeakHold
-            guard levels.indices.contains(baseIndex + 1) else { return (-60, -60, -60, -60, false, false) }
-            return (levels[baseIndex], levels[baseIndex + 1],
-                    peaks[baseIndex], peaks[baseIndex + 1],
-                    appState.meterIsOver(.mixer, baseIndex),
-                    appState.meterIsOver(.mixer, baseIndex, offset: 1))
+        if let appState, let base = mixerMeterBaseIndex {
+            return { appState.mixerMeterReading(base + (right ? 1 : 0)) }
         }
-        return (meterLevel, meterLevelR, -60, -60, false, false)
+        let level = right ? meterLevelR ?? -60 : meterLevel
+        return { (level, -60) }
     }
 
-    /// Whether `resolvedMeterLevels` has a right side, without reading levels.
+    private func meterIsOver(right: Bool = false) -> @MainActor () -> Bool {
+        if let appState, let index = inputMeterIndex {
+            let source = appState.mixerInputMeterSource(strip: index)
+            return { appState.meterIsOver(source.bank, source.index) }
+        }
+        if let appState, let base = mixerMeterBaseIndex {
+            return { appState.meterIsOver(.mixer, base + (right ? 1 : 0)) }
+        }
+        return { false }
+    }
+
     private var hasStereoMeter: Bool {
         if appState != nil, inputMeterIndex != nil { return false }
         if appState != nil, mixerMeterBaseIndex != nil { return true }
@@ -2005,54 +2002,47 @@ struct MixerChannelStripView: View {
                     )
                 }
 
-                MeterScope { live in
-                    let resolvedMeters = resolvedMeterLevels(live: live)
-                    if let rightLevel = resolvedMeters.right {
-                        // Stereo: L meter with scale, R meter without
-                        // One view for the scope, spaced as the row around it.
-                        HStack(alignment: .top, spacing: 4) {
-                            LEDMeterView(
-                                level: resolvedMeters.left,
-                                peak: resolvedMeters.leftPeak,
-                                label: "L",
-                                height: faderHeight,
-                                width: ChannelStripStandard.meterBarWidth,
-                                showScale: true,
-                                scaleOnLeft: true,
-                                rangeDB: 48,
-                                showZoneColoring: showZoneColoring,
-                                labelOffsetY: -10,
-                                isOver: resolvedMeters.leftOver,
-                                onClear: appState.map { state in { state.clearMeters() } }
-                            )
-                            LEDMeterView(
-                                level: rightLevel,
-                                peak: resolvedMeters.rightPeak,
-                                label: "R",
-                                height: faderHeight,
-                                width: ChannelStripStandard.meterBarWidth,
-                                rangeDB: 48,
-                                showZoneColoring: showZoneColoring,
-                                isOver: resolvedMeters.rightOver,
-                                onClear: appState.map { state in { state.clearMeters() } }
-                            )
-                        }
-                    } else {
-                        // Mono: single meter
+                if hasStereoMeter {
+                    // Stereo: L meter with scale, R meter without
+                    HStack(alignment: .top, spacing: 4) {
                         LEDMeterView(
-                            level: resolvedMeters.left,
-                            peak: resolvedMeters.leftPeak,
-                            label: "",
+                            read: meterReading(),
+                            label: "L",
                             height: faderHeight,
                             width: ChannelStripStandard.meterBarWidth,
                             showScale: true,
                             scaleOnLeft: true,
                             rangeDB: 48,
                             showZoneColoring: showZoneColoring,
-                            isOver: resolvedMeters.leftOver,
+                            labelOffsetY: -10,
+                            isOver: meterIsOver(),
+                            onClear: appState.map { state in { state.clearMeters() } }
+                        )
+                        LEDMeterView(
+                            read: meterReading(right: true),
+                            label: "R",
+                            height: faderHeight,
+                            width: ChannelStripStandard.meterBarWidth,
+                            rangeDB: 48,
+                            showZoneColoring: showZoneColoring,
+                            isOver: meterIsOver(right: true),
                             onClear: appState.map { state in { state.clearMeters() } }
                         )
                     }
+                } else {
+                    // Mono: single meter
+                    LEDMeterView(
+                        read: meterReading(),
+                        label: "",
+                        height: faderHeight,
+                        width: ChannelStripStandard.meterBarWidth,
+                        showScale: true,
+                        scaleOnLeft: true,
+                        rangeDB: 48,
+                        showZoneColoring: showZoneColoring,
+                        isOver: meterIsOver(),
+                        onClear: appState.map { state in { state.clearMeters() } }
+                    )
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)

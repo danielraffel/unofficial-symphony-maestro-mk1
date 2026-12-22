@@ -58,7 +58,8 @@ struct Port2ConverterSectionView: View {
 
     let section: Port2ConverterSection
     let direction: Direction
-    let levels: [Double]
+    /// Read only as the meters draw (`LevelReading`).
+    let levels: @MainActor () -> [Double]
     /// The analog strips' height, so the pair strips match the row.
     var matchHeight: CGFloat? = nil
     var showZoneColoring: Bool = false
@@ -75,8 +76,12 @@ struct Port2ConverterSectionView: View {
         return grouped.keys.sorted().compactMap { grouped[$0] }
     }
 
-    private func level(_ index: Int) -> Double {
-        levels.indices.contains(index) ? levels[index] : -60
+    private func reading(_ index: Int?) -> LevelReading {
+        guard let index else { return { (-60, -60) } }
+        return { [levels] in
+            let levels = levels()
+            return (levels.indices.contains(index) ? levels[index] : -60, -60)
+        }
     }
 
     var body: some View {
@@ -101,8 +106,8 @@ struct Port2ConverterSectionView: View {
                             label: local + 1 < group.count
                                 ? CardLayout.stereoName(left: channels[left].name, right: channels[left + 1].name)
                                 : channels[left].name,
-                            leftLevel: level(left),
-                            rightLevel: local + 1 < group.count ? level(left + 1) : -60,
+                            left: reading(left),
+                            right: reading(local + 1 < group.count ? left + 1 : nil),
                             matchHeight: matchHeight,
                             alignInputMeter: direction == .input,
                             alignOutputMeter: direction == .output,

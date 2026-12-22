@@ -496,35 +496,31 @@ struct AudioOutputControlsView: View {
                         let digOutPairs = digitalOutputPairs
                         ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
                             if index > 0 { RackDivider() }
-                            MeterScope { _ in
-                                ADATStereoPairView(
-                                    label: digPair.label,
-                                    leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
-                                    rightLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
-                                    leftPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex),
-                                    rightPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1),
-                                    matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                                    alignOutputMeter: true,
-                                    showZoneColoring: appState.showMeterZoneColoring,
-                                    leftOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true),
-                                    rightOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
-                                    onClear: appState.clearMeters
-                                )
-                            }
+                            ADATStereoPairView(
+                                label: digPair.label,
+                                left: { (Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
+                                         Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex)) },
+                                right: { (Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
+                                          Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
+                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                alignOutputMeter: true,
+                                showZoneColoring: appState.showMeterZoneColoring,
+                                leftOver: { appState.outputMeterIsOver(digPair.meterIndex, digital: true) },
+                                rightOver: { appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1) },
+                                onClear: appState.clearMeters
+                            )
                             .rackCardRounding(leading: index == 0,
                                               trailing: index == digOutPairs.count - 1 && appState.port2ConverterSection != nil)
                         }
                     }
                     if let section = appState.port2ConverterSection {
-                        MeterScope { _ in
-                            Port2ConverterSectionView(
-                                section: section,
-                                direction: .output,
-                                levels: appState.port2ConverterOutputMeterLevels,
-                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                                showZoneColoring: appState.showMeterZoneColoring,
-                                onClear: appState.clearMeters)
-                        }
+                        Port2ConverterSectionView(
+                            section: section,
+                            direction: .output,
+                            levels: { appState.port2ConverterOutputMeterLevels },
+                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                            showZoneColoring: appState.showMeterZoneColoring,
+                            onClear: appState.clearMeters)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
@@ -2036,21 +2032,18 @@ struct OutputChannelStripView: View {
 
                 // Scale always on left side of meter
                 if showsSignalMeter {
-                    MeterScope { live in
-                        LEDMeterView(
-                            level: live ? resolvedMeterLevel : -60,
-                            peak: live ? resolvedMeterPeakHold : -60,
-                            label: "",
-                            height: 200,
-                            width: ChannelStripStandard.meterBarWidth,
-                            showScale: true,
-                            scaleOnLeft: true,
-                            rangeDB: 48,
-                            showZoneColoring: showZoneColoring,
-                            isOver: appState?.outputMeterIsOver(meterIndex) == true,
-                            onClear: appState.map { state in { state.clearMeters() } }
-                        )
-                    }
+                    LEDMeterView(
+                        read: { (resolvedMeterLevel, resolvedMeterPeakHold) },
+                        label: "",
+                        height: 200,
+                        width: ChannelStripStandard.meterBarWidth,
+                        showScale: true,
+                        scaleOnLeft: true,
+                        rangeDB: 48,
+                        showZoneColoring: showZoneColoring,
+                        isOver: { appState?.outputMeterIsOver(meterIndex) == true },
+                        onClear: appState.map { state in { state.clearMeters() } }
+                    )
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
                           + "-48 to 0 dBfs. It does not show the analog output level.")
                 } else {
@@ -2079,7 +2072,7 @@ struct OutputChannelStripView: View {
                     // item 8). Both boxes share the row equally and the digits
                     // are monospaced, so the width never changes.
                     if showsSignalMeter {
-                        MeterScope { live in MeterLevelReadout(level: live ? resolvedMeterLevel : -60).equatable() }
+                        MeterLevelReadout(read: { (resolvedMeterLevel, -60) })
                             .maestroHelp("Meter Level Readout, in dBfs. "
                                   + "This reading is pre-Trim, so moving the Trim fader does not "
                                   + "change it — calibrate with an external voltmeter.")
