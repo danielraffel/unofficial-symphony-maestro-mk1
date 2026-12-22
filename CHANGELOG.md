@@ -8,21 +8,28 @@ The Input, Output and Mixer pages stay fast while audio plays, however many chan
 
 ### What's fixed
 
-- **The Input, Output and Mixer pages were slow to scroll, and their meters lagged, while audio was playing.** It was worst with many channels, such as several Apogee converters on a ThunderBridge. The pages now scroll smoothly and the meters keep moving at full speed.
-- **The Input and Output pages open faster with Apogee converters connected.**
+- **The Input, Output and Mixer pages were slow to scroll, and their meters lagged, while audio was playing.** It was worst with many channels, such as several Apogee converters on a ThunderBridge. The pages now scroll smoothly, the meters keep moving at full speed, and Maestro uses far less of your Mac's processor.
+- **The Input Routing and Output Routing pages scroll smoothly with the pointer over the grid.**
+- **The Input and Output pages open faster,** most of all with many channels.
+- **Maestro could keep a processor core busy, and feel slow everywhere, after it was opened for the first time on a Mac.**
 - **With only Apogee converters connected (no Symphony I/O), an output's meter now shows what Output Routing sends to that output,** as in Apogee's software. Before, it always showed the DAW output of the same number.
-- On the Input and Output pages, each converter's group of channel strips now has rounded corners like the rest of the app.
+
+### What's changed
+
+- **With only Apogee converters connected, the Input and Output pages no longer show controls the converters do not have:** Show Trims, Reset Trims, Reset Defaults, and the level and Soft Limit menus. Set a converter's levels on its front panel. The controls are there as before whenever a Symphony I/O is connected.
+- Each converter now has a panel with its name and channels, in the same style as the Speaker and Digital panels, and its channel strips have rounded corners like the rest of the app.
 
 ### How much faster
 
-Measured before and after with audio on every channel of five simulated Apogee converters:
+Measured on the same Mac, 1.0.0 against 1.0.1, with audio on every channel of five simulated Apogee converters (32 inputs, 48 outputs):
 
-- **Output:** each meter update takes 4 ms instead of 37 (about 8 times less work). While scrolling, 95% of frames take 8 ms or less instead of 45. The page opens in 206 ms instead of 450.
-- **Input:** each meter update takes 4 ms instead of 27 (about 7 times less work). While scrolling, 95% of frames take 5 ms or less instead of 28. The page opens in 173 ms instead of 260.
-- **Mixer:** each meter update takes 4 ms instead of 24 (about 6 times less work). While scrolling, 95% of frames take 7 ms or less instead of 25. The page opens about as fast as before.
+- **Processor use while the meters move,** as a share of one core: Output 1% instead of 38%, Input 1% instead of 38%, Mixer 3% instead of 41%.
+- **Scrolling:** 95% of frames take about 2 ms or less on all three pages. Before, it was up to 44 ms on Output, 31 ms on Input and 49 ms on the Mixer. A frame has to take less than 17 ms to look smooth at 60 frames a second.
+- **Routing pages:** scrolling with the pointer over the grid takes about 4 ms a frame instead of 37.
+- **Opening a page:** Output appears in about 60 ms instead of 450, and Input in about 35 ms instead of 260. The Mixer takes about 180 ms, a little less than before.
 - **Meters** update 20 times a second. Before, it was 16 at best, and about 6 on one tester's Mac with music playing.
 
-Smooth scrolling at 60 frames a second allows about 17 ms a frame. These times are from a development build, so yours will differ.
+Scrolling and opening times are from a development build, so yours will differ.
 
 ### Known issues
 

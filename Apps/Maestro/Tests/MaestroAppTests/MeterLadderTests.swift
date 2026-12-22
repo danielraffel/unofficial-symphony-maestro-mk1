@@ -206,6 +206,34 @@ struct MeterLadderTests {
         #expect(try #require(view.picture.contents) as CFTypeRef !== before)
     }
 
+    @Test("A click on a meter reaches the strip, and on the Over light clears")
+    func clicksReachTheStrip() async throws {
+        final class Log { var strip = 0; var clear = 0 }
+        let log = Log()
+        let window = window(LEDMeterView(read: { (-6, -6) }, label: "", height: 200, width: 14, rangeDB: 48,
+                                         onClear: { log.clear += 1 })
+            .frame(width: 60, height: 240)
+            .background(Color.gray)
+            .contentShape(Rectangle())
+            .onTapGesture { log.strip += 1 })
+        defer { window.close() }
+        await settle(0.3)
+        func click(y: CGFloat) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try #require(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: 30, y: y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+            }
+            await settle(0.1)
+        }
+        try await click(y: 120)              // the lights
+        #expect(log.strip == 1)
+        #expect(log.clear == 0)
+        try await click(y: 240 - 20 - 3.5)   // the Over light, at the top of the 200 pt meter
+        #expect(log.clear == 1)
+    }
+
     @Test("Clicks pass through to the views around a meter")
     func meterTakesNoClicks() {
         let view = MeterLadderNSView(read: { (-60, -60) },

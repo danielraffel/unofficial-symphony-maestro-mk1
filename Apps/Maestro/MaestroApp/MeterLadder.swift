@@ -45,7 +45,8 @@ struct MeterLadderStyle: Hashable {
 class MeterLevelNSView: NSView {
     var read: LevelReading
     private(set) var levels: (level: Double, peak: Double) = (-60, -60)
-    private(set) var isDark = false
+    /// Light or dark, with or without Increase Contrast.
+    private(set) var look = NSAppearance.Name.aqua
     /// The picture. Nothing about it is animated.
     let picture = CALayer()
 
@@ -70,12 +71,19 @@ class MeterLevelNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateLook()
         if window != nil { MeterRefresh.shared.add(self) } else { MeterRefresh.shared.remove(self) }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        updateLook()
         needsDisplay = true
+    }
+
+    private func updateLook() {
+        look = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                                                    .accessibilityHighContrastDarkAqua]) ?? .aqua
     }
 
     override func viewDidChangeBackingProperties() {
@@ -92,7 +100,7 @@ class MeterLevelNSView: NSView {
     /// last levels again: AppKit follows whatever is read here and would draw
     /// the view a second time at every level change.
     override func updateLayer() {
-        isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        updateLook()
         show()
     }
 
@@ -126,7 +134,7 @@ final class MeterLadderNSView: MeterLevelNSView {
         let lit = (0..<scale.segmentCount).prefix { level >= scale.dBForSegment($0) }.count
         let held = peak > -60 ? scale.peakSegment(forDB: peak) : nil
         let wanted = MeterPicture(style: style, lit: lit, peak: held.flatMap { $0 < lit ? nil : $0 },
-                                  isDark: isDark, pixels: pixels)
+                                  look: look, pixels: pixels)
         guard wanted != shown else { return }
         shown = wanted
         picture.contentsScale = pixels
@@ -178,7 +186,7 @@ final class MeterNumberNSView: MeterLevelNSView {
     override func accessibilityValue() -> Any? { Self.text(levels.level) }
 
     override func showPicture(pixels: CGFloat) {
-        let wanted = MeterNumberPicture(text: Self.text(levels.level), size: bounds.size, isDark: isDark, pixels: pixels)
+        let wanted = MeterNumberPicture(text: Self.text(levels.level), size: bounds.size, look: look, pixels: pixels)
         guard wanted != shown else { return }
         shown = wanted
         picture.contentsScale = pixels
@@ -225,7 +233,7 @@ final class MeterNumberNSView: MeterLevelNSView {
 private protocol SharedMeterPicture: Hashable {
     var size: CGSize { get }
     var pixels: CGFloat { get }
-    var isDark: Bool { get }
+    var look: NSAppearance.Name { get }
     /// Draws at the top left, y down, in points.
     @MainActor func draw(in context: CGContext)
 }
@@ -256,7 +264,7 @@ extension SharedMeterPicture {
         else { return nil }
         context.translateBy(x: 0, y: CGFloat(high))
         context.scaleBy(x: pixels, y: -pixels)
-        NSAppearance(named: isDark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance { draw(in: context) }
+        NSAppearance(named: look)?.performAsCurrentDrawingAppearance { draw(in: context) }
         guard let image = context.makeImage() else { return nil }
         MeterPictures.cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
@@ -268,7 +276,7 @@ private struct MeterPicture: SharedMeterPicture {
     let lit: Int
     /// The held peak, when it is above the lit segments.
     let peak: Int?
-    let isDark: Bool
+    let look: NSAppearance.Name
     let pixels: CGFloat
     var size: CGSize { CGSize(width: style.width, height: style.height) }
 
@@ -291,7 +299,7 @@ private struct MeterPicture: SharedMeterPicture {
 private struct MeterNumberPicture: SharedMeterPicture {
     let text: String
     let size: CGSize
-    let isDark: Bool
+    let look: NSAppearance.Name
     let pixels: CGFloat
 
     /// `ReadoutType.meter`.
