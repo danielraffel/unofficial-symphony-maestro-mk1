@@ -13,6 +13,17 @@ The Input, Output and Mixer pages stay fast while audio plays, however many chan
 - **With only Apogee converters connected (no Symphony I/O), an output's meter now shows what Output Routing sends to that output,** as in Apogee's software. Before, it always showed the DAW output of the same number.
 - On the Input and Output pages, each converter's group of channel strips now has rounded corners like the rest of the app.
 
+### How much faster
+
+Measured before and after with audio on every channel of five simulated Apogee converters:
+
+- **Output:** each meter update takes 4 ms instead of 37 (about 8 times less work). While scrolling, 95% of frames take 8 ms or less instead of 45. The page opens in 206 ms instead of 450.
+- **Input:** each meter update takes 4 ms instead of 27 (about 7 times less work). While scrolling, 95% of frames take 5 ms or less instead of 28. The page opens in 173 ms instead of 260.
+- **Mixer:** each meter update takes 4 ms instead of 24 (about 6 times less work). While scrolling, 95% of frames take 7 ms or less instead of 25. The page opens about as fast as before.
+- **Meters** update 20 times a second. Before, it was 16 at best, and about 6 on one tester's Mac with music playing.
+
+Smooth scrolling at 60 frames a second allows about 17 ms a frame. These times are from a development build, so yours will differ.
+
 ### Known issues
 
 - An output you disconnected on Output Routing (no source) plays its default software pair again over USB after the Symphony is switched off and on, and over ThunderBridge or PCIe after the Mac restarts.

@@ -2765,8 +2765,9 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var thunderboltCaptureRoutesCache: [DeviceUnit: (key: ThunderboltCaptureRoutesKey, routes: [ThunderboltInputMeterMap.Route])] = [:]
     @ObservationIgnored var thunderboltInputRoutingWritten = false
     /// ThunderBridge: the meter word each analog and digital output strip
-    /// reads, from the output table (`ThunderboltOutputMeterMap`); nil while
-    /// the cards or the table are not known, and for converters. Re-derived
+    /// reads, from the output table (`ThunderboltOutputMeterMap`), or from
+    /// Output Routing with converters only. Nil while the cards or the
+    /// table are not known. Re-derived
     /// every ~2 s, and at once when Output Routing is saved.
     private var thunderboltOutputMeterWords: ThunderboltOutputMeterMap.Words?
     @ObservationIgnored var unitBOutputMeterWords: ThunderboltOutputMeterMap.Words?
@@ -7195,7 +7196,9 @@ final class AppState: @unchecked Sendable {
     /// A level per meter word from Core Audio's playback peaks, for when the
     /// card's snapshot has none: word 64 + n is software output n. The card
     /// mixers' outputs cannot be measured this way and read as silence.
-    private func softwarePlaybackWordLevel(_ peaks: [Float]) -> (Int) -> Double {
+    /// `peaks` are already dBFS (`softwareOutputPeaks()`).
+    func softwarePlaybackWordLevel(_ peaks: [Float]) -> (Int) -> Double {
+        let levels = linearMeterLevels(from: peaks, count: peaks.count)
         let mixerBase = Int(ThunderboltCardRouting.mixerOutBase)
         // A card mixer's output cannot be measured this way: show its
         // Software Return source, as the Mixer page's fallback does.
@@ -7206,8 +7209,8 @@ final class AppState: @unchecked Sendable {
             if word >= mixerBase, word < mixerBase + 4 {
                 channel = returns[(word - mixerBase) / 2] + (word - mixerBase) % 2
             }
-            guard channel >= 0, channel < peaks.count else { return -60.0 }
-            return SoftwareOutputMeterMap.dBFS(linearPeak: peaks[channel])
+            guard channel >= 0, channel < levels.count else { return -60.0 }
+            return levels[channel]
         }
     }
 

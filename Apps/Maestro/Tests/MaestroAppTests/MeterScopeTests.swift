@@ -75,6 +75,72 @@ struct MeterScopeTests {
         #expect(counts.meters[47]! > shown)
     }
 
+    @Test("Meters revealed by a wider window come alive")
+    func windowResizeRevivesMeters() throws {
+        let bank = Bank(), counts = Counts()
+        let host = NSHostingView(rootView: ScrollView(.horizontal) {
+            HStack(spacing: 0) { ForEach(0..<16, id: \.self) { Strip(index: $0, bank: bank, counts: counts) } }
+        })
+        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 560, height: 400),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close() }
+        settle(host)
+        #expect(counts.live[15] == false)
+
+        // Wide enough for the whole rack: nothing is left to scroll.
+        window.setContentSize(NSSize(width: 2000, height: 400))
+        settle(host)
+        for i in 0..<16 { #expect(counts.live[i] == true, "strip \(i) stayed dark") }
+        let shown = counts.meters[15]!
+        bank.levels[15] = -10
+        settle(host, 0.05)
+        #expect(counts.meters[15]! > shown)
+
+        window.setContentSize(NSSize(width: 560, height: 400))
+        settle(host)
+        #expect(counts.live[0] == true)
+        #expect(counts.live[15] == false)
+    }
+
+    @Test("A resting meter follows a switch between light and dark")
+    func meterFollowsAppearance() throws {
+        func picture(_ view: NSView) throws -> Data {
+            let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            return try #require(rep.tiffRepresentation)
+        }
+        func meter(_ name: NSAppearance.Name) -> (NSWindow, NSView) {
+            let host = NSHostingView(rootView: LEDMeterView(level: -10, peak: -10, label: "", height: 200, width: 20))
+            let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: 240),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: name)
+            window.contentView = host
+            window.orderFrontRegardless()
+            settle(host)
+            return (window, host)
+        }
+        let (window, host) = meter(.darkAqua), (lightWindow, lightHost) = meter(.aqua)
+        defer { window.close(); lightWindow.close() }
+        let dark = try picture(host), light = try picture(lightHost)
+        #expect(dark != light)
+        window.appearance = NSAppearance(named: .aqua)
+        settle(host)
+        #expect(try picture(host) == light, "the meter kept its dark colours")
+    }
+
+    @Test("Core Audio playback peaks are read as dBFS")
+    func playbackPeaksAreDecibels() {
+        let level = AppState().softwarePlaybackWordLevel([-12, -.infinity, -75])
+        #expect(level(64) == -12)
+        #expect(level(65) == -60)
+        #expect(level(66) == -60)
+        #expect(level(67) == -60)
+    }
+
     @Test("Converter output meters follow Output Routing")
     func converterOutputMeterWords() throws {
         let system = try #require(ConverterSystem(simulationName: "ad16x+da16x+ad16x+da16x|da16x"))
