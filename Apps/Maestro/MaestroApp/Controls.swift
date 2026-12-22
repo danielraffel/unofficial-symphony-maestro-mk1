@@ -1114,6 +1114,51 @@ struct FaderView: View {
     }
 }
 
+/// Reads meter levels on its own, so a meter update (about 20 a second)
+/// rebuilds what is inside and nothing around it. The level banks are shared
+/// arrays: without this, one moving channel rebuilt every strip on the page,
+/// menus and faders included (tester report 2026-12-22, 48 outputs).
+///
+/// Read the levels inside the closure, not before it, and only when its
+/// argument is true: a strip scrolled out of view then costs nothing. It
+/// starts true, so a meter outside a scroll view is always live.
+///
+/// Return one view: several would each be placed on their own.
+struct MeterScope<Content: View>: View {
+    @ViewBuilder let content: (_ live: Bool) -> Content
+    @State private var live = true
+
+    var body: some View {
+        content(live)
+            .onScrollVisibilityChange(threshold: 0.01) { live = $0 }
+    }
+}
+
+/// A strip's meter level in tenths of a dB. Equatable, so only a strip whose
+/// number changed is laid out again.
+struct MeterLevelReadout: View, Equatable {
+    let text: String
+    init(level: Double) { text = String(format: "%.1f", level) }
+
+    var body: some View {
+        // The box takes its height from fixed text and the live number is laid
+        // over it, so a changing number never lays out the page around it.
+        Text("0")
+            .font(ReadoutType.meter)
+            .lineLimit(1)
+            .hidden()
+            .frame(maxWidth: .infinity)
+            .overlay {
+                Text(text)
+                    .font(ReadoutType.meter)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 1.5)
+            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
+    }
+}
+
 /// LED-style level meter inspired by Logic Pro's channel meters.
 /// Segmented LEDs with green/yellow/orange/red zones, peak hold indicator.
 /// Optional dB scale markings (Logic-style: 0,3,6,9,12,15,18,21,24,30,35,40,45,50,60).
@@ -1179,38 +1224,14 @@ struct LEDMeterView: View {
 
                 // LED segments
                 if width > 0 {
-                    let peakSegment = peak > -60 ? scale.peakSegment(forDB: peak) : nil
-                    VStack(spacing: Self.segmentGap) {
-                        if let onClear {
-                            Button(action: onClear) {
-                                // A separate light above the meter, styled like
-                                // its segments: the unlit red zone colour when
-                                // off, bright red when lit (owner, 2026-11-23).
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(isOver ? colorForSegment(segmentCount - 1)
-                                          : unlitForSegment(segmentCount - 1))
-                                    .frame(width: width, height: Self.overHeight)
-                            }
-                            .padding(.bottom, Self.overGap - Self.segmentGap)
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear Meters")
-                            .accessibilityValue(isOver ? "Over" : "No over")
-                            .maestroHelp("Over — click to clear meters")
-                        }
-                        ForEach((0..<segmentCount).reversed(), id: \.self) { i in
-                            let segmentDB = dBForSegment(i)
-                            let isLit = level >= segmentDB
-                            let isPeak = peakSegment == i
-
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(isLit || isPeak
-                                    ? colorForSegment(i)
-                                    : unlitForSegment(i))
-                                .frame(width: width, height: segmentHeight)
-                                .opacity(isPeak && !isLit ? 0.7 : 1.0)
-                        }
-                    }
-                    .frame(height: height)
+                    MeterSegments(
+                        litCount: (0..<segmentCount).prefix { level >= scale.dBForSegment($0) }.count,
+                        peakSegment: peak > -60 ? scale.peakSegment(forDB: peak) : nil,
+                        isOver: isOver, showsOver: onClear != nil, scale: scale,
+                        width: width, height: height, segmentHeight: segmentHeight,
+                        overHeight: Self.overHeight, overGap: Self.overGap, segmentGap: Self.segmentGap,
+                        showZoneColoring: showZoneColoring, onClear: onClear)
+                        .equatable()
                 }
 
                 // Scale on right side (default)
@@ -1259,6 +1280,70 @@ struct LEDMeterView: View {
     private var segmentHeight: CGFloat {
         return (height - indicatorSpace - CGFloat(segmentCount - 1) * Self.segmentGap) / CGFloat(segmentCount)
     }
+}
+
+/// The LED column of an `LEDMeterView`. Equatable on what it draws, so a new
+/// level that lights the same segments redraws nothing.
+private struct MeterSegments: View, Equatable {
+    let litCount: Int
+    let peakSegment: Int?
+    let isOver: Bool
+    let showsOver: Bool
+    let scale: MeterScale
+    let width: CGFloat
+    let height: CGFloat
+    let segmentHeight: CGFloat
+    let overHeight: CGFloat
+    let overGap: CGFloat
+    let segmentGap: CGFloat
+    let showZoneColoring: Bool
+    /// Not compared: every caller passes the same "clear all meters" action.
+    let onClear: (() -> Void)?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.litCount == b.litCount && a.peakSegment == b.peakSegment && a.isOver == b.isOver
+            && a.showsOver == b.showsOver && a.scale.rangeDB == b.scale.rangeDB
+            && a.scale.segmentCount == b.scale.segmentCount
+            && a.width == b.width && a.height == b.height && a.segmentHeight == b.segmentHeight
+            && a.showZoneColoring == b.showZoneColoring
+    }
+
+    var body: some View {
+        VStack(spacing: segmentGap) {
+            if let onClear {
+                Button(action: onClear) {
+                    // A separate light above the meter, styled like
+                    // its segments: the unlit red zone colour when
+                    // off, bright red when lit (owner, 2026-11-23).
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(isOver ? colorForSegment(scale.segmentCount - 1)
+                              : unlitForSegment(scale.segmentCount - 1))
+                        .frame(width: width, height: overHeight)
+                }
+                .padding(.bottom, overGap - segmentGap)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Meters")
+                .accessibilityValue(isOver ? "Over" : "No over")
+                .maestroHelp("Over — click to clear meters")
+            }
+            // One drawing for the whole ladder: 24 shapes a meter were most of
+            // the cost of an update with every channel playing.
+            Canvas { context, _ in
+                for i in 0..<scale.segmentCount {
+                    let isLit = i < litCount
+                    let isPeak = peakSegment == i
+                    let row = CGFloat(scale.segmentCount - 1 - i)
+                    let segment = CGRect(x: 0, y: row * (segmentHeight + segmentGap),
+                                         width: width, height: segmentHeight)
+                    context.opacity = isPeak && !isLit ? 0.7 : 1
+                    context.fill(RoundedRectangle(cornerRadius: 1).path(in: segment),
+                                 with: .color(isLit || isPeak ? colorForSegment(i) : unlitForSegment(i)))
+                }
+            }
+            .frame(width: width, height: CGFloat(scale.segmentCount) * (segmentHeight + segmentGap) - segmentGap)
+        }
+        .frame(height: height)
+    }
 
     private func dBForSegment(_ index: Int) -> Double {
         scale.dBForSegment(index)
@@ -1285,7 +1370,6 @@ struct LEDMeterView: View {
         if db >= -12 { return Self.unlitZones[2] }
         return Self.unlitZones[3]
     }
-
 }
 
 /// The dB marks beside an `LEDMeterView`. Equatable on its inputs, so the
@@ -1556,15 +1640,23 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     /// True when a section without the strip fill (monitor, DIGITAL) follows
     /// the last strip, whose outer corners are then rounded.
     var sectionFollows = false
+    /// True for a strip that `before` puts a bare label column in front of (a
+    /// converter unit). The strips on both sides of the label are rounded and
+    /// take no divider, as at every other section boundary.
+    var startsSection: (Item) -> Bool = { _ in false }
     @ViewBuilder var before: (Item) -> Before
     @ViewBuilder var strip: (Item) -> Strip
 
     var body: some View {
+        let starts = Set(indices.filter(startsSection).map(\.id))
+        let beforeStart = Set(zip(indices, indices.dropFirst()).filter { starts.contains($1.id) }.map(\.0.id))
         ForEach(indices) { item in
             before(item)
-            if item.id != indices.first?.id { RackDivider() }
+            if item.id != indices.first?.id, !starts.contains(item.id) { RackDivider() }
             strip(item)
-                .rackCardRounding(trailing: sectionFollows && item.id == indices.last?.id)
+                .rackCardRounding(leading: starts.contains(item.id),
+                                  trailing: beforeStart.contains(item.id)
+                                      || (sectionFollows && item.id == indices.last?.id))
         }
     }
 }

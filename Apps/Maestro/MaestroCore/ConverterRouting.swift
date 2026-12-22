@@ -222,6 +222,20 @@ public struct ConverterRoutingLayout: Sendable, Equatable {
         return sources
     }
 
+    /// The card meter word for each output strip, by DAW output number: the
+    /// source routed to that strip's converter output (nil when it has none).
+    /// A DAW output with no converter behind it keeps its own word.
+    public func outputMeterWords(_ edits: ConverterRoutingEdits) -> [Int?] {
+        let sources = outputSources(edits)
+        var words: [Int?] = (0..<hostChannels).map { ConverterRouting.playbackSource(host: $0) }
+        for output in outputs {
+            guard let home = defaultOutputSources[output.bus].map({ $0 - ConverterRouting.pciOutBase }),
+                  words.indices.contains(home) else { continue }
+            words[home] = sources[output.bus]
+        }
+        return words
+    }
+
     /// Every DAW input's converter input in effect. A missing key means none.
     public func inputSources(_ edits: ConverterRoutingEdits) -> [Int: Int] {
         var sources = defaultInputSources

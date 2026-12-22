@@ -1659,7 +1659,9 @@ final class AppState: @unchecked Sendable {
     private(set) var converterRoutingSignature: String?
     /// The user's converter routes for that chain (both directions), shared
     /// by the Output and Input Routing pages: Reset Routing (0xB7) clears both.
-    var converterRoutingEdits = ConverterRoutingEdits()
+    var converterRoutingEdits = ConverterRoutingEdits() {
+        didSet { invalidateThunderboltOutputMeterMap() }
+    }
     /// The chain whose saved routes were last sent to the driver.
     @ObservationIgnored private var converterRoutingReplayedSignature: String?
 
@@ -5242,6 +5244,7 @@ final class AppState: @unchecked Sendable {
                     try? await Task.sleep(for: .milliseconds(100))
                     continue
                 }
+                let pollStart = ContinuousClock.now
                 self.syncPort2ConverterMeterLevels()
                 // Hardware TDM metering via XPC (command 0x30) — reads directly from
                 // FPGA meter taps. Provides both input AND output levels. More accurate
@@ -5605,8 +5608,8 @@ final class AppState: @unchecked Sendable {
                                 \.digitalOutputMeterLevels,
                                 raw: ThunderboltOutputMeterMap.levels(outputWords.digital, level: dbW))
                         } else {
-                            // Cards or table not known yet, or converters:
-                            // strip i is software output i.
+                            // Cards or table not known yet: strip i is
+                            // software output i.
                             var outp = self.outputMeterLevels
                             for i in 0..<outp.count { outp[i] = dbW(64 + i) }
                             newOutput = outp
@@ -5890,10 +5893,12 @@ final class AppState: @unchecked Sendable {
                         // end of this 50 ms wait: the wait was up to a whole
                         // pass of extra delay behind the front panel.
                         self.unitMeterReplyArrived = false
-                        var waited = 0
-                        while waited < 50, !self.unitMeterReplyArrived, !Task.isCancelled {
+                        // Timed from the start of the poll: counting ten 5 ms
+                        // sleeps, each a little late, gave 16 a second, not 20.
+                        // At least 10 ms is always left for the interface.
+                        let next = max(pollStart + .milliseconds(50), .now + .milliseconds(10))
+                        while ContinuousClock.now < next, !self.unitMeterReplyArrived, !Task.isCancelled {
                             try? await Task.sleep(for: .milliseconds(5))
-                            waited += 5
                         }
                     }
                 }
@@ -7166,9 +7171,19 @@ final class AppState: @unchecked Sendable {
                 || thunderboltOutputMeterLayout != layout else { return }
         thunderboltOutputMeterWordsPollStamp = pollCount
         thunderboltOutputMeterLayout = layout
-        // Converters keep host channel n on strip n; unit A's table needs its
-        // cards and identity read (as the restore does).
-        guard layout.converterLayout == nil, cardTableUnreadableReason() == nil else {
+        // Converters: each strip meters what Output Routing plays on it, as
+        // the original did (SymphonyPeripheralDeviceStream.cpp, the output side
+        // of kMaestroPropertymAEstroStreamMeter asks GetRoutedToStream).
+        if layout.converterLayout != nil {
+            thunderboltOutputMeterWords = converterRoutingLayout.map {
+                ThunderboltOutputMeterMap.Words(
+                    analog: $0.outputMeterWords(converterRoutingEdits),
+                    digital: [Int?](repeating: nil, count: digitalOutputMeterLevels.count))
+            }
+            return
+        }
+        // Unit A's table needs its cards and identity read (as the restore does).
+        guard cardTableUnreadableReason() == nil else {
             thunderboltOutputMeterWords = nil
             return
         }

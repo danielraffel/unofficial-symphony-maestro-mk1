@@ -211,8 +211,10 @@ private struct AudioInputControlsView: View {
     /// Evidence: `SymphonyIOBoard_MicPre8ch.cpp:914-961`, `SymphonyIO_Stream.cpp:653-655`.
     private var inputChannelLabels: [String] {
         let named = appState.inputNamingLayout(for: appState.activeUnit, channels: channels)
+        // Asked for once: every call works out the names of the whole system.
+        let converters = named.converterLayout?.hostChannelNames(input: true) ?? []
         return (0..<analogInputStripCount).map { index in
-            if let name = named.converterChannelName(host: index, isInput: true) { return name }
+            if index < converters.count { return converters[index] }
             let board = index < named.slot1.analogInputChannels ? 0 : 1
             let local = board == 0 ? index : index - named.slot1.analogInputChannels
             return named.analogChannelName(board: board, channelOnCard: local, isInput: true)
@@ -342,12 +344,15 @@ private struct AudioInputControlsView: View {
                     if !captions.isEmpty {
                         Color.clear.frame(width: rowCaptionWidth, height: 0)
                     }
+                    // Once for the page, not once a strip.
+                    let labels = inputChannelLabels
+                    let unitRanges = Dictionary(
+                        (layout.converterLayout?.channelRanges(input: true) ?? []).map { ($0.first, $0) },
+                        uniquingKeysWith: { first, _ in first })
                     AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init),
-                                        sectionFollows: hasDigitalIO && didInitializeChannels) { item in
-                        let i = item.strip
-                        if let system = layout.converterLayout,
-                           let range = system.channelRanges(input: true).first(where: { $0.first == i + 1 }) {
-                            RackDivider()
+                                        sectionFollows: hasDigitalIO && didInitializeChannels,
+                                        startsSection: { unitRanges[$0.strip + 1] != nil }) { item in
+                        if let range = unitRanges[item.strip + 1] {
                             ConverterUnitLabelColumn(range: range, input: true,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
@@ -355,7 +360,7 @@ private struct AudioInputControlsView: View {
                         let i = item.strip
                         InputChannelStripView(
                             channel: $channels[i],
-                            label: i < inputChannelLabels.count ? inputChannelLabels[i] : "In \(i + 1)",
+                            label: i < labels.count ? labels[i] : "In \(i + 1)",
                             appState: appState,
                             meterIndex: i,
                             showTrims: appState.showInputTrims,
@@ -493,31 +498,35 @@ private struct AudioInputControlsView: View {
                         let digPairs = digitalInputPairs
                         ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
                             if index > 0 { RackDivider() }
-                            ADATStereoPairView(
-                                label: digPair.label,
-                                leftLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),
-                                rightLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex, offset: 1),
-                                leftPeak: Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex),
-                                rightPeak: Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex, offset: 1),
-                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                                alignInputMeter: true,
-                                showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: appState.inputMeterIsOver(digPair.meterIndex, digital: true),
-                                rightOver: appState.inputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
-                                onClear: appState.clearMeters
-                            )
+                            MeterScope { _ in
+                                ADATStereoPairView(
+                                    label: digPair.label,
+                                    leftLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),
+                                    rightLevel: Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex, offset: 1),
+                                    leftPeak: Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex),
+                                    rightPeak: Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex, offset: 1),
+                                    matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                    alignInputMeter: true,
+                                    showZoneColoring: appState.showMeterZoneColoring,
+                                    leftOver: appState.inputMeterIsOver(digPair.meterIndex, digital: true),
+                                    rightOver: appState.inputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
+                                    onClear: appState.clearMeters
+                                )
+                            }
                             .rackCardRounding(leading: index == 0)
                         }
                     }
                     if let section = appState.port2ConverterSection {
                         RackDivider()
-                        Port2ConverterSectionView(
-                            section: section,
-                            direction: .input,
-                            levels: appState.port2ConverterInputMeterLevels,
-                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                            showZoneColoring: appState.showMeterZoneColoring,
-                            onClear: appState.clearMeters)
+                        MeterScope { _ in
+                            Port2ConverterSectionView(
+                                section: section,
+                                direction: .input,
+                                levels: appState.port2ConverterInputMeterLevels,
+                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                showZoneColoring: appState.showMeterZoneColoring,
+                                onClear: appState.clearMeters)
+                        }
                     }
                 }
                 .overlayPreferenceValue(InputRowAnchors.self) { anchors in
@@ -1763,19 +1772,21 @@ struct InputChannelStripView: View {
 
                 // A/D converter meter: -48 to 0 dBFS — scale always on left
                 if showsSignalMeter {
-                    LEDMeterView(
-                        level: resolvedMeterLevel,
-                        peak: resolvedMeterPeakHold,
-                        label: "",
-                        height: 200,
-                        width: ChannelStripStandard.meterBarWidth,
-                        showScale: true,
-                        scaleOnLeft: true,
-                        rangeDB: 48,
-                        showZoneColoring: showZoneColoring,
-                        isOver: appState?.inputMeterIsOver(meterIndex) == true,
-                        onClear: appState.map { state in { state.clearMeters() } }
-                    )
+                    MeterScope { live in
+                        LEDMeterView(
+                            level: live ? resolvedMeterLevel : -60,
+                            peak: live ? resolvedMeterPeakHold : -60,
+                            label: "",
+                            height: 200,
+                            width: ChannelStripStandard.meterBarWidth,
+                            showScale: true,
+                            scaleOnLeft: true,
+                            rangeDB: 48,
+                            showZoneColoring: showZoneColoring,
+                            isOver: appState?.inputMeterIsOver(meterIndex) == true,
+                            onClear: appState.map { state in { state.clearMeters() } }
+                        )
+                    }
                 } else {
                     LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.meterBarWidth)
                 }
@@ -1807,14 +1818,8 @@ struct InputChannelStripView: View {
                     // p. 55 item 8). Both boxes share the row equally and the
                     // digits are monospaced, so the width never changes.
                     if showsSignalMeter {
-                        Text(String(format: "%.1f", resolvedMeterLevel))
-                            .font(ReadoutType.meter)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 1.5)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
-                            .maestroHelp("Meter Level: \(String(format: "%.1f", resolvedMeterLevel)) dBFS")
+                        MeterScope { live in MeterLevelReadout(level: live ? resolvedMeterLevel : -60).equatable() }
+                            .maestroHelp("Meter Level, in dBFS")
                     }
                 }
                 .offset(x: 0)

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.1 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+The Input, Output and Mixer pages stay fast while audio plays, however many channels you have. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 (build 170), so there is nothing to unplug if you already run 1.0.0 or beta 0.9.65. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's fixed
+
+- **The Input, Output and Mixer pages were slow to scroll, and their meters lagged, while audio was playing.** It was worst with many channels, such as several Apogee converters on a ThunderBridge. The pages now scroll smoothly and the meters keep moving at full speed.
+- **The Input and Output pages open faster with Apogee converters connected.**
+- **With only Apogee converters connected (no Symphony I/O), an output's meter now shows what Output Routing sends to that output,** as in Apogee's software. Before, it always showed the DAW output of the same number.
+- On the Input and Output pages, each converter's group of channel strips now has rounded corners like the rest of the app.
+
+### Known issues
+
+- An output you disconnected on Output Routing (no source) plays its default software pair again over USB after the Symphony is switched off and on, and over ThunderBridge or PCIe after the Mac restarts.
+- Converter routes are written by Maestro: after the Mac restarts, converter outputs play one-to-one until you open Maestro. The background restore does not cover converters.
+- With Apogee converters behind a Symphony I/O, a mix's Software Return offers DAW outputs 1–32 only.
+
 ## 1.0.0
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

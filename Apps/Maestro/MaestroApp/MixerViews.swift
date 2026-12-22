@@ -1837,8 +1837,10 @@ struct MixerChannelStripView: View {
     /// Height for the fader+meter area (matches Input/Output strip meter height).
     private let faderHeight: CGFloat = 200
 
-    private var resolvedMeterLevels: (left: Double, right: Double?, leftPeak: Double,
-                                      rightPeak: Double, leftOver: Bool, rightOver: Bool) {
+    private func resolvedMeterLevels(live: Bool)
+        -> (left: Double, right: Double?, leftPeak: Double, rightPeak: Double, leftOver: Bool, rightOver: Bool) {
+        // Out of view: silence, without reading the levels.
+        guard live else { return (-60, hasStereoMeter ? -60 : nil, -60, -60, false, false) }
         if let appState, let index = inputMeterIndex {
             let input = appState.mixerInputMeterPresentation(strip: index)
             // Match the strip's existing pre-/post-mute setting for the peak mark.
@@ -1863,6 +1865,13 @@ struct MixerChannelStripView: View {
         return (meterLevel, meterLevelR, -60, -60, false, false)
     }
 
+    /// Whether `resolvedMeterLevels` has a right side, without reading levels.
+    private var hasStereoMeter: Bool {
+        if appState != nil, inputMeterIndex != nil { return false }
+        if appState != nil, mixerMeterBaseIndex != nil { return true }
+        return meterLevelR != nil
+    }
+
     private var panText: String { MixerValueConversion.panReadout(channel.pan) }
     private var isTypingPan: Bool {
         guard let panReadoutEntry else { return false }
@@ -1870,7 +1879,6 @@ struct MixerChannelStripView: View {
     }
 
     var body: some View {
-        let resolvedMeters = resolvedMeterLevels
         VStack(spacing: 3) {
             // Channel label — pill style matching Input/Output tabs, clickable for selection
             // An "N.A." channel's name is faded like the Input and Output tabs'
@@ -1997,48 +2005,54 @@ struct MixerChannelStripView: View {
                     )
                 }
 
-                if let rightLevel = resolvedMeters.right {
-                    // Stereo: L meter with scale, R meter without
-                    LEDMeterView(
-                        level: resolvedMeters.left,
-                        peak: resolvedMeters.leftPeak,
-                        label: "L",
-                        height: faderHeight,
-                        width: ChannelStripStandard.meterBarWidth,
-                        showScale: true,
-                        scaleOnLeft: true,
-                        rangeDB: 48,
-                        showZoneColoring: showZoneColoring,
-                        labelOffsetY: -10,
-                        isOver: resolvedMeters.leftOver,
-                        onClear: appState.map { state in { state.clearMeters() } }
-                    )
-                    LEDMeterView(
-                        level: rightLevel,
-                        peak: resolvedMeters.rightPeak,
-                        label: "R",
-                        height: faderHeight,
-                        width: ChannelStripStandard.meterBarWidth,
-                        rangeDB: 48,
-                        showZoneColoring: showZoneColoring,
-                        isOver: resolvedMeters.rightOver,
-                        onClear: appState.map { state in { state.clearMeters() } }
-                    )
-                } else {
-                    // Mono: single meter
-                    LEDMeterView(
-                        level: resolvedMeters.left,
-                        peak: resolvedMeters.leftPeak,
-                        label: "",
-                        height: faderHeight,
-                        width: ChannelStripStandard.meterBarWidth,
-                        showScale: true,
-                        scaleOnLeft: true,
-                        rangeDB: 48,
-                        showZoneColoring: showZoneColoring,
-                        isOver: resolvedMeters.leftOver,
-                        onClear: appState.map { state in { state.clearMeters() } }
-                    )
+                MeterScope { live in
+                    let resolvedMeters = resolvedMeterLevels(live: live)
+                    if let rightLevel = resolvedMeters.right {
+                        // Stereo: L meter with scale, R meter without
+                        // One view for the scope, spaced as the row around it.
+                        HStack(alignment: .top, spacing: 4) {
+                            LEDMeterView(
+                                level: resolvedMeters.left,
+                                peak: resolvedMeters.leftPeak,
+                                label: "L",
+                                height: faderHeight,
+                                width: ChannelStripStandard.meterBarWidth,
+                                showScale: true,
+                                scaleOnLeft: true,
+                                rangeDB: 48,
+                                showZoneColoring: showZoneColoring,
+                                labelOffsetY: -10,
+                                isOver: resolvedMeters.leftOver,
+                                onClear: appState.map { state in { state.clearMeters() } }
+                            )
+                            LEDMeterView(
+                                level: rightLevel,
+                                peak: resolvedMeters.rightPeak,
+                                label: "R",
+                                height: faderHeight,
+                                width: ChannelStripStandard.meterBarWidth,
+                                rangeDB: 48,
+                                showZoneColoring: showZoneColoring,
+                                isOver: resolvedMeters.rightOver,
+                                onClear: appState.map { state in { state.clearMeters() } }
+                            )
+                        }
+                    } else {
+                        // Mono: single meter
+                        LEDMeterView(
+                            level: resolvedMeters.left,
+                            peak: resolvedMeters.leftPeak,
+                            label: "",
+                            height: faderHeight,
+                            width: ChannelStripStandard.meterBarWidth,
+                            showScale: true,
+                            scaleOnLeft: true,
+                            rangeDB: 48,
+                            showZoneColoring: showZoneColoring,
+                            isOver: resolvedMeters.leftOver,
+                            onClear: appState.map { state in { state.clearMeters() } }
+                        )
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -2181,7 +2195,7 @@ struct MixerChannelStripView: View {
         // Widths measured with the 14 pt meter bars of the Input and Output
         // pages (owner, 2026-12-16): one fader, scale and one bar are 80 pt;
         // one fader and two bars 98; two faders and two bars 122.
-        .frame(width: stereoFader ? 124 : (resolvedMeters.right != nil ? 100 : 80))
+        .frame(width: stereoFader ? 124 : (hasStereoMeter ? 100 : 80))
         // The same inset on all four sides (owner, 2026-12-17).
         .padding(5)
         // The same square card and the same divider as the Input and Output

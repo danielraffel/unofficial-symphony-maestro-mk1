@@ -307,7 +307,9 @@ struct AudioOutputControlsView: View {
         let count = analogOutputStripCount
         guard count > 0 else { return [] }
         // Converters: the unit channel this host output plays to, "C Line 1".
-        return (1...count).map { layout.converterChannelName(host: $0 - 1, isInput: false) ?? "Line \($0)" }
+        // Asked for once: every call works out the names of the whole system.
+        let converters = layout.converterLayout?.hostChannelNames(input: false) ?? []
+        return (0..<count).map { $0 < converters.count ? converters[$0] : "Line \($0 + 1)" }
     }
 
     /// Board-aware digital output stereo pairs (AES / ADAT meter strips).
@@ -423,12 +425,15 @@ struct AudioOutputControlsView: View {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
                     // Analog output strips
+                    // Once for the page, not once a strip.
+                    let labels = outputChannelLabels
+                    let unitRanges = Dictionary(
+                        (layout.converterLayout?.channelRanges(input: false) ?? []).map { ($0.first, $0) },
+                        uniquingKeysWith: { first, _ in first })
                     AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init),
-                                        sectionFollows: true) { item in
-                        let i = item.strip
-                        if let system = layout.converterLayout,
-                           let range = system.channelRanges(input: false).first(where: { $0.first == i + 1 }) {
-                            RackDivider()
+                                        sectionFollows: true,
+                                        startsSection: { unitRanges[$0.strip + 1] != nil }) { item in
+                        if let range = unitRanges[item.strip + 1] {
                             ConverterUnitLabelColumn(range: range, input: false,
                                                      matchHeight: analogStripHeight > 0 ? analogStripHeight : nil)
                         }
@@ -436,7 +441,7 @@ struct AudioOutputControlsView: View {
                         let i = item.strip
                         OutputChannelStripView(
                             channel: $channels[i],
-                            label: i < outputChannelLabels.count ? outputChannelLabels[i] : "Out \(i + 1)",
+                            label: i < labels.count ? labels[i] : "Out \(i + 1)",
                             appState: appState,
                             meterIndex: i,
                             showTrims: appState.showOutputTrims,
@@ -493,31 +498,35 @@ struct AudioOutputControlsView: View {
                         let digOutPairs = digitalOutputPairs
                         ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
                             if index > 0 { RackDivider() }
-                            ADATStereoPairView(
-                                label: digPair.label,
-                                leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
-                                rightLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
-                                leftPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex),
-                                rightPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1),
-                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                                alignOutputMeter: true,
-                                showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true),
-                                rightOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
-                                onClear: appState.clearMeters
-                            )
+                            MeterScope { _ in
+                                ADATStereoPairView(
+                                    label: digPair.label,
+                                    leftLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
+                                    rightLevel: Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
+                                    leftPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex),
+                                    rightPeak: Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1),
+                                    matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                    alignOutputMeter: true,
+                                    showZoneColoring: appState.showMeterZoneColoring,
+                                    leftOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true),
+                                    rightOver: appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1),
+                                    onClear: appState.clearMeters
+                                )
+                            }
                             .rackCardRounding(leading: index == 0)
                         }
                     }
                     if let section = appState.port2ConverterSection {
                         RackDivider()
-                        Port2ConverterSectionView(
-                            section: section,
-                            direction: .output,
-                            levels: appState.port2ConverterOutputMeterLevels,
-                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                            showZoneColoring: appState.showMeterZoneColoring,
-                            onClear: appState.clearMeters)
+                        MeterScope { _ in
+                            Port2ConverterSectionView(
+                                section: section,
+                                direction: .output,
+                                levels: appState.port2ConverterOutputMeterLevels,
+                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                showZoneColoring: appState.showMeterZoneColoring,
+                                onClear: appState.clearMeters)
+                        }
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
@@ -2029,19 +2038,21 @@ struct OutputChannelStripView: View {
 
                 // Scale always on left side of meter
                 if showsSignalMeter {
-                    LEDMeterView(
-                        level: resolvedMeterLevel,
-                        peak: resolvedMeterPeakHold,
-                        label: "",
-                        height: 200,
-                        width: ChannelStripStandard.meterBarWidth,
-                        showScale: true,
-                        scaleOnLeft: true,
-                        rangeDB: 48,
-                        showZoneColoring: showZoneColoring,
-                        isOver: appState?.outputMeterIsOver(meterIndex) == true,
-                        onClear: appState.map { state in { state.clearMeters() } }
-                    )
+                    MeterScope { live in
+                        LEDMeterView(
+                            level: live ? resolvedMeterLevel : -60,
+                            peak: live ? resolvedMeterPeakHold : -60,
+                            label: "",
+                            height: 200,
+                            width: ChannelStripStandard.meterBarWidth,
+                            showScale: true,
+                            scaleOnLeft: true,
+                            rangeDB: 48,
+                            showZoneColoring: showZoneColoring,
+                            isOver: appState?.outputMeterIsOver(meterIndex) == true,
+                            onClear: appState.map { state in { state.clearMeters() } }
+                        )
+                    }
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
                           + "-48 to 0 dBfs. It does not show the analog output level.")
                 } else {
@@ -2070,14 +2081,8 @@ struct OutputChannelStripView: View {
                     // item 8). Both boxes share the row equally and the digits
                     // are monospaced, so the width never changes.
                     if showsSignalMeter {
-                        Text(String(format: "%.1f", resolvedMeterLevel))
-                            .font(ReadoutType.meter)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 1.5)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(RackPalette.well))
-                            .maestroHelp("Meter Level Readout: \(String(format: "%.1f", resolvedMeterLevel)) dBfs. "
+                        MeterScope { live in MeterLevelReadout(level: live ? resolvedMeterLevel : -60).equatable() }
+                            .maestroHelp("Meter Level Readout, in dBfs. "
                                   + "This reading is pre-Trim, so moving the Trim fader does not "
                                   + "change it — calibrate with an external voltmeter.")
                     }
