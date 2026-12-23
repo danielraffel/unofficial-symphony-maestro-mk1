@@ -18,6 +18,10 @@ struct UnitRackPageTests {
         var isConnected = true
         var writes: [PropertyAddress] = []
         var reads = 0
+        /// What it answers; anything else fails, as on a unit without it.
+        var values: [AudioPropertySelector: PropertyValue] = [:]
+        /// Writes wait while set.
+        var held = false
         /// Shared by both devices, to see whether two reads were ever under way.
         final class Traffic: @unchecked Sendable { var now = 0; var most = 0 }
         let traffic: Traffic
@@ -29,10 +33,14 @@ struct UnitRackPageTests {
             await begin()
             try? await Task.sleep(for: .milliseconds(1))
             await end()
+            if let value = values[address.selector] { return value }
             throw DeviceConnectionError.unsupportedProperty(address.selector)
         }
         @MainActor private func record(_ address: PropertyAddress) { writes.append(address) }
-        func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws { await record(address) }
+        func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws {
+            await record(address)
+            while held { try await Task.sleep(for: .milliseconds(2)) }
+        }
         func hasProperty(_ address: PropertyAddress) async -> Bool { true }
         func isPropertySettable(_ address: PropertyAddress) async -> Bool { true }
         func addListener(_ listener: PropertyListener, for address: PropertyAddress) async {}
@@ -64,6 +72,15 @@ struct UnitRackPageTests {
     private func forgetLayout() {
         for key in [ConverterDisplay.key, ConverterDisplay.stackedKey, ConverterDisplay.unitsStackedKey] {
             UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// Puts the test process's defaults back as they are now.
+    private func keepDefaults() -> () -> Void {
+        let defaults = UserDefaults.standard, before = defaults.dictionaryRepresentation()
+        return {
+            for key in defaults.dictionaryRepresentation().keys where before[key] == nil { defaults.removeObject(forKey: key) }
+            for (key, value) in before { defaults.set(value, forKey: key) }
         }
     }
 
@@ -114,7 +131,7 @@ struct UnitRackPageTests {
 
     @Test("Two Symphony I/Os open stacked, converters beside theirs, and the choice is kept")
     func layoutChoice() throws {
-        let store = UserDefaults(suiteName: "UnitRackPageTests.layout.\(UUID().uuidString)")!
+        let store = ScratchUserDefaults(suiteName: "UnitRackPageTests.layout.\(UUID().uuidString)")!
         let display = ConverterDisplay(defaults: store)
         #expect(display.unitsAreStacked(symphonies: 2) && !display.unitsAreStacked(symphonies: 1))
         display.stackUnits(false)
@@ -242,10 +259,165 @@ struct UnitRackPageTests {
         return view.subviews.lazy.compactMap { self.button(title, in: $0) }.first
     }
 
+    /// Both units drawn, unit `other` chosen elsewhere, and what `unit` drew.
+    @MainActor private final class Drawn {
+        var controls: [(help: String, control: DrawnControls.Control)] = []
+        func menu(_ help: String) -> [(String, () -> Void)]? {
+            controls.lazy.reversed().compactMap { item -> [(String, () -> Void)]? in
+                if item.help.hasPrefix(help), case .menu(let options) = item.control { return options }
+                return nil
+            }.first
+        }
+        func toggle(_ help: String) -> (() -> Void)? {
+            controls.lazy.reversed().compactMap { item -> (() -> Void)? in
+                if item.help.hasPrefix(help), case .toggle(let press) = item.control { return press }
+                return nil
+            }.first
+        }
+        var level: Binding<Double>? {
+            controls.lazy.reversed().compactMap { item -> Binding<Double>? in
+                if case .level(let value) = item.control { return value }
+                return nil
+            }.first
+        }
+    }
+
+    /// One unit's section with real readings, and the devices of both.
+    private func open(_ unit: DeviceUnit, input: Bool) async throws
+        -> (state: AppState, a: Device, b: Device, drawn: Drawn, window: NSWindow) {
+        let s = try state(second: "analogADDA16+optical")
+        let a = Device(), b = Device()
+        for device in [a, b] { device.values = Self.readings }
+        s.device = a
+        s.unitBDevice = b
+        s.isHardwareInitialized = true
+        s.selectedUnit = unit == .a ? .b : .a
+        s.setShowTrims(true, input: input, unit: unit)
+        for store in [s.channelStateStore, s.unitBChannelStateStore] {
+            store.save((0..<16).map { _ in InputChannelState() }, for: ChannelStateStore.inputKey)
+            store.save((0..<16).map { _ in OutputChannelState() }, for: ChannelStateStore.outputKey)
+        }
+        let drawn = Drawn(), loads = SerialLoads()
+        DrawnControls.record = { drawn.controls.append(($0, $1)) }
+        let section = SymphonyRackSection(
+            foldIDs: ["symphony.a", "symphony.b"], isStacked: true, startsRow: true, foldedHeight: 260,
+            openingOffset: 0, namesUnit: true, reset: nil, loads: loads, scrollTo: { _ in }, report: { _ in })
+        let window = input
+            ? window(AudioInputControlsView(appState: s, unit: unit, section: section).environment(s))
+            : window(AudioOutputControlsView(appState: s, unit: unit, section: section).environment(s))
+        try await settle(window, 40)
+        a.writes = []; b.writes = []
+        return (s, a, b, drawn, window)
+    }
+
+    private static let readings: [AudioPropertySelector: PropertyValue] = [
+        .outputLevel: .uint32(12), .outputMute: .bool(false), .outputDim: .bool(false),
+        .outputSumToMono: .bool(false), .speakerOutputMode: .uint32(2), .activeSpeakerSet: .uint32(1),
+        .headphone1Level: .uint32(20), .headphone1Mute: .bool(false), .headphone1RoutingID: .uint32(1),
+        .headphone2Level: .uint32(21), .headphone2Mute: .bool(false), .headphone2RoutingID: .uint32(1),
+    ]
+
+    /// Every kind of control on the pages: what it is, and what it writes.
+    private nonisolated static let edits: [(input: Bool, help: String, choice: String?, selector: AudioPropertySelector)] = [
+        (true, "Analog Level", "-10 dBV", .analogIOType),
+        (true, "Digital Ref", "-12 dBfs", .digitalRefLevel),
+        (true, "Soft Limit", nil, .softLimit),
+        (true, "SPDIF Replace", nil, .spdifReplaceID),
+        (true, "level", nil, .analogIOType),
+        (false, "Analog Ref Level", "-10 dBV", .analogIOType),
+        (false, "Digital Ref Level", "-12 dBfs", .digitalRefLevel),
+        (false, "level", nil, .analogIOType),
+        (false, "S/PDIF Coax Mirrors", nil, .spdifMirrorID),
+        (false, "Headphone 1 Routing", nil, .headphone1RoutingID),
+        (false, "Mute — silences Headphone 1", nil, .headphone1Mute),
+        (false, "Dim — lowers the speaker", nil, .outputDim),
+    ]
+
+    @Test("Each control changes its own unit only, whichever unit is chosen elsewhere",
+          arguments: Array(edits.indices), [DeviceUnit.a, .b])
+    func editReachesItsUnit(edit: Int, unit: DeviceUnit) async throws {
+        let putBack = keepDefaults()
+        defer { putBack(); DrawnControls.record = nil }
+        let (input, help, choice, selector) = Self.edits[edit]
+        let (s, a, b, drawn, window) = try await open(unit, input: input)
+        defer { window.close() }
+        let other: DeviceUnit = unit == .a ? .b : .a
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        func saved(_ unit: DeviceUnit) -> Data? {
+            let store = s.scope(unit).channelStore
+            return input ? (store.load(ChannelStateStore.inputKey) as [InputChannelState]?).flatMap { try? encoder.encode($0) }
+                : (store.load(ChannelStateStore.outputKey) as [OutputChannelState]?).flatMap { try? encoder.encode($0) }
+        }
+        let before = (own: saved(unit), other: saved(other))
+        if help == "level" {
+            let trim = try #require(drawn.level, "no trim readout")
+            trim.wrappedValue = -1.5
+        } else if let options = drawn.menu(help) {
+            let option = choice == nil ? options.last : options.first { $0.0 == choice }
+            let (_, choose) = try #require(option, "\(help) offers \(options.map(\.0))")
+            choose()
+        } else {
+            let press = try #require(drawn.toggle(help), "no control: \(help)")
+            press()
+        }
+        try await settle(window, 30)
+        let (asked, spared) = unit == .a ? (a, b) : (b, a)
+        #expect(asked.writes.contains { $0.selector == selector }, "\(help) wrote \(asked.writes.map(\.selector))")
+        #expect(spared.writes.isEmpty, "\(help) also reached unit \(other.name)")
+        #expect(saved(other) == before.other)
+        if [.analogIOType, .digitalRefLevel, .softLimit].contains(selector) { #expect(saved(unit) != before.own) }
+    }
+
+    @Test("Unit B leaving or being replaced while a change is on its way touches nothing else",
+          arguments: [true, false], [true, false])
+    func unitBChangesDuringWrite(input: Bool, replaced: Bool) async throws {
+        let putBack = keepDefaults()
+        defer { putBack(); DrawnControls.record = nil }
+        let (s, a, b, drawn, window) = try await open(.b, input: input)
+        defer { window.close() }
+        let names = try #require(s.digitalSettingsKey)
+        let savedA = UserDefaults.standard.dictionary(forKey: names)?.description
+        b.held = true
+        let menu = try #require(drawn.menu(input ? "SPDIF Replace" : "S/PDIF Coax Mirrors"))
+        let (_, choose) = try #require(menu.last)
+        choose()
+        for _ in 0..<100 where b.writes.isEmpty { try await settle(window, 1) }
+        #expect(b.writes.count == 1)
+        let next = Device()
+        next.values = Self.readings
+        s.unitBDevice = replaced ? next : nil
+        b.held = false
+        try await settle(window, 30)
+        #expect(a.writes.isEmpty && next.writes.isEmpty)
+        #expect(UserDefaults.standard.dictionary(forKey: names)?.description == savedA)
+    }
+
+    /// Its headphone and speaker controls are dimmed until they are read.
+    @Test("Unit B's speaker and headphone settings are read and shown on the page")
+    func unitBMonitorFillsIn() async throws {
+        let putBack = keepDefaults()
+        defer { putBack(); DrawnControls.record = nil }
+        let s = try state()
+        let a = Device(), b = Device()
+        a.values = Self.readings
+        b.values = Self.readings
+        s.device = a
+        s.unitBDevice = b
+        s.isHardwareInitialized = true
+        let window = window(UnitRackPage(appState: s, input: false).environment(s), width: 1400)
+        defer { window.close() }
+        try await settle(window, 60)
+        for selector in [AudioPropertySelector.outputLevel, .headphone1Level, .headphone1RoutingID, .headphone2Level] {
+            #expect(s.unitBMonitor.values[selector] == Self.readings[selector])
+        }
+    }
+
     @Test("A reset reaches the unit it names, not the other nor the one chosen elsewhere",
           arguments: [true, false], [DeviceUnit.a, .b])
     func resetReachesItsUnit(input: Bool, unit: DeviceUnit) async throws {
-        defer { forgetLayout() }
+        let putBack = keepDefaults()
+        defer { putBack() }
         let s = try state()
         let a = Device(), b = Device()
         s.device = a

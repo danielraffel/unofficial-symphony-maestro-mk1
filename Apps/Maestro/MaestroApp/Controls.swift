@@ -17,6 +17,15 @@ struct AnalogStripHeightKey: PreferenceKey {
     }
 }
 
+#if DEBUG
+/// Lets a test use the controls a page draws: menus and gestures cannot be
+/// driven in one. Not in released builds.
+@MainActor enum DrawnControls {
+    enum Control { case menu([(String, () -> Void)]), toggle(() -> Void), level(Binding<Double>) }
+    static var record: ((_ help: String, Control) -> Void)?
+}
+#endif
+
 /// Dropdown pill with bordered container, hover chevron, and tooltip.
 /// Uses Button(.plain) + native NSMenu — guarantees FULL-AREA click targets.
 /// On macOS, Menu(.borderlessButton) only hits text content, not backgrounds.
@@ -33,6 +42,9 @@ struct PillMenu: View {
     @State private var isHovered = false
 
     var body: some View {
+        #if DEBUG
+        let _ = DrawnControls.record?(toolTip, .menu(options))
+        #endif
         Button {
             showNativeMenu()
         } label: {
@@ -1462,6 +1474,9 @@ struct EditableLevelReadout<ID: Hashable>: View {
     }
 
     var body: some View {
+        #if DEBUG
+        let _ = DrawnControls.record?("level", .level($value))
+        #endif
         if fieldOnly {
             Color.clear
                 .overlay {

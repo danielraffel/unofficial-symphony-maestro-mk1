@@ -1470,10 +1470,14 @@ struct AudioOutputControlsView: View {
     @ViewBuilder
     private func outputToggle(_ label: String, altIcon: String? = nil, isOn: Binding<Bool>, tint: Color, tooltip: String = "", enabled: Bool = true, action: @escaping () -> Void) -> some View {
         let isSymbol = label.contains(".")
-        Button {
+        let press = {
             isOn.wrappedValue.toggle()
             action()
-        } label: {
+        }
+        #if DEBUG
+        let _ = DrawnControls.record?(tooltip, .toggle(press))
+        #endif
+        Button(action: press) {
             if isSymbol {
                 Image(systemName: isOn.wrappedValue ? label : (altIcon ?? label))
                     .font(.system(size: 11))

@@ -14,7 +14,7 @@ With two Symphony I/Os, the Input and Output pages now show both at once. Only t
 ### What's changed
 
 - With two Symphony I/Os, **Show Trims** covers both units, and **Reset Trims** and **Reset Defaults** ask which one. Input Routing and Device Settings still show one unit at a time.
-- With one Symphony I/O, or with only converters, the pages are the same as in 1.0.2.
+- With one Symphony I/O on its own, or with only converters, the pages are the same as in 1.0.2.
 
 ### What's fixed
 
