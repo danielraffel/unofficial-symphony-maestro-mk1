@@ -24,6 +24,10 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 <td width="50%"><a href="docs/screenshots/output.png"><img src="docs/screenshots/output.png" alt="Output"></a><br><sub><b>Output</b> — the same per channel on the way out, plus the monitor section: speaker and headphone level, Mute / Dim / Sum, and what each output listens to.</sub></td>
 </tr>
 <tr>
+<td width="50%"><a href="docs/screenshots/two-symphonys-stacked.png"><img src="docs/screenshots/two-symphonys-stacked.png" alt="Two Symphony I/Os on one page, stacked"></a><br><sub><b>Two Symphony I/Os together</b> — both units on the Input and Output pages, stacked or side by side.</sub></td>
+<td width="50%"><a href="docs/screenshots/symphony-with-converters.png"><img src="docs/screenshots/symphony-with-converters.png" alt="A Symphony I/O with two DA-16X converters on the Output page"></a><br><sub><b>Or a Symphony I/O with converters</b> — each unit has its own row, and any of them can be folded.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/converters-folded.png"><img src="docs/screenshots/converters-folded.png" alt="Two converters folded, one open"></a><br><sub><b>Fold converters away</b> — with several Apogee converters, show just the ones you are using. Folded ones keep small meters.</sub></td>
 <td width="50%"><a href="docs/screenshots/converters-stacked.png"><img src="docs/screenshots/converters-stacked.png" alt="Three converters stacked"></a><br><sub><b>Stack converters</b> — one above the other, with each name in view as you scroll sideways.</sub></td>
 </tr>

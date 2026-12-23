@@ -3,6 +3,8 @@
 const screenshots = [
   ['input', 'Input'],
   ['output', 'Output'],
+  ['two-symphonys-stacked', 'Two Symphony I/Os on one page, stacked'],
+  ['symphony-with-converters', 'A Symphony I/O with converters behind it'],
   ['converters-folded', 'Several Apogee converters, two folded away'],
   ['converters-stacked', 'Converters stacked one above the other'],
   ['converters-side-by-side', 'Converters side by side, one folded'],
