@@ -291,6 +291,33 @@ struct AudioOutputControlsView: View {
         OutputChannelLogic.mirrorOptions(layout.spdifOptions(slot: 1, isInput: false))
     }
 
+    /// Converters on this page when no Symphony I/O is connected.
+    private var converterCount: Int { layout.converterLayout?.channelRanges(input: false).count ?? 0 }
+    private var isStacked: Bool { appState.converterDisplay.isStacked && converterCount > 1 }
+    /// The section columns' height: the measured strips', or a strip's usual
+    /// height while every converter is folded and there is none to measure.
+    private var sectionHeight: CGFloat? {
+        if analogStripHeight > 0 { return analogStripHeight }
+        let folds = converterFolds
+        return !isStacked && !folds.isEmpty && folds.allSatisfy(\.self) ? ConverterUnitPanel.stripHeight : nil
+    }
+    /// Whether each converter on the page is folded, in order.
+    private var converterFolds: [Bool] {
+        let ids = (layout.converterLayout?.channelRanges(input: false) ?? []).map(\.foldID)
+        return ids.map { appState.converterDisplay.isFolded($0, page: ids) }
+    }
+
+    private func converterFold(_ range: ConverterSystem.UnitChannelRange, page: [String]) -> ConverterFold? {
+        let state = appState, strips = (range.first - 1)...(range.last - 1)
+        return ConverterFold(id: range.foldID, page: page, display: state.converterDisplay,
+                             levels: strips.map { strip in
+                                 { (Self.meterLevel(state.unitOutputMeterLevels, strip), -60) }
+                             },
+                             isOver: { strips.contains { state.outputMeterIsOver($0) } },
+                             onClear: state.clearMeters, showZoneColoring: state.showMeterZoneColoring,
+                             isStacked: isStacked)
+    }
+
     /// Converters have no trims, whatever was last chosen for a Symphony I/O.
     private var showTrims: Bool { appState.showOutputTrims && !appState.converterRoutingSurface }
 
@@ -378,6 +405,7 @@ struct AudioOutputControlsView: View {
                 .symphonyOnly(appState.converterRoutingSurface)
 
                 Spacer()
+                if converterCount > 1 { ConverterLayoutPicker(display: appState.converterDisplay) }
             }
             .frame(height: PageToolbarRow.height)
             // Starts where the strip rack's outer edge does (the rack's .padding(.horizontal, 9)),
@@ -416,24 +444,37 @@ struct AudioOutputControlsView: View {
             }
 
             ScrollViewReader { scrollProxy in
-            ScrollView(.horizontal) {
-                HStack(alignment: .top, spacing: 0) {
+            ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
+                let rack = isStacked
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
+                    : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
+                rack {
                     // Analog output strips
                     // Once for the page, not once a strip.
                     let labels = outputChannelLabels
-                    let unitRanges = Dictionary(
-                        (layout.converterLayout?.channelRanges(input: false) ?? []).map { ($0.first, $0) },
-                        uniquingKeysWith: { first, _ in first })
+                    let ranges = layout.converterLayout?.channelRanges(input: false) ?? []
+                    let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
+                    let foldIDs = ranges.map(\.foldID)
+                    let folds = converterFolds
+                    let foldedEnds = Set(zip(ranges, folds).filter(\.1).map(\.0.last))
                     AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init),
                                         sectionFollows: true,
                                         startsSection: { unitRanges[$0.strip + 1] != nil },
+                                        isFolded: { item in
+                                            unitRanges[item.strip + 1].map {
+                                                appState.converterDisplay.isFolded($0.foldID, page: foldIDs)
+                                            } ?? false
+                                        },
+                                        isStacked: isStacked,
                                         openingOffset: rememberControlTabScrollPositions
                                             ? appState.controlTabScrollOffset(for: .output) : 0,
                                         stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
                         if let range = unitRanges[item.strip + 1] {
                             ConverterUnitLabelColumn(range: range, input: false,
-                                                     matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
-                                                     isFirst: item.strip == 0)
+                                                     matchHeight: sectionHeight,
+                                                     // A folded one before it already leaves the gap.
+                                                     isFirst: isStacked || item.strip == 0 || foldedEnds.contains(range.first - 1),
+                                                     fold: converterFold(range, page: foldIDs))
                         }
                     } strip: { item in
                         let i = item.strip
@@ -472,19 +513,30 @@ struct AudioOutputControlsView: View {
                     // The monitor and DIGITAL columns share one outline, with
                     // the usual divider between them (owner, 2026-12-17).
                     if !channels.isEmpty {
-                        HStack(alignment: .top, spacing: 0) {
-                            outputMonitorSection
-                            if hasDigitalIO {
-                                RackDivider(color: RackPalette.panelDivider)
-                                DigitalCoaxColumn(isInput: false) {
-                                    if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
-                                    if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
-                                }
-                                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
-                            }
+                        let digital = DigitalCoaxColumn(isInput: false, width: isStacked ? ChannelStripStandard.width : nil) {
+                            if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
+                            if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
                         }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .rackSectionOutline()
+                        if isStacked {
+                            // On the rows' grid: the converters' left column,
+                            // then the first strip (owner, 2026-12-22).
+                            HStack(alignment: .top, spacing: 0) {
+                                outputMonitorSection.rackSectionOutline(leadingGap: false)
+                                if hasDigitalIO { digital.rackSectionOutline(leadingGap: false) }
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .pinnedToPageEdge(true)
+                        } else {
+                            HStack(alignment: .top, spacing: 0) {
+                                outputMonitorSection
+                                if hasDigitalIO {
+                                    RackDivider(color: RackPalette.panelDivider)
+                                    digital.frame(height: sectionHeight, alignment: .top)
+                                }
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .rackSectionOutline(leadingGap: folds.last != true)
+                        }
                     }
 
                     // DIGITAL section — ADAT output pair meters
@@ -502,7 +554,7 @@ struct AudioOutputControlsView: View {
                                          Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex)) },
                                 right: { (Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
                                           Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
-                                matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                                matchHeight: sectionHeight,
                                 alignOutputMeter: true,
                                 showZoneColoring: appState.showMeterZoneColoring,
                                 leftOver: { appState.outputMeterIsOver(digPair.meterIndex, digital: true) },
@@ -517,14 +569,15 @@ struct AudioOutputControlsView: View {
                         Port2ConverterSectionView(
                             section: section,
                             direction: .output,
+                            display: appState.converterDisplay,
                             levels: { appState.port2ConverterOutputMeterLevels },
-                            matchHeight: analogStripHeight > 0 ? analogStripHeight : nil,
+                            matchHeight: sectionHeight,
                             showZoneColoring: appState.showMeterZoneColoring,
                             onClear: appState.clearMeters)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
-                .channelRack()
+                .channelRack(isStacked: isStacked)
                 .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
@@ -552,6 +605,7 @@ struct AudioOutputControlsView: View {
                     }
                 }
             }
+            .defaultScrollAnchor(.topLeading)
             .scrollPosition($scrollPosition)
             .onChange(of: rememberControlTabScrollPositions) { _, enabled in
                 if !enabled {
@@ -1006,13 +1060,14 @@ struct AudioOutputControlsView: View {
             .symphonyOnly(converterVolumeKeys)
         }
         .onDisappear { controlKnobs.end() }
+        .frame(width: isStacked ? ConverterUnitPanel.width : nil, alignment: .leading)
         // 10 pt from the panel's edge and from the line before DIGITAL, as
         // DIGITAL's menus are (owner, 2026-12-17).
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         // No strip fill: this is a section, not a channel strip, and has to
         // read differently from the strips beside it (owner, 2026-12-16).
-        .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+        .frame(height: isStacked ? nil : sectionHeight, alignment: .top)
     }
 
     private var speakerMonitorSection: some View {
@@ -1229,7 +1284,7 @@ struct AudioOutputControlsView: View {
                     })
                 }
             )
-            .frame(width: 100)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -1269,7 +1324,7 @@ struct AudioOutputControlsView: View {
                     })
                 }
             )
-            .frame(width: 100)
+            .frame(maxWidth: .infinity)
         }
     }
 

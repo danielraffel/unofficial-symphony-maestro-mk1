@@ -17,6 +17,7 @@ private let mixerFaderMeterRowHeight: CGFloat = 212
 
 extension Notification.Name {
     static let mixerSelectAll = Notification.Name("MaestroMixerSelectAll")
+    static let mixerSwitchMix = Notification.Name("MaestroMixerSwitchMix")
     static let mixerDeselectAll = Notification.Name("MaestroMixerDeselectAll")
 }
 
@@ -196,6 +197,18 @@ struct MixerView: View {
 
     private var channelCount: Int { mixerChannels.count }
 
+    private func showMix(_ index: Int) {
+        guard index != selectedMixer else { return }
+        selectedMixer = index
+        appState.lastSelectedMixer = index
+        selectedChannels.removeAll()
+        lastSelectedChannel = nil
+        batchDragStartLevels.removeAll()
+        batchDragStartPans.removeAll()
+        initializeChannels()
+        Task { await syncMixerToHardware(recalling: true) }
+    }
+
     var body: some View {
         let labels = mixerStripLabels
         VStack(spacing: 0) {
@@ -206,19 +219,9 @@ struct MixerView: View {
                 // attention (owner, 2026-12-16).
                 QuietSegmentedPicker(title: "Mix", labels: ["Mix 1", "Mix 2"], selection: Binding(
                     get: { selectedMixer },
-                    set: { index in
-                        guard index != selectedMixer else { return }
-                        selectedMixer = index
-                        appState.lastSelectedMixer = index
-                        selectedChannels.removeAll()
-                        lastSelectedChannel = nil
-                        batchDragStartLevels.removeAll()
-                        batchDragStartPans.removeAll()
-                        initializeChannels()
-                        Task { await syncMixerToHardware(recalling: true) }
-                    }
+                    set: showMix
                 ))
-                .maestroHelp("Mix \(selectedMixer + 1) is shown; choose the mix to show and edit")
+                .maestroHelp("Mix \(selectedMixer + 1) is shown; choose the mix to show and edit. ⇧⌘M switches between them")
 
                 Menu {
                     ForEach(0..<channelCount, id: \.self) { i in
@@ -549,6 +552,10 @@ struct MixerView: View {
             }
             .onEnded { _ in rubberBandStart = nil; rubberBandCurrent = nil })
         .onAppear { installOutsideClickMonitor(); installKeyboardMonitor() }
+        .onReceive(NotificationCenter.default.publisher(for: .mixerSwitchMix)) { _ in
+            guard appState.selectedArea == .mixer else { return }
+            showMix(1 - selectedMixer)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .mixerSelectAll)) { _ in
             guard appState.selectedArea == .mixer, !isEditingTextField else { return }
             selectedChannels = visibleMixerStripIDs

@@ -200,6 +200,17 @@ struct MaestroApp: App {
                     .disabled(appState.isControlOnlyUnit ? !appState.canClearControlOnlyMeters : appState.hardwareWritesSuspended)
                     .maestroHelp("Clear all peak hold and over indicators (Cmd+K).")
                 }
+                // On the Mixer page only; the page does it, as a click on
+                // Mix 1/Mix 2 does.
+                if appState.selectedArea == .mixer, !appState.isControlOnlyUnit {
+                    Divider()
+                    Button(appState.lastSelectedMixer == 1 ? "Show Mix 1" : "Show Mix 2") {
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        NotificationCenter.default.post(name: .mixerSwitchMix, object: nil)
+                    }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                }
+                ConverterCommands(appState: appState)
             }
 
             // File menu — preset save / load (P3F-31, P3F-53)

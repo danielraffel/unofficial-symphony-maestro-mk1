@@ -65,12 +65,20 @@ struct MeterRedrawBenchmark {
     /// time per page open and per scroll frame.
     @Test func openAndScroll() async throws {
         func ms() -> Double { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e6 }
+        // MAESTRO_METER_LAYOUT=stacked or folded; side by side without it.
+        let layout = ProcessInfo.processInfo.environment["MAESTRO_METER_LAYOUT"]
+        defer { AppState().converterDisplay.isStacked = false; UserDefaults.standard.removeObject(forKey: ConverterDisplay.key) }
         for (name, page) in [("Output", { s in AnyView(OutputControlsView(appState: s).environment(s)) }),
                              ("Input", { s in AnyView(InputControlsView(appState: s).environment(s)) }),
                              ("Mixer", { s in AnyView(MixerView(appState: s).environment(s)) })]
             as [(String, (AppState) -> AnyView)] {
             let s = try state()
             s.showInputTrims = true; s.showOutputTrims = true
+            s.converterDisplay.isStacked = layout == "stacked"
+            if layout == "folded" {
+                let ids = s.converterSystem!.channelRanges(input: false).map(\.foldID)
+                if !s.converterDisplay.isFolded(ids[0], page: ids) { s.converterDisplay.toggle(ids[0], page: ids, all: false) }
+            }
             let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
                                   styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -118,6 +126,18 @@ struct MeterRedrawBenchmark {
                 scroll.reflectScrolledClipView(scroll.contentView)
                 flush()
                 frames.append(ms() - start)
+            }
+            if layout == "stacked", name != "Mixer" {
+                var down: [Double] = []
+                for i in 0..<60 {
+                    let start = ms()
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: Double(i) * 4))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    flush()
+                    down.append(ms() - start)
+                }
+                down.sort()
+                print(String(format: "METERBENCH %@ down: median %.1f ms, 95%% %.1f, worst %.1f", name, down[30], down[56], down[59]))
             }
             frames.sort()
             print(String(format: "METERBENCH %@: shown %.0f ms, then longest pause %.0f ms, 1 s total %.0f ms (first %.0f), scroll frame median %.1f ms, 95%% %.1f, worst %.1f",

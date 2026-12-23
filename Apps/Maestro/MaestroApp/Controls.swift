@@ -1555,6 +1555,57 @@ enum StripBuildOrder {
         let waiting = Array(ids[last...]) + ids[..<first].reversed()
         return Dictionary(uniqueKeysWithValues: waiting.enumerated().map { ($1, $0 / batch + 1) })
     }
+
+    /// The same for one converter per row: the part of each row that is in
+    /// view first, for the rows that fit the window, then the rest.
+    @MainActor static func steps<ID: Hashable>(rows: [[ID]], openingOffset: CGFloat) -> [ID: Int] {
+        let size = (NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.size ?? CGSize(width: 1440, height: 900)
+        return steps(rows: rows, openingOffset: openingOffset, viewport: size)
+    }
+
+    static func steps<ID: Hashable>(rows: [[ID]], openingOffset: CGFloat, viewport: CGSize) -> [ID: Int] {
+        guard rows.joined().count > deferAbove else { return [:] }
+        let first = max(0, Int(openingOffset / stripWidth) - 2)
+        let last = Int(((openingOffset + viewport.width) / stripWidth).rounded(.up))
+        var height: CGFloat = 0, waiting: [ID] = []
+        for row in rows {
+            let inView = height < viewport.height
+            height += row.isEmpty ? 45 : 267
+            waiting += row.enumerated().filter { !inView || $0.offset >= last || $0.offset < first }.map(\.element)
+        }
+        return Dictionary(uniqueKeysWithValues: waiting.enumerated().map { ($1, $0 / batch + 1) })
+    }
+
+    /// Each strip's step, decided once when it appears: a later redraw, after
+    /// scrolling, must not send a built strip back to waiting.
+    @MainActor final class Memory<ID: Hashable> {
+        /// The steps of the strips on the page; 0 for one built at once.
+        private var known: [ID: Int] = [:]
+        private var stacked = false
+
+        /// `rows` when each converter has its own row.
+        func steps(_ ids: [ID], openingOffset: CGFloat, rows: [[ID]]? = nil) -> [ID: Int] {
+            // Changing the layout makes every strip anew.
+            if stacked != (rows != nil) { known = [:]; stacked = rows != nil }
+            return steps(ids) {
+                if let rows { return StripBuildOrder.steps(rows: rows, openingOffset: openingOffset) }
+                return StripBuildOrder.steps(ids, openingOffset: openingOffset)
+            }
+        }
+
+        func steps(_ ids: [ID], opening: () -> [ID: Int]) -> [ID: Int] {
+            let added = ids.filter { known[$0] == nil }
+            if !added.isEmpty || ids.count != known.count {
+                let first = known.isEmpty ? opening() : [:]
+                // Strips added to an open page (a converter unfolded): about a
+                // window of them at once, the rest in turn.
+                let late = known.isEmpty ? [] : added.dropFirst(10)
+                let waiting = Dictionary(uniqueKeysWithValues: late.enumerated().map { ($1, $0 / batch + 1) })
+                known = Dictionary(uniqueKeysWithValues: ids.map { ($0, known[$0] ?? first[$0] ?? waiting[$0] ?? 0) })
+            }
+            return known.filter { $0.value > 0 }
+        }
+    }
 }
 
 /// A strip that waits is drawn over a frame of the strip's exact size, so
@@ -1592,44 +1643,80 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     /// converter unit). The strips on both sides of the label are rounded and
     /// take no divider, as at every other section boundary.
     var startsSection: (Item) -> Bool = { _ in false }
+    /// True for the first strip of a folded converter: its label column stays
+    /// and its strips are left out.
+    var isFolded: (Item) -> Bool = { _ in false }
+    /// One row for each section, for a container that stacks them.
+    var isStacked = false
     /// Where the page opens scrolled to; those strips are built first.
     var openingOffset: CGFloat = 0
     /// The measured height of the strips built first.
     var stripHeight: CGFloat?
     @ViewBuilder var before: (Item) -> Before
     @ViewBuilder var strip: (Item) -> Strip
-    /// Decided once: a later redraw, after scrolling, must not send a built
-    /// strip back to waiting.
-    @State private var order = Order()
-
-    @MainActor private final class Order {
-        private var steps: [Item.ID: Int]?
-        func steps(_ ids: [Item.ID], openingOffset: CGFloat) -> [Item.ID: Int] {
-            if let steps { return steps }
-            guard ids.count > StripBuildOrder.deferAbove else { return [:] }
-            let steps = StripBuildOrder.steps(ids, openingOffset: openingOffset)
-            self.steps = steps
-            return steps
-        }
-    }
+    @State private var order = StripBuildOrder.Memory<Item.ID>()
 
     var body: some View {
         let starts = Set(indices.filter(startsSection).map(\.id))
-        let steps = order.steps(indices.map(\.id), openingOffset: openingOffset)
+        let hidden = foldedStrips(starts)
+        let shown = indices.map(\.id).filter { !hidden.contains($0) }
+        let steps = order.steps(shown, openingOffset: openingOffset, rows: isStacked ? rows(starts, hidden) : nil)
+        if isStacked { stack(starts, hidden, steps) } else { line(starts, hidden, steps) }
+    }
+
+    private func rows(_ starts: Set<Item.ID>, _ hidden: Set<Item.ID>) -> [[Item.ID]] {
+        sections(starts).map { $0.map(\.id).filter { !hidden.contains($0) } }
+    }
+
+    private func sections(_ starts: Set<Item.ID>) -> [[Item]] {
+        indices.reduce(into: []) { rows, item in
+            if rows.isEmpty || starts.contains(item.id) { rows.append([]) }
+            rows[rows.count - 1].append(item)
+        }
+    }
+
+    private func stack(_ starts: Set<Item.ID>, _ hidden: Set<Item.ID>, _ steps: [Item.ID: Int]) -> some View {
+        ForEach(sections(starts), id: \.first!.id) { row in
+            HStack(alignment: .top, spacing: 0) {
+                before(row[0]).pinnedToPageEdge(true)
+                ForEach(row.filter { !hidden.contains($0.id) }) { item in
+                    if item.id != row[0].id { RackDivider() }
+                    DeferredStrip(step: steps[item.id], height: stripHeight) { strip(item) }
+                        .rackCardRounding(leading: item.id == row[0].id, trailing: item.id == row.last?.id)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private func line(_ starts: Set<Item.ID>, _ hidden: Set<Item.ID>, _ steps: [Item.ID: Int]) -> some View {
         let beforeStart = Set(zip(indices, indices.dropFirst()).filter { starts.contains($1.id) }.map(\.0.id))
         ForEach(indices) { item in
             before(item)
-            if item.id != indices.first?.id, !starts.contains(item.id) { RackDivider() }
-            DeferredStrip(step: steps[item.id], height: stripHeight) { strip(item) }
-                .rackCardRounding(leading: starts.contains(item.id),
-                                  trailing: beforeStart.contains(item.id)
-                                      || (sectionFollows && item.id == indices.last?.id))
+            if !hidden.contains(item.id) {
+                if item.id != indices.first?.id, !starts.contains(item.id) { RackDivider() }
+                DeferredStrip(step: steps[item.id], height: stripHeight) { strip(item) }
+                    .rackCardRounding(leading: starts.contains(item.id),
+                                      trailing: beforeStart.contains(item.id)
+                                          || (sectionFollows && item.id == indices.last?.id))
+            }
         }
+    }
+
+    private func foldedStrips(_ starts: Set<Item.ID>) -> Set<Item.ID> {
+        var hidden: Set<Item.ID> = [], folded = false
+        for item in indices {
+            if starts.contains(item.id) { folded = isFolded(item) }
+            if folded { hidden.insert(item.id) }
+        }
+        return hidden
     }
 }
 
 struct DigitalCoaxColumn<Menus: View>: View {
     let isInput: Bool
+    /// The panel's whole width, where it lines up with other columns.
+    var width: CGFloat?
     @ViewBuilder var menus: () -> Menus
 
     var body: some View {
@@ -1645,7 +1732,7 @@ struct DigitalCoaxColumn<Menus: View>: View {
         }
         // The menus' own width, so everything starts at one edge, 10 pt from
         // the panel's edge and line like the Speaker controls (owner, 2026-12-17).
-        .frame(width: isInput ? 90 : 100)
+        .frame(width: width.map { $0 - 20 } ?? (isInput ? 90 : 100))
         .padding(.vertical, 6)
         .padding(.horizontal, 10)
     }
@@ -1757,6 +1844,8 @@ enum ChannelStripStandard {
     /// One meter bar: a channel's own, with or without a trim fader or gain
     /// knob beside it, and each bar of a digital pair.
     static let meterBarWidth: CGFloat = 10
+    /// An Input or Output strip, its inner margins included.
+    static let width: CGFloat = 122
 }
 
 /// A strip's title at the standard size. It is only made smaller when the
@@ -1806,7 +1895,10 @@ extension View {
     /// dividers, rounded only at the rack's four outer corners (owner,
     /// 2026-12-16: each card's own rounded corners left notches beside every
     /// divider). Apply where the row is exactly as tall as its columns.
-    func channelRack() -> some View { clipShape(RoundedRectangle(cornerRadius: ChannelRackStyle.cornerRadius)) }
+    /// Stacked rows round their own corners, so there the rack stays square.
+    func channelRack(isStacked: Bool = false) -> some View {
+        clipShape(RoundedRectangle(cornerRadius: isStacked ? 0 : ChannelRackStyle.cornerRadius))
+    }
 }
 
 struct RackCardRounding: Equatable {

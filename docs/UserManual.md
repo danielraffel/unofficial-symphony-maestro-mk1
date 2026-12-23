@@ -65,6 +65,15 @@ Audio MIDI Setup shows a **Source** menu for the ThunderBridge, on the Input and
 
 In Maestro the same setting is **Ports** in Device Settings › Connection, with the choices **32 channels** and **64 channels (two units)**. If no second unit is found on port 2, 64 channels is refused, the device stays at 32 and Device Settings › Connection says why.
 
+## Several Apogee converters
+
+With two or more converters, the Input and Output pages can show just the ones you are working with:
+
+- Click the triangle beside a converter's name to fold it away. It still shows small meters, and an **Over** warning if a channel clips. Option-click folds or unfolds every converter on the page. Shift-click does it for every converter from the last one you clicked to this one. Command-click shows only that converter and folds the others; do it again to show them all. From the keyboard, ⌥⌘1, ⌥⌘2 and so on fold or unfold the first converter, the second and so on, and ⌥⌘0 all of them.
+- Without a Symphony I/O, choose **Side by Side** or **Stacked** above the strips, or press ⌥⌘L. Stacked puts each converter on its own row, and its name stays in view as you scroll sideways.
+
+This changes only what the two pages show. Audio, routing and channel numbers stay the same, and Maestro remembers your choice.
+
 ## Pro Tools HD and Standalone modes
 
 Verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).

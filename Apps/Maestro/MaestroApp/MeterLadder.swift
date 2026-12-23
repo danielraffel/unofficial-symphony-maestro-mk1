@@ -37,6 +37,7 @@ struct MeterLadderStyle: Hashable {
     let showZoneColoring: Bool
 
     var scale: MeterScale { MeterScale(rangeDB: rangeDB, segmentCount: segmentCount) }
+    var segmentCornerRadius: CGFloat { segmentHeight < 5 ? 0.5 : 1 }
     var height: CGFloat { CGFloat(segmentCount) * (segmentHeight + segmentGap) - segmentGap }
 }
 
@@ -290,7 +291,7 @@ private struct MeterPicture: SharedMeterPicture {
                 : MeterColors.unlit(scale.dBForSegment(i), zones: style.showZoneColoring)
             context.setAlpha(peak == i ? 0.7 : 1)
             context.setFillColor(NSColor(color).cgColor)
-            context.addPath(RoundedRectangle(cornerRadius: 1).path(in: segment).cgPath)
+            context.addPath(RoundedRectangle(cornerRadius: style.segmentCornerRadius).path(in: segment).cgPath)
             context.fillPath()
         }
     }

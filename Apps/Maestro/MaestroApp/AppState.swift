@@ -661,6 +661,8 @@ final class AppState: @unchecked Sendable {
         unitPreferenceRevision &+= 1
     }
 
+    let converterDisplay = ConverterDisplay()
+
     var showInputTrims: Bool {
         get { isControlOnlyUnit ? false : unitBoolPreference("inputShowTrims", unit: activeUnit) }
         set {
