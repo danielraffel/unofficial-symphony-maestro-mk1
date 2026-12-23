@@ -24,32 +24,36 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 <td width="50%"><a href="docs/screenshots/output.png"><img src="docs/screenshots/output.png" alt="Output"></a><br><sub><b>Output</b> — the same per channel on the way out, plus the monitor section: speaker and headphone level, Mute / Dim / Sum, and what each output listens to.</sub></td>
 </tr>
 <tr>
+<td width="50%"><a href="docs/screenshots/converters-folded.png"><img src="docs/screenshots/converters-folded.png" alt="Two converters folded, one open"></a><br><sub><b>Fold converters away</b> — with several Apogee converters, show just the ones you are using. Folded ones keep small meters.</sub></td>
+<td width="50%"><a href="docs/screenshots/converters-stacked.png"><img src="docs/screenshots/converters-stacked.png" alt="Three converters stacked"></a><br><sub><b>Stack converters</b> — one above the other, with each name in view as you scroll sideways.</sub></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/screenshots/converters-side-by-side.png"><img src="docs/screenshots/converters-side-by-side.png" alt="Converters side by side, one folded"></a><br><sub><b>Or keep them side by side</b> — in one row, with any of them folded.</sub></td>
 <td width="50%"><a href="docs/screenshots/mixer.png"><img src="docs/screenshots/mixer.png" alt="Mixer"></a><br><sub><b>Mixer</b> — two low-latency mixes, each with pan, fader, mute and solo.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/input-routing.png"><img src="docs/screenshots/input-routing.png" alt="Input Routing"></a><br><sub><b>Input Routing</b> — which hardware input feeds which software input.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/output-routing.png"><img src="docs/screenshots/output-routing.png" alt="Output Routing"></a><br><sub><b>Output Routing</b> — which software output or mix feeds which hardware output.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/device-settings.png"><img src="docs/screenshots/device-settings.png" alt="Device Settings"></a><br><sub><b>Device Settings</b> — clock and sample rate, Loop Sync, connection, volume keys, front-panel meters, and device info.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/app-settings.png"><img src="docs/screenshots/app-settings.png" alt="App Settings"></a><br><sub><b>App Settings</b> — appearance, what happens when a device connects, Stable or Beta updates, and Diagnostics.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/firmware-update.png"><img src="docs/screenshots/firmware-update.png" alt="Firmware warning"></a><br><sub><b>Firmware check</b> — an orange triangle marks a card whose firmware is older than Apogee's last release (5.4c), with a link to the unofficial firmware updater for Apple silicon Macs.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/usb-connection.png"><img src="docs/screenshots/usb-connection.png" alt="USB connection"></a><br><sub><b>USB connection</b> — USB supports up to 96 kHz; ThunderBridge supports up to 192 kHz where the hardware supports it.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/maestro-help.png"><img src="docs/screenshots/maestro-help.png" alt="Maestro Help"></a><br><sub><b>Built-in Help</b> — contextual explanations are available throughout Maestro.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/diagnostics-toggle.png"><img src="docs/screenshots/diagnostics-toggle.png" alt="Update channel and Diagnostics settings"></a><br><sub><b>Update channel and Diagnostics</b> — choose Stable or Beta updates; turn on Diagnostics to record what Maestro and the driver do while you reproduce a problem.</sub></td>
+</tr>
+<tr>
 <td width="50%"><a href="docs/screenshots/diagnostics-confirm.png"><img src="docs/screenshots/diagnostics-confirm.png" alt="Turn on diagnostics"></a><br><sub><b>You stay in control</b> — Maestro asks first, saves the report to your Desktop, and sends nothing unless you agree.</sub></td>
-</tr>
-<tr>
 <td width="50%"><a href="docs/screenshots/diagnostics-on.png"><img src="docs/screenshots/diagnostics-on.png" alt="Diagnostics running"></a><br><sub><b>While it records</b> — a bar shows the time and a Stop Diagnostics button, and suggests switching the unit off and on for connection problems.</sub></td>
-<td width="50%"><a href="docs/screenshots/diagnostics-form.png"><img src="docs/screenshots/diagnostics-form.png" alt="Send diagnostics"></a><br><sub><b>Send it privately</b> — tick your setup, describe the problem, link a GitHub issue if you have one, and email the report to the developer. Everything is optional.</sub></td>
 </tr>
 <tr>
+<td width="50%"><a href="docs/screenshots/diagnostics-form.png"><img src="docs/screenshots/diagnostics-form.png" alt="Send diagnostics"></a><br><sub><b>Send it privately</b> — tick your setup, describe the problem, link a GitHub issue if you have one, and email the report to the developer. Everything is optional.</sub></td>
 <td width="50%"><a href="docs/screenshots/diagnostics-sent.png"><img src="docs/screenshots/diagnostics-sent.png" alt="Diagnostics sent"></a><br><sub><b>Sent</b> — you get a reference to quote; a copy stays on your Desktop.</sub></td>
-<td width="50%"></td>
 </tr>
 </table>
 
@@ -107,7 +111,7 @@ With an 8MicPre installed, channels 1-8 gain a preamp: gain, 48 V phantom, polar
 
 <a href="docs/screenshots/input-micpre.png"><img src="docs/screenshots/input-micpre.png" alt="Mic Pre input channels" width="70%"></a>
 
-> **The device-control screenshots use Maestro’s built-in card simulator**, with a 16x16 Analog In/Out module and an 8MicPre where shown. The “no hardware” banner identifies simulated views. I don't own an 8MicPre and the Mic Pre controls are based on the documented hardware behavior and have been exercised by one tester on real hardware (see [Tested Hardware](#tested-hardware)). The 8MicPre can be controlled in DAWs like Logic.
+> **The device-control screenshots use Maestro’s built-in card simulator**, with a 16x16 Analog In/Out module, and an 8MicPre or three DA-16X converters where shown. The “no hardware” banner identifies simulated views. I don't own an 8MicPre and the Mic Pre controls are based on the documented hardware behavior and have been exercised by one tester on real hardware (see [Tested Hardware](#tested-hardware)). The 8MicPre can be controlled in DAWs like Logic.
 
 ## Requirements
 
