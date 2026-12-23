@@ -553,7 +553,9 @@ struct MixerView: View {
             .onEnded { _ in rubberBandStart = nil; rubberBandCurrent = nil })
         .onAppear { installOutsideClickMonitor(); installKeyboardMonitor() }
         .onReceive(NotificationCenter.default.publisher(for: .mixerSwitchMix)) { _ in
-            guard appState.selectedArea == .mixer else { return }
+            // Not while a fader or pan is held: the drag would go on in the
+            // other mix and send this one's level there.
+            guard appState.selectedArea == .mixer, NSEvent.pressedMouseButtons == 0 else { return }
             showMix(1 - selectedMixer)
         }
         .onReceive(NotificationCenter.default.publisher(for: .mixerSelectAll)) { _ in

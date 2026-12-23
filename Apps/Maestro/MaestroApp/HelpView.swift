@@ -34,7 +34,8 @@ struct HelpView: View {
             isControlOnly: appState.isControlOnlyUnit,
             hasTrims: !appState.isControlOnlyUnit && !appState.converterRoutingSurface,
             foldsConverters: pages.contains { !appState.foldableConverters(input: $0).isEmpty },
-            stacksConverters: pages.contains { appState.canStackConverters(input: $0) })
+            stacksConverters: pages.contains { appState.canStackConverters(input: $0) },
+            hasMeters: !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true)
     }
 
     /// Drives the uninstall Copy button's checkmark. Same confirmation the About box gives.
@@ -298,6 +299,7 @@ struct HelpShortcuts {
     var hasTrims = true
     var foldsConverters = false
     var stacksConverters = false
+    var hasMeters = true
 
     var blocks: [HelpBlock] {
         var list: [HelpBlock] = [
@@ -314,7 +316,7 @@ struct HelpShortcuts {
             list.append(.bullet("⌥⌘0", "folds or unfolds all of them."))
         }
         if stacksConverters { list.append(.bullet("⌥⌘L", "switches the converters between Side by Side and Stacked.")) }
-        list.append(.bullet("⌘K", "clears the meters' peaks and Over lights."))
+        if hasMeters { list.append(.bullet("⌘K", "clears the meters' peaks and Over lights.")) }
         list.append(.bullet("⌘R", "looks for the Symphony again (Rescan)."))
         if !isControlOnly { list.append(.bullet("⌘S and ⌘O", "save your setup and open a preset.")) }
         list.append(.bullet("⌘,", "opens App Settings."))

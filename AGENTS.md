@@ -147,6 +147,10 @@ What goes where:
   stable fix may sit below an outstanding beta).
 - 0.8.40 is the oldest version Maestro can go back to from a beta
   (`UpdateFloor.stable`). Do not publish a stable item below it.
+- From 1.0.2 the repository's releases are immutable (a GitHub setting): once
+  published, a release's package and tag cannot be changed or reused, and GitHub
+  attests them. Notes and the pre-release and latest flags can still be edited,
+  which is all `promote-beta.sh` does. A bad package needs a new version.
 - Publish the package that was tested; never rebuild after testing. Promoting a
   beta re-labels the same package as stable, with new notes.
 - A release whose behaviour differs from the previous one says so at the top of

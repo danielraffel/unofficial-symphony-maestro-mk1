@@ -213,6 +213,12 @@ pkgutil --check-signature UnofficialSymphonyMaestro.pkg
 
 It should say **Notarization: trusted by the Apple notary service** and list **Developer ID Installer: Daniel Raffel (95CX6P84C4)**. To check that the file is the one published here, run `shasum -a 256 UnofficialSymphonyMaestro.pkg` and compare the result with the SHA-256 shown beside the file on its [release page](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases).
 
+From 1.0.2, GitHub also locks each release when it is published: the installer can't be replaced afterwards, and GitHub signs a record of it. With [GitHub's command-line tool](https://cli.github.com), check a download against that record (use the version you downloaded):
+
+```
+gh release verify-asset v1.0.2 UnofficialSymphonyMaestro.pkg --repo danielraffel/unofficial-symphony-maestro-mk1
+```
+
 ### Beta versions
 
 From 0.8.40, Maestro can also offer beta versions: builds that are still being tested and may have bugs. They are for people helping to test, and are not recommended for anyone else. Stable is the default. To get betas, choose Beta under Update channel in App Settings › Updates; choosing Stable again offers to reinstall the latest stable version. Betas are listed as pre-releases on the Releases page. Bug fixes and new hardware support land on Beta first and move to Stable once they have been tested.

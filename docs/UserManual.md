@@ -69,7 +69,7 @@ In Maestro the same setting is **Ports** in Device Settings › Connection, with
 
 With two or more converters, the Input and Output pages can show just the ones you are working with:
 
-- Click the triangle beside a converter's name to fold it away. It still shows small meters, and an **Over** warning if a channel clips. Option-click folds or unfolds every converter on the page. Shift-click does it for every converter from the last one you clicked to this one. Command-click shows only that converter and folds the others; do it again to show them all. From the keyboard, ⌥⌘1, ⌥⌘2 and so on fold or unfold the first converter, the second and so on, and ⌥⌘0 all of them.
+- Click the triangle beside a converter's name to fold it away. It still shows small meters and, unless it is behind a Symphony I/O, an **Over** warning if a channel clips. Option-click folds or unfolds every converter on the page. Shift-click does it for every converter from the last one you clicked to this one. Command-click shows only that converter and folds the others; do it again to show them all. From the keyboard, ⌥⌘1, ⌥⌘2 and so on fold or unfold the first converter, the second and so on, and ⌥⌘0 all of them.
 - Without a Symphony I/O, choose **Side by Side** or **Stacked** above the strips, or press ⌥⌘L. Stacked puts each converter on its own row, and its name stays in view as you scroll sideways.
 
 This changes only what the two pages show. Audio, routing and channel numbers stay the same, and Maestro remembers your choice.

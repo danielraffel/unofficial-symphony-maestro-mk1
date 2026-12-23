@@ -4,16 +4,19 @@
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
-With several Apogee converters, you can now show just the ones you are working with. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 and 1.0.1 (build 170), so there is nothing to unplug if you already run either. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+With several Apogee converters, you can now show just the ones you are working with. It also has everything in beta 1.0.1, which made the Input, Output and Mixer pages much faster while audio plays. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 and 1.0.1 (build 170), so there is nothing to unplug if you already run either. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
 
 ### What's new
 
-- **Fold a converter away on the Input and Output pages.** Click the triangle beside its name. A folded converter still shows small meters, and an Over warning if a channel clips. Option-click folds or unfolds every converter, Shift-click a range of them, and Command-click shows only that one. (Suggested by @GeorgeMalamas.)
+- **Fold a converter away on the Input and Output pages.** Click the triangle beside its name. A folded converter still shows small meters and, unless it is behind a Symphony I/O, an Over warning if a channel clips. Option-click folds or unfolds every converter, Shift-click a range of them, and Command-click shows only that one. This was a tester's idea; thank you.
 - **Stack converters one above the other.** With two or more converters and no Symphony I/O, choose **Side by Side** or **Stacked** above the strips. When stacked, each converter's name stays in view as you scroll sideways.
-
-- **Keyboard shortcuts for both, and for the two mixes.** ⌥⌘1, ⌥⌘2 and so on fold or unfold a converter, ⌥⌘0 all of them, and ⌥⌘L switches between Side by Side and Stacked. On the Mixer page, ⇧⌘M switches between Mix 1 and Mix 2. They are in the **View** menu when they apply to what you have connected, and Help now lists every shortcut under **Settings & updates**.
+- **Keyboard shortcuts for both, and for the two mixes.** ⌥⌘1, ⌥⌘2 and so on fold or unfold a converter, ⌥⌘0 all of them, and ⌥⌘L switches between Side by Side and Stacked. On the Mixer page, ⇧⌘M switches between Mix 1 and Mix 2. They are in the **View** menu while a page they apply to is open, and Help now lists Maestro's shortcuts under **Settings & updates**.
 
 Folding and stacking change only what the Input and Output pages show. Audio, routing and channel numbers stay the same, and Maestro remembers your choice.
+
+### Checking your download
+
+- From this version, GitHub locks each release when it is published, so the installer can't be replaced afterwards. The README explains [how to verify your download](https://github.com/danielraffel/unofficial-symphony-maestro-mk1#how-to-verify-your-download).
 
 ## 1.0.1 (beta)
 
