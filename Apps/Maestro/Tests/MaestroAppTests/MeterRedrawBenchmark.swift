@@ -65,14 +65,26 @@ struct MeterRedrawBenchmark {
     /// time per page open and per scroll frame.
     @Test func openAndScroll() async throws {
         func ms() -> Double { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e6 }
-        // MAESTRO_METER_LAYOUT=stacked or folded; side by side without it.
+        // MAESTRO_METER_LAYOUT=stacked or folded; side by side without it. symphony is
+        // one Symphony I/O; units-side and units-stacked are two, with 64 channels.
         let layout = ProcessInfo.processInfo.environment["MAESTRO_METER_LAYOUT"]
-        defer { AppState().converterDisplay.isStacked = false; UserDefaults.standard.removeObject(forKey: ConverterDisplay.key) }
+        defer { AppState().converterDisplay.isStacked = false; UserDefaults.standard.removeObject(forKey: ConverterDisplay.key)
+            UserDefaults.standard.removeObject(forKey: ConverterDisplay.unitsStackedKey) }
         for (name, page) in [("Output", { s in AnyView(OutputControlsView(appState: s).environment(s)) }),
                              ("Input", { s in AnyView(InputControlsView(appState: s).environment(s)) }),
                              ("Mixer", { s in AnyView(MixerView(appState: s).environment(s)) })]
             as [(String, (AppState) -> AnyView)] {
             let s = try state()
+            if layout == "symphony" || layout?.hasPrefix("units") == true {
+                s.converterSystem = nil; s.connectedUnit = nil
+                s.primaryBoardType = .analogADDA16; s.secondaryBoardType = .analogADDA16
+                s.connectionMode = .simulated
+                if layout != "symphony" {
+                    s.applySecondUnitSimulation(SecondUnitInfo(slot1: .analogADDA16, slot2: .analogADDA16), identifier: s.device!.identifier)
+                    s.converterDisplay.stackUnits(layout == "units-stacked")
+                    s.setShowTrims(true, input: true, unit: .b); s.setShowTrims(true, input: false, unit: .b)
+                }
+            }
             s.showInputTrims = true; s.showOutputTrims = true
             s.converterDisplay.isStacked = layout == "stacked"
             if layout == "folded" {
@@ -121,13 +133,17 @@ struct MeterRedrawBenchmark {
                     let levels = (0..<48).map { -40 + Double((i * 7 + $0 * 3) % 38) }
                     s.outputMeterLevels = levels; s.outputPeakHold = levels
                     s.inputMeterLevels = Array(levels.prefix(32)); s.inputPeakHold = s.inputMeterLevels
+                    if s.unitB != nil {
+                        s.unitBOutputMeterLevels = levels; s.unitBOutputPeakHold = levels
+                        s.unitBInputMeterLevels = s.inputMeterLevels; s.unitBInputPeakHold = s.inputMeterLevels
+                    }
                 }
                 scroll.contentView.scroll(to: NSPoint(x: Double(i) * 14, y: 0))
                 scroll.reflectScrolledClipView(scroll.contentView)
                 flush()
                 frames.append(ms() - start)
             }
-            if layout == "stacked", name != "Mixer" {
+            if layout?.hasSuffix("stacked") == true, name != "Mixer" {
                 var down: [Double] = []
                 for i in 0..<60 {
                     let start = ms()

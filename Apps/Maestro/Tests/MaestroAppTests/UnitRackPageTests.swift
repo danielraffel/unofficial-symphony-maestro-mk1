@@ -5,6 +5,9 @@ import SwiftUI
 import Testing
 @testable import MaestroApp
 
+// Other suites put the shared defaults back as they found them, so these take
+// turns with them.
+extension StandardDefaultsSuites {
 /// Two Symphony I/Os, or one with converters behind it, on the Input and
 /// Output pages.
 @Suite("Several units on a page", .serialized)
@@ -334,4 +337,5 @@ struct UnitRackPageTests {
             }
         }
     }
+}
 }

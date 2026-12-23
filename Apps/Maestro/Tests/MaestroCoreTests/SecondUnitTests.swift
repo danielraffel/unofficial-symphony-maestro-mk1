@@ -67,7 +67,8 @@ struct SecondUnitTests {
         #expect(!UnitPicker.isVisible(transport: .usb, unitB: b, portSelection: .ports1And2, convertersPresent: false))
         #expect(!UnitPicker.isVisible(transport: nil, unitB: b, portSelection: nil, convertersPresent: false))
         #expect(!UnitPicker.isVisible(transport: .thunderbolt, unitB: b, portSelection: .ports1And2, convertersPresent: true))
-        #expect(UnitPicker.isPerUnit(page: "Input") && UnitPicker.isPerUnit(page: "Output"))
+        // Input and Output show both units at once.
+        #expect(!UnitPicker.isPerUnit(page: "Input") && !UnitPicker.isPerUnit(page: "Output"))
         #expect(UnitPicker.isPerUnit(page: "Input Routing") && UnitPicker.isPerUnit(page: "Device Settings"))
         // App Settings is Maestro's own, never one unit's; the retired page names are gone.
         for page in ["App Settings", "System Setup", "Hardware", "Preferences"] {

@@ -399,7 +399,8 @@ struct AudioOutputControlsView: View {
                               fold: fold, height: sectionHeight)
             if fold?.isFolded != true { rackColumns }
         }))
-        .fixedSize(horizontal: false, vertical: true)
+        // Its own width too: in a shorter row the Speaker panel took the rest.
+        .fixedSize()
         .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
         .refusesInputWhileLoading(!canEditHardware)
         .onChange(of: section.reset) { _, reset in

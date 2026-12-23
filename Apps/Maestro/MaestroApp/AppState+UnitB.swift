@@ -236,9 +236,11 @@ extension AppState {
     @MainActor
     func setSPDIFReplaceNaming(slot: Int, value: UInt32, for target: UnitWriteTarget) {
         guard slot >= 0, slot < 2, value <= 8, isCurrent(target) else { return }
+        // Only a change: each page reads the value as it opens, and setting it
+        // again rebuilt every strip.
         if target.unit == .b {
-            unitBChannelNaming.spdifReplace[slot] = value
-        } else {
+            if unitBChannelNaming.spdifReplace[slot] != value { unitBChannelNaming.spdifReplace[slot] = value }
+        } else if channelNaming.spdifReplace[slot] != value {
             channelNaming.spdifReplace[slot] = value
         }
     }
