@@ -4,10 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../../../" && pwd)"
 APP_DIR="$ROOT_DIR/Apps/Maestro/MaestroApp"
 
-for view in InputViews.swift OutputViews.swift MixerViews.swift; do
+for view in InputViews.swift OutputViews.swift UnitRackPage.swift MixerViews.swift; do
     file="$APP_DIR/$view"
     test -f "$file"
-    grep -q 'ScrollView(\.horizontal)' "$file"
+    # Sideways only, but for units shown one above the other.
+    if [[ "$view" == MixerViews.swift ]]; then
+        grep -q 'ScrollView(\.horizontal)' "$file"
+    else
+        grep -q 'ScrollView(isStacked ? \[\.horizontal, \.vertical\] : \.horizontal)' "$file"
+    fi
     grep -q '\.scrollPosition(\$scrollPosition)' "$file"
     grep -q 'setControlTabScrollOffset' "$file"
     grep -q 'onDetachOffset: { offset in' "$file"

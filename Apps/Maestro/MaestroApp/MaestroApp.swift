@@ -175,17 +175,9 @@ struct MaestroApp: App {
             // View menu — toggle monitor panel, trims, clear meters
             CommandGroup(after: .toolbar) {
                 if !appState.isControlOnlyUnit, !appState.converterRoutingSurface {
-                    Button({
-                        switch appState.selectedArea {
-                        case .output: return appState.showOutputTrims ? "Hide Trims" : "Show Trims"
-                        default:      return appState.showInputTrims  ? "Hide Trims" : "Show Trims"
-                        }
-                    }()) {
-                        switch appState.selectedArea {
-                        case .input:  appState.showInputTrims.toggle()
-                        case .output: appState.showOutputTrims.toggle()
-                        default: break
-                        }
+                    let input = appState.selectedArea != .output
+                    Button(appState.showsTrims(input: input) ? "Hide Trims" : "Show Trims") {
+                        appState.toggleTrims(input: input)
                     }
                     .keyboardShortcut("t", modifiers: [.command, .shift])
                     .disabled(appState.selectedArea != .input && appState.selectedArea != .output)

@@ -21,6 +21,9 @@ struct ConverterUnitPanel: View {
     /// A converter strip's height, for a page that opens with every converter
     /// folded and so has no strip to measure.
     static let stripHeight: CGFloat = 260
+    /// The same for a Symphony I/O's strip, trims hidden, which has its level
+    /// menus and Over light too.
+    static func symphonyStripHeight(input: Bool) -> CGFloat { input ? 323 : 302 }
     /// What 16 folded meters take: 5 pt each and 1.5 pt between them.
     static let width: CGFloat = 102.5
     /// The panel's three lines, and a folded row's meters.
@@ -51,7 +54,8 @@ struct ConverterUnitPanel: View {
         HStack(spacing: 0) {
             panel
             ConverterFoldedMeters(fold: fold)
-                .frame(width: ChannelStripStandard.width)
+                // One strip wide, or two for a Symphony I/O's 32 channels.
+                .frame(width: ChannelStripStandard.width * CGFloat(max(1, (fold.levels.count + 15) / 16)))
                 .frame(maxHeight: .infinity)
                 .channelRackCard()
                 .rackCardRounding(leading: true, trailing: true)
@@ -106,6 +110,12 @@ struct Port2ConverterSectionView: View {
     let section: Port2ConverterSection
     let direction: Direction
     let display: ConverterDisplay
+    /// Every unit on the page, the Symphony I/O included, for folding.
+    let foldIDs: [String]
+    /// One row for each converter, for a container that stacks them.
+    var isStacked = false
+    /// The Symphony I/O's part ends in a panel, which leaves the gap.
+    var followsPanel = false
     /// Read only as the meters draw (`LevelReading`).
     let levels: @MainActor () -> [Double]
     /// The analog strips' height, so the pair strips match the row.
@@ -133,50 +143,63 @@ struct Port2ConverterSectionView: View {
     }
 
     var body: some View {
-        if !channels.isEmpty {
-            let page = unitGroups.compactMap(\.first?.unitIndex).map(section.foldID)
+        let groups = unitGroups
+        if isStacked {
+            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                HStack(alignment: .top, spacing: 0) { unit(group, index, groups) }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(section.title)
+            }
+        } else if !groups.isEmpty {
             HStack(alignment: .top, spacing: 0) {
-                ForEach(Array(unitGroups.enumerated()), id: \.offset) { index, group in
-                    let first = group.first?.unitIndex ?? 0
-                    let offset = channels.firstIndex(where: { $0.unitIndex == first }) ?? 0
-                    let firstHost = group.first?.hostChannel ?? 0
-                    let lastHost = group.last?.hostChannel ?? firstHost
-                    let fold = ConverterFold(id: section.foldID(first), page: page, display: display,
-                                             levels: group.indices.map { reading(offset + $0) },
-                                             onClear: onClear, showZoneColoring: showZoneColoring)
-                    let noun = direction == .input ? "DAW inputs" : "DAW outputs"
-                    ConverterUnitPanel(
-                        title: "Unit \(section.letter(first)) · Port 2",
-                        model: section.model(first),
-                        channels: firstHost == lastHost ? "\(noun) \(firstHost)" : "\(noun) \(firstHost)–\(lastHost)",
-                        matchHeight: matchHeight,
-                        // A folded one before it already leaves the gap.
-                        isFirst: index > 0 && display.isFolded(page[index - 1], page: page),
-                        fold: fold)
-
-                    if fold?.isFolded != true {
-                        ForEach(Array(stride(from: 0, to: group.count, by: 2)), id: \.self) { local in
-                            let left = offset + local
-                            if local > 0 { RackDivider() }
-                            ADATStereoPairView(
-                                label: local + 1 < group.count
-                                    ? CardLayout.stereoName(left: channels[left].name, right: channels[left + 1].name)
-                                    : channels[left].name,
-                                left: reading(left),
-                                right: reading(local + 1 < group.count ? left + 1 : nil),
-                                matchHeight: matchHeight,
-                                alignInputMeter: direction == .input,
-                                alignOutputMeter: direction == .output,
-                                showZoneColoring: showZoneColoring,
-                                onClear: onClear)
-                            .rackCardRounding(leading: local == 0,
-                                              trailing: local + 2 >= group.count && group.last != channels.last)
-                        }
-                    }
-                }
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in unit(group, index, groups) }
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(section.title)
+        }
+    }
+
+    @ViewBuilder private func unit(_ group: [Port2ConverterSection.Channel], _ index: Int,
+                                   _ groups: [[Port2ConverterSection.Channel]]) -> some View {
+        let first = group.first?.unitIndex ?? 0
+        let offset = channels.firstIndex(where: { $0.unitIndex == first }) ?? 0
+        let firstHost = group.first?.hostChannel ?? 0
+        let lastHost = group.last?.hostChannel ?? firstHost
+        let fold = ConverterFold(id: section.foldID(first), page: foldIDs, display: display,
+                                 levels: group.indices.map { reading(offset + $0) },
+                                 onClear: onClear, showZoneColoring: showZoneColoring, isStacked: isStacked, noun: "unit")
+        let noun = direction == .input ? "DAW inputs" : "DAW outputs"
+        // A folded one before it already leaves the gap.
+        let followsPanel = index == 0 ? followsPanel
+            : display.isFolded(section.foldID(groups[index - 1].first?.unitIndex ?? 0), page: foldIDs)
+        ConverterUnitPanel(
+            title: "Unit \(section.letter(first)) · Port 2",
+            model: section.model(first),
+            channels: firstHost == lastHost ? "\(noun) \(firstHost)" : "\(noun) \(firstHost)–\(lastHost)",
+            matchHeight: matchHeight,
+            isFirst: isStacked || followsPanel,
+            fold: fold)
+            .pinnedToPageEdge(isStacked)
+
+        if fold?.isFolded != true {
+            ForEach(Array(stride(from: 0, to: group.count, by: 2)), id: \.self) { local in
+                let left = offset + local
+                if local > 0 { RackDivider() }
+                ADATStereoPairView(
+                    label: local + 1 < group.count
+                        ? CardLayout.stereoName(left: channels[left].name, right: channels[left + 1].name)
+                        : channels[left].name,
+                    left: reading(left),
+                    right: reading(local + 1 < group.count ? left + 1 : nil),
+                    matchHeight: matchHeight,
+                    alignInputMeter: direction == .input,
+                    alignOutputMeter: direction == .output,
+                    showZoneColoring: showZoneColoring,
+                    onClear: onClear)
+                .rackCardRounding(leading: local == 0,
+                                  trailing: local + 2 >= group.count && (isStacked || group.last != channels.last))
+            }
         }
     }
 }

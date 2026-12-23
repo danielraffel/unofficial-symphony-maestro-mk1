@@ -46,6 +46,8 @@ struct OutputControlsView: View {
             ControlOnlyRack(page: page, area: .output)
                 .id(page.unit.token)
                 .navigationTitle("Output")
+        } else if appState.showsUnitRack(input: false) {
+            UnitRackPage(appState: appState, input: false)
         } else {
             AudioOutputControlsView(appState: appState, unit: appState.activeUnit)
         }
@@ -60,6 +62,8 @@ struct AudioOutputControlsView: View {
     private let appState: AppState
     /// The Symphony I/O this page shows and sets, fixed for the page's life.
     private let unit: DeviceUnit
+    /// Set when it is one unit's part of a page with others (`UnitRackPage`).
+    private let section: SymphonyRackSection?
     private var scope: UnitScope { appState.scope(unit) }
     @State private var loadedScope: PreferenceViewScope
     private var converterVolumeKeys: Bool { controlPage == nil && appState.converterVolumeKeys }
@@ -168,8 +172,10 @@ struct AudioOutputControlsView: View {
     @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
-    init(appState: AppState, unit: DeviceUnit = .a, monitorFor page: ControlOnlyPage? = nil) {
+    init(appState: AppState, unit: DeviceUnit = .a, monitorFor page: ControlOnlyPage? = nil,
+         section: SymphonyRackSection? = nil) {
         controlPage = page
+        self.section = section
         self.appState = appState
         self.unit = unit
         let scope = appState.scope(unit)
@@ -357,11 +363,246 @@ struct AudioOutputControlsView: View {
 
     var body: some View {
         if controlPage != nil { outputMonitorSection }
+        else if let section { sectionBody(section) }
         else { audioPage }
     }
 
+    /// In a section, a DIGITAL or monitor panel with no analog strips before it
+    /// comes right after the unit's own panel, which leaves the gap.
+    private var followsUnitPanel: Bool { section != nil && min(channels.count, analogOutputStripCount) == 0 }
+
+    /// The unit's folded meters: its analog channels, then its digital ones.
+    private func unitFold(_ section: SymphonyRackSection) -> ConverterFold? {
+        let state = appState, scope = scope
+        let strips = min(channels.count, analogOutputStripCount), pairs = digitalOutputPairs.map(\.meterIndex)
+        let analog: [LevelReading] = (0..<strips).map { strip in { (Self.meterLevel(scope.outputMeterLevels, strip), -60) } }
+        let digital: [LevelReading] = pairs.flatMap { pair -> [LevelReading] in
+            [{ (Self.meterLevel(scope.digitalOutputMeterLevels, pair), -60) },
+             { (Self.meterLevel(scope.digitalOutputMeterLevels, pair, offset: 1), -60) }]
+        }
+        return ConverterFold(
+            id: AppState.foldID(unit), page: section.foldIDs, display: state.converterDisplay,
+            levels: analog + digital,
+            isOver: {
+                (0..<strips).contains { scope.outputIsOver($0) }
+                    || pairs.contains { scope.outputIsOver($0, digital: true) || scope.outputIsOver($0, digital: true, offset: 1) }
+            },
+            onClear: state.clearMeters, showZoneColoring: state.showMeterZoneColoring,
+            isStacked: section.isStacked, noun: "unit")
+    }
+
+    /// This unit's row, or its part of one long row, on a page with others.
+    private func sectionBody(_ section: SymphonyRackSection) -> some View {
+        let fold = unitFold(section)
+        return updates(resetAlerts(HStack(alignment: .top, spacing: 0) {
+            SymphonyUnitPanel(appState: appState, unit: unit, input: false, section: section,
+                              fold: fold, height: sectionHeight)
+            if fold?.isFolded != true { rackColumns }
+        }))
+        .fixedSize(horizontal: false, vertical: true)
+        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+        .refusesInputWhileLoading(!canEditHardware)
+        .onChange(of: section.reset) { _, reset in
+            switch reset?.kind {
+            case .trims: showResetAlert = true
+            case .defaults(let scope): pendingResetScope = scope
+            case nil: break
+            }
+        }
+        .onChange(of: editingTrim) { _, strip in
+            if let strip { section.scrollTo(TrimStripID(strip: strip, unit: unit)) }
+        }
+        .onChange(of: errorMessage) { _, message in section.report(message) }
+    }
+
+    /// The strips, then the sections after them.
+    @ViewBuilder private var rackColumns: some View {
+        // Analog output strips
+        // Once for the page, not once a strip.
+        let labels = outputChannelLabels
+        let ranges = layout.converterLayout?.channelRanges(input: false) ?? []
+        let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
+        let foldIDs = ranges.map(\.foldID)
+        let folds = converterFolds
+        let foldedEnds = Set(zip(ranges, folds).filter(\.1).map(\.0.last))
+        AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map { TrimStripID(strip: $0, unit: unit) },
+                            sectionFollows: true,
+                            // After the unit's panel, or a converter's.
+                            startsSection: { unitRanges[$0.strip + 1] != nil || (section != nil && $0.strip == 0) },
+                            isFolded: { item in
+                                unitRanges[item.strip + 1].map {
+                                    appState.converterDisplay.isFolded($0.foldID, page: foldIDs)
+                                } ?? false
+                            },
+                            isStacked: isStacked,
+                            openingOffset: section?.openingOffset ?? (rememberControlTabScrollPositions
+                                ? appState.controlTabScrollOffset(for: .output) : 0),
+                            deferAbove: section == nil ? StripBuildOrder.deferAbove : 0,
+                            stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
+            if let range = unitRanges[item.strip + 1] {
+                ConverterUnitLabelColumn(range: range, input: false,
+                                         matchHeight: sectionHeight,
+                                         // A folded one before it already leaves the gap.
+                                         isFirst: isStacked || item.strip == 0 || foldedEnds.contains(range.first - 1),
+                                         fold: converterFold(range, page: foldIDs))
+            }
+        } strip: { item in
+            let i = item.strip
+            OutputChannelStripView(
+                channel: $channels[i],
+                label: i < labels.count ? labels[i] : "Out \(i + 1)",
+                appState: appState,
+                unit: unit,
+                meterIndex: i,
+                showTrims: showTrims,
+                onAnalogRefChange: { level in
+                    applyAnalogRefChange(i, level: level)
+                },
+                onDigitalRefChange: { level in
+                    applyDigitalRefChange(i, level: level)
+                },
+                onTrimChange: { _ in
+                    saveChannelStates()
+                    Task { await writeOutputProperty(i, .analogIOType,
+                        value: .uint32(outputAnalogIOTypeWithTrim(i))) }
+                },
+                trimEntry: trimEntry(i),
+                showZoneColoring: appState.showMeterZoneColoring
+            )
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
+            })
+            .id(TrimStripID(strip: i, unit: unit))
+        }
+
+        // Speaker / HP section — inline after analog strips, no header
+        // Gate on !channels.isEmpty so monitor+digital don't flash before analog strips render.
+        // No divider at a section boundary: none after the last
+        // analog strip, none before the first digital pair
+        // (owner, 2026-12-16, to try). Dividers stay between like
+        // columns, and between the monitor and DIGITAL columns.
+        // The monitor and DIGITAL columns share one outline, with
+        // the usual divider between them (owner, 2026-12-17).
+        if !channels.isEmpty {
+            let digital = DigitalCoaxColumn(isInput: false, width: isStacked ? ChannelStripStandard.width : nil) {
+                if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
+                if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
+            }
+            if isStacked {
+                // On the rows' grid: the converters' left column,
+                // then the first strip (owner, 2026-12-22).
+                HStack(alignment: .top, spacing: 0) {
+                    outputMonitorSection.rackSectionOutline(leadingGap: false)
+                    if hasDigitalIO { digital.rackSectionOutline(leadingGap: false) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .pinnedToPageEdge(true)
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    outputMonitorSection
+                    if hasDigitalIO {
+                        RackDivider(color: RackPalette.panelDivider)
+                        digital.frame(height: sectionHeight, alignment: .top)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .rackSectionOutline(leadingGap: folds.last != true && !followsUnitPanel)
+            }
+        }
+
+        // DIGITAL section — ADAT output pair meters
+        if hasDigitalIO && !channels.isEmpty {
+
+            // Digital output pair meters in board order. Each has
+            // its divider before it, so a rack with no pairs does
+            // not end in a line.
+            let digOutPairs = digitalOutputPairs
+            ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
+                if index > 0 { RackDivider() }
+                ADATStereoPairView(
+                    label: digPair.label,
+                    left: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex),
+                             Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex)) },
+                    right: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex, offset: 1),
+                              Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
+                    matchHeight: sectionHeight,
+                    alignOutputMeter: true,
+                    showZoneColoring: appState.showMeterZoneColoring,
+                    leftOver: { scope.outputIsOver(digPair.meterIndex, digital: true) },
+                    rightOver: { scope.outputIsOver(digPair.meterIndex, digital: true, offset: 1) },
+                    onClear: appState.clearMeters
+                )
+                .rackCardRounding(leading: index == 0,
+                                  trailing: index == digOutPairs.count - 1 && section != nil)
+            }
+        }
+    }
+
+    private var onUnit: String { section?.namesUnit == true ? " on \(unit.name)" : "" }
+
+    private func resetAlerts(_ content: some View) -> some View {
+        content
+            .alert("Reset All Output Trims\(onUnit)?", isPresented: $showResetAlert) {
+                Button("Cancel", role: .cancel) { }
+                Button("Reset All Trims", role: .destructive) {
+                    // Only the strips that were not already at 0.0 need a write;
+                    // the trim rides in byte[1] of the packed analog-IO-type
+                    // command, so the reset re-sends that command.
+                    let touched = OutputChannelLogic.resetTrims(&channels)
+                    saveChannelStates()
+                    for i in touched {
+                        Task { await writeOutputProperty(i, .analogIOType,
+                            value: .uint32(outputAnalogIOTypeWithTrim(i))) }
+                    }
+                }
+            } message: {
+                Text("All output trim values will be reset to 0.0 dB.")
+            }
+            .alert("Reset monitor settings\(onUnit)?",
+                   isPresented: Binding(get: { pendingResetScope != nil },
+                                        set: { if !$0 { pendingResetScope = nil } })) {
+                Button("Cancel", role: .cancel) { pendingResetScope = nil }
+                Button("Reset", role: .destructive) {
+                    let scope = pendingResetScope ?? .allButCalibration
+                    pendingResetScope = nil
+                    Task { await resetMonitorDefaults(scope: scope) }
+                }
+            } message: {
+                Text(resetMonitorMessage)
+            }
+    }
+
+    /// Reads and reloads that follow the unit, on the page or in a section.
+    private func updates(_ content: some View) -> some View {
+        content
+        .task(id: appState.viewReloadToken) {
+            initializeOutputChannels()
+            await loadSettings()
+            restoreSessionScrollPosition()
+        }
+        // Board detection is async and lands AFTER the first `.task` — without
+        // this the strip array keeps whatever count the pre-detection layout had.
+        .onChange(of: appState.cardLayoutToken) { _, _ in
+            scrollRestorationPending = true
+            initializeOutputChannels()
+            restoreSessionScrollPosition()
+        }
+    }
+
+    /// Two units' reads take turns (`SerialLoads`). Unit A's wait for the
+    /// hardware is not part of its turn, so unit B's do not wait for it.
+    private func loadSettings() async {
+        guard let section else {
+            await loadSPDIFMirrors()
+            return await loadMonitorState()
+        }
+        await section.loads.run { await loadSPDIFMirrors() }
+        if unit == .a, !(await hardwareIsReady()) { isMonitorLoading = false; return }
+        await section.loads.run { await loadMonitorState() }
+    }
+
     private var audioPage: some View {
-        VStack(spacing: 0) {
+        updates(resetAlerts(VStack(spacing: 0) {
             // Toolbar row — Show/Hide Trims, Reset Trims
             HStack {
                 // Both trim buttons are hidden only when no channel carries a
@@ -410,7 +651,11 @@ struct AudioOutputControlsView: View {
                 .symphonyOnly(appState.converterRoutingSurface)
 
                 Spacer()
-                if converterCount > 1 { ConverterLayoutPicker(display: appState.converterDisplay) }
+                if converterCount > 1 {
+                    UnitLayoutPicker(noun: "converters", isStacked: appState.converterDisplay.isStacked) {
+                        appState.converterDisplay.isStacked = $0
+                    }
+                }
             }
             .frame(height: PageToolbarRow.height)
             // Starts where the strip rack's outer edge does (the rack's .padding(.horizontal, 9)),
@@ -419,34 +664,6 @@ struct AudioOutputControlsView: View {
             .padding(.leading, 9)
             .padding(.trailing, 16)
             .padding(.vertical, 6)
-            .alert("Reset All Output Trims?", isPresented: $showResetAlert) {
-                Button("Cancel", role: .cancel) { }
-                Button("Reset All Trims", role: .destructive) {
-                    // Only the strips that were not already at 0.0 need a write;
-                    // the trim rides in byte[1] of the packed analog-IO-type
-                    // command, so the reset re-sends that command.
-                    let touched = OutputChannelLogic.resetTrims(&channels)
-                    saveChannelStates()
-                    for i in touched {
-                        Task { await writeOutputProperty(i, .analogIOType,
-                            value: .uint32(outputAnalogIOTypeWithTrim(i))) }
-                    }
-                }
-            } message: {
-                Text("All output trim values will be reset to 0.0 dB.")
-            }
-            .alert("Reset monitor settings?",
-                   isPresented: Binding(get: { pendingResetScope != nil },
-                                        set: { if !$0 { pendingResetScope = nil } })) {
-                Button("Cancel", role: .cancel) { pendingResetScope = nil }
-                Button("Reset", role: .destructive) {
-                    let scope = pendingResetScope ?? .allButCalibration
-                    pendingResetScope = nil
-                    Task { await resetMonitorDefaults(scope: scope) }
-                }
-            } message: {
-                Text(resetMonitorMessage)
-            }
 
             ScrollViewReader { scrollProxy in
             ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
@@ -454,133 +671,7 @@ struct AudioOutputControlsView: View {
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
                     : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
                 rack {
-                    // Analog output strips
-                    // Once for the page, not once a strip.
-                    let labels = outputChannelLabels
-                    let ranges = layout.converterLayout?.channelRanges(input: false) ?? []
-                    let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
-                    let foldIDs = ranges.map(\.foldID)
-                    let folds = converterFolds
-                    let foldedEnds = Set(zip(ranges, folds).filter(\.1).map(\.0.last))
-                    AnalogChannelStrips(indices: (0..<min(channels.count, analogOutputStripCount)).map(TrimStripID.init),
-                                        sectionFollows: true,
-                                        startsSection: { unitRanges[$0.strip + 1] != nil },
-                                        isFolded: { item in
-                                            unitRanges[item.strip + 1].map {
-                                                appState.converterDisplay.isFolded($0.foldID, page: foldIDs)
-                                            } ?? false
-                                        },
-                                        isStacked: isStacked,
-                                        openingOffset: rememberControlTabScrollPositions
-                                            ? appState.controlTabScrollOffset(for: .output) : 0,
-                                        stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
-                        if let range = unitRanges[item.strip + 1] {
-                            ConverterUnitLabelColumn(range: range, input: false,
-                                                     matchHeight: sectionHeight,
-                                                     // A folded one before it already leaves the gap.
-                                                     isFirst: isStacked || item.strip == 0 || foldedEnds.contains(range.first - 1),
-                                                     fold: converterFold(range, page: foldIDs))
-                        }
-                    } strip: { item in
-                        let i = item.strip
-                        OutputChannelStripView(
-                            channel: $channels[i],
-                            label: i < labels.count ? labels[i] : "Out \(i + 1)",
-                            appState: appState,
-                            unit: unit,
-                            meterIndex: i,
-                            showTrims: showTrims,
-                            onAnalogRefChange: { level in
-                                applyAnalogRefChange(i, level: level)
-                            },
-                            onDigitalRefChange: { level in
-                                applyDigitalRefChange(i, level: level)
-                            },
-                            onTrimChange: { _ in
-                                saveChannelStates()
-                                Task { await writeOutputProperty(i, .analogIOType,
-                                    value: .uint32(outputAnalogIOTypeWithTrim(i))) }
-                            },
-                            trimEntry: trimEntry(i),
-                            showZoneColoring: appState.showMeterZoneColoring
-                        )
-                        .background(GeometryReader { geo in
-                            Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
-                        })
-                        .id(TrimStripID(strip: i))
-                    }
-
-                    // Speaker / HP section — inline after analog strips, no header
-                    // Gate on !channels.isEmpty so monitor+digital don't flash before analog strips render.
-                    // No divider at a section boundary: none after the last
-                    // analog strip, none before the first digital pair
-                    // (owner, 2026-12-16, to try). Dividers stay between like
-                    // columns, and between the monitor and DIGITAL columns.
-                    // The monitor and DIGITAL columns share one outline, with
-                    // the usual divider between them (owner, 2026-12-17).
-                    if !channels.isEmpty {
-                        let digital = DigitalCoaxColumn(isInput: false, width: isStacked ? ChannelStripStandard.width : nil) {
-                            if layout.hasSPDIF(slot: 0) { spdifMirror1Dropdown }
-                            if layout.hasSPDIF(slot: 1) { spdifMirror2Dropdown }
-                        }
-                        if isStacked {
-                            // On the rows' grid: the converters' left column,
-                            // then the first strip (owner, 2026-12-22).
-                            HStack(alignment: .top, spacing: 0) {
-                                outputMonitorSection.rackSectionOutline(leadingGap: false)
-                                if hasDigitalIO { digital.rackSectionOutline(leadingGap: false) }
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .pinnedToPageEdge(true)
-                        } else {
-                            HStack(alignment: .top, spacing: 0) {
-                                outputMonitorSection
-                                if hasDigitalIO {
-                                    RackDivider(color: RackPalette.panelDivider)
-                                    digital.frame(height: sectionHeight, alignment: .top)
-                                }
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .rackSectionOutline(leadingGap: folds.last != true)
-                        }
-                    }
-
-                    // DIGITAL section — ADAT output pair meters
-                    if hasDigitalIO && !channels.isEmpty {
-
-                        // Digital output pair meters in board order. Each has
-                        // its divider before it, so a rack with no pairs does
-                        // not end in a line.
-                        let digOutPairs = digitalOutputPairs
-                        ForEach(Array(digOutPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 { RackDivider() }
-                            ADATStereoPairView(
-                                label: digPair.label,
-                                left: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex),
-                                         Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex)) },
-                                right: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex, offset: 1),
-                                          Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
-                                matchHeight: sectionHeight,
-                                alignOutputMeter: true,
-                                showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: { scope.outputIsOver(digPair.meterIndex, digital: true) },
-                                rightOver: { scope.outputIsOver(digPair.meterIndex, digital: true, offset: 1) },
-                                onClear: appState.clearMeters
-                            )
-                            .rackCardRounding(leading: index == 0,
-                                              trailing: index == digOutPairs.count - 1 && appState.port2ConverterSection != nil)
-                        }
-                    }
-                    if let section = appState.port2ConverterSection {
-                        Port2ConverterSectionView(
-                            section: section,
-                            direction: .output,
-                            display: appState.converterDisplay,
-                            levels: { appState.port2ConverterOutputMeterLevels },
-                            matchHeight: sectionHeight,
-                            showZoneColoring: appState.showMeterZoneColoring,
-                            onClear: appState.clearMeters)
-                    }
+                    rackColumns
                 }
                 .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
                 .channelRack(isStacked: isStacked)
@@ -623,7 +714,7 @@ struct AudioOutputControlsView: View {
             // Tab can move editing to a strip that is scrolled out of view;
             // bring it in by the smallest amount (no move when already visible).
             .onChange(of: editingTrim) { _, strip in
-                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip)) }
+                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
             }
             }
 
@@ -655,20 +746,7 @@ struct AudioOutputControlsView: View {
             scrollRestorationGeneration += 1
             scrollObservationEnabled = false
             scrollRestorationPending = true
-        }
-        .task(id: appState.viewReloadToken) {
-            initializeOutputChannels()
-            await loadSPDIFMirrors()
-            await loadMonitorState()
-            restoreSessionScrollPosition()
-        }
-        // Board detection is async and lands AFTER the first `.task` — without
-        // this the strip array keeps whatever count the pre-detection layout had.
-        .onChange(of: appState.cardLayoutToken) { _, _ in
-            scrollRestorationPending = true
-            initializeOutputChannels()
-            restoreSessionScrollPosition()
-        }
+        }))
     }
 
     private var resetMonitorMessage: String {
@@ -1281,7 +1359,7 @@ struct AudioOutputControlsView: View {
                                     PropertyAddress(selector: .spdifMirrorID, scope: .output),
                                     value: .uint32(optVal)
                                 )
-                                appState.markSetupEdited(.outputChannelSettings)
+                                appState.markSetupEdited(.outputChannelSettings, unit: unit)
                                 appState.saveDigitalSetting(.spdifMirrorID, slot: 0, value: optVal, for: target)
                             } catch {
                                 print("[Maestro] SPDIF Mirror 1-2 write failed: \(error)")
@@ -1321,7 +1399,7 @@ struct AudioOutputControlsView: View {
                                     PropertyAddress(selector: .spdifMirrorID, scope: .output, element: 1),
                                     value: .uint32(optVal)
                                 )
-                                appState.markSetupEdited(.outputChannelSettings)
+                                appState.markSetupEdited(.outputChannelSettings, unit: unit)
                                 appState.saveDigitalSetting(.spdifMirrorID, slot: 1, value: optVal, for: target)
                             } catch {
                                 print("[Maestro] SPDIF Mirror 3-4 write failed: \(error)")
@@ -1442,7 +1520,7 @@ struct AudioOutputControlsView: View {
         // take it, so neither save nor show it.
         guard !appState.hardwareWritesSuspended else { return initializeOutputChannels() }
         scope.channelStore.save(channels, for: ChannelStateStore.outputKey)
-        appState.markSetupEdited(.outputChannelSettings)
+        appState.markSetupEdited(.outputChannelSettings, unit: unit)
     }
 
     private func loadSPDIFMirrors() async {
@@ -1464,6 +1542,15 @@ struct AudioOutputControlsView: View {
         }
     }
 
+    private func hardwareIsReady() async -> Bool {
+        let deadline = Date().addingTimeInterval(30)
+        while !appState.isHardwareInitialized {
+            if Date() > deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return true
+    }
+
     private func loadMonitorState() async {
         defer { isMonitorLoading = false }
         if monitorTarget.unit == .b {
@@ -1471,11 +1558,7 @@ struct AudioOutputControlsView: View {
             return
         }
         guard monitorTarget.device != nil else { return }
-        let deadline = Date().addingTimeInterval(30)
-        while !appState.isHardwareInitialized {
-            if Date() > deadline { return }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+        guard await hardwareIsReady() else { return }
         // In Line mode the unit answers a speaker level or mute read with 0
         // (full level, unmuted) whatever the speakers are set to: that is not
         // their level and must never be shown or stepped from. The original

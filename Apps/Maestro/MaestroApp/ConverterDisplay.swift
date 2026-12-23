@@ -9,18 +9,31 @@ import SwiftUI
 @Observable final class ConverterDisplay {
     static let key = "foldedConverters"
     static let stackedKey = "stackedConverters"
+    static let unitsStackedKey = "stackedUnits"
 
     @ObservationIgnored private let defaults: UserDefaults
     private var folded: Set<String>
     /// Where a Shift-click's range starts: the last one clicked.
     @ObservationIgnored private var lastClicked: String?
-    /// One converter per row. For converters alone, not behind a Symphony I/O.
+    /// One converter per row, for converters alone (`unitsAreStacked` is for
+    /// pages with a Symphony I/O).
     var isStacked: Bool { didSet { defaults.set(isStacked, forKey: Self.stackedKey) } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         folded = Set(defaults.stringArray(forKey: Self.key) ?? [])
         isStacked = defaults.bool(forKey: Self.stackedKey)
+        unitsStacked = defaults.object(forKey: Self.unitsStackedKey) as? Bool
+    }
+
+    /// The same choice for a page with a Symphony I/O on it. Until one is
+    /// made, two Symphony I/Os are stacked, so that both are in view, and
+    /// converters stay beside theirs, as before.
+    private var unitsStacked: Bool?
+    func unitsAreStacked(symphonies: Int) -> Bool { unitsStacked ?? (symphonies > 1) }
+    func stackUnits(_ stacked: Bool) {
+        unitsStacked = stacked
+        defaults.set(stacked, forKey: Self.unitsStackedKey)
     }
 
     /// A converter by its place in the chain and its model, so another model
@@ -73,33 +86,43 @@ extension ConverterSystem.UnitChannelRange {
 }
 
 extension AppState {
-    struct FoldableConverter: Equatable {
+    struct FoldableUnit: Equatable {
         let id: String
         let title: String
     }
 
-    /// The converters that can be folded on the Input or Output page, in the
-    /// page's order: those connected alone, or those behind a Symphony I/O.
+    /// The units that can be folded on the Input or Output page, in the page's
+    /// order: Symphony I/Os and the converters behind one, or converters alone.
     /// Empty with fewer than two, where there is nothing to choose between.
-    func foldableConverters(input: Bool) -> [FoldableConverter] {
+    func foldableUnits(input: Bool) -> [FoldableUnit] {
         guard !isControlOnlyUnit else { return [] }
-        let all: [FoldableConverter]
+        let all: [FoldableUnit]
         if let system = unitCardLayout.converterLayout {
             all = system.channelRanges(input: input).map {
-                FoldableConverter(id: $0.foldID, title: "Unit \($0.prefix) (\($0.unit.modelName))")
+                FoldableUnit(id: $0.foldID, title: "Unit \($0.prefix) (\($0.unit.modelName))")
             }
-        } else if let section = port2ConverterSection {
-            all = Set((input ? section.inputs : section.outputs).map(\.unitIndex)).sorted().map { unit in
-                let model = section.model(unit)
-                return FoldableConverter(id: section.foldID(unit), title: "Unit \(section.letter(unit)) (\(model))")
+        } else {
+            let converters = port2ConverterSection
+            all = rackSections(input: input).map { section in
+                switch section {
+                case .symphony(let unit):
+                    return FoldableUnit(id: Self.foldID(unit), title: "\(unit.name) (Symphony I/O)")
+                case .converter(let index):
+                    return FoldableUnit(id: converters?.foldID(index) ?? "",
+                                        title: "Unit \(converters?.letter(index) ?? "?") (\(converters?.model(index) ?? "Converter"))")
+                }
             }
-        } else { all = [] }
+        }
         return all.count > 1 ? all : []
     }
 
-    /// Whether they can also be stacked: not behind a Symphony I/O.
-    func canStackConverters(input: Bool) -> Bool {
-        unitCardLayout.converterLayout != nil && !foldableConverters(input: input).isEmpty
+    /// Whether the units on the page are one above the other, and the switch.
+    func unitsAreStacked(input: Bool) -> Bool {
+        showsUnitRack(input: input) ? converterDisplay.unitsAreStacked(symphonies: shownSymphonyUnits.count)
+            : converterDisplay.isStacked
+    }
+    func stackUnits(_ stacked: Bool, input: Bool) {
+        if showsUnitRack(input: input) { converterDisplay.stackUnits(stacked) } else { converterDisplay.isStacked = stacked }
     }
 }
 
@@ -109,28 +132,28 @@ extension Port2ConverterSection {
     func foldID(_ unit: Int) -> String { ConverterDisplay.id(port: 2, position: unit + 1, model: model(unit)) }
 }
 
-/// View menu items for several converters. They are there only when the page
-/// shown has converters to fold (owner, 2026-12-22).
+/// View menu items for several units. They are there only when the page shown
+/// has units to fold (owner, 2026-12-22).
 struct ConverterCommands: View {
     let appState: AppState
 
     var body: some View {
         let area = appState.selectedArea, input = area == .input
-        let converters = area == .input || area == .output ? appState.foldableConverters(input: input) : []
-        if !converters.isEmpty {
-            let display = appState.converterDisplay, page = converters.map(\.id)
+        let units = area == .input || area == .output ? appState.foldableUnits(input: input) : []
+        if !units.isEmpty {
+            let display = appState.converterDisplay, page = units.map(\.id)
+            let noun = appState.showsUnitRack(input: input) ? "Units" : "Converters"
+            let stacked = appState.unitsAreStacked(input: input)
             Divider()
-            if appState.canStackConverters(input: input) {
-                Button(display.isStacked ? "Show Converters Side by Side" : "Stack Converters") { display.isStacked.toggle() }
-                    .keyboardShortcut("l", modifiers: [.command, .option])
-            }
+            Button(stacked ? "Show \(noun) Side by Side" : "Stack \(noun)") { appState.stackUnits(!stacked, input: input) }
+                .keyboardShortcut("l", modifiers: [.command, .option])
             let anyOpen = page.contains { !display.isFolded($0, page: page) }
-            Button(anyOpen ? "Fold All Converters" : "Unfold All Converters") { display.setAll(page, folded: anyOpen) }
+            Button(anyOpen ? "Fold All \(noun)" : "Unfold All \(noun)") { display.setAll(page, folded: anyOpen) }
                 .keyboardShortcut("0", modifiers: [.command, .option])
             // The first nine, one for each digit.
-            ForEach(Array(converters.prefix(9).enumerated()), id: \.element.id) { index, converter in
-                Button((display.isFolded(converter.id, page: page) ? "Unfold " : "Fold ") + converter.title) {
-                    display.toggle(converter.id, page: page, all: false)
+            ForEach(Array(units.prefix(9).enumerated()), id: \.element.id) { index, unit in
+                Button((display.isFolded(unit.id, page: page) ? "Unfold " : "Fold ") + unit.title) {
+                    display.toggle(unit.id, page: page, all: false)
                 }
                 .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.command, .option])
             }
@@ -145,6 +168,8 @@ struct ConverterFold {
     let shortcut: Int?
     /// One converter per row, where a folded one is a single line.
     var isStacked = false
+    /// What the help calls it.
+    var noun = "converter"
     /// A click on the title, with the modifier keys held.
     let click: @MainActor (NSEvent.ModifierFlags) -> Void
     /// Its channels' levels, in order.
@@ -155,7 +180,7 @@ struct ConverterFold {
 
     @MainActor init?(id: String, page: [String], display: ConverterDisplay, levels: [LevelReading],
                      isOver: @escaping @MainActor () -> Bool = { false }, onClear: (() -> Void)?,
-                     showZoneColoring: Bool, isStacked: Bool = false) {
+                     showZoneColoring: Bool, isStacked: Bool = false, noun: String = "converter") {
         guard page.count > 1 else { return nil }
         isFolded = display.isFolded(id, page: page)
         shortcut = page.firstIndex(of: id).map { $0 + 1 }.flatMap { $0 < 10 ? $0 : nil }
@@ -165,6 +190,7 @@ struct ConverterFold {
         self.onClear = onClear
         self.showZoneColoring = showZoneColoring
         self.isStacked = isStacked
+        self.noun = noun
     }
 }
 
@@ -194,9 +220,9 @@ struct ConverterFoldTitle: View {
         .buttonStyle(.plain)
         .accessibilityLabel(title)
         .accessibilityValue(fold.isFolded ? "Folded" : "Unfolded")
-        .maestroHelp((fold.isFolded ? "Show this converter's channels." : "Hide this converter's channels. Its audio keeps playing.")
+        .maestroHelp((fold.isFolded ? "Show this \(fold.noun)'s channels." : "Hide this \(fold.noun)'s channels. Its audio keeps playing.")
                      + (fold.shortcut.map { " Shortcut: ⌥⌘\($0)." } ?? "")
-                     + " Option-click for every converter on this page (⌥⌘0). Shift-click for all from the last one you clicked. Command-click to show only this one.")
+                     + " Option-click for every \(fold.noun) on this page (⌥⌘0). Shift-click for all from the last one you clicked. Command-click to show only this one.")
     }
 }
 
@@ -206,16 +232,28 @@ struct ConverterFoldTitle: View {
 struct ConverterFoldedMeters: View {
     let fold: ConverterFold
 
-    private var style: MeterLadderStyle {
-        MeterLadderStyle(rangeDB: 48, segmentCount: fold.isStacked ? 12 : 24, width: ChannelStripStandard.meterBarWidth / 2,
+    /// Sixteen to a row in a panel, which is as wide as that; a Symphony I/O's
+    /// thirty-two take two rows there. One row in a stacked unit's line.
+    private var rows: [ArraySlice<LevelReading>] {
+        guard !fold.isStacked else { return [fold.levels[...]] }
+        return stride(from: 0, to: fold.levels.count, by: 16).map { fold.levels[$0..<min($0 + 16, fold.levels.count)] }
+    }
+
+    private func style(_ rows: Int) -> MeterLadderStyle {
+        MeterLadderStyle(rangeDB: 48, segmentCount: fold.isStacked || rows > 1 ? 12 : 24, width: ChannelStripStandard.meterBarWidth / 2,
                          segmentHeight: 3.5, segmentGap: 0.5, showZoneColoring: fold.showZoneColoring)
     }
 
     var body: some View {
-        HStack(spacing: 1.5) {
-            ForEach(Array(fold.levels.enumerated()), id: \.offset) { _, read in
-                MeterLadder(read: read, style: style)
-                    .frame(width: style.width, height: style.height)
+        let rows = rows, style = style(rows.count)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 1.5) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, read in
+                        MeterLadder(read: read, style: style)
+                            .frame(width: style.width, height: style.height)
+                    }
+                }
             }
         }
         .accessibilityHidden(true)
@@ -237,20 +275,22 @@ struct ConverterOverBadge: View {
                     .background(RoundedRectangle(cornerRadius: 3).fill(RackPalette.meterClip))
             }
             .buttonStyle(.plain)
-            .maestroHelp("Over on one of this converter's channels — click to clear meters")
+            .maestroHelp("Over on one of this \(fold.noun)'s channels — click to clear meters")
         }
     }
 }
 
-/// Side by side or one converter per row, above the strips.
-struct ConverterLayoutPicker: View {
-    let display: ConverterDisplay
+/// Side by side or one unit per row, above the strips.
+struct UnitLayoutPicker: View {
+    var noun = "units"
+    let isStacked: Bool
+    let stack: @MainActor (Bool) -> Void
 
     var body: some View {
         // Grey, as Mix 1/Mix 2 (owner, 2026-12-16).
-        QuietSegmentedPicker(title: "Converters", labels: ["Side by Side", "Stacked"], selection: Binding(
-            get: { display.isStacked ? 1 : 0 }, set: { display.isStacked = $0 == 1 }))
-        .maestroHelp("Show the converters side by side, or one above the other. This changes only the Input and Output pages. Shortcut: ⌥⌘L.")
+        QuietSegmentedPicker(title: noun.capitalized, labels: ["Side by Side", "Stacked"], selection: Binding(
+            get: { isStacked ? 1 : 0 }, set: { stack($0 == 1) }))
+        .maestroHelp("Show the \(noun) side by side, or one above the other. This changes only the Input and Output pages. Shortcut: ⌥⌘L.")
     }
 }
 

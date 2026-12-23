@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.3 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+With two Symphony I/Os, the Input and Output pages now show both at once. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.2 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's new
+
+- **Two Symphony I/Os together on the Input and Output pages.** Each unit has its own panel, strips and controls, so you see both units' meters at the same time. Before, a switch showed one unit or the other. Choose **Stacked** (one unit per row, how two units open) or **Side by Side** (one long row) above the strips.
+- **Fold and stack a Symphony I/O like a converter.** This works with two Symphony I/Os, and with one Symphony I/O and up to four converters. Click the triangle beside a unit's name to fold it away; it keeps its small meters. The clicks with Option, Shift and Command, and the shortcuts ⌥⌘1, ⌥⌘2 and so on, ⌥⌘0 and ⌥⌘L, now cover every unit on the page.
+
+### What's changed
+
+- With two Symphony I/Os, **Show Trims** covers both units, and **Reset Trims** and **Reset Defaults** ask which one. Input Routing and Device Settings still show one unit at a time.
+- With one Symphony I/O, or with only converters, the pages are the same as in 1.0.2.
+
+### What's fixed
+
+- **With two Symphony I/Os, the second unit's Input strips could show Over when the first unit clipped.** Each unit now shows its own.
+
 ## 1.0.2 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

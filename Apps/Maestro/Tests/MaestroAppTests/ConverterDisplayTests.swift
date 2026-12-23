@@ -158,9 +158,11 @@ struct ConverterDisplayTests {
         func text(_ shortcuts: HelpShortcuts) -> String { String(describing: shortcuts.blocks) }
         let symphony = text(HelpShortcuts())
         #expect(symphony.contains("⇧⌘T") && symphony.contains("⇧⌘M") && !symphony.contains("⌥⌘"))
-        let converters = text(HelpShortcuts(hasTrims: false, foldsConverters: true, stacksConverters: true))
+        let converters = text(HelpShortcuts(hasTrims: false, foldsUnits: true))
         #expect(converters.contains("⌥⌘0") && converters.contains("⌥⌘L") && !converters.contains("⇧⌘T"))
-        #expect(!text(HelpShortcuts(foldsConverters: true)).contains("⌥⌘L"))
+        #expect(converters.contains("first converter") && converters.contains("the converters between"))
+        let units = text(HelpShortcuts(foldsUnits: true, unitNoun: "unit"))
+        #expect(units.contains("first unit") && units.contains("the units between") && units.contains("⇧⌘T"))
         #expect(!text(HelpShortcuts(isControlOnly: true, hasTrims: false)).contains("Mix 1"))
     }
 }

@@ -278,7 +278,7 @@ struct SettingsPagesTests {
     @Test("The Unit A / Unit B picker help names Device Settings, never App Settings")
     func unitPickerPages() {
         let text = SecondUnitHelp.lines.joined(separator: " ")
-        #expect(text.contains("Input, Output, Input Routing and Device Settings show a **Unit A / Unit B** picker"))
+        #expect(text.contains("Input Routing and Device Settings show a **Unit A / Unit B** picker"))
         #expect(!text.contains("App Settings"))
     }
 

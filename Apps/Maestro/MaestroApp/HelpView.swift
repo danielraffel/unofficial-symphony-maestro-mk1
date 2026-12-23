@@ -33,8 +33,8 @@ struct HelpView: View {
             pages: NavigationArea.visible(forControlOnly: appState.isControlOnlyUnit).map(\.rawValue),
             isControlOnly: appState.isControlOnlyUnit,
             hasTrims: !appState.isControlOnlyUnit && !appState.converterRoutingSurface,
-            foldsConverters: pages.contains { !appState.foldableConverters(input: $0).isEmpty },
-            stacksConverters: pages.contains { appState.canStackConverters(input: $0) },
+            foldsUnits: pages.contains { !appState.foldableUnits(input: $0).isEmpty },
+            unitNoun: pages.contains { appState.showsUnitRack(input: $0) } ? "unit" : "converter",
             hasMeters: !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true)
     }
 
@@ -297,8 +297,9 @@ struct HelpShortcuts {
     var pages = NavigationArea.visible(forControlOnly: false).map(\.rawValue)
     var isControlOnly = false
     var hasTrims = true
-    var foldsConverters = false
-    var stacksConverters = false
+    var foldsUnits = false
+    /// "converter" when there are only converters.
+    var unitNoun = "converter"
     var hasMeters = true
 
     var blocks: [HelpBlock] {
@@ -311,11 +312,11 @@ struct HelpShortcuts {
             list.append(.bullet("⌘A and ⇧⌘A", "on Mixer, select every strip and select none."))
         }
         if hasTrims { list.append(.bullet("⇧⌘T", "on Input and Output, shows or hides the trims.")) }
-        if foldsConverters {
-            list.append(.bullet("⌥⌘1, ⌥⌘2 and so on", "on Input and Output, fold or unfold the first converter on the page, the second, and so on."))
+        if foldsUnits {
+            list.append(.bullet("⌥⌘1, ⌥⌘2 and so on", "on Input and Output, fold or unfold the first \(unitNoun) on the page, the second, and so on."))
             list.append(.bullet("⌥⌘0", "folds or unfolds all of them."))
+            list.append(.bullet("⌥⌘L", "switches the \(unitNoun)s between Side by Side and Stacked."))
         }
-        if stacksConverters { list.append(.bullet("⌥⌘L", "switches the converters between Side by Side and Stacked.")) }
         if hasMeters { list.append(.bullet("⌘K", "clears the meters' peaks and Over lights.")) }
         list.append(.bullet("⌘R", "looks for the Symphony again (Rescan)."))
         if !isControlOnly { list.append(.bullet("⌘S and ⌘O", "save your setup and open a preset.")) }
@@ -709,7 +710,7 @@ extension HelpSection {
                 .text("**Device Type.** A DD-16X and an AD-16X or DA-16X in Advanced Routing answer the same way, and so do the Rosetta 800 and Rosetta 200. For those units **Device Settings › Info** has a **Device Type** menu, named with the unit's port and unit number: choose the unit you have. Maestro remembers it for that unit's place on the cable."),
                 .text("**Clock and firmware.** With converters, **Device Settings › Clock** offers **Internal** and **External**. Each unit needs X-Symphony firmware 2.7 or later; **Device Settings › Info** says so if one is older."),
                 .text("**Routing.** As in Apogee's software, the ThunderBridge or PCIe card routes the converters, both ways. **Output Routing** sends any DAW output pair or mixer to any converter output pair, and **Input Routing** picks which converter inputs each DAW input pair records. Both start on the default placement: DAW channel 1 is the first unit's channel 1, and so on through the chain, with port 2's units included while 64 channels run. **Reset Routing**, on either page, puts both pages back on that default. Maestro remembers your routes for this chain of units and puts them back when you connect; a different chain starts from the default. Routing presets are kept per chain too."),
-                .text("**Showing several converters.** With two or more converters, click the triangle beside a converter's name on the **Input** or **Output** page to fold it away; it still shows small meters. Option-click, or ⌥⌘0, folds or unfolds all of them. Shift-click does the same for every one from the last you clicked to this one. Command-click shows only that converter; do it again to show them all. Without a Symphony I/O, you can also choose **Side by Side** or **Stacked** above the strips (⌥⌘L). This changes only what the two pages show, not audio or routing."),
+                .text("**Showing several converters.** With two or more converters, click the triangle beside a converter's name on the **Input** or **Output** page to fold it away; it still shows small meters. Option-click, or ⌥⌘0, folds or unfolds all of them. Shift-click does the same for every one from the last you clicked to this one. Command-click shows only that converter; do it again to show them all. Choose **Side by Side** or **Stacked** (one unit per row) above the strips, or press ⌥⌘L. With a Symphony I/O on port 1, it folds and stacks with its converters in the same way. This changes only what the two pages show, not audio or routing."),
                 .text("**Controls.** With only converters connected, the Symphony I/O settings are not shown: the per-channel reference levels, Soft Limit and trims, the headphone knobs and the speaker-only buttons. These converters have no speaker or headphone outputs. Levels and the converter's own routing mode are set on its front panel. With a Symphony I/O on port 1 and converters on port 2, while **64 channels** is chosen **Device Settings › Info** lists the converters as **Port 2 Unit 1**, **Port 2 Unit 2** and so on."),
                 .text("**Volume.** The speaker knob, called **Volume** on the Output page, and the Mac's volume and mute keys turn **Mixer 1** up and down and mute it. As in Apogee's software, no mixer is routed to the converters by default (every DAW output goes straight to its converter output), so route **Mixer 1** to an output pair in **Output Routing** for these to have something to control; outputs routed directly do not follow it. The Master fader in the Mixer is separate. To stop the keys from doing this, choose **None** under **Device Settings › Volume Keys › Audio Output**. This level control is our own addition; Apogee's software had none for converters."),
                 .text("Maestro does not send Symphony I/O settings to a converter on its own. The optical format, S/PDIF coax and per-card clock settings belong to the Symphony I/O's option cards, so they do not apply to these converters, as in Apogee's original software."),

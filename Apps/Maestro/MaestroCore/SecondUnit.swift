@@ -165,9 +165,12 @@ public enum SecondUnitHelp {
             + "Connect the units' Loop Sync BNC connectors (Out to In, and back). You can choose either unit "
             + "as master and set its clock source on that unit's page. With Use Loop Sync off, unit B uses "
             + "Word Clock and unit A's Loop Sync output is off.",
-        "**In Maestro.** Once 64 channels run and the driver has set up the second unit, Input, Output, "
-            + "Input Routing and Device Settings show a **Unit A / Unit B** picker at the top; each page then "
-            + "shows and sets the chosen unit. The Mixer shows both units' inputs, the second unit's after the "
+        "**In Maestro.** Once 64 channels run and the driver has set up the second unit, Input and Output show "
+            + "both units, each with its own panel, strips and controls. Choose **Stacked** (one unit per row) or "
+            + "**Side by Side** above the strips, or press ⌥⌘L. Click the triangle beside a unit's name, or press "
+            + "⌥⌘1 or ⌥⌘2, to fold it away; it keeps its small meters. **Reset Trims** and **Reset Defaults** ask "
+            + "which unit. Input Routing and Device Settings show a **Unit A / Unit B** picker at the top; each page "
+            + "then shows and sets the chosen unit. The Mixer shows both units' inputs, the second unit's after the "
             + "first's and named with its prefix letter. Output Routing has no picker: it is one grid for the "
             + "card, with the first unit's outputs and then the second unit's, each block headed by its unit, "
             + "and any software output pair or mixer can go to any output on either unit (scroll sideways to "
@@ -192,11 +195,11 @@ public enum UnitPicker {
         return true
     }
 
-    /// The pages that belong to one unit and follow the picker. The Mixer and
-    /// Output Routing are the card's and show both units at once. Input
-    /// Routing edits the chosen unit's own P2P table.
+    /// The pages that belong to one unit and follow the picker. Input, Output,
+    /// the Mixer and Output Routing show both units at once. Input Routing
+    /// edits the chosen unit's own P2P table.
     public static func isPerUnit(page: String) -> Bool {
-        ["Input", "Output", "Input Routing", "Device Settings"].contains(page)
+        ["Input Routing", "Device Settings"].contains(page)
     }
 
     /// The picker's segment label: the unit and its prefix letter.

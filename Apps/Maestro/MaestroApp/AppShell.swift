@@ -742,9 +742,9 @@ struct DetailView: View {
     @Environment(AppState.self) private var appState
     let area: NavigationArea
 
-    /// Input, Output, Input Routing and Device Settings belong to one unit:
-    /// with a second Symphony I/O on port 2 they follow the unit picker, and
-    /// are rebuilt when it changes.
+    /// Input Routing and Device Settings belong to one unit: with a second
+    /// Symphony I/O on port 2 they follow the unit picker, and are rebuilt
+    /// when it changes. Input and Output show both units.
     private var isPerUnit: Bool { UnitPicker.isPerUnit(page: area.rawValue) }
 
     /// Every page but App Settings writes the unit. While hardware writes are
@@ -782,19 +782,16 @@ struct DetailView: View {
             && slot2.source.isTrustworthy && slot2.card == .none
     }
 
-    private func hasNoIOCards(on unit: DeviceUnit) -> Bool {
-        let slot1: BoardTypeReading
-        let slot2: BoardTypeReading
-        if unit == .b, let second = appState.unitB {
-            slot1 = BoardTypeReading(card: second.slot1, source: appState.unitBBoardSource(slot: 0))
-            slot2 = BoardTypeReading(card: second.slot2, source: appState.unitBBoardSource(slot: 1))
-        } else {
-            slot1 = appState.primaryBoardReading
-            slot2 = appState.secondaryBoardReading
-        }
-        return Self.showsNoIOCards(mode: appState.connectionMode,
-                                   hasConverter: unit == .a && appState.converterRoutingSurface,
-                                   slot1: slot1, slot2: slot2)
+    /// A page with several units says so for each (`UnitRackPage`).
+    private func pageHasNoIOCards(input: Bool) -> Bool {
+        !appState.isControlOnlyUnit && !appState.showsUnitRack(input: input)
+            && appState.hasNoIOCards(on: appState.activeUnit)
+    }
+
+    /// Made anew for another unit's saved settings; with several units on the
+    /// page, each one's section is instead.
+    private func pageScope(input: Bool) -> PreferenceViewScope? {
+        appState.showsUnitRack(input: input) ? nil : appState.preferenceViewScope(for: appState.activeUnit)
     }
 
     static func destination(for area: NavigationArea, state: AppState) -> NavigationArea {
@@ -803,16 +800,16 @@ struct DetailView: View {
 
     @ViewBuilder private var page: some View {
         switch Self.destination(for: area, state: appState) {
-        case .input where !appState.isControlOnlyUnit && hasNoIOCards(on: appState.activeUnit),
-             .output where !appState.isControlOnlyUnit && hasNoIOCards(on: appState.activeUnit),
-             .mixer where hasNoIOCards(on: .a) && (!appState.unitBOnCard || hasNoIOCards(on: .b)):
+        case .input where pageHasNoIOCards(input: true),
+             .output where pageHasNoIOCards(input: false),
+             .mixer where appState.hasNoIOCards(on: .a) && (!appState.unitBOnCard || appState.hasNoIOCards(on: .b)):
             Text("No I/O cards detected.")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .input:          InputControlsView(appState: appState)
-            .id(appState.preferenceViewScope(for: appState.activeUnit))
+            .id(pageScope(input: true))
         case .output:         OutputControlsView(appState: appState)
-            .id(appState.preferenceViewScope(for: appState.activeUnit))
+            .id(pageScope(input: false))
         case .mixer:          MixerView(appState: appState)
             .id(appState.mixerViewScopes)
         case .inputRouting:   InputRoutingView(appState: appState)

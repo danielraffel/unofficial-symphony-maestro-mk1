@@ -1372,6 +1372,8 @@ struct LevelReadoutEntry<ID: Hashable> {
 struct TrimStripID: Hashable, Identifiable {
     var id: Int { strip }
     let strip: Int
+    /// Two Symphony I/Os can be on one page, each with a strip 1.
+    var unit: DeviceUnit = .a
 }
 
 /// Compact legacy-style dB readout. It is display-only until clicked, then
@@ -1541,16 +1543,18 @@ enum StripBuildOrder {
     static let interval = 20
 
     /// The build step of each strip that waits; one that is absent is built at once.
-    @MainActor static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat) -> [ID: Int] {
+    @MainActor static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat, deferAbove: Int = deferAbove) -> [ID: Int] {
         let width = (NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.width ?? 1440
-        return steps(ids, openingOffset: openingOffset, viewportWidth: width)
+        return steps(ids, openingOffset: openingOffset, viewportWidth: width, deferAbove: deferAbove)
     }
 
-    static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat, viewportWidth: CGFloat) -> [ID: Int] {
+    /// `openingOffset` is negative for strips that start right of the page's edge.
+    static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat, viewportWidth: CGFloat,
+                                    deferAbove: Int = deferAbove) -> [ID: Int] {
         guard ids.count > deferAbove else { return [:] }
         // Unit labels and dividers push strips right, so the first one in view
         // can be a few before this.
-        let last = min(ids.count, Int(((openingOffset + viewportWidth) / stripWidth).rounded(.up)))
+        let last = min(ids.count, max(0, Int(((openingOffset + viewportWidth) / stripWidth).rounded(.up))))
         let first = max(0, min(Int(openingOffset / stripWidth) - 5, last - 1))
         let waiting = Array(ids[last...]) + ids[..<first].reversed()
         return Dictionary(uniqueKeysWithValues: waiting.enumerated().map { ($1, $0 / batch + 1) })
@@ -1584,12 +1588,13 @@ enum StripBuildOrder {
         private var stacked = false
 
         /// `rows` when each converter has its own row.
-        func steps(_ ids: [ID], openingOffset: CGFloat, rows: [[ID]]? = nil) -> [ID: Int] {
+        func steps(_ ids: [ID], openingOffset: CGFloat, rows: [[ID]]? = nil,
+                   deferAbove: Int = StripBuildOrder.deferAbove) -> [ID: Int] {
             // Changing the layout makes every strip anew.
             if stacked != (rows != nil) { known = [:]; stacked = rows != nil }
             return steps(ids) {
                 if let rows { return StripBuildOrder.steps(rows: rows, openingOffset: openingOffset) }
-                return StripBuildOrder.steps(ids, openingOffset: openingOffset)
+                return StripBuildOrder.steps(ids, openingOffset: openingOffset, deferAbove: deferAbove)
             }
         }
 
@@ -1650,6 +1655,8 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     var isStacked = false
     /// Where the page opens scrolled to; those strips are built first.
     var openingOffset: CGFloat = 0
+    /// Up to this many strips are built at once: fewer beside another unit's.
+    var deferAbove = StripBuildOrder.deferAbove
     /// The measured height of the strips built first.
     var stripHeight: CGFloat?
     @ViewBuilder var before: (Item) -> Before
@@ -1660,7 +1667,8 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
         let starts = Set(indices.filter(startsSection).map(\.id))
         let hidden = foldedStrips(starts)
         let shown = indices.map(\.id).filter { !hidden.contains($0) }
-        let steps = order.steps(shown, openingOffset: openingOffset, rows: isStacked ? rows(starts, hidden) : nil)
+        let steps = order.steps(shown, openingOffset: openingOffset, rows: isStacked ? rows(starts, hidden) : nil,
+                                deferAbove: deferAbove)
         if isStacked { stack(starts, hidden, steps) } else { line(starts, hidden, steps) }
     }
 

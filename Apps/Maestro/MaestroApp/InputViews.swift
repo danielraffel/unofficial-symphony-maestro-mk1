@@ -58,16 +58,20 @@ struct InputControlsView: View {
             ControlOnlyRack(page: page, area: .input)
                 .id(page.unit.token)
                 .navigationTitle("Input")
+        } else if appState.showsUnitRack(input: true) {
+            UnitRackPage(appState: appState, input: true)
         } else {
             AudioInputControlsView(appState: appState, unit: appState.activeUnit)
         }
     }
 }
 
-private struct AudioInputControlsView: View {
+struct AudioInputControlsView: View {
     private let appState: AppState
     /// The Symphony I/O this page shows and sets, fixed for the page's life.
     private let unit: DeviceUnit
+    /// Set when it is one unit's part of a page with others (`UnitRackPage`).
+    private let section: SymphonyRackSection?
     private var scope: UnitScope { appState.scope(unit) }
     @State private var loadedScope: PreferenceViewScope
     private var canEditPreferences: Bool {
@@ -132,8 +136,9 @@ private struct AudioInputControlsView: View {
     @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
-    init(appState: AppState, unit: DeviceUnit) {
+    init(appState: AppState, unit: DeviceUnit, section: SymphonyRackSection? = nil) {
         self.appState = appState
+        self.section = section
         self.unit = unit
         let scope = appState.scope(unit)
         _loadedScope = State(initialValue: scope.preferenceScope)
@@ -277,7 +282,328 @@ private struct AudioInputControlsView: View {
     private var hasDigitalIO: Bool { layout.showsDigitalSection(isInput: true) }
 
     var body: some View {
-        VStack(spacing: 0) {
+        if let section { sectionBody(section) } else { audioPage }
+    }
+
+    /// In a section, a DIGITAL or monitor panel with no analog strips before it
+    /// comes right after the unit's own panel, which leaves the gap.
+    private var followsUnitPanel: Bool { section != nil && min(channels.count, analogInputStripCount) == 0 }
+
+    /// The unit's folded meters: its analog channels, then its digital ones.
+    private func unitFold(_ section: SymphonyRackSection) -> ConverterFold? {
+        let state = appState, scope = scope
+        let strips = min(channels.count, analogInputStripCount), pairs = digitalInputPairs.map(\.meterIndex)
+        let analog: [LevelReading] = (0..<strips).map { strip in { (Self.meterLevel(scope.inputMeterLevels, strip), -60) } }
+        let digital: [LevelReading] = pairs.flatMap { pair -> [LevelReading] in
+            [{ (Self.meterLevel(scope.digitalInputMeterLevels, pair), -60) },
+             { (Self.meterLevel(scope.digitalInputMeterLevels, pair, offset: 1), -60) }]
+        }
+        return ConverterFold(
+            id: AppState.foldID(unit), page: section.foldIDs, display: state.converterDisplay,
+            levels: analog + digital,
+            isOver: {
+                (0..<strips).contains { scope.inputIsOver($0) }
+                    || pairs.contains { scope.inputIsOver($0, digital: true) || scope.inputIsOver($0, digital: true, offset: 1) }
+            },
+            onClear: state.clearMeters, showZoneColoring: state.showMeterZoneColoring,
+            isStacked: section.isStacked, noun: "unit")
+    }
+
+    /// This unit's row, or its part of one long row, on a page with others.
+    private func sectionBody(_ section: SymphonyRackSection) -> some View {
+        let fold = unitFold(section)
+        return updates(resetAlerts(HStack(alignment: .top, spacing: 0) {
+            SymphonyUnitPanel(appState: appState, unit: unit, input: true, section: section,
+                              fold: fold, height: sectionHeight)
+            if fold?.isFolded != true { rackColumns }
+        }))
+        .fixedSize(horizontal: false, vertical: true)
+        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+        .refusesInputWhileLoading(!canEditHardware)
+        .onChange(of: section.reset) { _, reset in
+            switch reset?.kind {
+            case .trims: showResetAlert = true
+            case .defaults(let scope): pendingResetScope = scope
+            case nil: break
+            }
+        }
+        .onChange(of: editingTrim) { _, strip in
+            if let strip { section.scrollTo(TrimStripID(strip: strip, unit: unit)) }
+        }
+        .onChange(of: errorMessage) { _, message in section.report(message) }
+    }
+
+    /// The strips, then the sections after them.
+    @ViewBuilder private var rackColumns: some View {
+        // Once for the page, not once a strip.
+        let labels = inputChannelLabels
+        let ranges = layout.converterLayout?.channelRanges(input: true) ?? []
+        let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
+        let foldIDs = ranges.map(\.foldID)
+        let folds = converterFolds
+        let foldedEnds = Set(zip(ranges, folds).filter(\.1).map(\.0.last))
+        AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map { TrimStripID(strip: $0, unit: unit) },
+                            sectionFollows: (hasDigitalIO && didInitializeChannels) || section != nil,
+                            // After the unit's panel, or a converter's.
+                            startsSection: { unitRanges[$0.strip + 1] != nil || (section != nil && $0.strip == 0) },
+                            isFolded: { item in
+                                unitRanges[item.strip + 1].map {
+                                    appState.converterDisplay.isFolded($0.foldID, page: foldIDs)
+                                } ?? false
+                            },
+                            isStacked: isStacked,
+                            openingOffset: section?.openingOffset ?? (rememberControlTabScrollPositions
+                                ? appState.controlTabScrollOffset(for: .input) : 0),
+                            deferAbove: section == nil ? StripBuildOrder.deferAbove : 0,
+                            stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
+            if let range = unitRanges[item.strip + 1] {
+                ConverterUnitLabelColumn(range: range, input: true,
+                                         matchHeight: sectionHeight,
+                                         // A folded one before it already leaves the gap.
+                                         isFirst: isStacked || item.strip == 0 || foldedEnds.contains(range.first - 1),
+                                         fold: converterFold(range, page: foldIDs))
+            }
+        } strip: { item in
+            let i = item.strip
+            InputChannelStripView(
+                channel: $channels[i],
+                label: i < labels.count ? labels[i] : "In \(i + 1)",
+                appState: appState,
+                unit: unit,
+                meterIndex: i,
+                showTrims: showTrims,
+                providesCaptionAnchors: i == 0,
+                phantomObserved: appState.phantomObserved(unit: unit, channel: i),
+                onPhantomChange: { enabled in
+                    let target = scope.writeTarget
+                    channels[i].recordPhantomRequest(enabled, identity: nil,
+                                                     boardSlot: 1, channel: i)
+                    let requested = channels[i]
+                    saveChannelStates()
+                    Task {
+                        let accepted = await writeChannelProperty(i, .phantom, value: .bool(enabled), on: target.device)
+                        let identity = target.channelStore.identity
+                        if accepted { appState.clearPhantomObserved(unit: target.unit, channel: i) }
+                        // An ON made before the identity is known keeps showing
+                        // and gets its provenance when the identity arrives.
+                        if accepted, requested.phantom, identity == nil {
+                            appState.notePendingPhantomProvenance(unit: target.unit, channel: i)
+                        } else {
+                            appState.dropPendingPhantomProvenance(unit: target.unit, channel: i)
+                        }
+                        var saved: [InputChannelState] = target.channelStore.load(ChannelStateStore.inputKey) ?? []
+                        if i < saved.count {
+                            saved[i].finishPhantomRequest(requested, accepted: accepted,
+                                identity: identity, boardSlot: 1, channel: i)
+                            target.channelStore.save(saved, for: ChannelStateStore.inputKey)
+                        }
+                        if unit == target.unit, appState.isCurrent(target), i < channels.count {
+                            channels[i].finishPhantomRequest(requested, accepted: accepted,
+                                identity: identity, boardSlot: 1, channel: i)
+                            // The strips were reloaded during the write (a DAW edit):
+                            // the reloaded copy predates this ON. Show it as saved.
+                            if accepted, requested.phantom, i < saved.count, saved[i].phantom,
+                               !channels[i].phantom,
+                               channels[i].inputType == AnalogInputLevel.mic.rawValue {
+                                channels[i].phantom = true
+                                channels[i].phantomProvenance = saved[i].phantomProvenance
+                            }
+                        }
+                    }
+                },
+                onPhaseChange: { enabled in
+                    Task { await writeChannelProperty(i, .phaseReverse, value: .bool(enabled)) }
+                    saveChannelStates()
+                },
+                onHPFChange: { enabled in
+                    Task { await writeChannelProperty(i, .highPassFilter, value: .bool(enabled)) }
+                    saveChannelStates()
+                },
+                onSoftLimitChange: { mode in
+                    applySoftLimitChange(i, mode: mode)
+                },
+                onGainChange: { gain in
+                    applyGainChange(i, to: gain)
+                },
+                onGainDragChange: { dragging in
+                    gainDragActive = dragging
+                    if !dragging, micPreDAWReload.dragEnded() { initializeChannels() }
+                },
+                onInputTypeChange: { value in
+                    applyInputTypeChange(i, to: value)
+                },
+                onDigitalRefChange: { level in
+                    applyDigitalRefChange(i, level: level)
+                },
+                onTrimChange: { trim in
+                    saveChannelStates()
+                    // Trim is sent as part of the analog ref level command
+                    Task { await writeChannelProperty(i, .analogIOType,
+                        value: .uint32(analogIOTypeWithTrim(i))) }
+                },
+                trimEntry: trimEntry(i),
+                showZoneColoring: appState.showMeterZoneColoring,
+                boardType: cardForStrip(i),
+                channelNumber: i + 1,
+                micPreBacked: InputChannelLogic.isMicPreBacked(
+                    number: i + 1, micPreInstalled: micPreInstalled,
+                    hostAnalogInputChannels: micPreHostAnalogInputs),
+                rackHasMicPre: micPreInstalled,
+                insertOptions: InputChannelLogic.insertOptions(
+                    forChannel: i, in: channels, labels: insertLabels),
+                insertLabels: insertLabels,
+                onGroupChange: { group in applyGroupChange(i, to: group) },
+                onInsertChange: { insert in applyInsertChange(i, to: insert) },
+                onInsertReturnChange: { enabled in
+                    Task { await writeChannelProperty(i, .insertReturnEnable,
+                                                      value: .bool(enabled)) }
+                    saveChannelStates()
+                }
+            )
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
+            })
+            .id(TrimStripID(strip: i, unit: unit))
+        }
+
+        // DIGITAL divider + SPDIF + ADAT — inline after analog strips
+        // Gate on didInitializeChannels so digital/ADAT don't flash
+        // before the analog strips render.
+        if hasDigitalIO && didInitializeChannels {
+            // As the Output page: no divider on either side of
+            // DIGITAL. The strip fill ends there, with rounded
+            // corners (owner, 2026-12-16).
+            // SPDIF Coax + DIGITAL label column
+            DigitalCoaxColumn(isInput: true, width: isStacked ? ConverterUnitPanel.width + 20 : nil) {
+
+                // One coax pair per module, and the command is
+                // per board (nValue = board index), so each popup
+                // appears only when that slot's module has the jacks
+                // and lists only the pairs that module supplies.
+                if layout.hasSPDIF(slot: 0) {
+                    spdifReplaceDropdown(
+                        label: "SPDIF Coax\n1-2 Replaces",
+                        value: $spdifReplace1,
+                        selector: .spdifReplaceID
+                    )
+                }
+
+                if layout.hasSPDIF(slot: 1) {
+                    spdifReplaceDropdown(
+                        label: "SPDIF Coax\n3-4 Replaces",
+                        value: $spdifReplace2,
+                        selector: .spdifReplaceID,
+                        element: 1
+                    )
+                }
+            }
+            .frame(height: isStacked ? nil : sectionHeight, alignment: .top)
+            .fixedSize(horizontal: false, vertical: isStacked)
+            .rackSectionOutline(leadingGap: !isStacked && folds.last != true && !followsUnitPanel)
+            .pinnedToPageEdge(isStacked)
+
+            // Digital input pair meters in board order. Each has
+            // its divider before it, so a rack with no pairs does
+            // not end in a line.
+            let digPairs = digitalInputPairs
+            ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
+                if index > 0 { RackDivider() }
+                ADATStereoPairView(
+                    label: digPair.label,
+                    left: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex),
+                             Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex)) },
+                    right: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex, offset: 1),
+                              Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex, offset: 1)) },
+                    matchHeight: sectionHeight,
+                    alignInputMeter: true,
+                    showZoneColoring: appState.showMeterZoneColoring,
+                    leftOver: { scope.inputIsOver(digPair.meterIndex, digital: true) },
+                    rightOver: { scope.inputIsOver(digPair.meterIndex, digital: true, offset: 1) },
+                    onClear: appState.clearMeters
+                )
+                .rackCardRounding(leading: index == 0,
+                                  trailing: index == digPairs.count - 1 && section != nil)
+            }
+        }
+    }
+
+    private var onUnit: String { section?.namesUnit == true ? " on \(unit.name)" : "" }
+
+    private func resetAlerts(_ content: some View) -> some View {
+        content
+            .alert("Reset All Input Trims\(onUnit)?", isPresented: $showResetAlert) {
+                Button("Cancel", role: .cancel) { }
+                Button("Reset All Trims", role: .destructive) {
+                    // Sets trim to 0.0 on every analog input and changes nothing
+                    // else. Only line-level channels are pushed — Mic/Instrument
+                    // carry no trim byte, so a write there is a hardware no-op.
+                    let writes = InputChannelLogic.resetTrims(&channels)
+                    saveChannelStates()
+                    for i in writes {
+                        Task { await writeChannelProperty(i, .analogIOType,
+                            value: .uint32(analogIOTypeWithTrim(i))) }
+                    }
+                }
+            } message: {
+                Text("All input trim values will be reset to 0.0 dB.")
+            }
+            .alert("Reset input settings\(onUnit)?",
+                   isPresented: Binding(get: { pendingResetScope != nil },
+                                        set: { if !$0 { pendingResetScope = nil } })) {
+                Button("Cancel", role: .cancel) { pendingResetScope = nil }
+                Button("Reset", role: .destructive) {
+                    let scope = pendingResetScope ?? .allButCalibration
+                    pendingResetScope = nil
+                    Task { await resetInputDefaults(scope: scope) }
+                }
+            } message: {
+                Text(resetConfirmationMessage)
+            }
+    }
+
+    /// Reads and reloads that follow the unit, on the page or in a section.
+    private func updates(_ content: some View) -> some View {
+        content
+        .task(id: appState.viewReloadToken) {
+            initializeChannels()
+            await loadSettings()
+            restoreSessionScrollPosition()
+        }
+        // Board detection is async and lands AFTER the first `.task` — without
+        // this the strip array keeps whatever count the pre-detection layout had.
+        .onChange(of: appState.cardLayoutToken) { _, _ in
+            scrollRestorationPending = true
+            initializeChannels()
+            restoreSessionScrollPosition()
+        }
+        .onChange(of: appState.phantomObservationRevision) { _, _ in
+            let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey) ?? []
+            for index in channels.indices where index < saved.count {
+                // Observation is an external OFF authority. It may clear a
+                // visible ON, but must never create one from a stale saved bit.
+                if !saved[index].phantom {
+                    channels[index].phantom = false
+                    channels[index].phantomProvenance = nil
+                }
+            }
+        }
+        .onChange(of: appState.micPreObservationRevision) { _, _ in
+            // A DAW edit landed; a knob the user is dragging here wins until release.
+            if micPreDAWReload.request(dragging: gainDragActive) { initializeChannels() }
+        }
+        .onChange(of: appState.frontPanelMicPreUpdate) { _, update in
+            applyFrontPanelGain(update)
+        }
+    }
+
+    /// Two units' reads take turns (`SerialLoads`).
+    private func loadSettings() async {
+        guard let section else { return await loadDigitalSettings() }
+        await section.loads.run { await loadDigitalSettings() }
+    }
+
+    private var audioPage: some View {
+        updates(resetAlerts(VStack(spacing: 0) {
             // Toolbar row — Show/Hide Trims, Reset Trims (styled like Reset Routing)
             HStack {
                 Button { scope.showInputTrims.toggle() } label: {
@@ -319,7 +645,11 @@ private struct AudioInputControlsView: View {
                 .symphonyOnly(appState.converterRoutingSurface)
 
                 Spacer()
-                if converterCount > 1 { ConverterLayoutPicker(display: appState.converterDisplay) }
+                if converterCount > 1 {
+                    UnitLayoutPicker(noun: "converters", isStacked: appState.converterDisplay.isStacked) {
+                        appState.converterDisplay.isStacked = $0
+                    }
+                }
             }
             .frame(height: PageToolbarRow.height)
             // Starts where the strip rack's outer edge does (the rack's .padding(.horizontal, 9)),
@@ -328,34 +658,6 @@ private struct AudioInputControlsView: View {
             .padding(.leading, 9)
             .padding(.trailing, 16)
             .padding(.vertical, 6)
-            .alert("Reset All Input Trims?", isPresented: $showResetAlert) {
-                Button("Cancel", role: .cancel) { }
-                Button("Reset All Trims", role: .destructive) {
-                    // Sets trim to 0.0 on every analog input and changes nothing
-                    // else. Only line-level channels are pushed — Mic/Instrument
-                    // carry no trim byte, so a write there is a hardware no-op.
-                    let writes = InputChannelLogic.resetTrims(&channels)
-                    saveChannelStates()
-                    for i in writes {
-                        Task { await writeChannelProperty(i, .analogIOType,
-                            value: .uint32(analogIOTypeWithTrim(i))) }
-                    }
-                }
-            } message: {
-                Text("All input trim values will be reset to 0.0 dB.")
-            }
-            .alert("Reset input settings?",
-                   isPresented: Binding(get: { pendingResetScope != nil },
-                                        set: { if !$0 { pendingResetScope = nil } })) {
-                Button("Cancel", role: .cancel) { pendingResetScope = nil }
-                Button("Reset", role: .destructive) {
-                    let scope = pendingResetScope ?? .allButCalibration
-                    pendingResetScope = nil
-                    Task { await resetInputDefaults(scope: scope) }
-                }
-            } message: {
-                Text(resetConfirmationMessage)
-            }
 
             // Mic Pre controls can be taller than the available window. Let the
             // rack scroll vertically instead of imposing its intrinsic height
@@ -374,204 +676,7 @@ private struct AudioInputControlsView: View {
                     if !captions.isEmpty {
                         Color.clear.frame(width: rowCaptionWidth, height: 0)
                     }
-                    // Once for the page, not once a strip.
-                    let labels = inputChannelLabels
-                    let ranges = layout.converterLayout?.channelRanges(input: true) ?? []
-                    let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
-                    let foldIDs = ranges.map(\.foldID)
-                    let folds = converterFolds
-                    let foldedEnds = Set(zip(ranges, folds).filter(\.1).map(\.0.last))
-                    AnalogChannelStrips(indices: (0..<min(channels.count, analogInputStripCount)).map(TrimStripID.init),
-                                        sectionFollows: (hasDigitalIO && didInitializeChannels) || appState.port2ConverterSection != nil,
-                                        startsSection: { unitRanges[$0.strip + 1] != nil },
-                                        isFolded: { item in
-                                            unitRanges[item.strip + 1].map {
-                                                appState.converterDisplay.isFolded($0.foldID, page: foldIDs)
-                                            } ?? false
-                                        },
-                                        isStacked: isStacked,
-                                        openingOffset: rememberControlTabScrollPositions
-                                            ? appState.controlTabScrollOffset(for: .input) : 0,
-                                        stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
-                        if let range = unitRanges[item.strip + 1] {
-                            ConverterUnitLabelColumn(range: range, input: true,
-                                                     matchHeight: sectionHeight,
-                                                     // A folded one before it already leaves the gap.
-                                                     isFirst: isStacked || item.strip == 0 || foldedEnds.contains(range.first - 1),
-                                                     fold: converterFold(range, page: foldIDs))
-                        }
-                    } strip: { item in
-                        let i = item.strip
-                        InputChannelStripView(
-                            channel: $channels[i],
-                            label: i < labels.count ? labels[i] : "In \(i + 1)",
-                            appState: appState,
-                            unit: unit,
-                            meterIndex: i,
-                            showTrims: showTrims,
-                            providesCaptionAnchors: i == 0,
-                            phantomObserved: appState.phantomObserved(unit: unit, channel: i),
-                            onPhantomChange: { enabled in
-                                let target = scope.writeTarget
-                                channels[i].recordPhantomRequest(enabled, identity: nil,
-                                                                 boardSlot: 1, channel: i)
-                                let requested = channels[i]
-                                saveChannelStates()
-                                Task {
-                                    let accepted = await writeChannelProperty(i, .phantom, value: .bool(enabled), on: target.device)
-                                    let identity = target.channelStore.identity
-                                    if accepted { appState.clearPhantomObserved(unit: target.unit, channel: i) }
-                                    // An ON made before the identity is known keeps showing
-                                    // and gets its provenance when the identity arrives.
-                                    if accepted, requested.phantom, identity == nil {
-                                        appState.notePendingPhantomProvenance(unit: target.unit, channel: i)
-                                    } else {
-                                        appState.dropPendingPhantomProvenance(unit: target.unit, channel: i)
-                                    }
-                                    var saved: [InputChannelState] = target.channelStore.load(ChannelStateStore.inputKey) ?? []
-                                    if i < saved.count {
-                                        saved[i].finishPhantomRequest(requested, accepted: accepted,
-                                            identity: identity, boardSlot: 1, channel: i)
-                                        target.channelStore.save(saved, for: ChannelStateStore.inputKey)
-                                    }
-                                    if unit == target.unit, appState.isCurrent(target), i < channels.count {
-                                        channels[i].finishPhantomRequest(requested, accepted: accepted,
-                                            identity: identity, boardSlot: 1, channel: i)
-                                        // The strips were reloaded during the write (a DAW edit):
-                                        // the reloaded copy predates this ON. Show it as saved.
-                                        if accepted, requested.phantom, i < saved.count, saved[i].phantom,
-                                           !channels[i].phantom,
-                                           channels[i].inputType == AnalogInputLevel.mic.rawValue {
-                                            channels[i].phantom = true
-                                            channels[i].phantomProvenance = saved[i].phantomProvenance
-                                        }
-                                    }
-                                }
-                            },
-                            onPhaseChange: { enabled in
-                                Task { await writeChannelProperty(i, .phaseReverse, value: .bool(enabled)) }
-                                saveChannelStates()
-                            },
-                            onHPFChange: { enabled in
-                                Task { await writeChannelProperty(i, .highPassFilter, value: .bool(enabled)) }
-                                saveChannelStates()
-                            },
-                            onSoftLimitChange: { mode in
-                                applySoftLimitChange(i, mode: mode)
-                            },
-                            onGainChange: { gain in
-                                applyGainChange(i, to: gain)
-                            },
-                            onGainDragChange: { dragging in
-                                gainDragActive = dragging
-                                if !dragging, micPreDAWReload.dragEnded() { initializeChannels() }
-                            },
-                            onInputTypeChange: { value in
-                                applyInputTypeChange(i, to: value)
-                            },
-                            onDigitalRefChange: { level in
-                                applyDigitalRefChange(i, level: level)
-                            },
-                            onTrimChange: { trim in
-                                saveChannelStates()
-                                // Trim is sent as part of the analog ref level command
-                                Task { await writeChannelProperty(i, .analogIOType,
-                                    value: .uint32(analogIOTypeWithTrim(i))) }
-                            },
-                            trimEntry: trimEntry(i),
-                            showZoneColoring: appState.showMeterZoneColoring,
-                            boardType: cardForStrip(i),
-                            channelNumber: i + 1,
-                            micPreBacked: InputChannelLogic.isMicPreBacked(
-                                number: i + 1, micPreInstalled: micPreInstalled,
-                                hostAnalogInputChannels: micPreHostAnalogInputs),
-                            rackHasMicPre: micPreInstalled,
-                            insertOptions: InputChannelLogic.insertOptions(
-                                forChannel: i, in: channels, labels: insertLabels),
-                            insertLabels: insertLabels,
-                            onGroupChange: { group in applyGroupChange(i, to: group) },
-                            onInsertChange: { insert in applyInsertChange(i, to: insert) },
-                            onInsertReturnChange: { enabled in
-                                Task { await writeChannelProperty(i, .insertReturnEnable,
-                                                                  value: .bool(enabled)) }
-                                saveChannelStates()
-                            }
-                        )
-                        .background(GeometryReader { geo in
-                            Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
-                        })
-                        .id(TrimStripID(strip: i))
-                    }
-
-                    // DIGITAL divider + SPDIF + ADAT — inline after analog strips
-                    // Gate on didInitializeChannels so digital/ADAT don't flash
-                    // before the analog strips render.
-                    if hasDigitalIO && didInitializeChannels {
-                        // As the Output page: no divider on either side of
-                        // DIGITAL. The strip fill ends there, with rounded
-                        // corners (owner, 2026-12-16).
-                        // SPDIF Coax + DIGITAL label column
-                        DigitalCoaxColumn(isInput: true, width: isStacked ? ConverterUnitPanel.width + 20 : nil) {
-
-                            // One coax pair per module, and the command is
-                            // per board (nValue = board index), so each popup
-                            // appears only when that slot's module has the jacks
-                            // and lists only the pairs that module supplies.
-                            if layout.hasSPDIF(slot: 0) {
-                                spdifReplaceDropdown(
-                                    label: "SPDIF Coax\n1-2 Replaces",
-                                    value: $spdifReplace1,
-                                    selector: .spdifReplaceID
-                                )
-                            }
-
-                            if layout.hasSPDIF(slot: 1) {
-                                spdifReplaceDropdown(
-                                    label: "SPDIF Coax\n3-4 Replaces",
-                                    value: $spdifReplace2,
-                                    selector: .spdifReplaceID,
-                                    element: 1
-                                )
-                            }
-                        }
-                        .frame(height: isStacked ? nil : sectionHeight, alignment: .top)
-                        .fixedSize(horizontal: false, vertical: isStacked)
-                        .rackSectionOutline(leadingGap: !isStacked && folds.last != true)
-                        .pinnedToPageEdge(isStacked)
-
-                        // Digital input pair meters in board order. Each has
-                        // its divider before it, so a rack with no pairs does
-                        // not end in a line.
-                        let digPairs = digitalInputPairs
-                        ForEach(Array(digPairs.enumerated()), id: \.offset) { index, digPair in
-                            if index > 0 { RackDivider() }
-                            ADATStereoPairView(
-                                label: digPair.label,
-                                left: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex),
-                                         Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex)) },
-                                right: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex, offset: 1),
-                                          Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex, offset: 1)) },
-                                matchHeight: sectionHeight,
-                                alignInputMeter: true,
-                                showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: { scope.inputIsOver(digPair.meterIndex, digital: true) },
-                                rightOver: { scope.inputIsOver(digPair.meterIndex, digital: true, offset: 1) },
-                                onClear: appState.clearMeters
-                            )
-                            .rackCardRounding(leading: index == 0,
-                                              trailing: index == digPairs.count - 1 && appState.port2ConverterSection != nil)
-                        }
-                    }
-                    if let section = appState.port2ConverterSection {
-                        Port2ConverterSectionView(
-                            section: section,
-                            direction: .input,
-                            display: appState.converterDisplay,
-                            levels: { appState.port2ConverterInputMeterLevels },
-                            matchHeight: sectionHeight,
-                            showZoneColoring: appState.showMeterZoneColoring,
-                            onClear: appState.clearMeters)
-                    }
+                    rackColumns
                 }
                 .overlayPreferenceValue(InputRowAnchors.self) { anchors in
                     GeometryReader { geometry in
@@ -631,7 +736,7 @@ private struct AudioInputControlsView: View {
             // Tab can move editing to a strip that is scrolled out of view;
             // bring it in by the smallest amount (no move when already visible).
             .onChange(of: editingTrim) { _, strip in
-                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip)) }
+                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
             }
             }
             }
@@ -664,37 +769,7 @@ private struct AudioInputControlsView: View {
             scrollRestorationGeneration += 1
             scrollObservationEnabled = false
             scrollRestorationPending = true
-        }
-        .task(id: appState.viewReloadToken) {
-            initializeChannels()
-            await loadDigitalSettings()
-            restoreSessionScrollPosition()
-        }
-        // Board detection is async and lands AFTER the first `.task` — without
-        // this the strip array keeps whatever count the pre-detection layout had.
-        .onChange(of: appState.cardLayoutToken) { _, _ in
-            scrollRestorationPending = true
-            initializeChannels()
-            restoreSessionScrollPosition()
-        }
-        .onChange(of: appState.phantomObservationRevision) { _, _ in
-            let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey) ?? []
-            for index in channels.indices where index < saved.count {
-                // Observation is an external OFF authority. It may clear a
-                // visible ON, but must never create one from a stale saved bit.
-                if !saved[index].phantom {
-                    channels[index].phantom = false
-                    channels[index].phantomProvenance = nil
-                }
-            }
-        }
-        .onChange(of: appState.micPreObservationRevision) { _, _ in
-            // A DAW edit landed; a knob the user is dragging here wins until release.
-            if micPreDAWReload.request(dragging: gainDragActive) { initializeChannels() }
-        }
-        .onChange(of: appState.frontPanelMicPreUpdate) { _, update in
-            applyFrontPanelGain(update)
-        }
+        }))
     }
 
     /// Channel content is populated asynchronously after the view is created.
@@ -767,7 +842,7 @@ private struct AudioInputControlsView: View {
         // take it, so neither save nor show it.
         guard !appState.hardwareWritesSuspended else { return restoreSavedChannels() }
         scope.channelStore.save(channels, for: ChannelStateStore.inputKey)
-        appState.markSetupEdited(.inputChannelSettings)
+        appState.markSetupEdited(.inputChannelSettings, unit: unit)
     }
 
     /// Put the strips back to the saved state (a binding has already changed
@@ -1215,7 +1290,7 @@ private struct AudioInputControlsView: View {
                                 // and mixer labels, as the daemon renamed it.
                                 if element < 2 {
                                     appState.setSPDIFReplaceNaming(slot: Int(element), value: optVal, for: target)
-                                    appState.markSetupEdited(.inputChannelSettings)
+                                    appState.markSetupEdited(.inputChannelSettings, unit: unit)
                                     appState.saveDigitalSetting(.spdifReplaceID, slot: Int(element),
                                                                 value: optVal, for: target)
                                 }

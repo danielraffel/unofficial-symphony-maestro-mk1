@@ -1,0 +1,337 @@
+import AppKit
+import MaestroCore
+import MaestroDevice
+import SwiftUI
+import Testing
+@testable import MaestroApp
+
+/// Two Symphony I/Os, or one with converters behind it, on the Input and
+/// Output pages.
+@Suite("Several units on a page", .serialized)
+@MainActor
+struct UnitRackPageTests {
+    final class Device: DeviceConnection, @unchecked Sendable {
+        let identifier = USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 0x12, deviceUID: "rack")!
+        var isConnected = true
+        var writes: [PropertyAddress] = []
+        var reads = 0
+        /// Shared by both devices, to see whether two reads were ever under way.
+        final class Traffic: @unchecked Sendable { var now = 0; var most = 0 }
+        let traffic: Traffic
+        init(_ traffic: Traffic = Traffic()) { self.traffic = traffic }
+
+        @MainActor private func begin() { traffic.now += 1; traffic.most = max(traffic.most, traffic.now); reads += 1 }
+        @MainActor private func end() { traffic.now -= 1 }
+        func getProperty(_ address: PropertyAddress) async throws -> PropertyValue {
+            await begin()
+            try? await Task.sleep(for: .milliseconds(1))
+            await end()
+            throw DeviceConnectionError.unsupportedProperty(address.selector)
+        }
+        @MainActor private func record(_ address: PropertyAddress) { writes.append(address) }
+        func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws { await record(address) }
+        func hasProperty(_ address: PropertyAddress) async -> Bool { true }
+        func isPropertySettable(_ address: PropertyAddress) async -> Bool { true }
+        func addListener(_ listener: PropertyListener, for address: PropertyAddress) async {}
+        func removeListener(_ listener: PropertyListener, for address: PropertyAddress) async {}
+        func disconnect() async { isConnected = false }
+    }
+
+    private func state(second: String? = "16x16", converters: String? = nil) throws -> AppState {
+        let s = AppState()
+        s.primaryBoardType = .analogADDA16
+        s.secondaryBoardType = .optical
+        s.primaryBoardSource = .simulated
+        s.secondaryBoardSource = .simulated
+        s.device = Device()
+        s.connectionMode = .simulated
+        if let second {
+            s.applySecondUnitSimulation(try #require(SecondUnitSimulation.parse(second)), identifier: s.device!.identifier)
+        }
+        if let converters {
+            let both = try #require(ConverterSystem(simulationName: converters + "|" + converters))
+            s.converterSystem = ConverterSystem(source: .simulation, ports: [[], both.ports[1]], port2Counted: true)
+            s.transportType = .thunderbolt
+            s.syncPort2ConverterMeterLevels()
+        }
+        return s
+    }
+
+    /// Folding choices are kept in the test process's own defaults.
+    private func forgetLayout() {
+        for key in [ConverterDisplay.key, ConverterDisplay.stackedKey, ConverterDisplay.unitsStackedKey] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    // MARK: Which units
+
+    @Test("One Symphony I/O, or converters alone, keep their own page")
+    func singleUnitPagesStay() throws {
+        let one = try state(second: nil)
+        #expect(one.rackSections(input: true) == [.symphony(.a)])
+        #expect(!one.showsUnitRack(input: true) && !one.showsUnitRack(input: false))
+        #expect(one.foldableUnits(input: true).isEmpty)
+        let converters = AppState()
+        converters.converterSystem = try #require(ConverterSystem(simulationName: "ad16x+da16x+ad16x"))
+        converters.connectedUnit = converters.converterSystem?.connectedUnit
+        #expect(converters.rackSections(input: true).isEmpty && !converters.showsUnitRack(input: true))
+        #expect(converters.foldableUnits(input: true).count == 2)
+    }
+
+    @Test("Both Symphony I/Os, whichever is chosen elsewhere, and only while there are two")
+    func twoSymphonies() throws {
+        let s = try state()
+        for chosen in [DeviceUnit.a, .b] {
+            s.selectedUnit = chosen
+            for input in [true, false] { #expect(s.rackSections(input: input) == [.symphony(.a), .symphony(.b)]) }
+        }
+        #expect(s.foldableUnits(input: true).map(\.title) == ["Unit A (Symphony I/O)", "Unit B (Symphony I/O)"])
+        for page in ["Input", "Output"] { #expect(!UnitPicker.isPerUnit(page: page)) }
+        for page in ["Input Routing", "Device Settings"] { #expect(UnitPicker.isPerUnit(page: page)) }
+        s.unitBDevice = nil
+        #expect(s.rackSections(input: true) == [.symphony(.a)])
+    }
+
+    @Test("The most Apogee allows: a Symphony I/O and four converters, in shortcut order")
+    func symphonyAndFourConverters() throws {
+        let s = try state(second: nil, converters: "ad16x+da16x+ad16x+da16x")
+        #expect(s.port2ConverterSection?.units.count == 4)
+        // Each page has the converters with channels on it.
+        #expect(s.rackSections(input: true) == [.symphony(.a), .converter(0), .converter(2)])
+        #expect(s.rackSections(input: false) == [.symphony(.a), .converter(1), .converter(3)])
+        #expect(s.foldableUnits(input: true).map(\.title)
+                == ["Unit A (Symphony I/O)", "Unit B (AD-16X)", "Unit D (AD-16X)"])
+        // Nothing to choose between where the converter has no channels.
+        let player = try state(second: nil, converters: "da16x")
+        #expect(!player.showsUnitRack(input: true) && player.showsUnitRack(input: false))
+    }
+
+    // MARK: Layout and folding
+
+    @Test("Two Symphony I/Os open stacked, converters beside theirs, and the choice is kept")
+    func layoutChoice() throws {
+        let store = UserDefaults(suiteName: "UnitRackPageTests.layout.\(UUID().uuidString)")!
+        let display = ConverterDisplay(defaults: store)
+        #expect(display.unitsAreStacked(symphonies: 2) && !display.unitsAreStacked(symphonies: 1))
+        display.stackUnits(false)
+        let next = ConverterDisplay(defaults: store)
+        #expect(!next.unitsAreStacked(symphonies: 2))
+        // Converters alone have their own.
+        #expect(!next.isStacked)
+        next.isStacked = true
+        #expect(!ConverterDisplay(defaults: store).unitsAreStacked(symphonies: 2))
+    }
+
+    @Test("Folding, and the clicks with keys held, go across Symphony I/Os and converters")
+    func foldingAcrossKinds() throws {
+        defer { forgetLayout() }
+        let s = try state(second: nil, converters: "ad16x+ad16x")
+        let page = s.foldableUnits(input: true).map(\.id), display = s.converterDisplay
+        #expect(page.count == 3 && Set(page).count == 3)
+        func folded() -> [Bool] { page.map { display.isFolded($0, page: page) } }
+        display.setAll(page, folded: false)
+        display.click(page[2], page: page, keys: .command)
+        #expect(folded() == [true, true, false])
+        display.click(page[0], page: page, keys: [])
+        #expect(folded() == [false, true, false])
+        display.click(page[2], page: page, keys: .shift)
+        #expect(folded() == [true, true, true])
+        display.click(page[0], page: page, keys: .option)
+        #expect(folded() == [false, false, false])
+        // The Symphony I/O shows again once it is alone.
+        #expect(!display.isFolded(page[0], page: [page[0]]))
+    }
+
+    @Test("A unit further along a long row waits for the strips in view")
+    func buildOrder() {
+        let ids = Array(0..<16)
+        let visible = StripBuildOrder.steps(ids, openingOffset: 0, viewportWidth: 1220, deferAbove: 0)
+        #expect((0..<10).allSatisfy { visible[$0] == nil } && (10..<16).allSatisfy { visible[$0] != nil })
+        let away = StripBuildOrder.steps(ids, openingOffset: -3000, viewportWidth: 1220, deferAbove: 0)
+        #expect(ids.allSatisfy { away[$0] != nil })
+        #expect(StripBuildOrder.steps(ids, openingOffset: 0, viewportWidth: 1220).isEmpty)
+    }
+
+    /// Opened with the Symphony I/O folded, the converters' meters were cut off.
+    @Test("With the Symphony I/O folded from the start, its converters are as tall as when it was open",
+          arguments: [true, false])
+    func foldedHeightMatchesStrips(input: Bool) async throws {
+        defer { forgetLayout() }
+        var heights: [CGFloat] = []
+        for folded in [false, true] {
+            forgetLayout()
+            let s = try state(second: nil, converters: "dd16x")
+            s.setShowTrims(false, input: input, unit: .a)
+            let ids = s.foldableUnits(input: input).map(\.id)
+            s.converterDisplay.stackUnits(true)
+            s.converterDisplay.setAll([ids[0]], folded: folded)
+            // Shorter than the rows, so the page is as tall as they are.
+            let window = window(UnitRackPage(appState: s, input: input).environment(s), width: 1400, height: 200)
+            defer { window.close() }
+            try await settle(window, 30)
+            func scroll(_ view: NSView) -> NSScrollView? {
+                (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scroll).first
+            }
+            let rack = try #require(scroll(window.contentView!)?.documentView)
+            heights.append(rack.frame.height)
+        }
+        #expect(heights[0] - heights[1] == ConverterUnitPanel.symphonyStripHeight(input: input) - ConverterUnitPanel.foldedRowHeight)
+    }
+
+    @Test("Show Trims covers both units")
+    func trimsButton() throws {
+        let s = try state()
+        s.setShowTrims(false, input: true, unit: .a)
+        s.setShowTrims(true, input: true, unit: .b)
+        #expect(!s.showsTrims(input: true))
+        s.toggleTrims(input: true)
+        #expect(s.showTrims(input: true, unit: .a) && s.showTrims(input: true, unit: .b))
+        s.toggleTrims(input: true)
+        #expect(!s.showTrims(input: true, unit: .a) && !s.showTrims(input: true, unit: .b))
+    }
+
+    // MARK: The page itself
+
+    @Observable final class Harness { var reset: RackReset? }
+
+    /// Both units' sections, as `UnitRackPage` makes them.
+    private struct Sections: View {
+        let state: AppState, input: Bool, harness: Harness
+        let loads = SerialLoads()
+        var body: some View {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach([DeviceUnit.a, .b], id: \.self) { unit in
+                    let section = SymphonyRackSection(
+                        foldIDs: ["symphony.a", "symphony.b"], isStacked: false, startsRow: unit == .a, foldedHeight: 260,
+                        openingOffset: 0, namesUnit: true, reset: harness.reset?.unit == unit ? harness.reset : nil,
+                        loads: loads, scrollTo: { _ in }, report: { _ in })
+                    if input {
+                        AudioInputControlsView(appState: state, unit: unit, section: section)
+                    } else {
+                        AudioOutputControlsView(appState: state, unit: unit, section: section)
+                    }
+                }
+            }
+            .environment(state)
+        }
+    }
+
+    private func window(_ view: some View, width: CGFloat = 5200, height: CGFloat = 700) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view)
+        window.orderFrontRegardless()
+        return window
+    }
+
+    private func settle(_ window: NSWindow, _ turns: Int = 20) async throws {
+        for _ in 0..<turns {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func button(_ title: String, in view: NSView?) -> NSButton? {
+        guard let view else { return nil }
+        if let button = view as? NSButton, button.title == title { return button }
+        return view.subviews.lazy.compactMap { self.button(title, in: $0) }.first
+    }
+
+    @Test("A reset reaches the unit it names, not the other nor the one chosen elsewhere",
+          arguments: [true, false], [DeviceUnit.a, .b])
+    func resetReachesItsUnit(input: Bool, unit: DeviceUnit) async throws {
+        defer { forgetLayout() }
+        let s = try state()
+        let a = Device(), b = Device()
+        s.device = a
+        s.unitBDevice = b
+        s.selectedUnit = unit == .a ? .b : .a
+        // Both units have a trim to reset.
+        let key = input ? ChannelStateStore.inputKey : ChannelStateStore.outputKey
+        for store in [s.channelStateStore, s.unitBChannelStateStore] {
+            if input {
+                var saved = (0..<16).map { _ in InputChannelState() }
+                saved[3].trim = -2
+                store.save(saved, for: key)
+            } else {
+                var saved = (0..<16).map { _ in OutputChannelState() }
+                saved[3].trim = -2
+                store.save(saved, for: key)
+            }
+        }
+        func trim(_ unit: DeviceUnit) -> Double? {
+            let store = s.scope(unit).channelStore
+            if input { return (store.load(key) as [InputChannelState]?)?[3].trim }
+            return (store.load(key) as [OutputChannelState]?)?[3].trim
+        }
+        #expect(trim(.a) == -2 && trim(.b) == -2)
+        let harness = Harness()
+        let window = window(Sections(state: s, input: input, harness: harness))
+        defer { window.close() }
+        try await settle(window)
+        a.writes = []; b.writes = []
+        harness.reset = RackReset(unit: unit, kind: .trims)
+        for _ in 0..<100 where window.attachedSheet == nil { try await settle(window, 1) }
+        let sheet = try #require(window.attachedSheet, "no confirmation was shown")
+        try #require(button("Reset All Trims", in: sheet.contentView)).performClick(nil)
+        try await settle(window, 40)
+        let (asked, other) = unit == .a ? (a, b) : (b, a)
+        // Input sends every line channel again, Output only what changed.
+        #expect(asked.writes.map(\.element).sorted() == (input ? Array(0..<(unit == .a ? 24 : 16)) : [3]))
+        #expect(asked.writes.allSatisfy { $0.selector == .analogIOType && $0.scope == (input ? .input : .output) })
+        #expect(other.writes.isEmpty)
+        #expect(trim(unit) == 0)
+        #expect(trim(unit == .a ? .b : .a) == -2)
+    }
+
+    @Test("Opening the page reads one unit at a time", arguments: [true, false])
+    func opensOneUnitAtATime(input: Bool) async throws {
+        defer { forgetLayout() }
+        let s = try state()
+        let traffic = Device.Traffic()
+        let a = Device(traffic), b = Device(traffic)
+        s.device = a
+        s.unitBDevice = b
+        s.isHardwareInitialized = true
+        let window = window(UnitRackPage(appState: s, input: input).environment(s), width: 1400)
+        defer { window.close() }
+        try await settle(window, 60)
+        #expect(a.reads > 0 && b.reads > 0)
+        #expect(traffic.most == 1, "\(traffic.most) reads at once")
+    }
+
+    @Test("Every setup draws, side by side and stacked, folded and open, and survives unit B leaving",
+          arguments: [true, false])
+    func draws(input: Bool) async throws {
+        defer { forgetLayout() }
+        for s in [try state(second: "16x16"), try state(second: "analogADDA16+optical"),
+                  try state(second: nil, converters: "ad16x+da16x+ad16x+da16x"),
+                  try state(second: nil, converters: "dd16x")] {
+            let ids = s.foldableUnits(input: input).map(\.id)
+            #expect(ids.count > 1)
+            let window = window(DetailView(area: input ? .input : .output).environment(s), width: 1400)
+            defer { window.close() }
+            for stacked in [false, true] {
+                s.converterDisplay.stackUnits(stacked)
+                for folded in [false, true] {
+                    s.converterDisplay.setAll(ids, folded: folded)
+                    try await settle(window, 8)
+                    func scroll(_ view: NSView) -> NSScrollView? {
+                        (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scroll).first
+                    }
+                    let content = try #require(scroll(window.contentView!)?.documentView?.frame.size)
+                    #expect(content.width > 100 && content.height > 100)
+                    if folded { #expect(content.width <= 1400, "folded units should fit the window: \(content.width)") }
+                }
+            }
+            if s.unitB != nil {
+                s.unitBDevice = nil
+                s.unitB = nil
+                try await settle(window, 8)
+                #expect(!s.showsUnitRack(input: input))
+            }
+        }
+    }
+}
