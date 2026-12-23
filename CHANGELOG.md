@@ -11,6 +11,8 @@ With two Symphony I/Os, the Input and Output pages now show both at once. Only t
 - **Two Symphony I/Os together on the Input and Output pages.** Each unit has its own panel, strips and controls, so you see both units' meters at the same time. Before, a switch showed one unit or the other. Choose **Stacked** (one unit per row, how two units open) or **Side by Side** (one long row) above the strips.
 - **Fold and stack a Symphony I/O like a converter.** This works with two Symphony I/Os, and with one Symphony I/O and up to four converters. Click the triangle beside a unit's name to fold it away; it keeps its small meters. The clicks with Option, Shift and Command, and the shortcuts ⌥⌘1, ⌥⌘2 and so on, ⌥⌘0 and ⌥⌘L, now cover every unit on the page.
 
+I have one Symphony I/O, so the pages with two were tested with simulated units only. If you have two, please [tell me how it works for you](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/issues).
+
 ### What's changed
 
 - With two Symphony I/Os, **Show Trims** covers both units, and **Reset Trims** and **Reset Defaults** ask which one. Input Routing and Device Settings still show one unit at a time.
