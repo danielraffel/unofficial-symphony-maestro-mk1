@@ -3,6 +3,9 @@
 const screenshots = [
   ['input', 'Input'],
   ['output', 'Output'],
+  ['converters-folded', 'Several Apogee converters, two folded away'],
+  ['converters-stacked', 'Converters stacked one above the other'],
+  ['converters-side-by-side', 'Converters side by side, one folded'],
   ['mixer', 'Low-latency mixers'],
   ['input-routing', 'Input routing'],
   ['output-routing', 'Output routing'],
