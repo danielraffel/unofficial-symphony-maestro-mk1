@@ -4,7 +4,7 @@
 
 ### What's fixed
 
-- **"Maestro USB" could stay missing after a Symphony I/O on USB was switched off or unplugged and later came back.** Maestro's USB helper could go on using an old list of the Mac's audio devices, and only restarting the helper or the Mac brought the device back. The helper now notices and restarts itself, and the device returns in about 20 seconds. Versions 1.0.0 to 1.0.3 have this fault.
+- **"Maestro USB" could stay missing after a Symphony I/O on USB was switched off or unplugged and later came back.** Maestro's USB helper could go on using an old list of the Mac's audio devices, and only restarting the helper or the Mac brought the device back. The helper now notices and restarts itself, and the device usually returns within about half a minute. Versions 1.0.0 to 1.0.3 have this fault.
 
 ## 1.0.3 (beta)
 

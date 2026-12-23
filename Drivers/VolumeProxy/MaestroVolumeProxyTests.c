@@ -3853,11 +3853,12 @@ static void test_stale_device_list_restarts_helper(void)
     stale_ticks(100);
     gPowerLockRequested = false;
     CHECK(helperExits == 0, "never while the unit is locked for sleep");
-    for (int i = 0; i < 100; ++i) {
+    /* An AudioUnit whose device has gone keeps rendering to the default output. */
+    for (int i = 0; i < 10; ++i) {
         atomic_fetch_add_explicit(&gRenderCallbacks, 1, memory_order_relaxed);
         stale_ticks(1);
     }
-    CHECK(helperExits == 0, "never while audio is being delivered");
+    CHECK(helperExits == 1, "callbacks still running do not hold the restart back");
 
     /* A new process that meets the same fault stays up: no restart loop. */
     stale_list_begin();

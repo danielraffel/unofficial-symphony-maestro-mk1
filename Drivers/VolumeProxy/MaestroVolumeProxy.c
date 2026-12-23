@@ -4862,7 +4862,6 @@ static void stop_helper(const char *reason)
 
 enum { STALE_LIST_TICKS = 10, STALE_LIST_MIN_UPTIME_S = 60 };
 static unsigned gStaleListTicks;
-static uint64_t gStaleListRenders;
 
 /* Core Audio can stop updating the device list it keeps inside this process.
    On 2026-12-23 a Symphony left USB at night; hours later it was back, every
@@ -4875,17 +4874,16 @@ static uint64_t gStaleListRenders;
 
    Only when it has gone on for ten ticks (about 20 s; ticks, not time, because
    the clock runs through sleep) with a Symphony on the bus that Core Audio
-   should be listing. Never while audio is being delivered or the unit is locked
-   for sleep. A helper that never read a sound list does not restart, so a fault
+   should be listing, and never while the unit is locked for sleep. Render
+   callbacks are no reason to wait: with its device gone the AudioUnit goes on
+   against the Mac's default output, and the plug-in has been told "absent".
+   A helper that never read a sound list does not restart, so a fault
    that a new process does not cure cannot become a loop that keeps setting the
    unit up again. */
 static void restart_if_device_list_is_stale(AudioObjectID symphony)
 {
-    const uint64_t renders = atomic_load_explicit(&gRenderCallbacks, memory_order_relaxed);
-    const bool playing = renders != gStaleListRenders;
-    gStaleListRenders = renders;
     if (symphony != kAudioObjectUnknown || gDeviceListFault == noErr || !gDeviceListWasSound ||
-        playing || gPowerLockRequested || gLockedForPower || gRecoveryInProgress ||
+        gPowerLockRequested || gLockedForPower || gRecoveryInProgress ||
         !configured_usb_audio_unit_in_registry()) {
         gStaleListTicks = 0;
         return;
