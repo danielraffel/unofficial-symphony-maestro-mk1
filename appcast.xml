@@ -7,6 +7,34 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.2</title>
+      <pubDate>Wed, 23 Dec 2026 01:08:42 GMT</pubDate>
+      <sparkle:version>1.0.2</sparkle:version>
+      <sparkle:shortVersionString>1.0.2</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.2</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+With several Apogee converters, you can now show just the ones you are working with. It also has everything in beta 1.0.1, which made the Input, Output and Mixer pages much faster while audio plays. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 and 1.0.1 (build 170), so there is nothing to unplug if you already run either. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's new
+
+- **Fold a converter away on the Input and Output pages.** Click the triangle beside its name. A folded converter still shows small meters and, unless it is behind a Symphony I/O, an Over warning if a channel clips. Option-click folds or unfolds every converter, Shift-click a range of them, and Command-click shows only that one. This was a tester's idea; thank you.
+- **Stack converters one above the other.** With two or more converters and no Symphony I/O, choose **Side by Side** or **Stacked** above the strips. When stacked, each converter's name stays in view as you scroll sideways.
+- **Keyboard shortcuts for both, and for the two mixes.** ⌥⌘1, ⌥⌘2 and so on fold or unfold a converter, ⌥⌘0 all of them, and ⌥⌘L switches between Side by Side and Stacked. On the Mixer page, ⇧⌘M switches between Mix 1 and Mix 2. They are in the **View** menu while a page they apply to is open, and Help now lists Maestro's shortcuts under **Settings & updates**.
+
+Folding and stacking change only what the Input and Output pages show. Audio, routing and channel numbers stay the same, and Maestro remembers your choice.
+
+### Checking your download
+
+- From this version, GitHub locks each release when it is published, so the installer can't be replaced afterwards. The README explains [how to verify your download](https://github.com/danielraffel/unofficial-symphony-maestro-mk1#how-to-verify-your-download).
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.2/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="diM2N9UlNwb8u9A6Uaf4qFwuJK1fMn4xYv2hwHeoOXyK3d0Qm+PtpO2YDSlV3PMQQhjWZpYMdoGh1R3qBL58CQ==" length="7966128" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.1</title>
       <pubDate>Tue, 22 Dec 2026 22:13:01 GMT</pubDate>
       <sparkle:version>1.0.1</sparkle:version>
@@ -2991,6 +3019,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: GznJ1vFttqrVdEqEmSwdn/BQzW+733SlYb3sLUQ8x0BklNsy2+KY+FiOQhuIFftVLI7T6e61L5Q+ezM7Wf4lAw==
-length: 316572
+edSignature: Z8D7/JoAb3u22CHbD30Xt40pwl7k5r/xL6DfiFjsVMws5xeRk6+4OY+swbm3UvCY7xW4OqW7jdr55wI5qnjFBg==
+length: 319685
 -->
