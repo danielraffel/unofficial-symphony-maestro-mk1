@@ -211,9 +211,9 @@ Every installer is signed with the developer's Apple certificate and checked (no
 pkgutil --check-signature UnofficialSymphonyMaestro.pkg
 ```
 
-It should say **Notarization: trusted by the Apple notary service** and list **Developer ID Installer: Daniel Raffel (95CX6P84C4)**. To check that the file is the one published here, run `shasum -a 256 UnofficialSymphonyMaestro.pkg` and compare the result with the SHA-256 shown beside the file on its [release page](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases).
+It should say **Notarization: trusted by the Apple notary service** and list **Developer ID Installer: Daniel Raffel (95CX6P84C4)**. That shows who signed the installer. To check that it is exactly the file published here, run `shasum -a 256 UnofficialSymphonyMaestro.pkg` and compare the result with the SHA-256 shown beside the file on its [release page](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases).
 
-From 1.0.2, GitHub also locks each release when it is published: the installer can't be replaced afterwards, and GitHub signs a record of it. With [GitHub's command-line tool](https://cli.github.com), check a download against that record (use the version you downloaded):
+From 1.0.2, GitHub also locks each release when it is published: the installer can't be replaced afterwards, and GitHub signs a record of it. [GitHub's command-line tool](https://cli.github.com) can check a download against that record. It needs a free GitHub account: sign in once with `gh auth login`, then run this with the version you downloaded:
 
 ```
 gh release verify-asset v1.0.2 UnofficialSymphonyMaestro.pkg --repo danielraffel/unofficial-symphony-maestro-mk1
