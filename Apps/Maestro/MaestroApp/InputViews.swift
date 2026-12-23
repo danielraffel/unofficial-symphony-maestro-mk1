@@ -59,16 +59,19 @@ struct InputControlsView: View {
                 .id(page.unit.token)
                 .navigationTitle("Input")
         } else {
-            AudioInputControlsView(appState: appState)
+            AudioInputControlsView(appState: appState, unit: appState.activeUnit)
         }
     }
 }
 
 private struct AudioInputControlsView: View {
     private let appState: AppState
+    /// The Symphony I/O this page shows and sets, fixed for the page's life.
+    private let unit: DeviceUnit
+    private var scope: UnitScope { appState.scope(unit) }
     @State private var loadedScope: PreferenceViewScope
     private var canEditPreferences: Bool {
-        loadedScope.isWritable && loadedScope == appState.preferenceViewScope(for: appState.activeUnit)
+        loadedScope.isWritable && loadedScope == scope.preferenceScope
     }
     /// Edits also wait while hardware writes are suspended (sleep, wake
     /// validation): an edit then would be shown and saved but never sent.
@@ -129,10 +132,12 @@ private struct AudioInputControlsView: View {
     @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
-    init(appState: AppState) {
+    init(appState: AppState, unit: DeviceUnit) {
         self.appState = appState
-        _loadedScope = State(initialValue: appState.preferenceViewScope(for: appState.activeUnit))
-        let channels = Self.seedChannels(appState)
+        self.unit = unit
+        let scope = appState.scope(unit)
+        _loadedScope = State(initialValue: scope.preferenceScope)
+        let channels = Self.seedChannels(scope)
         _channels = State(initialValue: channels)
         _appliedGains = State(initialValue: channels.map(\.gain))
         _didInitializeChannels = State(initialValue: true)
@@ -141,9 +146,9 @@ private struct AudioInputControlsView: View {
         _scrollPosition = State(initialValue: ScrollPosition(x: offset))
     }
 
-    private static func seedChannels(_ appState: AppState) -> [InputChannelState] {
-        let count = appState.unitCardLayout.analogInputStripCount
-        guard let saved: [InputChannelState] = appState.unitChannelStateStore.load(ChannelStateStore.inputKey),
+    private static func seedChannels(_ scope: UnitScope) -> [InputChannelState] {
+        let count = scope.cardLayout.analogInputStripCount
+        guard let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey),
               !saved.isEmpty else {
             return (0..<count).map { _ in InputChannelState() }
         }
@@ -154,13 +159,13 @@ private struct AudioInputControlsView: View {
     /// The installed cards' layout — every count on this page comes from here.
     /// See `CardLayout`: the `*PairsPerBoard` counts are the XLink bus slice and
     /// report 8 pairs for an 8MicPre, which has no converters at all.
-    private var layout: CardLayout { appState.unitCardLayout }
+    private var layout: CardLayout { scope.cardLayout }
 
     /// User-editable insert names, edited in Device Settings and shared across
     /// every channel -- see `InsertLabels`. Stored as a plain dictionary so it
     /// lives in UserDefaults without a custom coder.
     private var insertLabelsJSON: String {
-        appState.insertLabelsJSON(for: appState.activeUnit)
+        appState.insertLabelsJSON(for: unit)
     }
 
     private var insertLabels: InsertLabels {
@@ -175,7 +180,7 @@ private struct AudioInputControlsView: View {
     /// legacy daemon, `SymphonyIO.cpp:933-948`) but either is accepted here.
     private var micPreInstalled: Bool {
         InputChannelLogic.micPreIsUsable(
-            primary: appState.unitPrimaryBoardType, secondary: appState.unitSecondaryBoardType)
+            primary: scope.primaryBoardType, secondary: scope.secondaryBoardType)
     }
 
     /// Analog INPUT channels contributed by the card the MicPre delegates onto --
@@ -188,8 +193,8 @@ private struct AudioInputControlsView: View {
     /// preamps at all, and offering Mic/Instrument there would put eight preamp
     /// strips in front of zero analog inputs.
     private var micPreHostAnalogInputs: Int {
-        let primary = appState.unitPrimaryBoardType
-        let secondary = appState.unitSecondaryBoardType
+        let primary = scope.primaryBoardType
+        let secondary = scope.secondaryBoardType
         let host = primary == .micPre8 ? secondary : primary
         return host.analogInputChannels
     }
@@ -210,7 +215,7 @@ private struct AudioInputControlsView: View {
     /// Numbering is continuous across the whole device, not per-card.
     /// Evidence: `SymphonyIOBoard_MicPre8ch.cpp:914-961`, `SymphonyIO_Stream.cpp:653-655`.
     private var inputChannelLabels: [String] {
-        let named = appState.inputNamingLayout(for: appState.activeUnit, channels: channels)
+        let named = appState.inputNamingLayout(for: unit, channels: channels)
         // Asked for once: every call works out the names of the whole system.
         let converters = named.converterLayout?.hostChannelNames(input: true) ?? []
         return (0..<analogInputStripCount).map { index in
@@ -238,18 +243,18 @@ private struct AudioInputControlsView: View {
     }
 
     private func converterFold(_ range: ConverterSystem.UnitChannelRange, page: [String]) -> ConverterFold? {
-        let state = appState, strips = (range.first - 1)...(range.last - 1)
+        let state = appState, scope = scope, strips = (range.first - 1)...(range.last - 1)
         return ConverterFold(id: range.foldID, page: page, display: state.converterDisplay,
                              levels: strips.map { strip in
-                                 { (Self.meterLevel(state.unitInputMeterLevels, strip), -60) }
+                                 { (Self.meterLevel(scope.inputMeterLevels, strip), -60) }
                              },
-                             isOver: { strips.contains { state.inputMeterIsOver($0) } },
+                             isOver: { strips.contains { scope.inputIsOver($0) } },
                              onClear: state.clearMeters, showZoneColoring: state.showMeterZoneColoring,
                              isStacked: isStacked)
     }
 
     /// Converters have no trims, whatever was last chosen for a Symphony I/O.
-    private var showTrims: Bool { appState.showInputTrims && !appState.converterRoutingSurface }
+    private var showTrims: Bool { scope.showInputTrims && !appState.converterRoutingSurface }
 
     private var visibleRowCaptions: [InputRowCaption] {
         let levels = channels.prefix(analogInputStripCount).map {
@@ -275,8 +280,8 @@ private struct AudioInputControlsView: View {
         VStack(spacing: 0) {
             // Toolbar row — Show/Hide Trims, Reset Trims (styled like Reset Routing)
             HStack {
-                Button { appState.showInputTrims.toggle() } label: {
-                    TrimsToggleLabel(shown: appState.showInputTrims)
+                Button { scope.showInputTrims.toggle() } label: {
+                    TrimsToggleLabel(shown: scope.showInputTrims)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -401,12 +406,13 @@ private struct AudioInputControlsView: View {
                             channel: $channels[i],
                             label: i < labels.count ? labels[i] : "In \(i + 1)",
                             appState: appState,
+                            unit: unit,
                             meterIndex: i,
                             showTrims: showTrims,
                             providesCaptionAnchors: i == 0,
-                            phantomObserved: appState.phantomObserved(unit: appState.activeUnit, channel: i),
+                            phantomObserved: appState.phantomObserved(unit: unit, channel: i),
                             onPhantomChange: { enabled in
-                                let target = appState.unitWriteTarget
+                                let target = scope.writeTarget
                                 channels[i].recordPhantomRequest(enabled, identity: nil,
                                                                  boardSlot: 1, channel: i)
                                 let requested = channels[i]
@@ -428,7 +434,7 @@ private struct AudioInputControlsView: View {
                                             identity: identity, boardSlot: 1, channel: i)
                                         target.channelStore.save(saved, for: ChannelStateStore.inputKey)
                                     }
-                                    if appState.activeUnit == target.unit, appState.isCurrent(target), i < channels.count {
+                                    if unit == target.unit, appState.isCurrent(target), i < channels.count {
                                         channels[i].finishPhantomRequest(requested, accepted: accepted,
                                             identity: identity, boardSlot: 1, channel: i)
                                         // The strips were reloaded during the write (a DAW edit):
@@ -541,15 +547,15 @@ private struct AudioInputControlsView: View {
                             if index > 0 { RackDivider() }
                             ADATStereoPairView(
                                 label: digPair.label,
-                                left: { (Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex),
-                                         Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex)) },
-                                right: { (Self.meterLevel(appState.unitDigitalInputMeterLevels, digPair.meterIndex, offset: 1),
-                                          Self.meterLevel(appState.unitDigitalInputPeakHold, digPair.meterIndex, offset: 1)) },
+                                left: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex),
+                                         Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex)) },
+                                right: { (Self.meterLevel(scope.digitalInputMeterLevels, digPair.meterIndex, offset: 1),
+                                          Self.meterLevel(scope.digitalInputPeakHold, digPair.meterIndex, offset: 1)) },
                                 matchHeight: sectionHeight,
                                 alignInputMeter: true,
                                 showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: { appState.inputMeterIsOver(digPair.meterIndex, digital: true) },
-                                rightOver: { appState.inputMeterIsOver(digPair.meterIndex, digital: true, offset: 1) },
+                                leftOver: { scope.inputIsOver(digPair.meterIndex, digital: true) },
+                                rightOver: { scope.inputIsOver(digPair.meterIndex, digital: true, offset: 1) },
                                 onClear: appState.clearMeters
                             )
                             .rackCardRounding(leading: index == 0,
@@ -672,7 +678,7 @@ private struct AudioInputControlsView: View {
             restoreSessionScrollPosition()
         }
         .onChange(of: appState.phantomObservationRevision) { _, _ in
-            let saved: [InputChannelState] = appState.unitChannelStateStore.load(ChannelStateStore.inputKey) ?? []
+            let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey) ?? []
             for index in channels.indices where index < saved.count {
                 // Observation is an external OFF authority. It may clear a
                 // visible ON, but must never create one from a stale saved bit.
@@ -717,7 +723,7 @@ private struct AudioInputControlsView: View {
     private func initializeChannels() {
         guard canEditPreferences else { return }
         // Keyed by the installed card pair — see `ChannelStateStore`.
-        if let saved: [InputChannelState] = appState.unitChannelStateStore.load(ChannelStateStore.inputKey),
+        if let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey),
            !saved.isEmpty {
             let n = analogInputStripCount
             if saved.count >= n {
@@ -731,8 +737,8 @@ private struct AudioInputControlsView: View {
                 for i in channels.indices where channels[i].inputType == 0 {
                     channels[i].inputType = 1  // +4 dBu
                 }
-                if appState.unitDevice is XPCDeviceConnection { appState.usbSavedPlanChanged() }
-                appState.unitChannelStateStore.save(channels, for: ChannelStateStore.inputKey)
+                if scope.device is XPCDeviceConnection { appState.usbSavedPlanChanged() }
+                scope.channelStore.save(channels, for: ChannelStateStore.inputKey)
                 UserDefaults.standard.set(true, forKey: "inputTypeDefaultMigrated")
                 print("[Maestro] initializeChannels: migrated inputType defaults from Variable to +4 dBu")
             }
@@ -741,10 +747,10 @@ private struct AudioInputControlsView: View {
             channels = (0..<analogInputStripCount).map { _ in InputChannelState() }
             print("[Maestro] initializeChannels: no saved state — using defaults (\(analogInputStripCount) strips)")
         }
-        let identity = appState.unitChannelStateStore.identity
+        let identity = scope.channelStore.identity
         for index in channels.indices {
             channels[index] = channels[index].recalled(identity: identity, boardSlot: 1, channel: index,
-                keepsUnverifiedOn: appState.pendingPhantomOn(unit: appState.activeUnit, channel: index))
+                keepsUnverifiedOn: appState.pendingPhantomOn(unit: unit, channel: index))
         }
         applySimulatedAnalogLevels()
         syncAppliedGains()
@@ -760,19 +766,19 @@ private struct AudioInputControlsView: View {
         // An edit that slipped in as writes were suspended: the unit did not
         // take it, so neither save nor show it.
         guard !appState.hardwareWritesSuspended else { return restoreSavedChannels() }
-        appState.unitChannelStateStore.save(channels, for: ChannelStateStore.inputKey)
+        scope.channelStore.save(channels, for: ChannelStateStore.inputKey)
         appState.markSetupEdited(.inputChannelSettings)
     }
 
     /// Put the strips back to the saved state (a binding has already changed
     /// the local copy by the time a handler runs).
     private func restoreSavedChannels() {
-        let saved: [InputChannelState] = appState.unitChannelStateStore.load(ChannelStateStore.inputKey) ?? []
-        let identity = appState.unitChannelStateStore.identity
+        let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey) ?? []
+        let identity = scope.channelStore.identity
         for index in channels.indices {
             let state = index < saved.count ? saved[index] : InputChannelState()
             channels[index] = state.recalled(identity: identity, boardSlot: 1, channel: index,
-                keepsUnverifiedOn: appState.pendingPhantomOn(unit: appState.activeUnit, channel: index))
+                keepsUnverifiedOn: appState.pendingPhantomOn(unit: unit, channel: index))
         }
         applySimulatedAnalogLevels()
         syncAppliedGains()
@@ -785,7 +791,7 @@ private struct AudioInputControlsView: View {
     /// (`og_source/maestrolink/Software/SymphonyIO.cpp:6688-6718`).
     private func applyFrontPanelGain(_ update: AppState.FrontPanelMicPreUpdate?) {
         guard let update, update.revision > lastFrontPanelGainRevision,
-              appState.activeUnit == update.unit, update.channel < channels.count else { return }
+              unit == update.unit, update.channel < channels.count else { return }
         // While the user drags a gain knob here, their value wins: the reading
         // is dropped, not replayed when the drag ends.
         if gainDragActive { lastFrontPanelGainRevision = update.revision; return }
@@ -828,7 +834,7 @@ private struct AudioInputControlsView: View {
 
     @discardableResult
     private func writeChannelProperty(_ index: Int, _ selector: AudioPropertySelector, value: PropertyValue) async -> Bool {
-        await writeChannelProperty(index, selector, value: value, on: appState.unitDevice)
+        await writeChannelProperty(index, selector, value: value, on: scope.device)
     }
 
     /// The same, to a unit taken before an earlier await.
@@ -880,8 +886,8 @@ private struct AudioInputControlsView: View {
                 micPreInstalled: micPreInstalled, hostAnalogInputChannels: micPreHostAnalogInputs,
                 excluding: index)
         }
-        let target = appState.unitWriteTarget
-        let layout = appState.activeUnit == .b ? appState.unitBLayout : appState.cardLayout
+        let target = scope.writeTarget
+        let layout: CardLayout? = unit == .b ? appState.unitBLayout : scope.cardLayout
         var writes: [ThunderboltPreset.Write] = []
         for channel in changed {
             channels[channel].softLimit = InputChannelLogic.coerceSoftLimit(channels[channel].softLimit,
@@ -894,8 +900,8 @@ private struct AudioInputControlsView: View {
             // Safety departure: og_source/maestrolink/Software/SymphonyIOBoard_MicPre8ch.cpp:455-526.
             if micPreInstalled && channel < 8 && level != .mic {
                 put(.phantom, .bool(false))
-                appState.clearPhantomObserved(unit: appState.activeUnit, channel: channel)
-                appState.dropPendingPhantomProvenance(unit: appState.activeUnit, channel: channel)
+                appState.clearPhantomObserved(unit: unit, channel: channel)
+                appState.dropPendingPhantomProvenance(unit: unit, channel: channel)
             }
             put(.analogIOType, .uint32(analogIOTypeWithTrim(channel)), scope: .input)
             if micPreInstalled && channel < 8 {
@@ -987,7 +993,7 @@ private struct AudioInputControlsView: View {
         for i in result.hardwareWrites {
             let value = UInt32(max(0, channels[i].gain.rounded()))
             let level = AnalogInputLevel(rawValue: channels[i].inputType) ?? .plus4dBu
-            let device = appState.unitDevice
+            let device = scope.device
             Task { await writeChannelProperty(i, InputChannelLogic.gainSelector(for: level), value: .uint32(value), on: device) }
         }
         saveChannelStates()
@@ -1020,8 +1026,9 @@ private struct AudioInputControlsView: View {
         let returnChanged = InputChannelLogic.applyInsertChange(&channels, channel: index, to: insert)
         let returnEnabled = channels[index].insertReturn
         let assignments = insertAssignmentWrites()
+        let device = scope.device
         Task {
-            await pushInsertAssignments(assignments)
+            await pushInsertAssignments(assignments, on: device)
             if returnChanged {
                 await writeChannelProperty(index, .insertReturnEnable, value: .bool(returnEnabled))
             }
@@ -1044,7 +1051,7 @@ private struct AudioInputControlsView: View {
     /// Push one full insert table. `element` is the INSERT index here — see the
     /// `.insertID` case in `SymphonyIOPropertyMapper`.
     private func pushInsertAssignments(_ assignments: [(insert: Int, mask: UInt8)]) async {
-        await pushInsertAssignments(assignments, on: appState.unitDevice)
+        await pushInsertAssignments(assignments, on: scope.device)
     }
 
     private func pushInsertAssignments(_ assignments: [(insert: Int, mask: UInt8)],
@@ -1196,7 +1203,7 @@ private struct AudioInputControlsView: View {
                         value.wrappedValue = optVal
                         // The unit as it is now: unit B's answer must not
                         // land in unit A's names or saved settings.
-                        let target = appState.unitWriteTarget
+                        let target = scope.writeTarget
                         Task {
                             guard let device = target.device else { return }
                             do {
@@ -1224,7 +1231,7 @@ private struct AudioInputControlsView: View {
     }
 
     private func loadDigitalSettings() async {
-        let target = appState.unitWriteTarget
+        let target = scope.writeTarget
         guard let device = target.device else { return }
         do {
             let val = try await device.getProperty(PropertyAddress(selector: .spdifReplaceID, scope: .input))
@@ -1509,6 +1516,8 @@ struct InputChannelStripView: View {
     /// Keep 20 Hz meter observation inside each strip. Reading these arrays in
     /// InputView would invalidate the entire horizontal rack on every sample.
     var appState: AppState? = nil
+    /// The Symphony I/O the strip belongs to.
+    var unit: DeviceUnit = .a
     var meterIndex: Int? = nil
     var meterLevel: Double = -60
     var meterPeakHold: Double = -60
@@ -1591,13 +1600,13 @@ struct InputChannelStripView: View {
     }
 
     private var resolvedMeterLevel: Double {
-        guard let appState, let meterIndex else { return meterLevel }
-        return meterIndex < appState.unitInputMeterLevels.count ? appState.unitInputMeterLevels[meterIndex] : -60
+        guard let scope = appState?.scope(unit), let meterIndex else { return meterLevel }
+        return meterIndex < scope.inputMeterLevels.count ? scope.inputMeterLevels[meterIndex] : -60
     }
 
     private var resolvedMeterPeakHold: Double {
-        guard let appState, let meterIndex else { return meterPeakHold }
-        return meterIndex < appState.unitInputPeakHold.count ? appState.unitInputPeakHold[meterIndex] : -60
+        guard let scope = appState?.scope(unit), let meterIndex else { return meterPeakHold }
+        return meterIndex < scope.inputPeakHold.count ? scope.inputPeakHold[meterIndex] : -60
     }
 
     /// Soft limit options for the card that owns this channel.
@@ -1816,7 +1825,7 @@ struct InputChannelStripView: View {
                         scaleOnLeft: true,
                         rangeDB: 48,
                         showZoneColoring: showZoneColoring,
-                        isOver: { appState?.inputMeterIsOver(meterIndex) == true },
+                        isOver: { appState?.scope(unit).inputIsOver(meterIndex) == true },
                         onClear: appState.map { state in { state.clearMeters() } }
                     )
                 } else {

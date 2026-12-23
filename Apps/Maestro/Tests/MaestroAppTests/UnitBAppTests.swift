@@ -36,7 +36,7 @@ struct UnitBAppTests {
     @Test("Monitor writes keep their captured unit and Core Audio stays with A")
     func monitorUnitBoundaries() throws {
         let output = try source("OutputViews.swift")
-        #expect(output.contains("monitorTarget = appState.unitWriteTarget"))
+        #expect(output.contains("monitorTarget = scope.writeTarget"))
         #expect(output.contains("guard appState.isCurrent(monitorTarget), let device = monitorTarget.device"))
         #expect(output.contains("if monitorTarget.unit == .a { appState.writeASPVolume(level) }"))
         #expect(output.contains("if monitorTarget.unit == .a { appState.writeASPMute(speakerMuted) }"))
@@ -110,13 +110,18 @@ struct UnitBAppTests {
             let text = try source(file)
             for member in ["appState.device", "appState.channelStateStore", "appState.channelNaming",
                            "appState.inputMeterLevels", "appState.outputMeterLevels",
-                           "appState.primaryBoardType", "appState.rememberDigitalSetting("] {
+                           "appState.primaryBoardType", "appState.rememberDigitalSetting(",
+                           "appState.cardLayout", "appState.outputMeterIsOver", "appState.inputMeterIsOver"] {
                 #expect(!text.contains(member + " ") && !text.contains(member + ".")
                         && !text.contains(member + "?") && !text.contains(member + ")"),
                         "\(file) reads \(member)")
             }
-            #expect(!text.contains("appState.cardLayout.") && !text.contains("appState.cardLayout }"),
-                    "\(file) reads appState.cardLayout")
+            // The unit is fixed when the page is made: only the router may ask
+            // which one is chosen, and only to make a page.
+            #expect(text.components(separatedBy: "activeUnit").count - 1 <= 1, "\(file) follows the chosen unit")
+            #expect(!text.contains("activeScope") && !text.contains("appState.unitDevice")
+                    && !text.contains("appState.unitWriteTarget") && !text.contains("appState.unitCardLayout")
+                    && !text.contains("appState.unitChannelStateStore"), "\(file) follows the chosen unit")
         }
     }
 
@@ -135,7 +140,7 @@ struct UnitBAppTests {
             // Unit B's values never re-read the chosen unit after the await.
             #expect(!text.contains("appState.rememberUnitDigitalSetting("))
             #expect(!text.contains("appState.unitChannelNaming.spdifReplace["))
-            #expect(text.contains("let target = appState.unitWriteTarget"))
+            #expect(text.contains("let target = scope.writeTarget"))
             // Both pages retain the captured unit across suspension.
         }
         // Input type changes execute one immutable sequence and do not restore

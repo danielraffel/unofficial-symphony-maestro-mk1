@@ -47,7 +47,7 @@ struct OutputControlsView: View {
                 .id(page.unit.token)
                 .navigationTitle("Output")
         } else {
-            AudioOutputControlsView(appState: appState)
+            AudioOutputControlsView(appState: appState, unit: appState.activeUnit)
         }
     }
 }
@@ -58,17 +58,20 @@ struct AudioOutputControlsView: View {
     private let controlPage: ControlOnlyPage?
     @State private var controlKnobs = ControlOnlyKnobEdit()
     private let appState: AppState
+    /// The Symphony I/O this page shows and sets, fixed for the page's life.
+    private let unit: DeviceUnit
+    private var scope: UnitScope { appState.scope(unit) }
     @State private var loadedScope: PreferenceViewScope
     private var converterVolumeKeys: Bool { controlPage == nil && appState.converterVolumeKeys }
     private var canEditPreferences: Bool {
-        loadedScope.isWritable && loadedScope == appState.preferenceViewScope(for: appState.activeUnit)
+        loadedScope.isWritable && loadedScope == scope.preferenceScope
     }
     /// Edits also wait while hardware writes are suspended (sleep, wake
     /// validation): an edit then would be shown and saved but never sent.
     /// Kept out of `canEditPreferences`, which also gates loading the page.
     private var canEditHardware: Bool { canEditPreferences && !appState.hardwareWritesSuspended }
-    // Fixed for this page's lifetime (.id(activeUnit) in AppShell). Queued
-    // monitor operations must never follow a later picker selection.
+    // Fixed for this page's lifetime. Queued monitor operations must never
+    // follow a later picker selection.
     private let monitorTarget: AppState.UnitWriteTarget
     private let bMonitor: UnitBMonitorState
 
@@ -165,19 +168,21 @@ struct AudioOutputControlsView: View {
     @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
-    init(appState: AppState, monitorFor page: ControlOnlyPage? = nil) {
+    init(appState: AppState, unit: DeviceUnit = .a, monitorFor page: ControlOnlyPage? = nil) {
         controlPage = page
         self.appState = appState
-        _loadedScope = State(initialValue: appState.preferenceViewScope(for: appState.activeUnit))
-        monitorTarget = appState.unitWriteTarget
+        self.unit = unit
+        let scope = appState.scope(unit)
+        _loadedScope = State(initialValue: scope.preferenceScope)
+        monitorTarget = scope.writeTarget
         bMonitor = appState.unitBMonitor
         if page != nil {
             _channels = State(initialValue: [])
             _scrollPosition = State(initialValue: ScrollPosition(x: 0))
             return
         }
-        let count = max(appState.unitCardLayout.analogOutputStripCount, 1)
-        let restored: [OutputChannelState]? = appState.unitChannelStateStore.load(ChannelStateStore.outputKey)
+        let count = max(scope.cardLayout.analogOutputStripCount, 1)
+        let restored: [OutputChannelState]? = scope.channelStore.load(ChannelStateStore.outputKey)
         if let restored, !restored.isEmpty {
             _channels = State(initialValue: restored.count >= count
                               ? Array(restored.prefix(count))
@@ -245,7 +250,7 @@ struct AudioOutputControlsView: View {
     /// The installed cards' layout — every count on this page comes from here.
     private var layout: CardLayout {
         if let controlPage { return controlPage.layout ?? CardLayout(slot1: .none, slot2: .none) }
-        return appState.unitCardLayout
+        return scope.cardLayout
     }
 
     /// Headphone Output Source options, as **source IDs 0-15**.
@@ -308,18 +313,18 @@ struct AudioOutputControlsView: View {
     }
 
     private func converterFold(_ range: ConverterSystem.UnitChannelRange, page: [String]) -> ConverterFold? {
-        let state = appState, strips = (range.first - 1)...(range.last - 1)
+        let state = appState, scope = scope, strips = (range.first - 1)...(range.last - 1)
         return ConverterFold(id: range.foldID, page: page, display: state.converterDisplay,
                              levels: strips.map { strip in
-                                 { (Self.meterLevel(state.unitOutputMeterLevels, strip), -60) }
+                                 { (Self.meterLevel(scope.outputMeterLevels, strip), -60) }
                              },
-                             isOver: { strips.contains { state.outputMeterIsOver($0) } },
+                             isOver: { strips.contains { scope.outputIsOver($0) } },
                              onClear: state.clearMeters, showZoneColoring: state.showMeterZoneColoring,
                              isStacked: isStacked)
     }
 
     /// Converters have no trims, whatever was last chosen for a Symphony I/O.
-    private var showTrims: Bool { appState.showOutputTrims && !appState.converterRoutingSurface }
+    private var showTrims: Bool { scope.showOutputTrims && !appState.converterRoutingSurface }
 
     /// Number of analog output strips to show — based on detected board types,
     /// falls back to USB channel count when boards aren't detected yet.
@@ -364,8 +369,8 @@ struct AudioOutputControlsView: View {
                 // A16 IP). Legacy does exactly this — hides, never disables:
                 // `APAnalogOutputSidebarViewController.m:86-88`.
                 if analogOutputStripCount > 0 {
-                    Button { appState.showOutputTrims.toggle() } label: {
-                        TrimsToggleLabel(shown: appState.showOutputTrims)
+                    Button { scope.showOutputTrims.toggle() } label: {
+                        TrimsToggleLabel(shown: scope.showOutputTrims)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -401,7 +406,7 @@ struct AudioOutputControlsView: View {
                       + "to the factory defaults. Headphone sources and outputs freed from speaker sets "
                       + "also return to their defaults.")
                 // Unit B reset/replay is a separate plan item.
-                .disabled(appState.activeUnit == .b)
+                .disabled(unit == .b)
                 .symphonyOnly(appState.converterRoutingSurface)
 
                 Spacer()
@@ -482,6 +487,7 @@ struct AudioOutputControlsView: View {
                             channel: $channels[i],
                             label: i < labels.count ? labels[i] : "Out \(i + 1)",
                             appState: appState,
+                            unit: unit,
                             meterIndex: i,
                             showTrims: showTrims,
                             onAnalogRefChange: { level in
@@ -550,15 +556,15 @@ struct AudioOutputControlsView: View {
                             if index > 0 { RackDivider() }
                             ADATStereoPairView(
                                 label: digPair.label,
-                                left: { (Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex),
-                                         Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex)) },
-                                right: { (Self.meterLevel(appState.unitDigitalOutputMeterLevels, digPair.meterIndex, offset: 1),
-                                          Self.meterLevel(appState.unitDigitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
+                                left: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex),
+                                         Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex)) },
+                                right: { (Self.meterLevel(scope.digitalOutputMeterLevels, digPair.meterIndex, offset: 1),
+                                          Self.meterLevel(scope.digitalOutputPeakHold, digPair.meterIndex, offset: 1)) },
                                 matchHeight: sectionHeight,
                                 alignOutputMeter: true,
                                 showZoneColoring: appState.showMeterZoneColoring,
-                                leftOver: { appState.outputMeterIsOver(digPair.meterIndex, digital: true) },
-                                rightOver: { appState.outputMeterIsOver(digPair.meterIndex, digital: true, offset: 1) },
+                                leftOver: { scope.outputIsOver(digPair.meterIndex, digital: true) },
+                                rightOver: { scope.outputIsOver(digPair.meterIndex, digital: true, offset: 1) },
                                 onClear: appState.clearMeters
                             )
                             .rackCardRounding(leading: index == 0,
@@ -1267,7 +1273,7 @@ struct AudioOutputControlsView: View {
                     return (option.name, {
                         spdifMirror1 = optVal
                         // The unit as it is now (see `UnitWriteTarget`).
-                        let target = appState.unitWriteTarget
+                        let target = scope.writeTarget
                         Task {
                             guard let device = target.device else { return }
                             do {
@@ -1307,7 +1313,7 @@ struct AudioOutputControlsView: View {
                     return (option.name, {
                         spdifMirror2 = optVal
                         // The unit as it is now (see `UnitWriteTarget`).
-                        let target = appState.unitWriteTarget
+                        let target = scope.writeTarget
                         Task {
                             guard let device = target.device else { return }
                             do {
@@ -1416,7 +1422,7 @@ struct AudioOutputControlsView: View {
         guard canEditPreferences else { return }
         let n = max(analogOutputStripCount, 1)
         // Keyed by the installed card pair — see `ChannelStateStore`.
-        if let saved: [OutputChannelState] = appState.unitChannelStateStore.load(ChannelStateStore.outputKey),
+        if let saved: [OutputChannelState] = scope.channelStore.load(ChannelStateStore.outputKey),
            !saved.isEmpty {
             if saved.count >= n {
                 channels = Array(saved.prefix(n))
@@ -1435,12 +1441,12 @@ struct AudioOutputControlsView: View {
         // An edit that slipped in as writes were suspended: the unit did not
         // take it, so neither save nor show it.
         guard !appState.hardwareWritesSuspended else { return initializeOutputChannels() }
-        appState.unitChannelStateStore.save(channels, for: ChannelStateStore.outputKey)
+        scope.channelStore.save(channels, for: ChannelStateStore.outputKey)
         appState.markSetupEdited(.outputChannelSettings)
     }
 
     private func loadSPDIFMirrors() async {
-        guard let device = appState.unitDevice else { return }
+        guard let device = scope.device else { return }
         do {
             let val = try await device.getProperty(PropertyAddress(selector: .spdifMirrorID, scope: .output))
             if let u = val.asUInt32 { spdifMirror1 = u }
@@ -1592,7 +1598,7 @@ struct AudioOutputControlsView: View {
         let before = channels[index]
         OutputChannelLogic.applyAnalogRefChange(&channels, channel: index, to: level)
         // The unit and its saved state as they are now (see `UnitWriteTarget`).
-        let target = appState.unitWriteTarget
+        let target = scope.writeTarget
         let after = channels[index]
         let packed = outputAnalogIOTypeWithTrim(index)
         Task {
@@ -1651,7 +1657,7 @@ struct AudioOutputControlsView: View {
 
     @discardableResult
     private func writeOutputProperty(_ index: Int, _ selector: AudioPropertySelector, value: PropertyValue) async -> Bool {
-        await writeOutputProperty(index, selector, value: value, on: appState.unitDevice)
+        await writeOutputProperty(index, selector, value: value, on: scope.device)
     }
 
     /// The same, to a unit taken before the write was queued.
@@ -1689,7 +1695,7 @@ struct AudioOutputControlsView: View {
         do {
             guard appState.isCurrent(monitorTarget), let device = monitorTarget.device else { return false }
             try await device.setProperty(PropertyAddress(selector: selector), value: value)
-            appState.markSetupEdited(.monitorControls)
+            appState.markSetupEdited(.monitorControls, unit: unit)
             return true
         } catch {
             print("[Maestro] ERROR: writeMonitorProperty \(selector) failed: \(error)")
@@ -1816,7 +1822,7 @@ struct AudioOutputControlsView: View {
     private func resetMonitorDefaults(scope: SymphonyIOResetScope) async {
         guard canEditHardware else { return }
         // The trims below are saved after several awaits: keep them to this unit.
-        let target = appState.unitWriteTarget
+        let target = self.scope.writeTarget
         let oldSpeakerMode = speakerConfig
         let attenuation = UInt32(SymphonyIOMonitorDefaults.levelAttenuationDB)
         let level = -Double(SymphonyIOMonitorDefaults.levelAttenuationDB)
@@ -1881,12 +1887,12 @@ struct AudioOutputControlsView: View {
         // and leaves the volume keys nothing to move, while the confirmation text promises
         // "returns to Stereo". Defaulting to Stereo on unknown provenance keeps
         // the dialog honest.
-        let boardsMeasured = appState.unitPrimaryBoardSource == .detected
-                          && appState.unitSecondaryBoardSource == .detected
+        let boardsMeasured = self.scope.primaryBoardSource == .detected
+                          && self.scope.secondaryBoardSource == .detected
         let mode: SymphonyIOSpeakerMode
         if boardsMeasured {
-            let analogOuts = appState.unitPrimaryBoardType.analogOutputChannels
-                           + appState.unitSecondaryBoardType.analogOutputChannels
+            let analogOuts = self.scope.primaryBoardType.analogOutputChannels
+                           + self.scope.secondaryBoardType.analogOutputChannels
             mode = SymphonyIOMonitorDefaults.speakerMode(analogOutputChannels: analogOuts)
         } else {
             mode = .stereo
@@ -1941,6 +1947,8 @@ struct OutputChannelStripView: View {
     /// Keep 20 Hz meter observation inside each strip. Reading these arrays in
     /// OutputView would invalidate the entire horizontal rack on every sample.
     var appState: AppState? = nil
+    /// The Symphony I/O the strip belongs to.
+    var unit: DeviceUnit = .a
     var meterIndex: Int? = nil
     var meterLevel: Double = -60
     var meterPeakHold: Double = -60
@@ -1976,13 +1984,13 @@ struct OutputChannelStripView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var resolvedMeterLevel: Double {
-        guard let appState, let meterIndex else { return meterLevel }
-        return meterIndex < appState.unitOutputMeterLevels.count ? appState.unitOutputMeterLevels[meterIndex] : -60
+        guard let scope = appState?.scope(unit), let meterIndex else { return meterLevel }
+        return meterIndex < scope.outputMeterLevels.count ? scope.outputMeterLevels[meterIndex] : -60
     }
 
     private var resolvedMeterPeakHold: Double {
-        guard let appState, let meterIndex else { return meterPeakHold }
-        return meterIndex < appState.unitOutputPeakHold.count ? appState.unitOutputPeakHold[meterIndex] : -60
+        guard let scope = appState?.scope(unit), let meterIndex else { return meterPeakHold }
+        return meterIndex < scope.outputPeakHold.count ? scope.outputPeakHold[meterIndex] : -60
     }
 
     /// Output analog ref: no Variable option (input-only).
@@ -2096,7 +2104,7 @@ struct OutputChannelStripView: View {
                         scaleOnLeft: true,
                         rangeDB: 48,
                         showZoneColoring: showZoneColoring,
-                        isOver: { appState?.outputMeterIsOver(meterIndex) == true },
+                        isOver: { appState?.scope(unit).outputIsOver(meterIndex) == true },
                         onClear: appState.map { state in { state.clearMeters() } }
                     )
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "

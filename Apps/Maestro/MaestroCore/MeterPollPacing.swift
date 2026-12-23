@@ -23,6 +23,13 @@ public enum MeterPollPacing {
         return result
     }
 
+    /// Whose turn it is when the page shows more than one unit: the one read
+    /// longest ago. There is still one read at a time, at the rate one unit
+    /// had, because faster traffic on the link has corrupted input audio.
+    public static func nextUnit(shown: [DeviceUnit], lastStart: [DeviceUnit: TimeInterval]) -> DeviceUnit? {
+        shown.min { (lastStart[$0] ?? -.infinity) < (lastStart[$1] ?? -.infinity) }
+    }
+
     /// How long a completed read waits before the next one starts. The read
     /// loop continues from the completion itself, as the original's worker
     /// did, so its rate does not depend on the display loop's own period.

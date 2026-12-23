@@ -82,20 +82,13 @@ extension AppState {
         return meterOvers[bank]?.contains(index + offset) == true
     }
 
+    /// The chosen unit's Overs. The Input and Output pages use `UnitScope`.
     func inputMeterIsOver(_ index: Int?, digital: Bool = false, offset: Int = 0) -> Bool {
-        guard transportType != nil,
-              MeterOverSources.available(card: transportType != .usb).input else { return false }
-        return meterIsOver(digital ? .digitalInput : .input, index, offset: offset)
+        activeScope.inputIsOver(index, digital: digital, offset: offset)
     }
 
     func outputMeterIsOver(_ index: Int?, digital: Bool = false, offset: Int = 0) -> Bool {
-        let bank: DisplayMeterBank
-        if activeUnit == .b {
-            bank = digital ? .unitBDigitalOutput : .unitBOutput
-        } else {
-            bank = digital ? .digitalOutput : .output
-        }
-        return meterIsOver(bank, index, offset: offset)
+        activeScope.outputIsOver(index, digital: digital, offset: offset)
     }
 
     /// One of the card mixers' own outputs, silent if the unit has fewer.

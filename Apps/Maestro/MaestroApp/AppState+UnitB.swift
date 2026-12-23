@@ -144,11 +144,11 @@ extension AppState {
 
     // MARK: Per-unit members the pages read
 
-    var unitDevice: (any DeviceConnection)? { activeUnit == .b ? unitBDevice : device }
-    var unitCardLayout: CardLayout { activeUnit == .b ? (unitBLayout ?? cardLayout) : cardLayout }
-    var unitChannelStateStore: ChannelStateStore {
-        activeUnit == .b ? unitBChannelStateStore : channelStateStore
-    }
+    // The chosen unit's, for the pages with the picker. Input and Output take a
+    // fixed unit instead (`UnitScope`) and must not use these.
+    var unitDevice: (any DeviceConnection)? { activeScope.device }
+    var unitCardLayout: CardLayout { activeScope.cardLayout }
+    var unitChannelStateStore: ChannelStateStore { activeScope.channelStore }
     var unitBChannelStateStore: ChannelStateStore {
         ChannelStateStore(defaults: stateDefaults, layout: unitBLayout ?? CardLayout(isKnown: false),
                           isSimulatingCards: cardSimulation != nil || simulatedUnitB != nil, unit: .b,
@@ -168,35 +168,11 @@ extension AppState {
             if activeUnit == .b { unitBChannelNaming = newValue } else { channelNaming = newValue }
         }
     }
-    var unitPrimaryBoardType: IOCardType { activeUnit == .b ? (unitB?.slot1 ?? .none) : primaryBoardType }
-    var unitSecondaryBoardType: IOCardType { activeUnit == .b ? (unitB?.slot2 ?? .none) : secondaryBoardType }
-    var unitPrimaryBoardSource: BoardDetectionSource {
-        activeUnit == .b ? unitBBoardSource(slot: 0) : primaryBoardSource
-    }
-    var unitSecondaryBoardSource: BoardDetectionSource {
-        activeUnit == .b ? unitBBoardSource(slot: 1) : secondaryBoardSource
-    }
+    var unitPrimaryBoardType: IOCardType { activeScope.primaryBoardType }
+    var unitSecondaryBoardType: IOCardType { activeScope.secondaryBoardType }
     func unitBBoardSource(slot: Int) -> BoardDetectionSource {
         if simulatedUnitB != nil { return .simulated }
         return unitB?.slotValid[slot] == true ? .detected : .unknown
-    }
-
-    var unitInputMeterLevels: [Double] { activeUnit == .b ? unitBInputMeterLevels : inputMeterLevels }
-    var unitInputPeakHold: [Double] { activeUnit == .b ? unitBInputPeakHold : inputPeakHold }
-    var unitOutputMeterLevels: [Double] { activeUnit == .b ? unitBOutputMeterLevels : outputMeterLevels }
-    var unitOutputPeakHold: [Double] { activeUnit == .b ? unitBOutputPeakHold : outputPeakHold }
-    var unitDigitalInputMeterLevels: [Double] {
-        activeUnit == .b ? unitBDigitalInputMeterLevels : digitalInputMeterLevels
-    }
-    var unitDigitalInputPeakHold: [Double] {
-        activeUnit == .b ? unitBDigitalInputPeakHold : digitalInputPeakHold
-    }
-    /// Unit B's digital output pairs, in the same board/pair order as unit A.
-    var unitDigitalOutputMeterLevels: [Double] {
-        activeUnit == .b ? unitBDigitalOutputMeterLevels : digitalOutputMeterLevels
-    }
-    var unitDigitalOutputPeakHold: [Double] {
-        activeUnit == .b ? unitBDigitalOutputPeakHold : digitalOutputPeakHold
     }
 
     // MARK: Unit B's per-slot digital settings
@@ -232,17 +208,11 @@ extension AppState {
     }
 
     /// The unit the page shows now, for a write that is about to await.
-    var unitWriteTarget: UnitWriteTarget {
-        UnitWriteTarget(unit: activeUnit, device: unitDevice, channelStore: unitChannelStateStore,
-                        digitalSettingsKey: activeUnit == .b ? unitBDigitalSettingsKey : digitalSettingsKey)
-    }
+    var unitWriteTarget: UnitWriteTarget { activeScope.writeTarget }
 
     /// Unit B whatever the picker shows, for the card's own pages (Output
     /// Routing) that show both units at once.
-    var unitBWriteTarget: UnitWriteTarget {
-        UnitWriteTarget(unit: .b, device: unitBDevice, channelStore: unitBChannelStateStore,
-                        digitalSettingsKey: unitBDigitalSettingsKey)
-    }
+    var unitBWriteTarget: UnitWriteTarget { scope(.b).writeTarget }
 
     /// Whether the unit a target was taken from is still connected as it
     /// was: unit A always, unit B while the same connection is there.
