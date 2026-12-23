@@ -7,6 +7,38 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.3</title>
+      <pubDate>Wed, 23 Dec 2026 04:25:05 GMT</pubDate>
+      <sparkle:version>1.0.3</sparkle:version>
+      <sparkle:shortVersionString>1.0.3</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.3</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+With two Symphony I/Os, the Input and Output pages now show both at once. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.2 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's new
+
+- **Two Symphony I/Os together on the Input and Output pages.** Each unit has its own panel, strips and controls, so you see both units' meters at the same time. Before, a switch showed one unit or the other. Choose **Stacked** (one unit per row, how two units open) or **Side by Side** (one long row) above the strips.
+- **Fold and stack a Symphony I/O like a converter.** This works with two Symphony I/Os, and with one Symphony I/O and up to four converters. Click the triangle beside a unit's name to fold it away; it keeps its small meters. The clicks with Option, Shift and Command, and the shortcuts ⌥⌘1, ⌥⌘2 and so on, ⌥⌘0 and ⌥⌘L, now cover every unit on the page.
+
+I have one Symphony I/O, so the pages with two were tested with simulated units only. If you have two, please [tell me how it works for you](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/issues).
+
+### What's changed
+
+- With two Symphony I/Os, **Show Trims** covers both units, and **Reset Trims** and **Reset Defaults** ask which one. Input Routing and Device Settings still show one unit at a time.
+- With one Symphony I/O on its own, or with only converters, the pages are the same as in 1.0.2.
+
+### What's fixed
+
+- **With two Symphony I/Os, the second unit's Input strips could show Over when the first unit clipped.** Each unit now shows its own.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.3/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="a9VJ/JPdmf9S3IKp8BQSQhzvZYbVNkR+54pDLLLI4eIrUql9Yefh8f1QnYQnzl6hJr+vnOzkloeAiL0Se6x2Dw==" length="8113340" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.2</title>
       <pubDate>Wed, 23 Dec 2026 01:08:42 GMT</pubDate>
       <sparkle:version>1.0.2</sparkle:version>
@@ -3019,6 +3051,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Z8D7/JoAb3u22CHbD30Xt40pwl7k5r/xL6DfiFjsVMws5xeRk6+4OY+swbm3UvCY7xW4OqW7jdr55wI5qnjFBg==
-length: 319685
+edSignature: 6ZmbdVwa7KzzsSL4/VFmhhb+TJe895uuSyklw5Djd9l2bpK5SocDesMQbti8XGfmTeD0iSuZgkw5g45DsOg6Bg==
+length: 322614
 -->
