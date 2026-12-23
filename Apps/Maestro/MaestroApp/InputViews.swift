@@ -183,9 +183,16 @@ struct AudioInputControlsView: View {
     /// Whether a MicPre8 module is installed in either slot.
     /// It is always slot 1 in practice (slot 0 is a hard init failure in the
     /// legacy daemon, `SymphonyIO.cpp:933-948`) but either is accepted here.
-    private var micPreInstalled: Bool {
+    private var micPreInstalled: Bool { Self.hasMicPre(scope) }
+    private static func hasMicPre(_ scope: UnitScope) -> Bool {
         InputChannelLogic.micPreIsUsable(
             primary: scope.primaryBoardType, secondary: scope.secondaryBoardType)
+    }
+    /// In one row every unit leaves room for the preamp buttons when one of
+    /// them has them, so they are equally tall.
+    private var rowHasMicPre: Bool {
+        guard let section, !section.isStacked else { return micPreInstalled }
+        return appState.shownSymphonyUnits.contains { Self.hasMicPre(appState.scope($0)) }
     }
 
     /// Analog INPUT channels contributed by the card the MicPre delegates onto --
@@ -449,7 +456,7 @@ struct AudioInputControlsView: View {
                 micPreBacked: InputChannelLogic.isMicPreBacked(
                     number: i + 1, micPreInstalled: micPreInstalled,
                     hostAnalogInputChannels: micPreHostAnalogInputs),
-                rackHasMicPre: micPreInstalled,
+                rackHasMicPre: rowHasMicPre,
                 insertOptions: InputChannelLogic.insertOptions(
                     forChannel: i, in: channels, labels: insertLabels),
                 insertLabels: insertLabels,

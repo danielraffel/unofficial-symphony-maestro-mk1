@@ -199,6 +199,27 @@ struct UnitRackPageTests {
         #expect(heights[0] - heights[1] == ConverterUnitPanel.symphonyStripHeight(input: input) - ConverterUnitPanel.foldedRowHeight)
     }
 
+    /// A preamp card's extra rows once made its unit end lower than the other.
+    @Test("In one row, a unit without a preamp card is as tall as the one with it", arguments: [DeviceUnit.a, .b])
+    func unlikeUnitsAreEquallyTall(micPreOn unit: DeviceUnit) async throws {
+        defer { forgetLayout() }
+        let s = try state(second: unit == .b ? "optical+micPre8" : "16x16")
+        if unit == .a { s.primaryBoardType = .optical; s.secondaryBoardType = .micPre8 }
+        for shown in [DeviceUnit.a, .b] { s.setShowTrims(true, input: true, unit: shown) }
+        var heights: [CGFloat] = []
+        for each in [DeviceUnit.a, .b] {
+            let section = SymphonyRackSection(
+                foldIDs: ["symphony.a", "symphony.b"], isStacked: false, startsRow: true, foldedHeight: 260,
+                openingOffset: 0, namesUnit: true, reset: nil, loads: SerialLoads(), scrollTo: { _ in }, report: { _ in })
+            let view = AudioInputControlsView(appState: s, unit: each, section: section).environment(s)
+            let window = window(view)
+            defer { window.close() }
+            try await settle(window, 30)
+            heights.append(window.contentView!.fittingSize.height)
+        }
+        #expect(heights[0] > 200 && heights[0] == heights[1], "\(heights)")
+    }
+
     @Test("Show Trims covers both units")
     func trimsButton() throws {
         let s = try state()
