@@ -1786,6 +1786,15 @@ static AudioObjectID find_usb_device_by_uid(void)
         ? devID : kAudioObjectUnknown;
 }
 
+/* What the last look through Core Audio's device list met: noErr when every
+   listed device could be read, otherwise the first failure. A list this process
+   has stopped receiving updates for still reads as a success; it shows only in
+   the entries for devices that have since gone (see restart_if_device_list_is_stale). */
+static OSStatus gDeviceListFault = noErr;
+/* Whether this process has ever read the list, as far as the Symphony or to its
+   end, without a failure. */
+static bool gDeviceListWasSound = false;
+
 /* Fallback: find by device name containing "Symphony I/O" but not "Maestro"
    (our virtual device is "Symphony I/O : Maestro"). Handles UID changes across
    reboots or USB topology changes. */
@@ -1799,15 +1808,20 @@ static AudioObjectID find_usb_device_by_name(void)
     UInt32 dataSize = 0;
     OSStatus err = AudioObjectGetPropertyDataSize(
         kAudioObjectSystemObject, &devsProp, 0, NULL, &dataSize);
-    if (err != noErr || dataSize == 0) return kAudioObjectUnknown;
+    if (err != noErr || dataSize == 0) {
+        gDeviceListFault = err != noErr ? err : kAudioHardwareUnspecifiedError;
+        return kAudioObjectUnknown;
+    }
 
-    UInt32 count = dataSize / sizeof(AudioObjectID);
     AudioObjectID *devices = (AudioObjectID *)malloc(dataSize);
     if (!devices) return kAudioObjectUnknown;
 
     err = AudioObjectGetPropertyData(
         kAudioObjectSystemObject, &devsProp, 0, NULL, &dataSize, devices);
-    if (err != noErr) { free(devices); return kAudioObjectUnknown; }
+    if (err != noErr) { gDeviceListFault = err; free(devices); return kAudioObjectUnknown; }
+    /* The list can shrink between the two calls. */
+    const UInt32 count = dataSize / sizeof(AudioObjectID);
+    gDeviceListFault = noErr;
 
     AudioObjectPropertyAddress nameProp = {
         kAudioObjectPropertyName,
@@ -1819,7 +1833,11 @@ static AudioObjectID find_usb_device_by_name(void)
         CFStringRef name = NULL;
         UInt32 nameSize = sizeof(name);
         err = AudioObjectGetPropertyData(devices[i], &nameProp, 0, NULL, &nameSize, &name);
-        if (err != noErr || !name) continue;
+        if (err != noErr || !name) {
+            if (gDeviceListFault == noErr)
+                gDeviceListFault = err != noErr ? err : kAudioHardwareUnspecifiedError;
+            continue;
+        }
 
         /* Match "Symphony I/O" but exclude our virtual device ("Maestro") and
            require the actual USB transport. A ThunderBridge can share the name. */
@@ -1833,6 +1851,7 @@ static AudioObjectID find_usb_device_by_name(void)
         CFRelease(name);
     }
     free(devices);
+    if (gDeviceListFault == noErr) gDeviceListWasSound = true;
     return found;
 }
 
@@ -2223,6 +2242,7 @@ static double host_ticks_to_sec(uint64_t ticks)
 static void init_usb_hardware(void);
 static void close_usb_device(void);
 static int ensure_audio_ring(void);
+static void restart_if_device_list_is_stale(AudioObjectID symphony);
 
 static void reconcile_audio_binding(void)
 {
@@ -2244,7 +2264,8 @@ static void reconcile_audio_binding(void)
     maestro_shm_set_presence(gAudioRing,
         want == kAudioObjectUnknown ? MAESTRO_DEVICE_ABSENT : MAESTRO_DEVICE_PRESENT);
 
-    if (want == kAudioObjectUnknown) return; /* genuinely absent; listener stops us */
+    restart_if_device_list_is_stale(want);
+    if (want == kAudioObjectUnknown) return; /* absent; listener stops us */
 
     if (!gOutputUnit) {
         LOG("reconcile: device %u present but no AudioUnit — starting", want);
@@ -4808,6 +4829,76 @@ static bool usb_audio_unit_in_registry(void)
     return true;
 }
 
+/* Whether a Symphony in USB Audio mode is on the bus and macOS has finished
+   setting it up, so Core Audio should be listing it. Unknown is no. */
+static bool configured_usb_audio_unit_in_registry(void)
+{
+    CFMutableDictionaryRef match = usb_device_matching();
+    io_service_t svc = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
+    if (!svc) return false;
+    const bool configured = usb_device_configured(svc);
+    IOObjectRelease(svc);
+    return configured;
+}
+
+#ifndef HELPER_EXIT
+#define HELPER_EXIT() _exit(0)
+#endif
+
+/* Leave the hardware alone on daemon replacement, but finish any deferred
+   volume-state write before launchd starts the next instance. On gQueue. */
+static void stop_helper(const char *reason)
+{
+    stop_replay(reason);
+    /* Never exit with a unit left muted by an unlock this helper owes. */
+    /* One bounded attempt; never a recovery on the way out. */
+    if (gUnlockOwed) {
+        gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; gUnlockSettleUntilNs = 0;
+        service_owed_unlock();
+    }
+    flush_volume_state();
+    HELPER_EXIT();
+}
+
+enum { STALE_LIST_TICKS = 10, STALE_LIST_MIN_UPTIME_S = 60 };
+static unsigned gStaleListTicks;
+static uint64_t gStaleListRenders;
+
+/* Core Audio can stop updating the device list it keeps inside this process.
+   On 2026-12-23 a Symphony left USB at night; hours later it was back, every
+   other program saw it, and this helper still held the old list: the entry for
+   the unit that had gone failed on every look, the one that had come back was
+   not there, and "Maestro USB" stayed hidden until the helper was restarted.
+   The list call itself reports success, so the sign is an entry that cannot be
+   read. Nothing in this process renews that list; a new process gets a new one,
+   and launchd starts it (KeepAlive).
+
+   Only when it has gone on for ten ticks (about 20 s; ticks, not time, because
+   the clock runs through sleep) with a Symphony on the bus that Core Audio
+   should be listing. Never while audio is being delivered or the unit is locked
+   for sleep. A helper that never read a sound list does not restart, so a fault
+   that a new process does not cure cannot become a loop that keeps setting the
+   unit up again. */
+static void restart_if_device_list_is_stale(AudioObjectID symphony)
+{
+    const uint64_t renders = atomic_load_explicit(&gRenderCallbacks, memory_order_relaxed);
+    const bool playing = renders != gStaleListRenders;
+    gStaleListRenders = renders;
+    if (symphony != kAudioObjectUnknown || gDeviceListFault == noErr || !gDeviceListWasSound ||
+        playing || gPowerLockRequested || gLockedForPower || gRecoveryInProgress ||
+        !configured_usb_audio_unit_in_registry()) {
+        gStaleListTicks = 0;
+        return;
+    }
+    if (gStaleListTicks < STALE_LIST_TICKS) ++gStaleListTicks;
+    if (gStaleListTicks < STALE_LIST_TICKS ||
+        clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs < STALE_LIST_MIN_UPTIME_S * NSEC_PER_SEC) return;
+    LOG_KEEP("Core Audio's device list is out of date in this helper (error %d for %u checks) and the "
+             "Symphony on USB is not in it — restarting the helper", (int)gDeviceListFault, gStaleListTicks);
+    gStaleListTicks = 0;
+    stop_helper("helper restarting");
+}
+
 static bool usb_enumeration_matches_open_handle(void)
 {
     if (!gUSBDev || !gUSBRegistryID) return false;
@@ -6858,21 +6949,10 @@ int main(void) {
     gFollowHelperStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     if (gFollowFrontPanel) start_follow_front_panel_timer();
 
-    /* Leave the hardware alone on daemon replacement, but finish any
-       deferred volume-state write before launchd starts the next instance. */
+    /* An update replaces this helper: see stop_helper. */
     signal(SIGTERM, SIG_IGN);
     dispatch_source_t termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, gQueue);
-    dispatch_source_set_event_handler(termination, ^{
-        stop_replay("helper stopping");
-        /* Never exit with a unit left muted by an unlock this helper owes. */
-        /* One bounded attempt; never a recovery on the way out. */
-        if (gUnlockOwed) {
-            gUnlockReleaseAsked = true; gUnlockFailedOnOpenHandle = 0; gUnlockSettleUntilNs = 0;
-            service_owed_unlock();
-        }
-        flush_volume_state();
-        _exit(0);
-    });
+    dispatch_source_set_event_handler(termination, ^{ stop_helper("helper stopping"); });
     dispatch_resume(termination);
 
     /* Open USB device directly and configure FPGA routing.

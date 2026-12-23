@@ -57,6 +57,13 @@ static void test_dispatch_source_set_event_handler(dispatch_source_t timer, disp
     dispatch_source_set_event_handler(timer, handler);
 }
 
+/* A second listed device whose entry has gone dead, as in a device list Core
+   Audio no longer updates: the list reads as a success, this name does not. */
+static bool scriptedDeadEntry, scriptedSymphonyUnlisted;
+static OSStatus scriptedListError;
+enum { ScriptedOtherDevice = 77 };
+static unsigned helperExits;
+
 static unsigned listenerProbeFailures, listenerProbes;
 static IOUSBDeviceInterface245 *scriptedHandle;
 
@@ -66,6 +73,7 @@ static OSStatus test_audio_property_size(AudioObjectID device, const AudioObject
     if (!scriptedAudioDevice && !scriptedUSBEnvironment)
         return AudioObjectGetPropertyDataSize(device, address, qualifierSize, qualifier, size);
     if (address->mSelector != kAudioHardwarePropertyDevices) return kAudioHardwareUnknownPropertyError;
+    if (scriptedListError) return scriptedListError;
     *size = scriptedAudioDevice ? sizeof scriptedAudioDevice : 0;
     return noErr;
 }
@@ -75,8 +83,15 @@ static OSStatus test_audio_property(AudioObjectID device, const AudioObjectPrope
 {
     if (!scriptedAudioDevice)
         return AudioObjectGetPropertyData(device, address, qualifierSize, qualifier, size, out);
+    if (device == ScriptedOtherDevice && address->mSelector == kAudioObjectPropertyName) {
+        if (scriptedDeadEntry) return kAudioHardwareUnknownPropertyError;
+        *(CFStringRef *)out = CFRetain(CFSTR("Built-in Output"));
+        return noErr;
+    }
     switch (address->mSelector) {
-    case kAudioHardwarePropertyDevices: *(AudioObjectID *)out = scriptedAudioDevice; return noErr;
+    case kAudioHardwarePropertyDevices:
+        if (scriptedSymphonyUnlisted) { *(AudioObjectID *)out = ScriptedOtherDevice; return noErr; }
+        *(AudioObjectID *)out = scriptedAudioDevice; return noErr;
     case kAudioObjectPropertyName: *(CFStringRef *)out = CFRetain(CFSTR("Symphony I/O")); return noErr;
     case kAudioDevicePropertyTransportType: *(UInt32 *)out = kAudioDeviceTransportTypeUSB; return noErr;
     case kAudioDevicePropertyNominalSampleRate:
@@ -424,6 +439,8 @@ static void test_replay_after(uint64_t delay, dispatch_block_t block)
 }
 #define REPLAY_AFTER(delay, block) test_replay_after(delay,block)
 #define main maestro_proxy_daemon_main
+/* A real exit here would end the suite early and pass it. */
+#define HELPER_EXIT() ((void)++helperExits)
 #include "MaestroVolumeProxy.c"
 #undef main
 #undef fsync
@@ -3760,6 +3777,130 @@ static void test_unconfigured_symphony_not_opened(void)
     scriptedRegistryID = 0;
 }
 
+/* A device list that stopped updating in this process hid Maestro USB until the
+   helper was restarted by hand (2026-12-23). */
+static void stale_ticks(unsigned n)
+{
+    while (n--) { scriptedNowNs += 2 * NSEC_PER_SEC; reconcile_audio_binding(); }
+}
+
+static void stale_list_begin(void)
+{
+    scriptedAudioDevice = 249;
+    scriptedRegistryID = 31;
+    scriptedSymphonyUnlisted = true;
+    scriptedDeadEntry = scriptedUSBMissing = scriptedUnconfigured = false;
+    scriptedListError = noErr;
+    gPowerLockRequested = gLockedForPower = false;
+    gUnlockOwed = false;
+    gStaleListTicks = helperExits = 0;
+    gDeviceListWasSound = false;
+    scriptedNowNs = 100000 * NSEC_PER_SEC;
+    gHelperStartNs = scriptedNowNs;
+    stale_ticks(40);                /* a sound list without the Symphony in it */
+    CHECK(helperExits == 0 && gDeviceListWasSound, "a sound list without the Symphony never restarts the helper");
+}
+
+static void test_stale_device_list_restarts_helper(void)
+{
+    MaestroAudioShm *savedRing = gAudioRing;
+    const uint64_t savedStart = gHelperStartNs;
+    gAudioRing = calloc(1, sizeof *gAudioRing);
+    assert(gAudioRing);
+    gOutputUnit = NULL;
+    gUSBDev = NULL;
+    CHECK(helperExits == 0, "no earlier test restarted the helper");
+
+    stale_list_begin();
+    const size_t kept = keptLength;
+    scriptedDeadEntry = true;
+    stale_ticks(9);
+    CHECK(helperExits == 0, "nine checks are not enough");
+    stale_ticks(1);
+    CHECK(helperExits == 1, "the tenth restarts the helper");
+    CHECK(occurrences(keptLog + kept, "device list is out of date") == 1, "the reason is in the kept log, once");
+
+    stale_list_begin();
+    scriptedListError = kAudioHardwareNotRunningError;
+    stale_ticks(10);
+    CHECK(helperExits == 1, "a list that cannot be read at all restarts it too");
+
+    stale_list_begin();
+    for (int i = 0; i < 5; ++i) {
+        scriptedDeadEntry = true;  stale_ticks(9);
+        scriptedDeadEntry = false; stale_ticks(1);
+    }
+    CHECK(helperExits == 0, "one sound look starts the count again");
+
+    stale_list_begin();
+    scriptedDeadEntry = scriptedUSBMissing = true;
+    stale_ticks(100);
+    CHECK(helperExits == 0, "no unit on the bus: nothing to restart for");
+    scriptedUSBMissing = false; scriptedUnconfigured = true;
+    stale_ticks(100);
+    CHECK(helperExits == 0, "a unit macOS has not set up yet is waited for");
+    scriptedUnconfigured = false;
+    stale_ticks(9);
+    CHECK(helperExits == 0, "a unit that is back gets the full wait");
+    stale_ticks(1);
+    CHECK(helperExits == 1, "and then the helper restarts");
+
+    stale_list_begin();
+    scriptedDeadEntry = true;
+    gLockedForPower = true;
+    stale_ticks(100);
+    gLockedForPower = false; gPowerLockRequested = true;
+    stale_ticks(100);
+    gPowerLockRequested = false;
+    CHECK(helperExits == 0, "never while the unit is locked for sleep");
+    for (int i = 0; i < 100; ++i) {
+        atomic_fetch_add_explicit(&gRenderCallbacks, 1, memory_order_relaxed);
+        stale_ticks(1);
+    }
+    CHECK(helperExits == 0, "never while audio is being delivered");
+
+    /* A new process that meets the same fault stays up: no restart loop. */
+    stale_list_begin();
+    gDeviceListWasSound = false;
+    scriptedDeadEntry = true;
+    stale_ticks(1000);
+    CHECK(helperExits == 0, "a helper that never read a sound list does not restart");
+
+    stale_list_begin();
+    gHelperStartNs = scriptedNowNs;
+    scriptedDeadEntry = true;
+    stale_ticks(29);
+    CHECK(helperExits == 0, "not in the first minute");
+    stale_ticks(1);
+    CHECK(helperExits == 1, "after a minute it may");
+
+    /* The Symphony found although another entry is dead: nothing to repair. */
+    stale_list_begin();
+    scriptedDeadEntry = true;
+    stale_ticks(5);
+    restart_if_device_list_is_stale(249);
+    CHECK(gStaleListTicks == 0, "a found Symphony clears the count");
+
+    gUnlockOwed = true; gUnlockReleaseAsked = false; gUnlockSettleUntilNs = UINT64_MAX;
+    static const RestoreTransfer unlock[] = { UNLOCK };
+    restoreScript = unlock; restoreLength = 1; restorePosition = 0;
+    helperExits = 0;
+    stop_helper("helper restarting");
+    CHECK(restorePosition == 1 && !gUnlockOwed && helperExits == 1,
+          "an owed unlock is sent before the helper stops");
+    gUnlockOwed = gUnlockReleaseAsked = false;
+
+    scriptedDeadEntry = scriptedSymphonyUnlisted = false;
+    scriptedListError = noErr;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    scriptedRegistryID = scriptedNowNs = 0;
+    gStaleListTicks = helperExits = 0;
+    gDeviceListFault = noErr;
+    gHelperStartNs = savedStart;
+    free(gAudioRing);
+    gAudioRing = savedRing;
+}
+
 /* A unit that starts and never renders is rebuilt, with backoff and a cap;
    one that renders is left alone (88.2/96 kHz rate switch, 2026-12-18). */
 static void test_silent_start_rebuild(void)
@@ -3878,6 +4019,7 @@ int main(void)
     test_recovery_rebind();
     test_silent_start_rebuild();
     test_unconfigured_symphony_not_opened();
+    test_stale_device_list_restarts_helper();
     /* As started: the software stage is out of the path (no mixer on USB 1-2
        feeds an output until Maestro says so), and all 16 channels pass. */
     CHECK(gSwReturnSoftwareProcessing == 0, "the software stage starts out of the path");
