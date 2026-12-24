@@ -70,7 +70,7 @@ private func aspMuteChanged(
     return noErr
 }
 
-/// What the Mac-control listeners are registered with: the state, held
+/// What the Mac-control and 8MicPre listeners are registered with: the state, held
 /// weakly, so a call that arrives after the listeners were dropped (or
 /// left on a device that has gone) reaches nothing.
 final class ASPListenerContext: @unchecked Sendable {
@@ -130,9 +130,9 @@ private func micPreDAWPropertyChanged(
     // A trigger only: the values come from the driver's per-unit, per-channel
     // records (see scheduleMicPreDAWRefresh), not from this HAL element.
     guard let clientData, numberAddresses > 0 else { return noErr }
-    nonisolated(unsafe) let appState = Unmanaged<AppState>.fromOpaque(clientData).takeUnretainedValue()
+    let context = Unmanaged<ASPListenerContext>.fromOpaque(clientData).takeUnretainedValue()
     DispatchQueue.main.async {
-        appState.scheduleMicPreDAWRefresh(objectID: objectID)
+        context.state?.scheduleMicPreDAWRefresh(objectID: objectID)
     }
     return noErr
 }
@@ -2827,7 +2827,8 @@ final class AppState: @unchecked Sendable {
     func suppressMacVolumeOverlay() {
         macVolumeOverlayAfter = ContinuousClock.now + .seconds(3)
     }
-    private var micPreDAWListenerAddresses: [AudioObjectPropertyAddress] = []
+    /// The 8MicPre listeners added, removed exactly as added.
+    @ObservationIgnored private(set) var micPreDAWListeners: ASPListenerRegistration?
     /// Diagnostics only (`MicPreHALLog`), with the device they were added for.
     private var micPreHALLogListeners: [MicPreHALLog.Listener] = []
     private var micPreHALLogDevice: AudioObjectID = kAudioObjectUnknown
@@ -6598,6 +6599,8 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func startMicPreDAWSync() {
         stopMicPreDAWSync()
+        // Card discovery can end after the restore agent let the unit go.
+        guard !headlessWriteStop.isStopped else { return }
         guard transportType == .thunderbolt,
               cardLayout.slot2 == .micPre8 || unitBLayout?.slot2 == .micPre8,
               aspDeviceID != kAudioObjectUnknown else { return }
@@ -6609,17 +6612,21 @@ final class AppState: @unchecked Sendable {
             // dext 153: a DAW's 48V, shown on the button (display only).
             kAudioDevicePropertyPhantomPower,
         ]
+        // Never the state itself: the restore agent's is let go at every
+        // hand-over, and a notification after that read freed memory (1.0.3).
+        let context = Unmanaged.passRetained(ASPListenerContext(self))
+        var added: [(address: AudioObjectPropertyAddress, proc: AudioObjectPropertyListenerProc)] = []
         for element in 1...8 {
             for selector in selectors {
-                var address = AudioObjectPropertyAddress(mSelector: selector,
+                let address = AudioObjectPropertyAddress(mSelector: selector,
                     mScope: kAudioObjectPropertyScopeInput,
                     mElement: AudioObjectPropertyElement(element))
-                if AudioObjectAddPropertyListener(aspDeviceID, &address, micPreDAWPropertyChanged,
-                    Unmanaged.passUnretained(self).toOpaque()) == noErr {
-                    micPreDAWListenerAddresses.append(address)
+                if aspListenerHAL.add(aspDeviceID, address, micPreDAWPropertyChanged, context.toOpaque()) == noErr {
+                    added.append((address, micPreDAWPropertyChanged))
                 }
             }
         }
+        micPreDAWListeners = ASPListenerRegistration(device: aspDeviceID, listeners: added, context: context)
         micPreHALLogDevice = aspDeviceID
         micPreHALLogListeners = MicPreHALLog.install(device: aspDeviceID)
     }
@@ -6629,15 +6636,14 @@ final class AppState: @unchecked Sendable {
         micPreDAWRefreshTask?.cancel()
         micPreDAWRefreshTask = nil
         micPreDAWRefreshGate.cancel()
-        MicPreHALLog.remove(micPreHALLogListeners, device: micPreHALLogDevice)
+        if !micPreHALLogListeners.isEmpty, aspListenerHAL.deviceExists(micPreHALLogDevice) {
+            MicPreHALLog.remove(micPreHALLogListeners, device: micPreHALLogDevice)
+        }
         micPreHALLogListeners.removeAll()
         micPreHALLogDevice = kAudioObjectUnknown
-        guard aspDeviceID != kAudioObjectUnknown else { micPreDAWListenerAddresses.removeAll(); return }
-        for var address in micPreDAWListenerAddresses {
-            AudioObjectRemovePropertyListener(aspDeviceID, &address, micPreDAWPropertyChanged,
-                Unmanaged.passUnretained(self).toOpaque())
-        }
-        micPreDAWListenerAddresses.removeAll()
+        guard let registration = micPreDAWListeners else { return }
+        micPreDAWListeners = nil
+        removeListeners(registration, named: "8MicPre")
     }
 
     /// Coalesce a burst of HAL notifications (a fader drag, a DAW recall) into
@@ -7087,11 +7093,15 @@ final class AppState: @unchecked Sendable {
     func removeASPListeners() {
         guard let registration = aspListeners else { return }
         aspListeners = nil
+        removeListeners(registration, named: "Mac volume")
+    }
+
+    private func removeListeners(_ registration: ASPListenerRegistration, named name: String) {
         let context = registration.context
         context.takeUnretainedValue().state = nil
         guard aspListenerHAL.deviceExists(registration.device) else {
             // Left allocated: Core Audio may still hold the pointer.
-            print("[Maestro] Mac volume listeners: device \(registration.device) is gone; its listeners went with it")
+            print("[Maestro] \(name) listeners: device \(registration.device) is gone; its listeners went with it")
             return
         }
         for listener in registration.listeners {

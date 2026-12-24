@@ -1881,6 +1881,75 @@ struct RestoreAgentTests {
         #expect(recorder.unmatchedRemoves().isEmpty)
     }
 
+    @Test("an 8MicPre change that arrives after the state was let go reaches nothing (1.0.3 crash)")
+    func micPreNotificationAfterRelease() async throws {
+        let calls = AgentConsoleValue<[(AudioObjectPropertyAddress, AudioObjectPropertyListenerProc, UInt)]>([])
+        weak var dropped: AppState?
+        do {
+            let state = AppState()
+            dropped = state
+            state.aspListenerHAL = ASPListenerHAL(
+                add: { _, address, proc, context in
+                    calls.value.append((address, proc, UInt(bitPattern: context)))
+                    return noErr
+                },
+                remove: { _, _, _, _ in noErr }, deviceExists: { _ in true })
+            state.transportType = .thunderbolt
+            state.secondaryBoardType = .micPre8
+            state.aspDeviceID = 100
+            state.startMicPreDAWSync()
+            let context = try #require(state.micPreDAWListeners?.context)
+            #expect(calls.value.count == 40, "five properties on eight inputs")
+            #expect(calls.value.allSatisfy { $0.2 == UInt(bitPattern: context.toOpaque()) })
+            #expect(context.takeUnretainedValue().state === state)
+        }
+        // Let go without its listeners being removed: the state is freed, and
+        // what Core Audio still holds must be safe to call.
+        #expect(await until { dropped == nil })
+        for (address, proc, context) in calls.value {
+            var address = address
+            #expect(proc(100, 1, &address, UnsafeMutableRawPointer(bitPattern: context)) == noErr)
+        }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        #expect(dropped == nil)
+    }
+
+    @Test("the 8MicPre listeners: removed from the device they were added to, at every hand-over, and never added again after it")
+    func micPreListenersGoWithTheUnit() async throws {
+        let recorder = AgentListenerRecorder()
+        recorder.setAlive([7, 8])
+        let state = AppState()
+        state.aspListenerHAL = recorder.hal
+        state.transportType = .thunderbolt
+        state.secondaryBoardType = .micPre8
+        state.aspDeviceID = 7
+        state.startMicPreDAWSync()
+        state.aspDeviceID = 8
+        state.stopMicPreDAWSync()
+        #expect(recorder.adds(7).count == 40 && recorder.removes(7) == recorder.adds(7))
+        #expect(recorder.removes(8).isEmpty)
+        // The agent hands the unit over (`RestoreAgent.release`, `closeConnection`).
+        state.startMicPreDAWSync()
+        #expect(recorder.adds(8).count == 40)
+        state.headlessStopWriting()
+        #expect(recorder.removes(8).count == 40, "nothing is left listening")
+        state.headlessStopWriting()
+        #expect(recorder.removes(8).count == 40)
+        // Card discovery that was under way ends after the hand-over.
+        state.startMicPreDAWSync()
+        #expect(recorder.adds(8).count == 40, "a state that was let go does not listen again")
+        #expect(recorder.unmatchedRemoves().isEmpty)
+        // A device that has gone is not asked.
+        let other = AppState()
+        other.aspListenerHAL = recorder.hal
+        other.transportType = .thunderbolt
+        other.secondaryBoardType = .micPre8
+        other.aspDeviceID = 9
+        other.startMicPreDAWSync()
+        other.stopMicPreDAWSync()
+        #expect(recorder.adds(9).count == 40 && recorder.removes(9).isEmpty)
+    }
+
     @Test("20 hand-overs, then a replug: FRESH on the new driver; listeners removed as added, none from the departed device")
     func replugAfterManyHandOvers() async throws {
         let restore = restoringDefaults()

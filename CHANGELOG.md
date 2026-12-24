@@ -5,6 +5,7 @@
 ### What's fixed
 
 - **"Maestro USB" could stay missing after a Symphony I/O on USB was switched off or unplugged and later came back.** Maestro's USB helper could go on using an old list of the Mac's audio devices, and only restarting the helper or the Mac brought the device back. The helper now notices and restarts itself, and the device usually returns within about half a minute. Versions 1.0.0 to 1.0.3 have this fault.
+- **Maestro's background helper could crash when a DAW changed an 8MicPre input.** After Maestro's window opened, the background copy that restores your settings at login still listened for 8MicPre changes, and the next one could crash it. macOS then showed a report that Maestro had quit unexpectedly. It now stops listening when the window takes over.
 
 ## 1.0.3 (beta)
 

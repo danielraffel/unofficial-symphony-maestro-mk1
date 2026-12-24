@@ -564,6 +564,7 @@ extension AppState {
     func headlessStopWriting() {
         headlessWriteStop.stop()
         headlessStopRecordingMonitorChanges()
+        stopMicPreDAWSync()
         // A two-unit replay in flight stops at its next write and then
         // unlocks the units. Until it has (`headlessFinishTwoUnitReplay`,
         // then the agent's drain retires the gate), the gate admits that
