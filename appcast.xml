@@ -7,6 +7,29 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.4</title>
+      <pubDate>Thu, 24 Dec 2026 01:50:36 GMT</pubDate>
+      <sparkle:version>1.0.4</sparkle:version>
+      <sparkle:shortVersionString>1.0.4</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.4</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Two fixes, one for 8MicPre users and one for USB. The Maestro app and its USB helper change. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.3 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's fixed
+
+- **Maestro's background helper could crash when a DAW changed an 8MicPre input over ThunderBridge or PCIe.** The background copy of Maestro that restores your settings at login kept listening for 8MicPre changes after Maestro's window opened, and the next change could crash it. macOS then reported that Maestro had quit unexpectedly. It now stops listening when the window takes over. Versions 1.0.0 to 1.0.3 have this fault. Thank you to the tester who sent the crash reports.
+- **"Maestro USB" could stay missing after a Symphony I/O on USB was switched off or unplugged and later came back.** Maestro's USB helper could go on using an old list of the Mac's audio devices, and only restarting the helper or the Mac brought the device back. The helper now notices and restarts itself, and the device usually returns within about half a minute. Versions 1.0.0 to 1.0.3 have this fault.
+
+Neither fault could be reproduced on demand here. If you see either one again with this version, please [tell me](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/issues).
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.4/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="RwnjcmJi1SFtZw8JAj1Ses04a7/FhkR8BOWdrTuFsXfJXlVmGdn0iA5sfwYZ4I5dIgQN7VJN71ud+v6DO7RzCw==" length="8114152" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.3</title>
       <pubDate>Wed, 23 Dec 2026 04:25:05 GMT</pubDate>
       <sparkle:version>1.0.3</sparkle:version>
@@ -3051,6 +3074,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 6ZmbdVwa7KzzsSL4/VFmhhb+TJe895uuSyklw5Djd9l2bpK5SocDesMQbti8XGfmTeD0iSuZgkw5g45DsOg6Bg==
-length: 322614
+edSignature: Gqw8WIpo9GsdfUWSGR1GDfOFPuQrTsa5kPzgeQ1JkzLO7cX1sSD0SzL/UXcWb86jxnt5+IN7H+tk1AuB7X/qCA==
+length: 325250
 -->
