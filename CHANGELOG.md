@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.0.4 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Two fixes, one for 8MicPre users and one for USB. The Maestro app and its USB helper change. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.3 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
 
 ### What's fixed
 
+- **Maestro's background helper could crash when a DAW changed an 8MicPre input over ThunderBridge or PCIe.** The background copy of Maestro that restores your settings at login kept listening for 8MicPre changes after Maestro's window opened, and the next change could crash it. macOS then reported that Maestro had quit unexpectedly. It now stops listening when the window takes over. Versions 1.0.0 to 1.0.3 have this fault. Thank you to the tester who sent the crash reports.
 - **"Maestro USB" could stay missing after a Symphony I/O on USB was switched off or unplugged and later came back.** Maestro's USB helper could go on using an old list of the Mac's audio devices, and only restarting the helper or the Mac brought the device back. The helper now notices and restarts itself, and the device usually returns within about half a minute. Versions 1.0.0 to 1.0.3 have this fault.
-- **Maestro's background helper could crash when a DAW changed an 8MicPre input.** After Maestro's window opened, the background copy that restores your settings at login still listened for 8MicPre changes, and the next one could crash it. macOS then showed a report that Maestro had quit unexpectedly. It now stops listening when the window takes over.
+
+Neither fault could be reproduced on demand here. If you see either one again with this version, please [tell me](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/issues).
 
 ## 1.0.3 (beta)
 
