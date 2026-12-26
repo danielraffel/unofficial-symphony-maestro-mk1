@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.5</title>
+      <pubDate>Sat, 26 Dec 2026 21:45:17 GMT</pubDate>
+      <sparkle:version>1.0.5</sparkle:version>
+      <sparkle:shortVersionString>1.0.5</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.5</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Help has its own window, and some meters follow the sound more closely. Only the Maestro app changes. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.4 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's changed
+
+- **Help opens in its own window.** You can move it, resize it, put it behind Maestro and keep working while it is open. It opens where you last left it. Command-/ opens it, and Escape or Command-W closes it. Before, it was fixed in front of the main window.
+- **ThunderBridge and PCIe: the meters on the Mixer page and for Apogee converters follow the sound more closely.** Maestro now shows a new meter reading as soon as the card has written it. In our timing with a simulated card, the usual delay went from about 75 to about 55 thousandths of a second. In 1.0.0 it was more than 100.
+- **Help explains how to use both USB devices together:** Maestro USB for the Mac's sound and volume keys, and USB Audio in your DAW, which then has no extra delay.
+- **The installer's first page is up to date.** It gives the right channel counts (64 with two Symphony I/Os), describes what is installed, and links to the list of tested hardware.
+
+If you are on 1.0.0, the meters on every page also become quicker with this update, because of the changes in 1.0.1.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.5/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="npGSzSmPafvNOEwU9oKBqVfef7IC/OOT5GrAlDA2tBuk9fYgpwwtQFR6UweNwnH0INZBrEIAzSv0JgNJFdtsAg==" length="8083647" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.4</title>
       <pubDate>Thu, 24 Dec 2026 01:50:36 GMT</pubDate>
       <sparkle:version>1.0.4</sparkle:version>
@@ -3074,6 +3099,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Gqw8WIpo9GsdfUWSGR1GDfOFPuQrTsa5kPzgeQ1JkzLO7cX1sSD0SzL/UXcWb86jxnt5+IN7H+tk1AuB7X/qCA==
-length: 325250
+edSignature: uNabHNzTAn5r3hwbkZI9c/SpoV6+030YZjpFs6yq59Pc3lbuQbNN9R5lyWHaOneOftsp/buIQTsddrVbxyjUDw==
+length: 327875
 -->
