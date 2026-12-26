@@ -158,7 +158,8 @@ struct MaestroApp: App {
                 Button("Delete") { NSApp.sendAction(#selector(NSText.delete(_:)), to: nil, from: nil) }
                 Button("Select All") {
                     let responder = NSApp.keyWindow?.firstResponder
-                    if appState.selectedArea == .mixer, !(responder is NSTextField), !(responder is NSTextView) {
+                    if appState.selectedArea == .mixer, !(responder is NSTextField), !(responder is NSTextView),
+                       !HelpWindow.contains(NSApp.keyWindow) {
                         NotificationCenter.default.post(name: .mixerSelectAll, object: nil)
                     } else {
                         NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
@@ -341,7 +342,7 @@ struct MaestroApp: App {
             // Help menu — user manual + legal pages
             CommandGroup(replacing: .help) {
                 Button("Maestro Help") {
-                    appState.openHelp()
+                    HelpWindow.open(state: appState, openWindow: openWindow)
                 }
                 .keyboardShortcut("?", modifiers: .command)
 
@@ -366,6 +367,19 @@ struct MaestroApp: App {
             }
         }
 
+        // Help, in a window of its own. Opened only when asked: never at
+        // launch, and not brought back on the next one.
+        Window("Maestro Help", id: HelpWindow.id) {
+            HelpView()
+                .environment(appState)
+        }
+        .handlesExternalEvents(matching: [])
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultSize(width: 780, height: 620)
+        .windowResizability(.contentMinSize)
+        // Help › Maestro Help is its menu item; no second one under Window.
+        .commandsRemoved()
     }
 
     private func showMainWindow() {

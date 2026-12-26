@@ -2,6 +2,43 @@ import SwiftUI
 import AppKit
 import MaestroCore
 
+// MARK: - Help window
+
+/// Help's own window: a normal one that can be moved, resized and closed, with
+/// the main window usable behind or beside it.
+@MainActor
+enum HelpWindow {
+    static let id = "help"
+    static weak var current: NSWindow?
+
+    static func contains(_ window: NSWindow?) -> Bool {
+        window != nil && window === current
+    }
+
+    /// Opens Help, or brings it to the front, at `section` if one is given.
+    static func open(at section: HelpSectionID? = nil, state: AppState, openWindow: OpenWindowAction) {
+        state.openHelp(at: section)
+        if current?.isMiniaturized == true { current?.deminiaturize(nil) }
+        openWindow(id: id)
+    }
+}
+
+private struct HelpWindowReader: NSViewRepresentable {
+    final class Reader: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            HelpWindow.current = window
+            // Not restoring the window on relaunch also stops SwiftUI saving
+            // where it was, so AppKit saves its position and size.
+            window.setFrameAutosaveName("MaestroHelp")
+        }
+    }
+
+    func makeNSView(context: Context) -> Reader { Reader(frame: .zero) }
+    func updateNSView(_ view: Reader, context: Context) {}
+}
+
 // MARK: - Help View
 
 /// In-app rendered help. Deliberately succinct — the goal is to answer the
@@ -11,7 +48,6 @@ import MaestroCore
 /// The text is data (`HelpSection.all`, below), so the page, the section list
 /// and the search field all read the same strings.
 struct HelpView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(AppState.self) private var appState
 
     /// Whether the 8MicPre module is installed (or simulated) in either slot.
@@ -19,7 +55,7 @@ struct HelpView: View {
     /// to every unit, and a wall of preamp instructions on a machine with no
     /// preamps is just noise.
     /// Shared with the Input tab -- see `InputChannelLogic.micPreIsUsable`.
-    /// Keying this on board type alone once let the Help sheet advertise preamp
+    /// Keying this on board type alone once let Help advertise preamp
     /// controls the Input tab was correctly refusing to draw.
     private var micPreInstalled: Bool {
         InputChannelLogic.micPreIsUsable(
@@ -110,19 +146,23 @@ struct HelpView: View {
             }
             // Opened from a pop-up's "See Help for more.": start at its section.
             .onAppear {
-                jump = appState.helpSection
-                appState.helpSection = nil
+                show(appState.helpSection)
                 // Up and Down move through the sections wherever the focus is
                 // (the search field has it when Help opens).
-                // Only in Help's own sheet, so an Open or Save panel, the
-                // updater and input-method candidate lists keep their arrows.
+                // Escape closes Help. Only in Help's own window, so the main
+                // window, an Open or Save panel, the updater and input-method
+                // candidate lists keep their keys.
                 if let arrowMonitor { NSEvent.removeMonitor(arrowMonitor) }
                 arrowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                     let plain = event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty
-                    guard plain, event.keyCode == 125 || event.keyCode == 126,
-                          let window = event.window, window.isSheet,
+                    guard plain, [53, 125, 126].contains(event.keyCode),
+                          let window = event.window, HelpWindow.contains(window), window.attachedSheet == nil,
                           (window.firstResponder as? NSTextView)?.hasMarkedText() != true
                     else { return event }
+                    if event.keyCode == 53 {
+                        window.performClose(nil)
+                        return nil
+                    }
                     arrowStep = event.keyCode == 125 ? 1 : -1
                     arrowPresses &+= 1
                     return nil
@@ -130,13 +170,14 @@ struct HelpView: View {
             }
             // a "See Help for more." while Help is open.
             .onChange(of: appState.helpSection) { _, section in
-                guard let section else { return }
-                jump = section
-                appState.helpSection = nil
+                show(section)
             }
             .onDisappear {
                 if let arrowMonitor { NSEvent.removeMonitor(arrowMonitor) }
                 arrowMonitor = nil
+                // The window keeps this view when it closes; the next opening
+                // starts without an old search.
+                query = ""
             }
             .onChange(of: arrowPresses) { _, _ in
                 if let next = HelpSearch.neighbour(of: current, in: sections.map(\.id), step: arrowStep) {
@@ -146,7 +187,17 @@ struct HelpView: View {
             Divider()
             footer
         }
-        .frame(width: 780, height: 620)
+        .frame(minWidth: 640, maxWidth: .infinity, minHeight: 420, maxHeight: .infinity)
+        .background(HelpWindowReader())
+    }
+
+    /// Goes to the section a pop-up asked for. A search would hide it, so it
+    /// is cleared, and the scroll waits until the whole page is back.
+    private func show(_ section: HelpSectionID?) {
+        guard let section else { return }
+        appState.helpSection = nil
+        query = ""
+        Task { @MainActor in jump = section }
     }
 
     // MARK: Header / Footer
@@ -178,8 +229,6 @@ struct HelpView: View {
             Button("Report a Bug") { NSWorkspace.shared.open(appState.reportBugURL) }
                 .font(.callout)
             Spacer()
-            // Return closes Help, except while a search is typed.
-            Button("Done") { dismiss() }.keyboardShortcut(query.isEmpty ? .defaultAction : nil)
         }
         .padding(16)
     }
@@ -281,11 +330,12 @@ struct SeeHelpLink: View {
     let section: HelpSectionID
     let appState: AppState
     @Binding var popover: Bool
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button(Self.title) {
             popover = false
-            appState.openHelp(at: section)
+            HelpWindow.open(at: section, state: appState, openWindow: openWindow)
         }
         .buttonStyle(.link)
     }

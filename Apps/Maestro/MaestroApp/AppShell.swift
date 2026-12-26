@@ -209,9 +209,6 @@ struct ContentView: View {
         .sheet(isPresented: $state.showAbout) {
             AboutView()
         }
-        .sheet(isPresented: $state.showHelp) {
-            HelpView()
-        }
         .task {
             if appState.controlOnlySimulation != nil {
                 await appState.completeLaunchDiscovery()

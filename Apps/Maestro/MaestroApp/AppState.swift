@@ -491,14 +491,12 @@ final class AppState: @unchecked Sendable {
     var lastSelectedMixer: Int = 0
     /// Whether to show the About panel.
     var showAbout: Bool = false
-    /// Whether to show the Help panel.
-    var showHelp: Bool = false
     /// The section Help opens at, once (a pop-up's "See Help for more.").
     var helpSection: HelpSectionID?
 
+    /// What Help is asked to show. `HelpWindow.open` also opens the window.
     func openHelp(at section: HelpSectionID? = nil) {
         helpSection = section
-        showHelp = true
     }
     /// Connection mode.
     var connectionMode: ConnectionMode = .disconnected {
@@ -5961,7 +5959,8 @@ final class AppState: @unchecked Sendable {
     @MainActor
     static func mainWindowIsVisible() -> Bool {
         guard let app = NSApp as NSApplication?, !app.isHidden,
-              let window = WindowDocumentBridge.currentWindow ?? app.mainWindow else { return false }
+              let window = WindowDocumentBridge.currentWindow ?? app.mainWindow,
+              !HelpWindow.contains(window) else { return false }
         return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
     }
 

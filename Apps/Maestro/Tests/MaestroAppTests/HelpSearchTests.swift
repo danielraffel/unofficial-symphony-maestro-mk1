@@ -154,10 +154,33 @@ struct HelpSearchTests {
 
         let state = AppState()
         state.openHelp(at: .vbus)
-        #expect(state.showHelp && state.helpSection == .vbus)
-        state.showHelp = false
-        state.openHelp()   // the Help menu: at the top
-        #expect(state.showHelp && state.helpSection == nil)
+        #expect(state.helpSection == .vbus)
+        state.openHelp()   // the Help menu: no section
+        #expect(state.helpSection == nil)
+    }
+
+    /// Help is a window of its own, not a sheet over the main one.
+    @Test("Help opens in its own window, only when asked")
+    func helpWindow() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("MaestroApp")
+        func file(_ name: String) throws -> String {
+            try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+        }
+        let app = try file("MaestroApp.swift")
+        let scene = try #require(app.range(of: "Window(\"Maestro Help\", id: HelpWindow.id)"))
+        let end = try #require(app.range(of: "private func showMainWindow()"))
+        let modifiers = app[scene.lowerBound..<end.lowerBound]
+        for modifier in [".defaultLaunchBehavior(.suppressed)", ".restorationBehavior(.disabled)",
+                         ".handlesExternalEvents(matching: [])", ".windowResizability(.contentMinSize)"] {
+            #expect(modifiers.contains(modifier), "\(modifier)")
+        }
+        #expect(app.contains("HelpWindow.open(state: appState, openWindow: openWindow)"))
+        #expect(try file("HelpView.swift").contains("HelpWindow.open(at: section, state: appState, openWindow: openWindow)"))
+        #expect(!(try file("AppShell.swift")).contains("HelpView()"))
+        // The Mixer's key monitor leaves Help's keys alone (Escape closes Help).
+        #expect(try file("MixerViews.swift").contains("!HelpWindow.contains(event.window)"))
     }
 
     /// The section each `SeeHelpLink(section: .name, …)` in the app's sources names.

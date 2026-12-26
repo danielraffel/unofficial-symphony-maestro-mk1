@@ -1559,7 +1559,7 @@ enum StripBuildOrder {
 
     /// The build step of each strip that waits; one that is absent is built at once.
     @MainActor static func steps<ID: Hashable>(_ ids: [ID], openingOffset: CGFloat, deferAbove: Int = deferAbove) -> [ID: Int] {
-        let width = (NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.width ?? 1440
+        let width = (WindowDocumentBridge.currentWindow ?? NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.width ?? 1440
         return steps(ids, openingOffset: openingOffset, viewportWidth: width, deferAbove: deferAbove)
     }
 
@@ -1578,7 +1578,7 @@ enum StripBuildOrder {
     /// The same for one converter per row: the part of each row that is in
     /// view first, for the rows that fit the window, then the rest.
     @MainActor static func steps<ID: Hashable>(rows: [[ID]], openingOffset: CGFloat) -> [ID: Int] {
-        let size = (NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.size ?? CGSize(width: 1440, height: 900)
+        let size = (WindowDocumentBridge.currentWindow ?? NSApp?.keyWindow ?? NSApp?.mainWindow)?.frame.size ?? CGSize(width: 1440, height: 900)
         return steps(rows: rows, openingOffset: openingOffset, viewport: size)
     }
 

@@ -55,6 +55,15 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    /// A Dock click with the main window closed or minimized brings it back.
+    /// An open Help window counts as a visible window, so AppKit would not.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let help = HelpWindow.current, help.isVisible || help.isMiniaturized,
+              WindowDocumentBridge.currentWindow?.isVisible != true else { return true }
+        showMainWindow?()
+        return false
+    }
+
     func quitFromMenu() {
         quitFromMenuRequested = true
         defer { quitFromMenuRequested = false }

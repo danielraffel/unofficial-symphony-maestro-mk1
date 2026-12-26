@@ -695,6 +695,7 @@ struct MixerView: View {
         guard keyboardMonitor == nil else { return }
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard appState.selectedArea == .mixer,
+                  !HelpWindow.contains(event.window),
                   !(NSApp.keyWindow?.firstResponder is NSTextField),
                   !(NSApp.keyWindow?.firstResponder is NSTextView) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
