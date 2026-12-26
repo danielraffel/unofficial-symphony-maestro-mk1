@@ -182,6 +182,8 @@ struct HelpSearchTests {
         // ⌘? is macOS's own shortcut for the Help menu and never reaches the app.
         #expect(try file("MaestroApp.swift").contains(".keyboardShortcut(\"/\", modifiers: .command)"))
         #expect(String(describing: HelpShortcuts().blocks).contains("⌘/"))
+        #expect(try file("MaestroApp.swift").contains("SidebarCommands()"))
+        #expect(String(describing: HelpShortcuts().blocks).contains("⌃⌘S"))
         // Rewrapping every section on each step made resizing sluggish.
         #expect(try file("HelpView.swift").contains("LazyVStack(alignment: .leading, spacing: 0)"))
         // The Mixer's key monitor leaves Help's keys alone (Escape closes Help).

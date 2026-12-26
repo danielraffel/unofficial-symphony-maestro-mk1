@@ -173,6 +173,9 @@ struct MaestroApp: App {
                 .disabled(appState.selectedArea != .mixer)
             }
 
+            // View menu — macOS's own Hide/Show Sidebar (⌃⌘S)
+            SidebarCommands()
+
             // View menu — toggle monitor panel, trims, clear meters
             CommandGroup(after: .toolbar) {
                 if !appState.isControlOnlyUnit, !appState.converterRoutingSurface {

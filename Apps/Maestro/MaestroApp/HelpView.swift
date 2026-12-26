@@ -359,6 +359,7 @@ struct HelpShortcuts {
             .text("These also work from the menu bar, where each is shown beside its command."),
             .bullet("⌘1 to ⌘\(pages.count)", "open the pages in the sidebar's order: \(pages.dropLast().joined(separator: ", ")) and \(pages.last ?? "")."),
         ]
+        list.append(.bullet("⌃⌘S", "hides or shows the sidebar."))
         if !isControlOnly {
             list.append(.bullet("⇧⌘M", "on Mixer, switches between Mix 1 and Mix 2."))
             list.append(.bullet("⌘A and ⇧⌘A", "on Mixer, select every strip and select none."))
