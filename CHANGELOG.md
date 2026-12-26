@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.6 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Two small changes to the Maestro app. The ThunderBridge and PCIe driver is the same as in 1.0.0 to 1.0.5 (build 170), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's changed
+
+- **A shortcut for the sidebar.** Control-Command-S hides or shows it, and so does Hide Sidebar in the View menu.
+- **About Maestro shows the build number without a comma.**
+
 ## 1.0.5 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

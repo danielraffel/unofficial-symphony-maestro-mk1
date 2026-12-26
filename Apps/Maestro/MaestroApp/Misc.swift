@@ -77,7 +77,8 @@ struct AboutView: View {
                          + (appState.updateChannel.map { $0 == .beta ? " (Beta)" : " (Stable)" } ?? ""))
                         .font(.caption)
                     if MaestroCore.buildNumber > 0 {
-                        Text("Build \(MaestroCore.buildNumber) (\(MaestroCore.gitHash))")
+                        // As text: a number in a SwiftUI label gets a thousands separator.
+                        Text("Build \(String(MaestroCore.buildNumber)) (\(MaestroCore.gitHash))")
                             .font(.caption2)
                     }
                 }
