@@ -575,6 +575,8 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var thunderboltMeterStatistics = MeterReadStatistics()
     /// Set when a unit meter reply arrives so the display pass runs at once.
     @ObservationIgnored var unitMeterReplyArrived = false
+    /// The card's own meter frames, so a new one is shown when it is written.
+    @ObservationIgnored var cardMeterFrames = CardMeterFrames()
     @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
     @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
 
@@ -5256,6 +5258,8 @@ final class AppState: @unchecked Sendable {
                 // FPGA meter taps. Provides both input AND output levels. More accurate
                 // than software metering and shows output from all audio clients.
                 var over: [DisplayMeterBank: Set<Int>] = [:]
+                // Set while the page shows the ThunderBridge card's own words.
+                var cardMetersShown: ThunderboltDeviceConnection?
                 var newInput: [Double]
                 var newOutput: [Double]
                 // USB: only the meters on screen are read (`USBMeterPlan`).
@@ -5576,6 +5580,10 @@ final class AppState: @unchecked Sendable {
                         let unitInputs = self.freshUnitInputMeterLevels()
                         let unitOutputs = self.freshUnitOutputMeterLevels(.a)
                         let unitBOutputs = self.freshUnitOutputMeterLevels(.b)
+                        self.cardMeterFrames.note(words, now: ProcessInfo.processInfo.systemUptime)
+                        if self.showsCardMeters(unitInputs: unitInputs != nil, unitOutputs: unitOutputs != nil) {
+                            cardMetersShown = tbDev
+                        }
                         if selectedArea == .input {
                             thunderboltMeterStatistics.recordSource(unitInputs == nil ? .card : .unit)
                         }
@@ -5907,13 +5915,45 @@ final class AppState: @unchecked Sendable {
                         // sleeps, each a little late, gave 16 a second, not 20.
                         // At least 10 ms is always left for the interface.
                         let next = max(pollStart + .milliseconds(50), .now + .milliseconds(10))
-                        while ContinuousClock.now < next, !self.unitMeterReplyArrived, !Task.isCancelled {
-                            try? await Task.sleep(for: .milliseconds(5))
-                        }
+                        await self.waitForNextMeterPoll(until: next, cardMeters: cardMetersShown)
                     }
                 }
             }
         }
+    }
+
+    enum MeterWaitEnd { case deadline, unitReply, cardFrame }
+
+    /// Whether the page on screen shows levels from the card's own words: the
+    /// Mixer, converters, a second Symphony's inputs, and any page whose unit
+    /// has not answered.
+    @MainActor private func showsCardMeters(unitInputs: Bool, unitOutputs: Bool) -> Bool {
+        guard usbMeterWindowVisible() else { return false }
+        switch selectedArea {
+        case .mixer: return true
+        case .input: return !unitInputs || unitBOnCard || port2ConverterSection != nil
+        case .output: return !unitOutputs || port2ConverterSection != nil
+        default: return false
+        }
+    }
+
+    /// The pause between two passes of the meter loop. It ends early when
+    /// there is something new to show: a unit's reply, or, with `cardMeters`,
+    /// a new frame in the card's buffer. Looking at that buffer copies the
+    /// Mac's own memory and sends nothing to a unit. It is done off the main
+    /// thread, because the driver may be busy with a command.
+    @MainActor
+    @discardableResult
+    func waitForNextMeterPoll(until next: ContinuousClock.Instant,
+                              cardMeters: ThunderboltDeviceConnection?) async -> MeterWaitEnd {
+        while ContinuousClock.now < next, !unitMeterReplyArrived, !Task.isCancelled {
+            if let cardMeters, cardMeterFrames.shouldLook(now: ProcessInfo.processInfo.systemUptime) {
+                let words = await Task.detached(priority: .userInitiated) { cardMeters.readMeters() }.value
+                if cardMeterFrames.look(words, now: ProcessInfo.processInfo.systemUptime) { return .cardFrame }
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return unitMeterReplyArrived ? .unitReply : .deadline
     }
 
     func smoothMeterLevels(_ bank: KeyPath<AppState, [Double]>, raw: [Double]) -> [Double] {
