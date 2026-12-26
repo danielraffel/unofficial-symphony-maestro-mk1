@@ -27,21 +27,20 @@ hr { border: none; border-top: 1px solid #d2d2d7; margin: 10px 0; }
 <h1>Unofficial Symphony Maestro</h1>
 <h2>Community-developed control software for the Apogee <a href="https://knowledge.apogeedigital.com/an-introduction-to-symphony-i/o">Symphony I/O MK I</a></h2>
 
-<p class="warn">&#9888;&#65039; Unofficial software with very limited testing. Use entirely at your own risk.</p>
+<p class="warn">&#9888;&#65039; Unofficial software. Use entirely at your own risk.</p>
 
 <p>This will install:</p>
 <ul>
-<li><strong>Maestro.app</strong> &mdash; control app (volume, routing, metering), including the <strong>Symphony ThunderBridge driver</strong> (activates only when a ThunderBridge or Symphony 64 PCIe card is connected &mdash; up to 32 channels over Thunderbolt)</li>
-<li><strong>Audio Server Plugin</strong> &mdash; 16-channel virtual audio device (USB)</li>
-<li><strong>Volume Proxy</strong> &mdash; background service for USB hardware control</li>
-<li><strong>Background restore</strong> &mdash; a second Maestro process, without a window, that puts back what Maestro puts back when it opens (your saved ThunderBridge/PCIe routing, mixers and device settings, phantom power and Mic Pre gain included) while the app is closed (after a restart, and when the Symphony is switched off and on). It only turns levels down, never up; it may mute but never unmutes; it never changes the Mac's volume or sample rate, changes the Mac's sound output only to switch it back to the Symphony after Maestro itself moved the sound to the Mac's speakers when the Symphony was unplugged, and leaves the Symphony alone while the app is open. You can switch it off in System Settings &rsaquo; General &rsaquo; Login Items &amp; Extensions.</li>
+<li><strong>Maestro.app</strong> &mdash; the control app: levels, meters, routing, mixers and device settings. It includes the <strong>Symphony ThunderBridge driver</strong>, which is activated only when a ThunderBridge or Symphony 64 PCIe card is connected (32 channels in and out, or 64 with two Symphony I/Os).</li>
+<li><strong>Background restore</strong> &mdash; for ThunderBridge and PCIe. A second Maestro process, without a window, runs while you are logged in. While the app is closed, it puts your saved routing, mixers and device settings (phantom power and Mic Pre gain included) back on the Symphony I/O after the Mac restarts or the Symphony is switched off and on. It only turns levels down, never up, and may mute but never unmutes. You can switch it off in System Settings &rsaquo; General &rsaquo; Login Items &amp; Extensions.</li>
+<li><strong>USB support</strong> (optional) &mdash; an audio device named &ldquo;Symphony I/O : Maestro USB&rdquo;, with 16 output channels and support for the Mac's volume keys, and the background service that carries its sound and controls the Symphony I/O over USB. If you only use ThunderBridge or PCIe, you can leave it out under Customize.</li>
 </ul>
 
 <p>Requires <strong>Apple Silicon</strong> and <strong>macOS 26 (Tahoe) or later</strong>. Intel is not supported.</p>
 
-<p><strong>ONLY</strong> tested on a single Symphony I/O MK I over <strong>USB and Thunderbolt</strong> (via the Apogee ThunderBridge), with 8x8 Analog-Optical and 16x16 AD Optical I/O boards.</p>
+<p>Testers have used Maestro over USB, ThunderBridge and PCIe with a range of I/O modules and Apogee converters. See the <a href="https://github.com/danielraffel/unofficial-symphony-maestro-mk1#tested-hardware">list of tested hardware</a>.</p>
 
-<p><strong>Recommended firmware:</strong> <a href="https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg">Symphony 5.4C</a>. That is the version Maestro was tested against; other versions likely work. Official Apogee software for the MK I is available from <a href="https://apogeedigital.com/download-files">apogeedigital.com/download-files</a>.</p>
+<p><strong>Recommended firmware:</strong> <a href="https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg">Symphony 5.4C</a>. Maestro is developed with that version; other versions likely work. Official Apogee software for the MK I is available from <a href="https://apogeedigital.com/download-files">apogeedigital.com/download-files</a>.</p>
 
 <p><strong>The Unofficial Symphony Maestro software</strong> is an independent, community-developed project. It is <strong>not affiliated with, endorsed by, sponsored by, or supported by Apogee Electronics</strong>. &ldquo;Apogee&rdquo; and &ldquo;Symphony&rdquo; are trademarks of their respective owners, used here only for identification and compatibility.</p>
 

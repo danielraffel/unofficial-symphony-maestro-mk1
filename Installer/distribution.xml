@@ -26,7 +26,7 @@
          driver they don't need. -->
     <choice id="com.generouscorp.maestro.core"
             title="Maestro (required — includes Thunderbolt support)"
-            description="The Maestro app plus the Symphony ThunderBridge driver. The Thunderbolt driver activates automatically only when a ThunderBridge is connected, so USB-only users are never asked to approve it."
+            description="The Maestro app plus the Symphony ThunderBridge driver. The Thunderbolt driver activates automatically only when a ThunderBridge or Symphony 64 PCIe card is connected, so USB-only users are never asked to approve it."
             visible="true"
             enabled="false"
             selected="true">
@@ -39,7 +39,7 @@
          device). Kept a separate, deselectable choice so TB-only users can opt out. -->
     <choice id="com.generouscorp.maestro.usb"
             title="USB support"
-            description="AudioServerPlugin and volume proxy service, for a USB-connected Symphony I/O. Installs a background service that runs as root. Uncheck this only if you connect exclusively over Thunderbolt."
+            description="AudioServerPlugin and volume proxy service, for a USB-connected Symphony I/O. Installs a background service that runs as root. Uncheck this only if you connect exclusively over ThunderBridge or PCIe."
             visible="true"
             enabled="true"
             start_selected="true">

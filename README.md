@@ -65,13 +65,13 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 ## What's Included
 
 - **Maestro**, a native macOS app for device configuration: inputs, outputs, monitor section, two low-latency mixers, input and output routing with presets, device and system settings
-- A native **ThunderBridge DriverKit driver** (32 channels in and out, 44.1–192 kHz where the installed converter FPGA supports it, ADAT and optical output; channel names in Maestro, Audio MIDI Setup and DAWs follow each card's optical format and sample rate)
+- A native **ThunderBridge DriverKit driver** (32 channels in and out, or 64 with two Symphony I/Os, 44.1–192 kHz where the installed converter FPGA supports it, ADAT and optical output; channel names in Maestro, Audio MIDI Setup and DAWs follow each card's optical format and sample rate)
 - A modern **USB** implementation using Apple's USB audio stack, with hardware volume-key support
 - Automatic recovery when the Symphony is powered off and on or a cable is replugged, on either connection
 - On ThunderBridge and PCIe, your saved routing, mixers and device settings come back after a Mac restart or when the Symphony is switched off and on, even with Maestro closed: a second **Maestro** process runs in the background while you are logged in (it shows in Activity Monitor), puts back what Maestro puts back when it opens, turns levels only down, never up, may mute but never unmutes, never changes the Mac's volume or sample rate, changes the Mac's sound output only to switch it back to the Symphony after Maestro itself moved the sound to the Mac's speakers when the Symphony was unplugged, and leaves the Symphony alone while the app is open. With two units at 64 channels, only for the two units Maestro last set up, on the same ports (open Maestro once with both connected). Not with Apogee converters, where your setup comes back when you open Maestro
 - Appearance controls with **Auto**, **Light**, and **Dark** modes
 - Support for Apogee Converters with up to four units on each port, in cable order with the nearest first: [AD-16X](https://www.apogeedigital.com/pdf/ad16x_usersguide.pdf), [DA-16X](https://apogeedigital.com/pdf/da16x_usersguide.pdf) and [Rosetta 800](https://apogeedigital.com/pdf/rosetta800_usersguide.pdf) converters.
-- Support for up two Symphony I/O units (64 channels), over [ThunderBridge or the Symphony 64 PCIe card](https://knowledge.apogeedigital.com/symphony64-pcie-thundebridge-users-guide-documentation-and-downloads).
+- Support for up to two Symphony I/O units (64 channels), over [ThunderBridge or the Symphony 64 PCIe card](https://knowledge.apogeedigital.com/symphony64-pcie-thundebridge-users-guide-documentation-and-downloads).
 - Control of a Symphony I/O in **Pro Tools HD** or **Standalone** mode over USB (see [Pro Tools HD and Standalone modes](#pro-tools-hd-and-standalone-modes))
 - Optional in-app updates through Sparkle, with **Stable** and **Beta** channels: stay on a stable build, or choose Beta to get updates before they reach Stable (see [Beta versions](#beta-versions))
 
@@ -79,7 +79,7 @@ Due to the technical approach used, this software **requires an Apple Silicon Ma
 
 The Symphony's front-panel mode decides which one Maestro uses: in **Symphony** mode audio and control go through ThunderBridge (or PCIe), and in a **USB** mode they go through USB. Switching modes on the front panel is followed automatically.
 
-Over USB the Mac sees two devices. Use **Symphony I/O : Maestro USB** for the Mac’s sound output and volume keys. It has no inputs. For recording, or a DAW that wants one device for inputs and outputs, choose **Symphony I/O : USB Audio**. USB carries 16 channels each way; ThunderBridge carries 32.
+Over USB the Mac sees two devices. Use **Symphony I/O : Maestro USB** for the Mac’s sound output and volume keys. It has no inputs. For recording, or a DAW that wants one device for inputs and outputs, choose **Symphony I/O : USB Audio**. USB carries 16 channels each way; ThunderBridge and PCIe carry 32, or 64 with two Symphony I/Os.
 
 ### Pro Tools HD and Standalone modes
 

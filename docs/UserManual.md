@@ -10,7 +10,7 @@ The required component installs Maestro and its embedded ThunderBridge extension
 
 Open Maestro from Applications after installation. With a ThunderBridge connected, follow the system-extension approval prompt. Keep System Integrity Protection enabled; the distributed installer is intended for normal macOS security settings.
 
-The Symphony front-panel mode selects the active transport: Symphony mode for ThunderBridge, or a USB mode for USB. In macOS Sound settings or your audio application's device settings, select the appropriate Symphony device. For the provided USB path use **Symphony I/O : Maestro USB**. USB supports 16 channels each way; ThunderBridge supports 32. Supported sample rates depend on the connection and hardware configuration.
+The Symphony front-panel mode selects the active transport: Symphony mode for ThunderBridge, or a USB mode for USB. In macOS Sound settings or your audio application's device settings, select the appropriate Symphony device. For the provided USB path use **Symphony I/O : Maestro USB**. USB supports 16 channels each way; ThunderBridge and PCIe support 32, or 64 with two Symphony I/Os. Supported sample rates depend on the connection and hardware configuration.
 
 If the Symphony isn't found over USB after a Mac restart but appears once you switch it off and on, the Mac didn't detect it during the restart; Maestro can't see a unit macOS hasn't detected. Some Macs, Mac minis in particular, do this with other audio interfaces too. A powered USB hub, a different USB port, or a cable without adapters usually stops it.
 
