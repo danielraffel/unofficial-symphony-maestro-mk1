@@ -6,6 +6,13 @@ import MaestroCore
 
 /// A fake unit that answers every read with silent meters (or a failure) and
 /// counts the reads per vendor request and meter group.
+private final class UnitReadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func add() { lock.withLock { value += 1 } }
+    var count: Int { lock.withLock { value } }
+}
+
 private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var reads: [(request: UInt8, group: UInt16)] = []
@@ -175,6 +182,49 @@ struct USBMeterPollingTests {
         now += 0.125
         try await Task.sleep(for: .milliseconds(130))
         for i in [0, 5] { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+    }
+
+    private func makeCardState(visible: Bool = true) throws -> (AppState, ThunderboltDeviceConnection, FakeThunderboltDriver) {
+        let (state, usb, _) = try makeState(visible: visible, area: .mixer)
+        let driver = FakeThunderboltDriver()
+        driver.meterWords = Array(repeating: 0, count: 132)
+        let device = ThunderboltDeviceConnection(identifier: usb.identifier, audioDeviceID: 0, driver: driver)
+        state.device = device
+        return (state, device, driver)
+    }
+
+    /// The card writes a frame every 100 ms; one that is ready must not wait
+    /// for the loop's next 50 ms pass.
+    @Test func newCardFrameEndsTheWait() async throws {
+        let (state, device, driver) = try makeCardState()
+        let silent = [UInt32](repeating: 0, count: 132)
+        state.cardMeterFrames.note(silent, now: ProcessInfo.processInfo.systemUptime - 1)
+        // Long deadline: a busy Mac must not decide this.
+        #expect(await state.waitForNextMeterPoll(until: .now + .milliseconds(150), cardMeters: device) == .deadline)
+        driver.meterWords = silent.map { _ in 128 << 24 }
+        #expect(await state.waitForNextMeterPoll(until: .now + .seconds(20), cardMeters: device) == .cardFrame)
+        // A page that shows the unit's own meters never looks at the card.
+        let reads = driver.meterReadCount
+        #expect(await state.waitForNextMeterPoll(until: .now + .milliseconds(60), cardMeters: nil) == .deadline)
+        #expect(driver.meterReadCount == reads)
+    }
+
+    @Test(arguments: [true, false])
+    func meterLoopCatchesCardFramesOnlyWhileVisible(visible: Bool) async throws {
+        let (state, _, driver) = try makeCardState(visible: visible)
+        let unitReads = UnitReadCount()
+        driver.onRead = { if $0 == 0x30 { unitReads.add() } }
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + (visible ? .seconds(20) : .milliseconds(800))
+        var level: UInt32 = 1
+        while state.cardMeterFrames.caughtEarly == 0, ContinuousClock.now < limit {
+            level = level % 200 + 1
+            driver.meterWords = Array(repeating: level << 24, count: 132)
+            try await Task.sleep(for: .milliseconds(97))
+        }
+        #expect((state.cardMeterFrames.caughtEarly > 0) == visible)
+        #expect(unitReads.count == 0, "no meter read goes to the unit for this")
     }
 
     @Test func usbMixerFallsWhenHardwareMasterUnavailable() async throws {
