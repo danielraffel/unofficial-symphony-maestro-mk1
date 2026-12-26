@@ -344,7 +344,8 @@ struct MaestroApp: App {
                 Button("Maestro Help") {
                     HelpWindow.open(state: appState, openWindow: openWindow)
                 }
-                .keyboardShortcut("?", modifiers: .command)
+                // Not ⌘?: macOS keeps that one for opening the Help menu itself.
+                .keyboardShortcut("/", modifiers: .command)
 
                 Divider()
 

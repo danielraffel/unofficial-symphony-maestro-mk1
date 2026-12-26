@@ -8,7 +8,7 @@ Help has its own window, and some meters follow the sound more closely. Only the
 
 ### What's changed
 
-- **Help opens in its own window.** You can move it, resize it, put it behind Maestro and keep working while it is open. It opens where you last left it. Close it with Escape or Command-W. Before, it was fixed in front of the main window.
+- **Help opens in its own window.** You can move it, resize it, put it behind Maestro and keep working while it is open. It opens where you last left it. Command-/ opens it, and Escape or Command-W closes it. Before, it was fixed in front of the main window.
 - **ThunderBridge and PCIe: the meters on the Mixer page and for Apogee converters follow the sound more closely.** Maestro now shows a new meter reading as soon as the card has written it. In our timing with a simulated card, the usual delay went from about 75 to about 55 thousandths of a second. In 1.0.0 it was more than 100.
 - **Help explains how to use both USB devices together:** Maestro USB for the Mac's sound and volume keys, and USB Audio in your DAW, which then has no extra delay.
 - **The installer's first page is up to date.** It gives the right channel counts (64 with two Symphony I/Os), describes what is installed, and links to the list of tested hardware.

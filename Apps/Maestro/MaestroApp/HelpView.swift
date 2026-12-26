@@ -105,7 +105,9 @@ struct HelpView: View {
                     ScrollView {
                         // Each section carries its own space above, so jumping to
                         // one leaves that space between it and the top edge.
-                        VStack(alignment: .leading, spacing: 0) {
+                        // Lazy, so resizing the window rewraps only the sections
+                        // on screen; rewrapping all of Help made it sluggish.
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             if sections.isEmpty {
                                 Text("No results for \"\(query)\"")
                                     .font(.callout)
@@ -371,6 +373,7 @@ struct HelpShortcuts {
         list.append(.bullet("⌘R", "looks for the Symphony again (Rescan)."))
         if !isControlOnly { list.append(.bullet("⌘S and ⌘O", "save your setup and open a preset.")) }
         list.append(.bullet("⌘,", "opens App Settings."))
+        list.append(.bullet("⌘/", "opens this Help."))
         return list
     }
 }
