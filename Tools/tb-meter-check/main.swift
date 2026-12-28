@@ -173,6 +173,12 @@ func writeRoute(_ source: UInt8, entry: UInt32 = recordRoute) -> Bool {
     var size = 4
     return IOConnectCallStructMethod(connection, 0, &input, input.count, &status, &size) == KERN_SUCCESS && status == 0
 }
+/// --routes: print what each record channel is recorded from, and change nothing.
+if args[1] == "--routes" {
+    let sources = (0..<UInt32(32)).map { readRoute($0) ?? readRoute($0) }
+    print("driver \(build), record channels 1-32 from: " + sources.map { $0.map(String.init) ?? "unread" }.joined(separator: " "))
+    exit(sources.contains { $0 == nil } ? 1 : 0)
+}
 let routeLock = NSLock()
 /// Every entry this run may change, as found: 0-31, which are what is recorded,
 /// and, for drivers before 173, 192-223, which those write.

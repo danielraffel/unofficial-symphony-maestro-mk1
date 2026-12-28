@@ -14,6 +14,9 @@
 # then put back. --cable looks for a real cable instead (and for converters,
 # which have no such routing), from the --output pair to any input.
 #
+# --routes only prints which input each record channel is recorded from, to
+# compare before and after a test or an update. It plays and changes nothing.
+#
 # Exit status: 0 passed, 1 failed, 2 could not run. "Not checked" is printed
 # for anything that could not be tested, and is not a pass.
 #
@@ -25,7 +28,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="" BASELINE="" TICKS=30 TONE=20 OUTPUT=31 LOOP=unit
-usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
@@ -34,6 +37,7 @@ while [ $# -gt 0 ]; do
         --tone) TONE="$2"; shift 2 ;;
         --output) OUTPUT="$2"; shift 2 ;;
         --cable) LOOP=cable; shift ;;
+        --routes) OUT="--routes"; shift ;; # print the unit's recording table; plays and changes nothing
         --compare) # judge two saved results; no hardware needed
             exec python3 "$ROOT/Tools/tb-meter-check/judge.py" "$2" ${3:+"$3"} ;;
         --help|-h) usage; exit 0 ;;
@@ -83,5 +87,6 @@ PLIST
 codesign --sign "$SIGNING_IDENTITY" --force --options runtime \
     --entitlements "$BUILD/MeterCheck.entitlements" --generate-entitlement-der "$APP"
 
+[ "$OUT" != "--routes" ] || exec "$APP/Contents/MacOS/MeterCheck" --routes
 "$APP/Contents/MacOS/MeterCheck" "$OUT" "$TICKS" "$TONE" "$OUTPUT" "$LOOP" || exit 2
 python3 "$ROOT/Tools/tb-meter-check/judge.py" "$OUT" ${BASELINE:+"$BASELINE"}
