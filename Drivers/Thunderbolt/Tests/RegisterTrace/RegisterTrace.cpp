@@ -2200,7 +2200,7 @@ static void RunMonitorOutputChecks()
         CHECK(ShownDb() == -55.0f, "%s: B shows %.1f", o.name, ShownDb());
         Select(r, 0, "back to 32", false);
         CHECK(r.drv->SetMonitorDevice(1) == kIOReturnNotReady, "%s: B selectable at 32", o.name);
-        r.card.port[1].dropVendorReads = 1;
+        r.card.port[1].dropVendorReads = 3;
         Select(r, 1, "select 64 with unit B's set-up failing", false);
         SymphonyUnitBStateOutput st = {};
         r.drv->ReadUnitBState(reinterpret_cast<uint32_t *>(&st));
@@ -5465,7 +5465,7 @@ static void RunConverterParityChecks()
     // SetPeripheralReady-style unlock/read-back is still attempted.
     {
         Options o; o.name = "unit B: failed setup still unlocks"; o.port2 = Port::Symphony;
-        o.portCountProperty = 2; o.shortFlow = true; o.dropPort2VendorReads = 1;
+        o.portCountProperty = 2; o.shortFlow = true; o.dropPort2VendorReads = 3;   // all three tries
         Run r;
         RunScenario(o, r);
         Select(r, 1, "unit B: select 64 with a failed board read");
@@ -7728,6 +7728,23 @@ static void RunRecordRoutingChecks()
     PowerCycleUnitA(r, { -1, -2, -1, -1, -2 });
     recordsOwn("after unanswered card type reads");
     CheckOrderAgrees(r, 0, "record routing: unanswered card type reads", true, 'A');
+    // Nor do cards that never answer in a recovery: the last known ones stand,
+    // for the tables, the names and an open Mixer strip alike.
+    {
+        const uint8_t level = 48, pan = 64, on = 0;
+        const uint32_t strip = (1u << 16) | 20;
+        r.drv->SendVendorCommand(0xB0, strip, &level, 1); r.drv->SendVendorCommand(0xB1, strip, &pan, 1);
+        r.drv->SendVendorCommand(0xB3, strip, &on, 1);
+        const uint32_t generation = ChannelOrder(r).generation, coef = r.card.reg[MixerCoefOffset(0, 20)];
+        CHECK(coef != 0, "%s: strip 21 does not play", name);
+        for (const std::deque<int> &script : { std::deque<int>{ -1, -1, -1, -1, -1, -1 }, { -2, -1, -1, -1 }, { -1, -1, -1 } }) {
+            PowerCycleUnitA(r, script);
+            recordsOwn("after a recovery with cards unread");
+            CheckOrderAgrees(r, 0, "record routing: a recovery with cards unread", true, 'A');
+            CHECK(ChannelOrder(r).generation == generation, "%s: the order changed", name);
+            CHECK(r.card.reg[MixerCoefOffset(0, 20)] == coef, "%s: strip 21 is off after a recovery with cards unread", name);
+        }
+    }
     Finish(o, r);
 
 #if defined(TRACE_HAVE_PORT2_AUDIO) && defined(TRACE_HAVE_UNITB_CONFIG)
@@ -7746,6 +7763,25 @@ static void RunRecordRoutingChecks()
         CHECK(rb.drv->SendVendorCommand(0x31, 0, edit, 2, 1) == kIOReturnSuccess && rb.card.port[1].recorded(4) == 41 &&
               rb.card.port[0].recorded(4) == a4, "%s: unit B's channel 5 records %u, unit A's %u (was %u)", name,
               rb.card.port[1].recorded(4), rb.card.port[0].recorded(4), a4);
+        // One card of unit B misses a read or two: no difference. It never
+        // answers: the set-up fails and what unit B records is left alone.
+        for (int misses : { 2, 3 }) {
+            Select(rb, 0, "record routing: back to 32");
+            for (unsigned n = 0; n < 32; n++) rb.card.port[1].routes()[(uint8_t)n] = 99;
+            rb.card.port[1].boardTypeScript = std::deque<int>((size_t)misses, -1);
+            Select(rb, 1, "record routing: unit B with reads missed");
+            HostPump();
+            SymphonyUnitBStateOutput st = {};
+            rb.drv->ReadUnitBState(reinterpret_cast<uint32_t *>(&st));
+            CHECK((st.present == 1) == (misses == 2) && (rb.card.port[1].recorded(4) == 99) == (misses == 3),
+                  "%s: unit B, %d reads missed: present %u, channel 5 records %u", name, misses, st.present,
+                  rb.card.port[1].recorded(4));
+        }
+        rb.card.port[1].boardTypeScript.clear();
+        Select(rb, 0, "record routing: back to 32");
+        Select(rb, 1, "record routing: unit B again");
+        HostPump();
+        CHECK(rb.drv->SendVendorCommand(0x31, 0, edit, 2, 1) == kIOReturnSuccess, "%s: unit B's route after its return", name);
         uint8_t v = 0;
         CHECK(rb.drv->ReadVendorCommand(0x31, 192 + 4, &v, 1, 1) == kIOReturnSuccess && v == 41,
               "%s: unit B reads %u back", name, v);
@@ -7844,7 +7880,14 @@ static void RunChannelOrderChecks()
           sel.unit[0].boardType[0], sel.unit[0].boardType[1], sel.unit[0].boardKnown[0], sel.unit[0].boardKnown[1]);
     CHECK(sel.unit[1].order == kSymphonyChannelOrderNone && sel.generation != 0,
           "%s: unit B %u, generation %u after Start", name, sel.unit[1].order, sel.generation);
-    CheckOrderAgrees(r, 0, "channel order: 19b's read of slot 2 failed", true, 'A');
+    CheckOrderAgrees(r, 0, "channel order: 19b's read of slot 2 failed", false, 'A');
+    // A card never read: what the unit records is left alone.
+    CHECK(r.card.port[0].routingWrites.size() == 2, "%s: %zu 0x31 with a card unread (want the two playback ones)",
+          name, r.card.port[0].routingWrites.size());
+    const auto unitsOwn = Port::FirmwareRecordTable(kSIOOptionBoard_Optical, kSIOOptionBoard_Optical);
+    for (unsigned n = 0; n < 32; n++)
+        CHECK(r.card.port[0].recorded(n) == unitsOwn[n], "%s: with a card unread, record channel %u moved to %u", name,
+              n + 1, r.card.port[0].recorded(n));
     // The finding itself: by position, host outputs 9-16 play slot 1's ADAT.
     CHECK(NameNow(r.card, "out", 9) == "A ADAT 1" && NameNow(r.card, "out", 17).empty(),
           "%s: outputs 9/17 are \"%s\"/\"%s\" (want \"A ADAT 1\" and no name)", name,

@@ -813,7 +813,8 @@ assert "for (uint32_t board = 0; board < 2; board++)" in playback and "for (int 
 assert "kSIOSrc_XLinkCh0 + n" not in playback and "kSIOSrc_XLinkCh0 + 16 + n" not in playback
 capture = link[cap:link.index("19b-3. (dext 142) No mixer strip")]
 assert "SymphonyCaptureSource(slotType, slotTypeOK, host)" in capture
-assert "for (int half = 0; half < 2; half++)" in capture and "for (int n = 0; n < 16; n++)" in capture
+# With a card never read nothing is sent: the unit keeps its own order.
+assert "for (int half = 0; half < 2 && orderKnown; half++)" in capture and "for (int n = 0; n < 16; n++)" in capture
 # dext 172: the unit's entries 0-31, never the USB ones, and no way round the
 # translation: nothing else in the driver may build a 192+ destination, and the
 # firmware's routing reset, which would wipe the table, is never sent.

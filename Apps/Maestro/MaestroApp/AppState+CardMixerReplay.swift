@@ -218,34 +218,12 @@ extension AppState {
     }
 
     /// Input routing changes the receive slots under the card mixer. Rebuild
-    /// both mixers immediately after a successful route write. A driver
-    /// in-place recovery with non-default routing can still expose defaults
-    /// until this replay runs, which only a driver change could eliminate.
+    /// both mixers immediately after a successful route write; the rewrite also
+    /// mutes and unsolos every input left without a strip. Until it lands the
+    /// driver keeps each strip whose input changed silent (dext 172).
     @MainActor
-    func thunderboltInputRoutingDidChange(previousRoutes: [DeviceUnit: [ThunderboltInputMeterMap.Route]] = [:]) {
+    func thunderboltInputRoutingDidChange() {
         thunderboltInputRoutingWritten = true
-        // The page read the old routes just before the change and that answer is
-        // cached; without this the inputs left without a strip were not found.
-        invalidateThunderboltInputMeterMap()
-        if let tb = device as? ThunderboltDeviceConnection {
-            let layouts: [(DeviceUnit, CardLayout?, [ThunderboltInputMeterMap.Route]?)] = [
-                (.a, cardLayout, previousRoutes[.a]),
-                (.b, unitBOnCard ? unitBLayout : nil, previousRoutes[.b]),
-            ]
-            let repairs = layouts.flatMap { unit, layout, oldRoutes -> [ThunderboltPreset.Write] in
-                guard let layout, let oldRoutes else { return [] }
-                let oldIDs = Set(ThunderboltInputMeterMap.mixerInputs(layout: layout, routes: oldRoutes).compactMap { $0 })
-                let newIDs = Set(ThunderboltInputMeterMap.mixerInputs(layout: layout, routes: thunderboltCaptureRoutes(unit: unit)).compactMap { $0 })
-                let offset = unit == .b ? 32 : 0
-                return CardMixerReplay.unroutedWrites(mixer: 0, inputIDs: oldIDs.subtracting(newIDs).map { $0 + offset })
-                    + CardMixerReplay.unroutedWrites(mixer: 1, inputIDs: oldIDs.subtracting(newIDs).map { $0 + offset })
-            }
-            if !repairs.isEmpty {
-                Task.detached(priority: .userInitiated) {
-                    try? await tb.writeCardMixerEdits(repairs, shouldContinue: { tb.isConnected })
-                }
-            }
-        }
         thunderboltCaptureTableDidChange()
     }
 

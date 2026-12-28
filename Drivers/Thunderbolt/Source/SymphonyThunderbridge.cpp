@@ -562,8 +562,7 @@ struct SymphonyThunderbridge_IVars {
     // Until it has, a re-init must write Start()'s unity defaults, not the
     // all-zero cached state (which silenced outputs 1-2 after wake, 12:18).
     bool      mixerStateValid[2];
-    uint8_t   mixerRoute[64];          // the unit input arriving on each card mixer input (SetMixerRoutes)
-    bool      mixerRouteKnown[2];      // per port; false until a Symphony I/O's table is first set
+    uint8_t   mixerRoute[64];          // the unit input arriving on each card mixer input, 0 unknown (SetMixerRoutes)
     // D5: identifies this driver instance for the app (ReadMixerInstance).
     // Set once in init(); never touches a register.
     uint64_t  startNonce;
@@ -4021,9 +4020,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         {
             const char* result[2] = { "skipped", "skipped" };
             for (uint32_t b = 0; b < 2; b++) {
-                // dext 172: asked up to three times. Unread, the capture table
-                // falls back to card by card, which moves the inputs of a unit
-                // with digital channels now that the table takes effect.
+                // dext 172: asked up to three times; see 19b-1 for a card
+                // that still does not answer.
                 uint8_t bt = kSIOOptionBoard_None;
                 bool typeOK = false;
                 for (int attempt = 0; attempt < 3 && !typeOK; attempt++) {
@@ -4078,6 +4076,21 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         }
 
         if (EndpointFoundGone(ivars)) return false;   // review 2
+        // dext 172: a card that did not answer now is still the one this driver
+        // last built the tables for. Without this a recovery in which a read
+        // is missed would move the unit to the card by card order, and with it
+        // what every channel records, until the next recovery.
+        {
+            uint8_t lastType[2];
+            bool lastKnown[2];
+            UnpackChannelOrder(__atomic_load_n(&ivars->channelOrderLatch[0], __ATOMIC_ACQUIRE), lastType, lastKnown);
+            for (uint32_t b = 0; b < 2; b++) {
+                if (slotTypeOK[b] || !lastKnown[b]) continue;
+                slotType[b] = lastType[b];
+                slotTypeOK[b] = true;
+                STLOG("SymphonyIO: board%u type not read, using %u from the last set-up", b, lastType[b]);
+            }
+        }
         // ── 19b-1. Playback routing: XLink → board outputs, analog first ──
         // dext 150: the n-th board output in the unit's host channel order
         // (every analog output of slot 1, then of slot 2, then slot 1's
@@ -4133,8 +4146,9 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         //
         // dext 150: host input n ← the n-th board input in the unit's host
         // channel order, None past the unit's real inputs (SymphonyCaptureSource,
-        // SymphonyChannelNames.h); card by card from slot 1's type while either
-        // slot's type is unknown, as builds up to 149 did. All 32 destinations
+        // SymphonyChannelNames.h). With a card this driver has never read, the
+        // right order is not known and nothing is sent: the unit keeps its own,
+        // as it did while these writes had no effect. All 32 destinations
         // are written each time, the unused tail as None, so a table from an
         // earlier configuration (e.g. 16 + 16 at a Start with the Symphony off,
         // then the types read on link recovery) leaves nothing behind.
@@ -4143,10 +4157,12 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         {
             // The card mixers' strips whose input this table changes are
             // silent first (a recovery with routing the app had edited).
-            uint8_t arriving[32];
-            for (unsigned n = 0; n < 32; n++) arriving[n] = SymphonyCaptureSource(slotType, slotTypeOK, n);
+            const bool orderKnown = SymphonyAnalogFirstApplies(slotType, slotTypeOK);
+            uint8_t arriving[32] = {};
+            for (unsigned n = 0; n < 32 && orderKnown; n++) arriving[n] = SymphonyCaptureSource(slotType, slotTypeOK, n);
             SetMixerRoutes(ivars, 0, arriving);
-            for (int half = 0; half < 2; half++) {
+            if (!orderKnown) STERR("SymphonyIO: card types not read; the unit keeps its own input order");
+            for (int half = 0; half < 2 && orderKnown; half++) {
                 uint8_t captureRoutes[32];
                 for (int n = 0; n < 16; n++) {
                     const unsigned host = (unsigned)(half * 16 + n);
@@ -4157,10 +4173,8 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
                                              symphonyAddr, kSIOCmd_AudioRouting,
                                              0, captureRoutes, sizeof(captureRoutes), txSeq);
                 routingSent = routingSent && ok;
-                STLOG("SymphonyIO: Capture routing (record channels %d-%d, %{public}s): %{public}s",
-                      half * 16 + 1, half * 16 + 16,
-                      SymphonyAnalogFirstApplies(slotType, slotTypeOK) ? "analog first" : "card by card",
-                      ok ? "OK" : "FAILED");
+                STLOG("SymphonyIO: Capture routing (record channels %d-%d): %{public}s",
+                      half * 16 + 1, half * 16 + 16, ok ? "OK" : "FAILED");
                 IOSleep(20);
             }
             // dext 150: latch the order and types these four sends built
@@ -5835,9 +5849,12 @@ static void ConfigureUnitB(SymphonyThunderbridge_IVars *ivars)
     };
     for (uint32_t b = 0; b < 2; b++) {
         uint8_t bt = kSIOOptionBoard_None;
-        const bool boardOK = ReadVendorRequestOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1,
-                                                 kSIOCmd_OptionBoardType, b, &bt, 1, seq, pcie);
-        if (!boardOK) ivars->unitBTxErrors++;
+        bool boardOK = false;
+        for (int attempt = 0; attempt < 3 && !boardOK; attempt++) {   // as unit A (19b)
+            boardOK = ReadVendorRequestOn(dev, mi, kRegXLink2TX, kRegXLink2RX, 1,
+                                          kSIOCmd_OptionBoardType, b, &bt, 1, seq, pcie);
+            if (!boardOK) ivars->unitBTxErrors++;
+        }
         require(boardOK, b == 0 ? kUnitBFailBoard0 : kUnitBFailBoard1,
                 b == 0 ? "OptionBoardType(0) read" : "OptionBoardType(1) read");
         ivars->unitBBoardValid[b] = boardOK;
@@ -5905,13 +5922,16 @@ static void ConfigureUnitB(SymphonyThunderbridge_IVars *ivars)
                 board ? "playback routing (board 1)" : "playback routing (board 0)");
         IOSleep(20);
     }
+    // With a card unread this set-up fails (above) and is tried again; what the
+    // unit records stays as it is until then.
+    const bool orderKnown = SymphonyAnalogFirstApplies(ivars->unitBBoardType, ivars->unitBBoardValid);
     {
-        uint8_t arriving[32];
-        for (unsigned n = 0; n < 32; n++)
+        uint8_t arriving[32] = {};
+        for (unsigned n = 0; n < 32 && orderKnown; n++)
             arriving[n] = SymphonyCaptureSource(ivars->unitBBoardType, ivars->unitBBoardValid, n);
         SetMixerRoutes(ivars, 32, arriving);
     }
-    for (int half = 0; half < 2; half++) {
+    for (int half = 0; half < 2 && orderKnown; half++) {
         for (int n = 0; n < 16; n++) {
             const unsigned host = (unsigned)(half * 16 + n);
             routes[n * 2] = (uint8_t)(kSIODest_XLinkCh0 + host);
@@ -12354,23 +12374,21 @@ static bool MixerInputHeld(const SymphonyThunderbridge_IVars *iv, const Thunderb
 {
     if (c < 32 ? iv->convPort1
                : (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0) return false;
-    return c < 64 && state.inputSource[c] != iv->mixerRoute[c];
+    return c < 64 && state.inputSource[c] && iv->mixerRoute[c] && state.inputSource[c] != iv->mixerRoute[c];
 }
 
 // The unit's record channels base + 0..31 now carry, or are about to carry,
-// `source`. Called before the routes are sent. A mixer the app has not set
-// yet plays no input, so its strips just take the new inputs as their own; so
-// do strips set before the port's first table, when no input was known.
+// `source` (0: not known, and then no strip is off). Called before the routes
+// are sent. A mixer the app has not set yet plays no input, so its strips just
+// take the new inputs as their own; so do strips set while none was known.
 static void SetMixerRoutes(SymphonyThunderbridge_IVars *ivars, uint32_t base, const uint8_t source[32])
 {
     bool changed = false;
-    const bool first = !ivars->mixerRouteKnown[base / 32];
-    ivars->mixerRouteKnown[base / 32] = true;
     for (uint32_t n = 0; n < 32; n++) {
         changed = changed || ivars->mixerRoute[base + n] != source[n];
         ivars->mixerRoute[base + n] = source[n];
         for (int m = 0; m < 2; m++)
-            if (first || !ivars->mixerStateValid[m]) ivars->mixer[m].inputSource[base + n] = source[n];
+            if (!ivars->mixerStateValid[m] || !ivars->mixer[m].inputSource[base + n]) ivars->mixer[m].inputSource[base + n] = source[n];
     }
     if (!changed || !ivars->pciDevice) return;
     for (uint16_t mixerID = 1; mixerID <= 2; mixerID++)

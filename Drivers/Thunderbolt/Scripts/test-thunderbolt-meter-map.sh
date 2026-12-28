@@ -54,9 +54,4 @@ grep -q 'thunderboltHasHealthyProbe' "$APP_STATE"
 # Three failed samples at the 2 s cadence once a healthy probe has been seen.
 grep -A1 'let threshold = self.thunderboltHasHealthyProbe' "$APP_STATE" | grep -q '? 3$'
 
-# A changed route empties the cached routes before the old and new ones are
-# compared; otherwise the inputs left without a strip are never found.
-grep -A8 'func thunderboltInputRoutingDidChange' "$(dirname "$APP_STATE")/AppState+CardMixerReplay.swift" \
-    | grep -q '^        invalidateThunderboltInputMeterMap()$'
-
 echo "ThunderBridge meter mapping and stopped-I/O gate: PASS"
