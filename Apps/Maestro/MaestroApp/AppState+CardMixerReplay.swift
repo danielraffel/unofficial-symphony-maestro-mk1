@@ -220,7 +220,8 @@ extension AppState {
     /// Input routing changes the receive slots under the card mixer. Rebuild
     /// both mixers immediately after a successful route write; the rewrite also
     /// mutes and unsolos every input left without a strip. Until it lands the
-    /// driver keeps each strip whose input changed silent (dext 173).
+    /// driver keeps each strip whose input changed silent (dext 173). If an
+    /// earlier route was refused, `settleThunderboltInputTable` comes first.
     @MainActor
     func thunderboltInputRoutingDidChange() {
         thunderboltInputRoutingWritten = true
@@ -230,14 +231,42 @@ extension AppState {
     }
 
     /// An input route was refused, so the unit and the saved routes differ and
-    /// a strip may be silent in the driver. The health loop writes the saved
-    /// routes again and then, since the table was not known, both mixers.
+    /// a strip may be silent in the driver. The health loop writes the whole
+    /// table again and then both mixers.
     @MainActor
     func thunderboltInputRouteFailed() {
         guard device is ThunderboltDeviceConnection else { return }
-        thunderboltInputRoutingWritten = false
+        if usesTwoUnitReplay {
+            thunderboltInputRoutingWritten = false
+            twoUnitReplayNeeded = true
+        } else {
+            thunderboltInputTableUncertain = true
+            inputRoutingReplayNeeded = true
+        }
         invalidateThunderboltInputMeterMap()
-        if usesTwoUnitReplay { twoUnitReplayNeeded = true } else { inputRoutingReplayNeeded = true }
+    }
+
+    /// Passes that hold the mixers back for the input table. Then they are
+    /// written anyway, so a unit that keeps refusing a route is not left
+    /// without mixers.
+    static let inputTableHoldPasses = 5
+
+    /// Before the mixers are written: put the whole input table on the unit if
+    /// it is not known to be the saved one. Written first, the mixers' mutes
+    /// would tell the driver (build 173) that inputs still to be moved are the
+    /// ones the strips were set for. False: the mixers wait for the next pass.
+    @MainActor
+    func settleThunderboltInputTable() async -> Bool {
+        guard thunderboltInputTableUncertain, !usesTwoUnitReplay else { return true }
+        guard !thunderboltInputTableRetryRunning else { return false }
+        thunderboltInputTableRetryRunning = true
+        defer { thunderboltInputTableRetryRunning = false }
+        inputRoutingReplayNeeded = false
+        await syncInputRoutingToHardware(restoreFollows: true)
+        guard thunderboltInputTableUncertain else { return true }
+        inputRoutingReplayNeeded = true
+        thunderboltInputTableRetries += 1
+        return thunderboltInputTableRetries >= Self.inputTableHoldPasses
     }
 
     /// What arrives on the card's receive slots has changed (an Input

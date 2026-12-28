@@ -743,7 +743,7 @@ struct CardOutputTableGuardTests {
         #expect(!tb.cardMixers.needsRestore)
         // The page sent pair 1 from column 1 again; its left half landed, its right was refused.
         state.thunderboltInputRouteFailed()
-        #expect(state.inputRoutingReplayNeeded && !state.thunderboltInputRoutingWritten)
+        #expect(state.inputRoutingReplayNeeded && state.thunderboltInputTableUncertain)
         let mark = driver.sent.count
         state.inputRoutingReplayNeeded = false   // as the health loop does
         await state.syncInputRoutingToHardware()
@@ -755,6 +755,101 @@ struct CardOutputTableGuardTests {
         for mixer in 1...2 {
             #expect(sent[(route ?? 0)...].contains { $0.command == 0xB3 && $0.value >> 16 == UInt32(mixer) }, "mixer \(mixer)")
         }
+    }
+
+    /// What the health loop does each pass, in its order.
+    private func healthPass(_ state: AppState, _ tb: ThunderboltDeviceConnection) async {
+        state.cardOutputRetryAfter = .distantPast
+        await state.serviceCardOutputTable(tb)
+        if state.inputRoutingReplayNeeded {
+            state.inputRoutingReplayNeeded = false
+            await state.syncInputRoutingToHardware()
+        }
+        await drain(state)
+    }
+
+    /// Since `mark`: input routes were written, no strip's mute before the last
+    /// of them (it would open a strip for the wrong input), and both mixers after.
+    private func expectTableThenMixers(_ driver: FakeThunderboltDriver, from mark: Int, _ step: String) {
+        let sent = Array(driver.sent[mark...])
+        guard let last = sent.lastIndex(where: { $0.command == SymphonyIOCommand.audioRouting.rawValue }) else {
+            Issue.record("\(step): no input route written"); return
+        }
+        #expect(!sent[..<last].contains { $0.command == 0xB3 }, "\(step): a strip opened before the table landed")
+        for mixer in 1...2 {
+            #expect(sent[last...].contains { $0.command == 0xB3 && $0.value >> 16 == UInt32(mixer) }, "\(step): mixer \(mixer)")
+        }
+    }
+
+    @Test("a refused route, then others: the whole table lands before any strip is opened, and both mixers follow")
+    func refusedRouteThenAnother() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, tb, driver) = makeState(identity: 0xF2C0_0018, mixer1ToLine12: true)
+        state.peripheralRoutingCache(direction: "input").save([0: 1])
+        state.thunderboltInputRoutingWritten = true
+        await settle(state, tb)
+        await drain(state)
+
+        // Refused, then the health loop runs: its mixer step comes first.
+        var mark = driver.sent.count
+        state.thunderboltInputRouteFailed()
+        await healthPass(state, tb)
+        expectTableThenMixers(driver, from: mark, "health pass")
+        #expect(!state.thunderboltInputTableUncertain && !state.inputRoutingReplayNeeded)
+
+        // Refused, then another pair is routed before the health loop runs.
+        mark = driver.sent.count
+        state.peripheralRoutingCache(direction: "input").save([0: 1, 2: 3])
+        state.thunderboltInputRouteFailed()
+        state.thunderboltInputRoutingDidChange()
+        await healthPass(state, tb)
+        await drain(state)
+        expectTableThenMixers(driver, from: mark, "another route")
+        #expect(!state.thunderboltInputTableUncertain && !tb.cardMixers.needsRestore)
+    }
+
+    @Test("a unit that keeps refusing routes: the strips wait, are numbered from the saved table, and the mixers are not withheld for good")
+    func inputRoutesRefusedForLong() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, tb, driver) = makeState(identity: 0xF2C0_0019, mixer1ToLine12: true)
+        state.peripheralRoutingCache(direction: "input").save([0: 1])
+        state.thunderboltInputRoutingWritten = true
+        await settle(state, tb)
+        await drain(state)
+        let numbers = state.thunderboltStripInputNumbers()
+        driver.shouldFail = { $0.command == SymphonyIOCommand.audioRouting.rawValue }
+        let mark = driver.sent.count
+        state.thunderboltInputRouteFailed()
+        for _ in 0..<(AppState.inputTableHoldPasses - 1) { await healthPass(state, tb) }
+        #expect(!driver.sent[mark...].contains { $0.command == 0xB3 })
+        #expect(state.thunderboltInputTableUncertain && state.thunderboltStripInputNumbers() == numbers)
+        tb.cardMixers.noteOwed()
+        await healthPass(state, tb)
+        #expect(!tb.cardMixers.needsRestore)
+        driver.shouldFail = nil
+        let recovered = driver.sent.count
+        await healthPass(state, tb)
+        expectTableThenMixers(driver, from: recovered, "accepted again")
+    }
+
+    @Test("a recall that failed partway: every input channel goes back, the ones never chosen included, then both mixers")
+    func failedRecallInputTable() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, tb, driver) = makeState(identity: 0xF2C0_001A, mixer1ToLine12: true)
+        state.peripheralRoutingCache(direction: "input").save([0: 1])
+        state.thunderboltInputRoutingWritten = true
+        await settle(state, tb)
+        await drain(state)
+        let mark = driver.sent.count
+        await state.recoverFromFailedRecall(tb)
+        await healthPass(state, tb)
+        expectTableThenMixers(driver, from: mark, "failed recall")
+        let routes = driver.sent[mark...].filter { $0.command == SymphonyIOCommand.audioRouting.rawValue }
+        #expect(routes.count == state.thunderboltDefaultInputRoutes(unit: .a).count)
+        #expect(!tb.cardMixers.needsRestore)
     }
 
     // MARK: Owed work, and the cases that cannot proceed

@@ -418,6 +418,8 @@ extension AppState {
         tb.cardMixers.isBypassed = converterRoutingSurface
         updateRestoreStatus()
         guard !hardwareWritesSuspended, !converterRoutingSurface, !recallInFlight, !cardOutputRestoreRunning else { return }
+        guard await settleThunderboltInputTable(), device === tb, !hardwareWritesSuspended,
+              !recallInFlight, !cardOutputRestoreRunning else { return }
         // The cards, the strips' card inputs or the unit's saved state changed
         // since the mixers were written: the restore owes them again (the
         // Mixer page does not re-send them).
@@ -512,6 +514,7 @@ extension AppState {
         cardOutputTableReplayNeeded = true
         cardOutputRetryAfter = .distantPast
         inputRoutingReplayNeeded = true
+        if !usesTwoUnitReplay { thunderboltInputTableUncertain = true; thunderboltInputTableRetries = 0 }
         twoUnitRetryAfter = .distantPast
         if usesTwoUnitReplay { twoUnitReplayNeeded = true }
         updateRestoreStatus()

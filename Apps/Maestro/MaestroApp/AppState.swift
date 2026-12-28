@@ -476,6 +476,8 @@ final class AppState: @unchecked Sendable {
                 identityRecoveryRetried = false
                 identityRetryConnection = newValue as AnyObject?
                 thunderboltInputRoutingWritten = false
+                thunderboltInputTableUncertain = false
+                thunderboltInputTableRetries = 0
                 thunderboltCaptureRoutesCache.removeAll()
             }
         }
@@ -2769,6 +2771,13 @@ final class AppState: @unchecked Sendable {
     private var thunderboltInputMeterLayout: CardLayout?
     @ObservationIgnored var thunderboltCaptureRoutesCache: [DeviceUnit: (key: ThunderboltCaptureRoutesKey, routes: [ThunderboltInputMeterMap.Route])] = [:]
     @ObservationIgnored var thunderboltInputRoutingWritten = false
+    /// One Symphony I/O: a refused route, or a recall that failed partway, left
+    /// the unit's input table different from the saved one. Only the whole
+    /// table landing clears it (another single route does not), and the mixers
+    /// follow the table (`settleThunderboltInputTable`).
+    @ObservationIgnored var thunderboltInputTableUncertain = false
+    @ObservationIgnored var thunderboltInputTableRetries = 0
+    @ObservationIgnored var thunderboltInputTableRetryRunning = false
     /// ThunderBridge: the meter word each analog and digital output strip
     /// reads, from the output table (`ThunderboltOutputMeterMap`), or from
     /// Output Routing with converters only. Nil while the cards or the
@@ -4395,14 +4404,22 @@ final class AppState: @unchecked Sendable {
             // routes the reset removed from this Mac.
             let resetPending = RoutingMixerReset.isPending(.thunderboltInputRouting)
             let wasWritten = thunderboltInputRoutingWritten
+            let wasUncertain = thunderboltInputTableUncertain
             // The card input of every strip as the table on the unit numbers
             // them now: the mixers were written, or are owed, with these.
             let stripsBefore = thunderboltStripInputNumbers()
             thunderboltInputRoutingWritten = false
             var writes = resetPending ? thunderboltDefaultInputRoutes(unit: .a) : []
-            writes += InputRoutingReplay.writes(
-                saved: cache.load() ?? [:], columns: cardLayout.inputRoutingColumns,
+            let saved = cache.load() ?? [:]
+            let savedWrites = InputRoutingReplay.writes(
+                saved: saved, columns: cardLayout.inputRoutingColumns,
                 pairCount: tb.identifier.mode.channelCount / 2)
+            if wasUncertain, !resetPending {
+                // Channels the saved table leaves alone may have been changed too.
+                let covered = Set(savedWrites.map(\.destination))
+                writes += thunderboltDefaultInputRoutes(unit: .a).filter { !covered.contains($0.destination) }
+            }
+            writes += savedWrites
             var written = 0
             var allSucceeded = true
             for write in writes {
@@ -4424,8 +4441,13 @@ final class AppState: @unchecked Sendable {
                 }
                 if cardReset { RoutingMixerReset.clearPending(.thunderboltInputRouting) }
             }
-            thunderboltInputRoutingWritten = allSucceeded && written == writes.count
-            inputRoutingReplayNeeded = !allSucceeded || written != writes.count
+            // A route chosen meanwhile may have been written over: once more.
+            if (cache.load() ?? [:]) != saved { allSucceeded = false; thunderboltInputTableUncertain = true }
+            let landed = allSucceeded && written == writes.count
+            // While the table is uncertain, most of it is still the saved one.
+            thunderboltInputRoutingWritten = landed || (wasWritten && thunderboltInputTableUncertain)
+            inputRoutingReplayNeeded = !landed
+            if landed { thunderboltInputTableUncertain = false; thunderboltInputTableRetries = 0 }
             // The table on the unit is now the saved one, or (after a failed
             // write) not known to be: the strips' card inputs may have moved,
             // so the mixers are owed a complete write with the new numbers. At
@@ -4436,9 +4458,11 @@ final class AppState: @unchecked Sendable {
             // unit already, was written again and every strip keeps its card
             // input. With the table not known to be the saved one before
             // (connect, recovery, a reset), the mixers are always owed.
-            let moved = !wasWritten || !thunderboltInputRoutingWritten
+            // The same after an uncertain table landed, whatever the numbers
+            // say; while it has not, the mixers wait for it.
+            let moved = !wasWritten || !thunderboltInputRoutingWritten || wasUncertain
                 || thunderboltStripInputNumbers() != stripsBefore
-            if thunderboltInputRoutingWritten || wasWritten, moved {
+            if landed || (wasWritten && !thunderboltInputTableUncertain), moved {
                 thunderboltCaptureTableDidChange(startRestore: !restoreFollows)
             } else {
                 invalidateThunderboltInputMeterMap()

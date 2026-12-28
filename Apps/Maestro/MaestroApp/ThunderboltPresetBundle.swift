@@ -263,7 +263,7 @@ extension AppState {
         }
         // Without the file's routing the unit keeps the routing it had,
         // which the saved stores (unchanged) describe.
-        if restoresRouting { thunderboltInputRoutingWritten = true }
+        if restoresRouting { thunderboltInputRoutingWritten = true; thunderboltInputTableUncertain = false }
         invalidateThunderboltInputMeterMap()
         if let mode = preset.globals[AudioPropertySelector.speakerOutputMode.rawValue] { speakerOutputMode = mode }
         await refreshChannelNaming()

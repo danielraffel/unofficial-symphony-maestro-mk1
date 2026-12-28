@@ -78,7 +78,7 @@ extension AppState {
         }
         let owed = headlessRestoreOwed(tb)
         guard owed.isEmpty else { return (nil, "still owed: \(owed.joined(separator: ", "))") }
-        guard tb.cardMixers.isRestored, thunderboltInputRoutingWritten,
+        guard tb.cardMixers.isRestored, thunderboltInputRoutingWritten, !thunderboltInputTableUncertain,
               thunderboltSeenRecoveryCount == link.recoveryCount else {
             return (nil, "the restore has not completed on this driver state")
         }

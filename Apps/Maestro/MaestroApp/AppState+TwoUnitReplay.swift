@@ -106,6 +106,7 @@ extension AppState {
             guard device === tb, unitBDevice === b else { return }
             finishTwoUnitReplay(plan, tb: tb, epoch: epoch, owed: owed, routeEdits: routeEdits)
             thunderboltInputRoutingWritten = true
+            thunderboltInputTableUncertain = false
             if let mode = tb.settingsStore.value(for: PropertyAddress(selector: .speakerOutputMode))?.asUInt32 {
                 speakerOutputMode = mode
             }
