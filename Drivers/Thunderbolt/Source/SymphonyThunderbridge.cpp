@@ -84,6 +84,7 @@ struct ThunderboltMixerState {
     uint8_t inputPanByte[64];
     bool inputMuted[64];
     bool inputSoloed[64];
+    uint8_t inputSource[64];   // the unit input each strip was set for (MixerInputHeld)
 };
 
 // One coalescing lane per physical MicPre channel for each DAW-facing control
@@ -561,6 +562,8 @@ struct SymphonyThunderbridge_IVars {
     // Until it has, a re-init must write Start()'s unity defaults, not the
     // all-zero cached state (which silenced outputs 1-2 after wake, 12:18).
     bool      mixerStateValid[2];
+    uint8_t   mixerRoute[64];          // the unit input arriving on each card mixer input (SetMixerRoutes)
+    bool      mixerRouteKnown[2];      // per port; false until a Symphony I/O's table is first set
     // D5: identifies this driver instance for the app (ReadMixerInstance).
     // Set once in init(); never touches a register.
     uint64_t  startNonce;
@@ -2704,6 +2707,7 @@ static void LatchChannelOrder(SymphonyThunderbridge_IVars *ivars, uint32_t unit,
 static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
                                IOPCIDevice *dev, uint8_t mi,
                                uint16_t mixerID);
+static void SetMixerRoutes(SymphonyThunderbridge_IVars *ivars, uint32_t base, const uint8_t source[32]);
 static void ApplyConverterTrim(SymphonyThunderbridge_IVars *ivars);
 static void ClearCardMixerPort2State(SymphonyThunderbridge_IVars *ivars, bool touchHardware = true);
 
@@ -4137,6 +4141,11 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-2b. Second half (channels 17-32) in its own 0x31 request ──
         {
+            // The card mixers' strips whose input this table changes are
+            // silent first (a recovery with routing the app had edited).
+            uint8_t arriving[32];
+            for (unsigned n = 0; n < 32; n++) arriving[n] = SymphonyCaptureSource(slotType, slotTypeOK, n);
+            SetMixerRoutes(ivars, 0, arriving);
             for (int half = 0; half < 2; half++) {
                 uint8_t captureRoutes[32];
                 for (int n = 0; n < 16; n++) {
@@ -5895,6 +5904,12 @@ static void ConfigureUnitB(SymphonyThunderbridge_IVars *ivars)
         require(playbackOK, kUnitBFailRouting,
                 board ? "playback routing (board 1)" : "playback routing (board 0)");
         IOSleep(20);
+    }
+    {
+        uint8_t arriving[32];
+        for (unsigned n = 0; n < 32; n++)
+            arriving[n] = SymphonyCaptureSource(ivars->unitBBoardType, ivars->unitBBoardValid, n);
+        SetMixerRoutes(ivars, 32, arriving);
     }
     for (int half = 0; half < 2; half++) {
         for (int n = 0; n < 16; n++) {
@@ -12325,6 +12340,44 @@ static void WriteMixerCoefPair(IOPCIDevice *dev, uint8_t mi,
     WriteRegister(dev, mi, offR, cR);
 }
 
+// ── A strip plays only the input it was set for (dext 172) ───────────────────
+// The card's mixers take what arrives on a channel, whichever input that is. A
+// strip's level and mute were chosen for one input; when the unit's routing puts
+// another there, they are the wrong ones, and a muted microphone would play in
+// the monitors until Maestro has written the mixers again. So such a strip is
+// off from before the route is sent. It is on again when its own input is back
+// (a recovery's replay, a route chosen and undone) or when Maestro writes its
+// mute, which follows its level and pan in every complete write
+// (CardMixerReplay.writes). Recording is not affected. Converters do not go
+// through the unit's routing.
+static bool MixerInputHeld(const SymphonyThunderbridge_IVars *iv, const ThunderboltMixerState &state, uint32_t c)
+{
+    if (c < 32 ? iv->convPort1
+               : (__atomic_load_n(&iv->convFlags, __ATOMIC_ACQUIRE) & kSymphonyConvPort2Converters) != 0) return false;
+    return c < 64 && state.inputSource[c] != iv->mixerRoute[c];
+}
+
+// The unit's record channels base + 0..31 now carry, or are about to carry,
+// `source`. Called before the routes are sent. A mixer the app has not set
+// yet plays no input, so its strips just take the new inputs as their own; so
+// do strips set before the port's first table, when no input was known.
+static void SetMixerRoutes(SymphonyThunderbridge_IVars *ivars, uint32_t base, const uint8_t source[32])
+{
+    bool changed = false;
+    const bool first = !ivars->mixerRouteKnown[base / 32];
+    ivars->mixerRouteKnown[base / 32] = true;
+    for (uint32_t n = 0; n < 32; n++) {
+        changed = changed || ivars->mixerRoute[base + n] != source[n];
+        ivars->mixerRoute[base + n] = source[n];
+        for (int m = 0; m < 2; m++)
+            if (first || !ivars->mixerStateValid[m]) ivars->mixer[m].inputSource[base + n] = source[n];
+    }
+    if (!changed || !ivars->pciDevice) return;
+    for (uint16_t mixerID = 1; mixerID <= 2; mixerID++)
+        if (ivars->mixerStateValid[mixerID - 1])
+            RecomputeCardMixer(ivars, ivars->pciDevice, ivars->barMemoryIndex, mixerID);
+}
+
 // Recompute + write ALL card-mixer coefficients from the current app state.
 // Handles solo globally (if anything is soloed, non-soloed sources are muted).
 // The RETURN (SW-Return + Master combined) drives slots 128/129; the 32 fixed
@@ -12376,7 +12429,7 @@ static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
             WriteRegister(dev, mi, MixerCoefOffset(physicalBase + 1, c), kMixerMuteCoeff);
             continue;
         }
-        bool play = !state.inputMuted[c] && !trimMuted && !state.masterMuted &&
+        bool play = !state.inputMuted[c] && !MixerInputHeld(iv, state, (uint32_t)c) && !trimMuted && !state.masterMuted &&
                     (!anySolo || state.inputSoloed[c]);
         WriteMixerCoefPair(dev, mi, MixerCoefOffset(physicalBase, c),
                            MixerCoefOffset(physicalBase + 1, c),
@@ -12868,7 +12921,10 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
                     if      (command == kSIOCmd_MixerFaderLevel) state.inputByte[ch]    = (p0 > 54) ? 54 : p0;
                     else if (command == kSIOCmd_MixerInputPan)   state.inputPanByte[ch] = (p0 > 128) ? 128 : p0;
                     else if (command == kSIOCmd_MixerInputSolo)  state.inputSoloed[ch]  = (p0 != 0);
-                    else                                         state.inputMuted[ch]   = (p0 != 0);
+                    else {
+                        state.inputMuted[ch] = (p0 != 0);
+                        state.inputSource[ch] = ivars->mixerRoute[ch];   // set for what arrives now
+                    }
                 }
                 // Recompute only the selected physical stereo mixer; the two
                 // logical banks must remain independent like the legacy PCIe
@@ -12935,6 +12991,16 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             SymphonyUnitRoutingPayload(payload, payloadLen, routeCopy);
             sendPayload = routeCopy;
         }
+        // Strips whose input this moves are silent before the unit is told.
+        uint8_t arrivingBefore[32], arriving[32];
+        const bool movesInputs = sendPayload == routeCopy && !(port == 0 && ivars->convPort1);
+        if (movesInputs) {
+            memcpy(arrivingBefore, &ivars->mixerRoute[port * 32], sizeof(arrivingBefore));
+            memcpy(arriving, arrivingBefore, sizeof(arriving));
+            for (uint16_t i = 0; i + 1 < payloadLen; i += 2)
+                if (routeCopy[i] < 32) arriving[routeCopy[i]] = routeCopy[i + 1];
+            SetMixerRoutes(ivars, port * 32u, arriving);
+        }
         // dext 131: Symphony I/O vendor messages never go to converters (the
         // original sent them to Symphony I/O units only).
         if (port == 0 && ivars->convPort1) {
@@ -12969,6 +13035,7 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             ivars->opticalSentKnown[value] = false;
         }
         if (!ok) {
+            if (movesInputs) SetMixerRoutes(ivars, port * 32u, arrivingBefore);
             if (ivars->unitBConfigured && command == kSIOCmd_ClockMode) ivars->loopSyncValid = false;
             STERR("SendVendorCommand: failed cmd=0x%02x value=0x%08x payload=%u",
                   command, value, payloadLen);

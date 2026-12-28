@@ -275,6 +275,7 @@ struct Port {
     // failWriteCmd goes busy at its command byte for one byte's whole wait, so
     // the driver's send fails there, and the unit drops the partial frame.
     std::vector<std::vector<uint8_t>> routingWrites;
+    std::function<void()> onRouting;   // called as a 0x31 arrives, before it is applied
     // dext 172: the Symphony's one flat routing table, destination -> source,
     // as its firmware keeps it (SymphonyIOMainFPGAHelper::setChannelRoute /
     // getChannelRoute). What the Mac RECORDS on channel n over ThunderBridge or
@@ -467,6 +468,7 @@ struct Port {
             if (cmd == 0x50 && len >= 1) clockModes.push_back(c[8]);
             if (cmd == 0x31) {
                 routingWrites.emplace_back(c + 8, c + 8 + len);
+                if (onRouting) onRouting();
                 auto &r = routes();
                 for (uint16_t i = 0; i + 1 < len; i += 2) r[c[8 + i]] = c[9 + i];
             }
@@ -7752,6 +7754,70 @@ static void RunRecordRoutingChecks()
 #endif
 }
 
+// A strip never plays an input it was not set for: a route moves another input
+// onto a card mixer slot, and until the strip is written again it is off.
+static void RunMixerRouteHoldChecks()
+{
+    const char *name = "mixer route hold";
+    const uint32_t bank0 = 0, bank1 = 2;
+    Options o; o.name = name; o.shortFlow = true;
+    o.slotType[0] = kSIOOptionBoard_AnalogADDA16; o.slotType[1] = kSIOOptionBoard_Optical;
+    Run r;
+    RunScenario(o, r);
+    Port &unit = r.card.port[0];
+    auto slot = [&](uint32_t bank, int c) { return r.card.reg[MixerCoefOffset(bank, c)] | r.card.reg[MixerCoefOffset(bank + 1, c)]; };
+    auto send = [&](uint8_t cmd, uint32_t mixer, uint32_t ch, uint8_t v) {
+        CHECK(r.drv->SendVendorCommand(cmd, (mixer << 16) | ch, &v, 1) == kIOReturnSuccess, "%s: 0x%02x failed", name, cmd);
+    };
+    auto strip = [&](uint32_t mixer, uint32_t ch, bool muted) {
+        send(0xB0, mixer, ch, 48); send(0xB1, mixer, ch, 64); send(0xB3, mixer, ch, muted); send(0xB2, mixer, ch, 0);
+    };
+    auto route = [&](uint8_t n, uint8_t source) {
+        const uint8_t p[] = { (uint8_t)(192 + n), source };
+        return r.drv->SendVendorCommand(0x31, 0, p, 2);
+    };
+    for (uint32_t mixer = 1; mixer <= 2; mixer++) { strip(mixer, 0, false); strip(mixer, 1, true); strip(mixer, 2, false); }
+    CHECK(slot(bank0, 0) && slot(bank1, 0) && !slot(bank0, 1) && slot(bank0, 2), "%s: strips do not play as set", name);
+    const uint8_t own0 = unit.recorded(0), own1 = unit.recorded(1);
+
+    // The muted input 2 moves to slot 1. The card's writes and the unit's
+    // message are recorded in one log: the slot is off before the unit is told.
+    bool offWhenTold = false, told = false;
+    unit.onRouting = [&] { if (!told) offWhenTold = !slot(bank0, 0) && !slot(bank1, 0); told = true; };
+    CHECK(route(0, own1) == kIOReturnSuccess && unit.recorded(0) == own1, "%s: the route failed", name);
+    unit.onRouting = nullptr;
+    CHECK(told && offWhenTold, "%s: the strip still played when the unit was told (told %d)", name, told);
+    CHECK(!slot(bank0, 0) && !slot(bank1, 0) && slot(bank0, 2) && slot(bank1, 2), "%s: wrong strips off after the route", name);
+    // Level, pan and solo alone do not bring it back; its mute does, per mixer.
+    send(0xB0, 1, 0, 40); send(0xB1, 1, 0, 64); send(0xB2, 1, 0, 0);
+    CHECK(!slot(bank0, 0), "%s: a level alone made the strip play", name);
+    send(0xB3, 1, 0, 0);
+    CHECK(slot(bank0, 0) && !slot(bank1, 0), "%s: after its mute, mixer 1 0x%08x, mixer 2 0x%08x", name, slot(bank0, 0), slot(bank1, 0));
+    strip(2, 0, true);
+    CHECK(!slot(bank1, 0), "%s: a strip written muted plays", name);
+    strip(2, 0, false);
+    CHECK(slot(bank1, 0), "%s: a rewritten strip stays silent", name);
+
+    // Undone without the mixers being written: the strip's own input is back.
+    CHECK(route(2, 236) == kIOReturnSuccess && !slot(bank0, 2), "%s: a route to nothing left the strip on", name);
+    CHECK(route(2, own0 + 2) == kIOReturnSuccess && slot(bank0, 2) && slot(bank1, 2), "%s: the input is back, its strip is not", name);
+    // Refused by the unit: nothing moved, so nothing stays off.
+    unit.failWriteCmd = 0x31; unit.failWriteSkip = 0;
+    const IOReturn refused = route(2, 60);
+    unit.failWriteCmd = 0;
+    if (refused != kIOReturnSuccess)
+        CHECK(slot(bank0, 2) && slot(bank1, 2), "%s: a refused route left the strip off", name);
+    CHECK(refused != kIOReturnSuccess, "%s: the refused route was not refused", name);
+
+    // Power cycle: the unit is on its own table, so slot 1 carries input 1
+    // again and its strip, set for input 2, is off until that route is back
+    // (the restore agent writes routes, not mixers).
+    PowerCycleUnitA(r, {});
+    CHECK(unit.recorded(0) == own0 && !slot(bank0, 0) && !slot(bank1, 0) && slot(bank0, 2), "%s: after a power cycle", name);
+    CHECK(route(0, own1) == kIOReturnSuccess && slot(bank0, 0) && slot(bank1, 0), "%s: after the routes are replayed", name);
+    Finish(o, r);
+}
+
 static void RunChannelOrderChecks()
 {
     const char *name = "channel order";
@@ -8927,6 +8993,7 @@ int main(int argc, char **argv)
     RunNominalRateNames();
 #ifdef kSelectorReadChannelOrder
     RunRecordRoutingChecks();
+    RunMixerRouteHoldChecks();
     RunChannelOrderChecks();
 #endif
 #ifdef TRACE_HAVE_CONVERTER_VOLUME

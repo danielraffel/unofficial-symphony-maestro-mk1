@@ -8,11 +8,12 @@ Input Routing now works over ThunderBridge and PCIe. This update replaces the Th
 
 ### Changes that may affect your setup
 
-- **If you changed Input Routing over ThunderBridge or PCIe in an earlier version, that choice now takes effect.** Until now it was shown but not used, so your DAW may record different inputs after this update. Check the Input Routing page before you record. **Reset Routing** there goes back to the standard order. If you never changed Input Routing, nothing moves.
+- **If you ever changed Input Routing for a Symphony I/O, that choice now takes effect over ThunderBridge and PCIe.** Until now it was shown but not used there. It counts if you made it over USB, or with a routing preset or a setup file. After this update your DAW may record different inputs, and the Mixer may monitor different ones. Check the Input Routing page before you record. **Reset Routing** there goes back to the standard order. If you never changed Input Routing, nothing moves.
 
 ### What's changed
 
 - **ThunderBridge and PCIe: Input Routing for a Symphony I/O changes what you record.** The page showed your choice, but the Symphony kept recording its inputs in the standard order. Maestro was writing the routing list the Symphony uses for USB instead of the one it uses for ThunderBridge. Input Routing over USB, Output Routing, and Input Routing for Apogee converters were not affected.
+- **When you change an input's route, its Mixer strip is silent until the strip's own level and mute are in place,** so an input you muted is not heard in your monitors for a moment. The same goes for the time after you switch the Symphony off and on. Recording is not interrupted.
 
 ## 1.0.7 (beta)
 

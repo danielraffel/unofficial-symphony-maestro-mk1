@@ -151,8 +151,9 @@ if let words = read(6, words: 2) { build = words[1] }
 /// 172 and later turn into entry n; the Input Routing check goes that way.
 let recordRoute: UInt32 = 31
 let pageBase: UInt32 = 192
-let routeNote = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    .appendingPathComponent("route-to-restore")
+/// Beside the app, not in it: a file inside stops the next run being signed.
+let routeNote = (0..<4).reduce(URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL) { url, _ in url.deletingLastPathComponent() }
+    .appendingPathComponent("routes-to-restore.json")
 
 func readRoute(_ entry: UInt32 = recordRoute) -> UInt8? {
     // SymphonyVendorReadInput: magic, command, port, 2 spare, value, length; packed, 14 bytes.
@@ -173,16 +174,15 @@ func writeRoute(_ source: UInt8, entry: UInt32 = recordRoute) -> Bool {
     return IOConnectCallStructMethod(connection, 0, &input, input.count, &status, &size) == KERN_SUCCESS && status == 0
 }
 let routeLock = NSLock()
-/// Every entry this run may change, as found: 0-31 and, for drivers before
-/// 172, 192-223, which those write.
+/// Every entry this run may change, as found: 0-31, which are what is recorded,
+/// and, for drivers before 172, 192-223, which those write.
 var routesToRestore: [UInt32: UInt8] = [:]
 /// True when the routes are as they were found.
 @discardableResult func restoreRoute() -> Bool {
     routeLock.lock(); defer { routeLock.unlock() }
     guard !routesToRestore.isEmpty else { return true }
     for _ in 0..<3 {
-        // 192 + n first: on driver 172 and later it is entry n itself.
-        for (entry, source) in routesToRestore.sorted(by: { $0.key > $1.key }) where readRoute(entry) != source {
+        for (entry, source) in routesToRestore where readRoute(entry) != source {
             _ = writeRoute(source, entry: entry)
         }
         if routesToRestore.allSatisfy({ readRoute($0.key) == $0.value }) {
@@ -197,7 +197,8 @@ var routesToRestore: [UInt32: UInt8] = [:]
 }
 func saveRoutes() -> Bool {
     var found: [UInt32: UInt8] = [:]
-    for entry in Array(0..<UInt32(32)) + Array(pageBase..<pageBase + 32) {
+    // From driver 172 on, 192 + n is entry n itself.
+    for entry in Array(0..<UInt32(32)) + (build >= 172 ? [] : Array(pageBase..<pageBase + 32)) {
         guard let source = readRoute(entry) ?? readRoute(entry) else { return false }
         found[entry] = source
     }
@@ -207,8 +208,16 @@ func saveRoutes() -> Bool {
 }
 // A run that was killed outright left its note behind.
 if let note = try? Data(contentsOf: routeNote), let found = try? JSONDecoder().decode([UInt32: UInt8].self, from: note) {
-    routesToRestore = found
-    print("Putting back the routes an earlier run left: \(restoreRoute() ? "done" : "failed")")
+    let written = (try? FileManager.default.attributesOfItem(atPath: routeNote.path)[.modificationDate]) as? Date
+    // An old note may undo routing chosen since, or belong to another unit.
+    if let written, -written.timeIntervalSinceNow < 3600 {
+        routesToRestore = found.filter { $0.key < 32 || build < 172 }
+        guard restoreRoute() else { print("Nothing was tested."); exit(1) }
+        print("Put back the routes an interrupted run left.")
+    } else {
+        print("An interrupted run over an hour ago left \(routeNote.path). It is not used; check Maestro's Input Routing, then remove it.")
+        exit(1)
+    }
 }
 atexit { restoreRoute() }
 var signalSources: [DispatchSourceSignal] = []
@@ -451,7 +460,8 @@ func carryTone(_ inputs: [[Float]]) -> [Int] {
 }
 var inputRouting: [String: Any] = ["checked": false, "why": "no Symphony I/O routing to test"]
 let toneSource = UInt8(firstOutput)
-if firstOutput < 32, restoredLoop, wantsUnitLoop, saveRoutes(), let firstSource = routesToRestore[0] {
+if unitLoop, loop == nil { inputRouting["why"] = "the tone does not reach the Symphony: Output Routing sends something else there" }
+if loop != nil, unitLoop, firstOutput < 32, restoredLoop, saveRoutes(), let firstSource = routesToRestore[0] {
     print("Input Routing: setting routes as Maestro's page does, and listening to what is recorded…")
     let before = recordEverything()
     // Record channels 2 and 31 from the played output; 32 from channel 1's own input.

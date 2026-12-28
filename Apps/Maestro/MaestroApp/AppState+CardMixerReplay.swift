@@ -224,6 +224,9 @@ extension AppState {
     @MainActor
     func thunderboltInputRoutingDidChange(previousRoutes: [DeviceUnit: [ThunderboltInputMeterMap.Route]] = [:]) {
         thunderboltInputRoutingWritten = true
+        // The page read the old routes just before the change and that answer is
+        // cached; without this the inputs left without a strip were not found.
+        invalidateThunderboltInputMeterMap()
         if let tb = device as? ThunderboltDeviceConnection {
             let layouts: [(DeviceUnit, CardLayout?, [ThunderboltInputMeterMap.Route]?)] = [
                 (.a, cardLayout, previousRoutes[.a]),
