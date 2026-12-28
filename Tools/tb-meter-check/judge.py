@@ -41,7 +41,9 @@ def judge(result, baseline=None):
         check(loop["changedSamples"] == 0,
               f"sound through the card and the Symphony and back: {loop['changedSamples']} of {loop['samples']} samples changed")
         if baseline and baseline["loopback"].get("digital"):
-            check(loop["roundTripSamples"] == baseline["loopback"]["roundTripSamples"],
+            # One sample either way comes with the connection, not the driver:
+            # build 173 gave 15 after one replug and 14 after the next.
+            check(abs(loop["roundTripSamples"] - baseline["loopback"]["roundTripSamples"]) <= 1,
                   f"digital round trip: {loop['roundTripSamples']} samples, was {baseline['loopback']['roundTripSamples']}")
     if loop["found"]:
         check(loop["samples"] > 0 and loop["jumps"] == 0 and loop["missingBuffers"] == 0,
