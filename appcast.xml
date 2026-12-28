@@ -7,6 +7,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.7</title>
+      <pubDate>Mon, 28 Dec 2026 19:52:08 GMT</pubDate>
+      <sparkle:version>1.0.7</sparkle:version>
+      <sparkle:shortVersionString>1.0.7</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.7</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Faster meters on the ThunderBridge. This update replaces the ThunderBridge and PCIe driver (build 171). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **ThunderBridge: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast.** The card itself sends the meter levels to the Mac, and it did so about ten times a second, as set by Apogee's original driver. Each level arrived one to two of those steps late. The card now sends them about twenty times a second. The Input and Output pages of a Symphony I/O read the meters in the Symphony itself and do not change.
+- **The Symphony 64 PCIe card keeps its original meter speed,** because we have no card to test a change on.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.7/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="N8/TVRlHexL+4c9FHzxitn9hNBXEMjX2LIIB9tUAPPvpN2ygVS65j8UbShQ8vHE1GYMZCj8fYmD9pwKuMx1+CQ==" length="8080376" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.6</title>
       <pubDate>Sat, 26 Dec 2026 22:10:06 GMT</pubDate>
       <sparkle:version>1.0.6</sparkle:version>
@@ -3120,6 +3141,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: C0ntWVA3F/wI6y0KQ1l+vnQTnvenuVEfL/Y3mdg+4+4f9dz7YkN/gjOkb+GS6Of5c9HqE1QE+lsn4vLFMmxfAw==
-length: 329556
+edSignature: NR3x0cR9JgtP82DuQnYhtcBD3WEhcSeSgHq5MNmaENUoMiGyndGePsxt/MM6osv+mTcuaXYOgGPfr7VAQ6SZDw==
+length: 331507
 -->
