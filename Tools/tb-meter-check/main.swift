@@ -141,17 +141,19 @@ if let words = read(6, words: 2) { build = words[1] }
 // MARK: The unit's own loopback
 
 /// Routing bytes of the Symphony I/O (command 0x31): host playback n over
-/// XLink is source n; host record channel n is destination 192 + n.
-let recordRoute: UInt32 = 192 + 31
+/// XLink is source n, and destination n is what the unit sends to the card for
+/// host record channel n. Destinations 192 + n read back the same table, but
+/// writing one entry there does not change the recorded sound (2026-12-28).
+let recordRoute: UInt32 = 31
 let routeNote = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     .appendingPathComponent("route-to-restore")
 
 func readRoute() -> UInt8? {
-    // SymphonyVendorReadInput: magic, command, port, 2 spare, value, length, padding.
+    // SymphonyVendorReadInput: magic, command, port, 2 spare, value, length; packed, 14 bytes.
     var input: [UInt32] = [0x5359_4D50, 0x31, recordRoute, 1]
     var output = [UInt8](repeating: 0, count: 72)
     var size = output.count
-    guard IOConnectCallStructMethod(connection, 4, &input, 16, &output, &size) == KERN_SUCCESS,
+    guard IOConnectCallStructMethod(connection, 4, &input, 14, &output, &size) == KERN_SUCCESS,
           output[0..<4].allSatisfy({ $0 == 0 }) else { return nil }
     return output[8]
 }
@@ -354,12 +356,15 @@ if wantsUnitLoop, let original = readRoute() {
     print(unitLoop ? "The Symphony now sends output \(firstOutput + 1) to record channel 32 (its source byte was \(original))."
           : "The Symphony did not take the loopback route.")
 }
+if wantsUnitLoop, routeToRestore == nil { print("The unit did not answer a routing read, so its own loopback is not used.") }
 print("Looking for the loopback (2 s of quiet tone)…")
 shared.enter(Mode.findLoop)
 watch(for: 2000)
 let strengths = (0..<256).map { (channel: $0, size: hypot(shared.energy[$0 * 2], shared.energy[$0 * 2 + 1]) * 2 / (rate * 2)) }
 let best = strengths.max { $0.size < $1.size }!
 let loop: Int? = best.size > level * 0.02 ? best.channel : nil
+print("Strongest inputs: " + strengths.sorted { $0.size > $1.size }.prefix(3).map {
+    "\($0.channel + 1) at \(Int(20 * log10(max($0.size, 1e-9)))) dB" }.joined(separator: ", ") + " (played at -30 dB).")
 var toneAnalysis: [String: Any] = ["found": false]
 if let loop {
     shared.captureChannel.pointee = loop
