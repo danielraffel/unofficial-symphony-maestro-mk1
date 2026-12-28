@@ -92,7 +92,10 @@ esac
 CERT_SHA=$(printf '%s' "$PLIST" | plutil -extract DeveloperCertificates.0 raw - 2>/dev/null \
     | base64 -d | openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null \
     | sed 's/.*=//; s/://g')
-if security find-identity -v 2>/dev/null | grep -qi "$CERT_SHA"; then
+# Read it all first: grep -q stops at the first match, and with a long list
+# (a keychain listed many times) pipefail then reported the key as missing.
+IDENTITIES="$(security find-identity -v 2>/dev/null || true)"
+if [ -n "$CERT_SHA" ] && grep -qi "$CERT_SHA" <<< "$IDENTITIES"; then
     ok "matching private key present in keychain"
 else
     fail "the certificate this profile is bound to has no private key in this keychain — the profile was generated against a certificate from a different Mac. Regenerate against your current Developer ID Application cert."
