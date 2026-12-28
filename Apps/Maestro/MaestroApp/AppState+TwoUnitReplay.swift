@@ -107,6 +107,7 @@ extension AppState {
             finishTwoUnitReplay(plan, tb: tb, epoch: epoch, owed: owed, routeEdits: routeEdits)
             thunderboltInputRoutingWritten = true
             thunderboltInputTableUncertain = false
+            thunderboltInputTableRetries = 0
             if let mode = tb.settingsStore.value(for: PropertyAddress(selector: .speakerOutputMode))?.asUInt32 {
                 speakerOutputMode = mode
             }
