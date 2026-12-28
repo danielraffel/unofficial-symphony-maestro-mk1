@@ -1072,6 +1072,13 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             }
             return
         }
+        if address.selector == .routing, address.scope == .input {
+            // An input route moves inputs between strips: a whole-mixer write
+            // still running was planned for the old ones, and its next unmute
+            // would open a strip the driver has just silenced. Stopped before
+            // the route goes out; it starts again from the saved state.
+            mixerEdits.invalidate()
+        }
         try await setPropertyUnqueued(address, value: value)
     }
 

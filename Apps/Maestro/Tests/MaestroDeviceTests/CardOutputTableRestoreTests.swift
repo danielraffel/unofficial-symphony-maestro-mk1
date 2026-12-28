@@ -148,6 +148,27 @@ struct CardMixerChokepointTests {
         #expect(!tb.cardMixers.isWritten(0))
     }
 
+    @Test("an input route stops a whole-mixer write planned for the old routes before the route goes out")
+    func inputRouteStopsAStaleMixerWrite() async throws {
+        let (tb, driver) = make()
+        try clearTable(tb)
+        let generation = tb.mixerEdits.capture()
+        let run = Task {
+            try await tb.writeCompleteCardMixer(0, writes: completeWrites(0), layout: layout,
+                                                shouldContinue: { tb.mixerEdits.isCurrent(generation) },
+                                                gap: .milliseconds(5))
+        }
+        let isStrip: (FakeThunderboltDriver.Command) -> Bool = { (0xB0...0xB3).contains($0.command) }
+        for _ in 0..<400 where driver.sent.filter(isStrip).count < 10 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(driver.sent.filter(isStrip).count >= 10)
+        try await tb.setProperty(PropertyAddress(selector: .routing, scope: .input, element: 192), value: .uint32(40))
+        await #expect(throws: (any Error).self) { _ = try await run.value }
+        let sent = driver.sent
+        let route = try #require(sent.firstIndex { $0.command == 0x31 })
+        #expect(!sent[route...].contains(where: isStrip))
+        #expect(!tb.cardMixers.isWritten(0))
+    }
+
     @Test("a whole mixer is written Master, Software Return, then strips with level and pan before mute and solo")
     func completeWriteOrder() throws {
         let writes = completeWrites(0)

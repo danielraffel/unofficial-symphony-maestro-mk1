@@ -224,6 +224,8 @@ extension AppState {
     @MainActor
     func thunderboltInputRoutingDidChange() {
         thunderboltInputRoutingWritten = true
+        // One that began between the route and here still had the old routes.
+        (device as? ThunderboltDeviceConnection)?.mixerEdits.invalidate()
         thunderboltCaptureTableDidChange()
     }
 
