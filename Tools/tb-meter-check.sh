@@ -27,7 +27,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="" BASELINE="" TICKS=30 TONE=20 OUTPUT=31 LOOP=unit
+OUT="" BASELINE="" TICKS=30 TONE=20 OUTPUT=31 LOOP=unit BUFFER=0
 usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,6 +36,7 @@ while [ $# -gt 0 ]; do
         --ticks) TICKS="$2"; shift 2 ;;
         --tone) TONE="$2"; shift 2 ;;
         --output) OUTPUT="$2"; shift 2 ;;
+        --buffer) BUFFER="$2"; shift 2 ;;  # samples, 15 or more; the default is the device's
         --cable) LOOP=cable; shift ;;
         --routes) OUT="--routes"; shift ;; # print the unit's recording table; plays and changes nothing
         --compare) # judge two saved results; no hardware needed
@@ -88,5 +89,5 @@ codesign --sign "$SIGNING_IDENTITY" --force --options runtime \
     --entitlements "$BUILD/MeterCheck.entitlements" --generate-entitlement-der "$APP"
 
 [ "$OUT" != "--routes" ] || exec "$APP/Contents/MacOS/MeterCheck" --routes
-"$APP/Contents/MacOS/MeterCheck" "$OUT" "$TICKS" "$TONE" "$OUTPUT" "$LOOP" || exit 2
+"$APP/Contents/MacOS/MeterCheck" "$OUT" "$TICKS" "$TONE" "$OUTPUT" "$LOOP" "$BUFFER" || exit 2
 python3 "$ROOT/Tools/tb-meter-check/judge.py" "$OUT" ${BASELINE:+"$BASELINE"}

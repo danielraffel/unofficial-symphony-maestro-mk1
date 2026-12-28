@@ -116,6 +116,11 @@ func thunderBridge() -> AudioObjectID? {
 }
 guard let device = thunderBridge() else { print("No ThunderBridge audio device."); exit(1) }
 let rate: Double = value(device, kAudioDevicePropertyNominalSampleRate, global, Float64(0))
+// --buffer: this program's own buffer; macOS keeps one per program, so no other app is affected.
+if args.count > 6, var wanted = UInt32(args[6]), wanted > 0 {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: global, mElement: 0)
+    AudioObjectSetPropertyData(device, &address, 0, nil, 4, &wanted)
+}
 let bufferFrames: UInt32 = value(device, kAudioDevicePropertyBufferFrameSize, global, UInt32(0))
 guard rate > 0 else { print("The device reports no sample rate."); exit(1) }
 checkRate = rate
@@ -535,7 +540,7 @@ if let loop {
     let (jumps, peak) = findJumps(sound)
     // Digital all the way: find the delay, then compare every sample with the
     // one that was played.
-    var changed = -1, roundTrip = -1
+    var changed = -1, roundTrip = -1, old = 0
     if unitLoop, best.channel == 31, sound.count > 30_000 {
         func played(_ n: Double) -> Float {
             let x: Double = (n * toneStep).truncatingRemainder(dividingBy: 2 * Double.pi)
@@ -549,7 +554,23 @@ if let loop {
         changed = roundTrip < 0 ? sound.count
             : sound.indices.reduce(0) { $0 + (abs(sound[$1] - Double(played(first + Double($1 - roundTrip)))) <= same ? 0 : 1) }
     }
-    toneAnalysis = ["changedSamples": changed, "roundTripSamples": roundTrip, "digital": unitLoop, "found": true, "input": loop + 1, "samples": sound.count, "jumps": jumps.count,
+    // Of the changed samples, those that are the right sound from one or two
+    // turns of the driver's 8192-sample ring ago: read before the card wrote
+    // them, or played after the card had passed.
+    if unitLoop, roundTrip >= 0 || changed == sound.count {
+        let first: Double = shared.captureStart.pointee + Double(skip) - toneStart, same: Double = 3.0 / 8_388_608
+        func played(_ n: Double) -> Double { Double(Float(sin((n * toneStep).truncatingRemainder(dividingBy: 2 * Double.pi)) * level)) }
+        let delays = roundTrip >= 0 ? [roundTrip % 8192] : [13, 14, 15, 16]
+        old = delays.map { delay in
+            stride(from: 0, to: sound.count - 3, by: 4).reduce(0) { sum, block in
+                let late = (1...2).contains { turn in
+                    (0..<4).allSatisfy { abs(sound[block + $0] - played(first + Double(block + $0 - delay - 8192 * turn))) <= same }
+                }
+                return sum + (late ? 4 : 0)
+            }
+        }.max() ?? 0
+    }
+    toneAnalysis = ["oldSamples": old, "changedSamples": changed, "roundTripSamples": roundTrip, "digital": unitLoop, "found": true, "input": loop + 1, "samples": sound.count, "jumps": jumps.count,
                     "missingBuffers": shared.captureHole.pointee, "firstJumps": Array(jumps.prefix(8)),
                     "peakDb": rounded(20 * log10(max(peak, 1e-9)))]
 }
