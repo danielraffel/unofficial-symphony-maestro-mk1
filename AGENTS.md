@@ -44,6 +44,19 @@ use first (`--out before.json`), then on the new one (`--out after.json
 --baseline before.json`). "Not checked" is not a pass, and someone still has to
 listen. `MeterCheck --self-test` proves the search for breaks can fail.
 
+**A route is proved by what is recorded or played, never by reading it back.**
+The Symphony accepts, stores and reads back routing entries that do nothing over
+the current connection. Input Routing over ThunderBridge wrote the USB entries
+(192-223 instead of 0-31) until driver 171 and changed no recording, while every
+write, read-back and test passed. So:
+
+- `tb-meter-check` sets routes the way the page does and judges the captured
+  sound. It must fail on a driver known to be wrong before a pass counts.
+- In the driver tests, judge the simulated unit by `Port::recorded(n)`, the
+  entries it really sends (`RunRecordRoutingChecks`), not by payloads sent.
+- The same goes for any setting: name the thing a person would hear or see
+  change, and test that.
+
 ## Release safeguards
 
 Preserve established app, package, Sparkle and driver version sequences. Never derive

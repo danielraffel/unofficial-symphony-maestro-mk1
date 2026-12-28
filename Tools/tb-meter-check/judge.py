@@ -50,6 +50,23 @@ def judge(result, baseline=None):
     else:
         check(None, "the sound itself (" + ("no loopback found" if result["inputsReadable"]
               else "every input reads exact zero: allow the microphone for this tool") + ")")
+    # What is recorded, never what the unit reads back.
+    routing = result.get("inputRouting", {"checked": False, "why": "an older result"})
+    if not routing["checked"]:
+        check(None, f"Input Routing ({routing['why']})")
+    else:
+        check(routing["accepted"] and routing["toneDuring"] == routing["expected"] and not routing["toneBefore"]
+              and not routing["toneAfter"],
+              f"Input Routing changes the recording: a tone sent to record channels {routing['expected']} "
+              f"was recorded on {routing['toneDuring'] or 'none'} (before {routing['toneBefore'] or 'none'}, "
+              f"after {routing['toneAfter'] or 'none'})")
+        if routing["inputsLive"] and routing["copyDifferedBefore"]:
+            check(routing["copySame"] and routing["copyDiffersAfter"],
+                  "Input Routing: a hardware input chosen for channel 32 is recorded there, sample for sample, "
+                  "and gone once put back")
+        else:
+            check(None, "Input Routing between hardware inputs (input 1 is silent, or the same as input 32)")
+        check(routing["restored"], "Input Routing is as it was before the test")
     if baseline:
         check(result["driverBuild"] != baseline["driverBuild"],
               f"a different driver from the baseline: build {result['driverBuild']}, was {baseline['driverBuild']}")

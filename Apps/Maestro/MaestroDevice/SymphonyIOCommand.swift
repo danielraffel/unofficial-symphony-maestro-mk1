@@ -246,6 +246,14 @@ public enum SymphonyIORoutingAddress {
     public static let ioBoard1Base: UInt8 = 48
     /// P2P (USB audio) channels 0-15: bytes 192-207.
     /// Used as destination for record (input routing) or source for playback (output routing).
+    ///
+    /// As a record destination this is Maestro's own name for "host record
+    /// channel n" on every transport. Only the USB firmware records from these
+    /// entries; over ThunderBridge and PCIe the unit records from entries 0-31,
+    /// and the driver (build 172 and later, `SymphonyUnitRoutingDest`) turns
+    /// 192 + n into entry n for writes and reads alike. The unit stores and
+    /// reads back entries that do nothing, so a value read back never proves a
+    /// route: `Tools/tb-meter-check.sh` listens to what is recorded.
     public static let p2pBase: UInt8 = 192
 
     /// Host playback as the Symphony sees it in Symphony (ThunderBridge) mode:

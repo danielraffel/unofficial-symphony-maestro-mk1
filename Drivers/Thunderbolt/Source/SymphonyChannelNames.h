@@ -152,7 +152,7 @@ static inline bool SymphonyBoardChannelName(const SymphonyNamingState &s, bool i
 
 // Name of host INPUT channel `hostChannel` (0..31) whose Symphony routing
 // source byte is `source` (the [dest, src] pairs of AudioRouting 0x31 for
-// dest P2P 0xC0 + n). Board sources are IOBoard0 32-47 and IOBoard1 48-63;
+// record channel n, SymphonyUnitRoutingDest). Board sources are IOBoard0 32-47 and IOBoard1 48-63;
 // "None" (236) is a bare "N.A." as the original's unrouted channel. Any other source
 // (a mixer bus, playback) returns false and gets no name of its own, and so
 // does a board whose type has not been read: with no Symphony answering (the
@@ -162,6 +162,38 @@ static constexpr uint8_t kSymphonyRoutingSourceIOBoard0 = 32;
 static constexpr uint8_t kSymphonyRoutingSourceIOBoard1 = 48;
 static constexpr uint8_t kSymphonyRoutingSourceNone     = 236;
 static constexpr uint8_t kSymphonyRoutingDestP2P0       = 0xC0;
+static constexpr uint8_t kSymphonyRoutingDestXLink0     = 0x00;   // XLink TX 0: what the unit sends the card
+
+// ── Which entry of the unit's table a record channel is (dext 172) ───────────
+// The unit keeps one flat table, destination -> source. Over ThunderBridge and
+// PCIe it sends the Mac entries 0-31 (XLink TX), and only those; entries
+// 192-223 (P2P) are what it sends over USB. Nothing copies one to the other
+// (og_source/symphonymk1/ext/SymphonyIO/Software/XMOS/SymphonyIO/src/XMOS/
+// XCore/Core3/MainFPGAThread/SymphonyIOMainFPGAHelper/
+// SymphonyIOMainFPGAHelper.cpp:502-543; setDefaultSymphonyRouting fills 0-31 in
+// the ThunderBridge firmware and 192+ in the USB one).
+//
+// Builds up to 171 wrote 192-223, on the wrong belief that the firmware passes
+// them on. The unit accepts and reads back any entry, so every check passed,
+// and Input Routing never changed a recording. Measured on a Symphony on
+// 2026-12-28: a tone routed to 192+n was not recorded, one routed to n was, on
+// exactly channel n. Only captured sound proves a route.
+//
+// Maestro names host record channel n 192 + n on every transport, and so does
+// SymphonyNoteInputRoutes. Every 0x31 write and read turns that into the entry
+// this link uses, here and nowhere else. Other destinations are left alone.
+static inline uint8_t SymphonyUnitRoutingDest(uint8_t dest)
+{
+    return dest >= kSymphonyRoutingDestP2P0 && dest < kSymphonyRoutingDestP2P0 + 32
+        ? (uint8_t)(kSymphonyRoutingDestXLink0 + (dest - kSymphonyRoutingDestP2P0)) : dest;
+}
+
+// The same for a 0x31 payload of [dest, src] pairs, into `out` (len bytes).
+static inline void SymphonyUnitRoutingPayload(const uint8_t *payload, uint16_t len, uint8_t *out)
+{
+    for (uint16_t i = 0; i < len; i++)
+        out[i] = (i % 2 == 0 && i + 1 < len) ? SymphonyUnitRoutingDest(payload[i]) : payload[i];
+}
 
 // The 8MicPre companion is in slot 2 and preempts the first eight analog
 // inputs of slot 1. Coax replacement wins before the MicPre check, as it does
@@ -317,7 +349,7 @@ static inline uint8_t SymphonyCardByCardCaptureSource(uint8_t slot1Type, bool sl
 }
 
 // ── The tables the driver programs ──
-// The capture table (P2P 0xC0 + n, step 19b-2 and ConfigureUnitB): host input
+// The capture table (entry n, step 19b-2 and ConfigureUnitB): host input
 // n from the n-th board input in host order, None (236) past the unit's real
 // inputs, so no host input keeps an earlier table's route. Card by card when
 // a type is unknown (above).

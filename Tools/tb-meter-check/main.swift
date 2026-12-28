@@ -7,7 +7,11 @@
 //   3. that the audio clock is right (the sample clock against the Mac's);
 //   4. that Core Audio reports no overload, while the meters are read;
 //   5. with an output looped back to an input, that the captured sound is
-//      whole (a steady tone, checked sample by sample for jumps).
+//      whole (a steady tone, checked sample by sample for jumps);
+//   6. that Input Routing changes what is recorded. It writes routes as the
+//      page does and looks only at the captured sound: the unit accepts and
+//      reads back a route that does nothing, which hid a fault until driver
+//      171. Reading a route back is never counted as proof here.
 //
 // The loopback needs no cable with a Symphony I/O: its own routing sends the
 // played channel to record channel 32 for the length of that check, so the
@@ -141,52 +145,70 @@ if let words = read(6, words: 2) { build = words[1] }
 // MARK: The unit's own loopback
 
 /// Routing bytes of the Symphony I/O (command 0x31): host playback n over
-/// XLink is source n, and destination n is what the unit sends to the card for
-/// host record channel n. Destinations 192 + n read back the same table, but
-/// writing one entry there does not change the recorded sound (2026-12-28).
+/// XLink is source n, and entry n (0-31) is what the unit sends to the card for
+/// host record channel n. The loopback writes that entry directly, so it works
+/// on every driver. Maestro writes record channel n as 192 + n, which driver
+/// 172 and later turn into entry n; the Input Routing check goes that way.
 let recordRoute: UInt32 = 31
+let pageBase: UInt32 = 192
 let routeNote = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     .appendingPathComponent("route-to-restore")
 
-func readRoute() -> UInt8? {
+func readRoute(_ entry: UInt32 = recordRoute) -> UInt8? {
     // SymphonyVendorReadInput: magic, command, port, 2 spare, value, length; packed, 14 bytes.
-    var input: [UInt32] = [0x5359_4D50, 0x31, recordRoute, 1]
+    var input: [UInt32] = [0x5359_4D50, 0x31, entry, 1]
     var output = [UInt8](repeating: 0, count: 72)
     var size = output.count
     guard IOConnectCallStructMethod(connection, 4, &input, 14, &output, &size) == KERN_SUCCESS,
           output[0..<4].allSatisfy({ $0 == 0 }) else { return nil }
     return output[8]
 }
-func writeRoute(_ source: UInt8) -> Bool {
+func writeRoute(_ source: UInt8, entry: UInt32 = recordRoute) -> Bool {
     // SymphonyVendorCommandInput, packed: magic, command, port, 2 spare, value, length, payload.
     var input = [UInt8](repeating: 0, count: 78)
     input.replaceSubrange(0..<5, with: [0x50, 0x4D, 0x59, 0x53, 0x31])
-    input[12] = 2; input[14] = UInt8(recordRoute); input[15] = source
+    input[12] = 2; input[14] = UInt8(entry); input[15] = source
     var status: UInt32 = 1
     var size = 4
     return IOConnectCallStructMethod(connection, 0, &input, input.count, &status, &size) == KERN_SUCCESS && status == 0
 }
 let routeLock = NSLock()
-var routeToRestore: UInt8?
-/// True when the route is as it was found.
+/// Every entry this run may change, as found: 0-31 and, for drivers before
+/// 172, 192-223, which those write.
+var routesToRestore: [UInt32: UInt8] = [:]
+/// True when the routes are as they were found.
 @discardableResult func restoreRoute() -> Bool {
     routeLock.lock(); defer { routeLock.unlock() }
-    guard let original = routeToRestore else { return true }
+    guard !routesToRestore.isEmpty else { return true }
     for _ in 0..<3 {
-        if writeRoute(original), readRoute() == original {
-            routeToRestore = nil
+        // 192 + n first: on driver 172 and later it is entry n itself.
+        for (entry, source) in routesToRestore.sorted(by: { $0.key > $1.key }) where readRoute(entry) != source {
+            _ = writeRoute(source, entry: entry)
+        }
+        if routesToRestore.allSatisfy({ readRoute($0.key) == $0.value }) {
+            routesToRestore = [:]
             try? FileManager.default.removeItem(at: routeNote)
             return true
         }
         usleep(100_000)
     }
-    print("RECORD CHANNEL 32 WAS NOT PUT BACK (its source byte was \(original)). Run this tool again, or set it in Maestro's Input Routing.")
+    print("THE SYMPHONY'S INPUT ROUTING WAS NOT PUT BACK. Run this tool again, or use Reset Routing in Maestro.")
     return false
 }
+func saveRoutes() -> Bool {
+    var found: [UInt32: UInt8] = [:]
+    for entry in Array(0..<UInt32(32)) + Array(pageBase..<pageBase + 32) {
+        guard let source = readRoute(entry) ?? readRoute(entry) else { return false }
+        found[entry] = source
+    }
+    guard let note = try? JSONEncoder().encode(found), (try? note.write(to: routeNote)) != nil else { return false }
+    routesToRestore = found
+    return true
+}
 // A run that was killed outright left its note behind.
-if let text = try? String(contentsOf: routeNote, encoding: .utf8), let original = UInt8(text) {
-    routeToRestore = original
-    print("Putting back the route an earlier run left: \(restoreRoute() ? "done" : "failed")")
+if let note = try? Data(contentsOf: routeNote), let found = try? JSONDecoder().decode([UInt32: UInt8].self, from: note) {
+    routesToRestore = found
+    print("Putting back the routes an earlier run left: \(restoreRoute() ? "done" : "failed")")
 }
 atexit { restoreRoute() }
 var signalSources: [DispatchSourceSignal] = []
@@ -205,7 +227,7 @@ func interrupts() -> UInt64? {
 
 // MARK: Audio callback state. Plain memory, so the callback never allocates or locks.
 
-enum Mode { static let silence = 0, ticks = 1, findLoop = 2, tone = 3 }
+enum Mode { static let silence = 0, ticks = 1, findLoop = 2, tone = 3, everything = 4 }
 final class Shared: @unchecked Sendable {
     let mode = UnsafeMutablePointer<Int>.allocate(capacity: 1)
     let modeStart = UnsafeMutablePointer<Double>.allocate(capacity: 1)
@@ -224,7 +246,15 @@ final class Shared: @unchecked Sendable {
     let overloads = UnsafeMutablePointer<Int>.allocate(capacity: 1)
     let captureStart = UnsafeMutablePointer<Double>.allocate(capacity: 1)
     let heard = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-    init(ticks: Int, captureCapacity: Int) {
+    // Mode.everything: every input, `allFrames` long, channel after channel.
+    static let allChannels = 64
+    let allFrames: Int
+    let all: UnsafeMutablePointer<Float>
+    let allDone = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    init(ticks: Int, captureCapacity: Int, allFrames: Int) {
+        self.allFrames = allFrames
+        all = .allocate(capacity: allFrames * Shared.allChannels)
+        all.initialize(repeating: 0, count: allFrames * Shared.allChannels); allDone.pointee = 0
         mode.pointee = Mode.silence; modeStart.pointee = -1
         tickAt = .allocate(capacity: ticks); tickAt.initialize(repeating: 0, count: ticks)
         tickHost = .allocate(capacity: ticks); tickHost.initialize(repeating: 0, count: ticks)
@@ -236,7 +266,7 @@ final class Shared: @unchecked Sendable {
     }
     func enter(_ next: Int) { modeStart.pointee = -1; mode.pointee = next }
 }
-let shared = Shared(ticks: tickCount, captureCapacity: Int(rate * (toneSeconds + 2)))
+let shared = Shared(ticks: tickCount, captureCapacity: Int(rate * (toneSeconds + 2)), allFrames: Int(rate / 2))
 
 // 750 to 1190 ms apart, so the ticks land everywhere within a frame.
 var tickTimes: [Double] = [1000]
@@ -276,7 +306,7 @@ let created = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, inpu
                         data[f * channels + c] = Float(sin(x) * level)
                     }
                 }
-            } else if mode == Mode.findLoop || mode == Mode.tone {
+            } else if mode == Mode.findLoop || mode == Mode.tone || (mode == Mode.everything && target == firstOutput) {
                 for f in 0..<frames {
                     let x: Double = (Double(at + f) * toneStep).truncatingRemainder(dividingBy: 2 * Double.pi)
                     data[f * channels + c] = Float(sin(x) * level)
@@ -285,6 +315,23 @@ let created = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, inpu
         }
     }
 
+    if mode == Mode.everything {
+        // After a quarter second, so that a new route has settled.
+        guard at >= Int(rate / 4), s.allDone.pointee < s.allFrames else { return }
+        var base = 0, took = 0
+        for buffer in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)) {
+            guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+            let channels = max(1, Int(buffer.mNumberChannels))
+            took = min(Int(buffer.mDataByteSize) / 4 / channels, s.allFrames - s.allDone.pointee)
+            for c in 0..<channels where base + c < Shared.allChannels {
+                let to = s.all + (base + c) * s.allFrames + s.allDone.pointee
+                for f in 0..<took { to[f] = data[f * channels + c] }
+            }
+            base += channels
+        }
+        s.allDone.pointee += took
+        return
+    }
     guard mode == Mode.findLoop || mode == Mode.tone else { return }
     let inSample: Double = inputTime.pointee.mSampleTime
     var base = 0
@@ -349,14 +396,13 @@ watch(for: tickTimes.last! + 1000)
 let tickFrames = frames.map { (at: $0.at, level: max($0.words[64 + firstOutput], $0.words[65 + firstOutput]) >> 24) }
 
 var unitLoop = false
-if wantsUnitLoop, let original = readRoute() {
-    try? String(original).write(to: routeNote, atomically: true, encoding: .utf8)
-    routeToRestore = original
+let routesSaved = wantsUnitLoop && saveRoutes()
+if routesSaved, let original = routesToRestore[recordRoute] {
     unitLoop = writeRoute(UInt8(firstOutput)) && readRoute() == UInt8(firstOutput)
     print(unitLoop ? "The Symphony now sends output \(firstOutput + 1) to record channel 32 (its source byte was \(original))."
           : "The Symphony did not take the loopback route.")
 }
-if wantsUnitLoop, routeToRestore == nil { print("The unit did not answer a routing read, so its own loopback is not used.") }
+if wantsUnitLoop, !routesSaved { print("The unit did not answer a routing read, so its own loopback is not used.") }
 print("Looking for the loopback (2 s of quiet tone)…")
 shared.enter(Mode.findLoop)
 watch(for: 2000)
@@ -380,8 +426,53 @@ if let before = interruptsBefore, let after = interrupts(), after >= before {
     interruptRate = Double(after - before) / ((now() - interruptsFrom) / 1000)
 }
 let toneStart = shared.modeStart.pointee
-let restored = restoreRoute()
-if unitLoop { print(restored ? "Record channel 32 is back on its own source." : "") }
+shared.enter(Mode.silence)   // stop recording first: putting the route back ends the loop
+usleep(100_000)
+let restoredLoop = restoreRoute()
+
+// 6. Input Routing, by what is recorded.
+/// Half a second of every input while the tone plays on the first output.
+func recordEverything() -> [[Float]] {
+    shared.allDone.pointee = 0
+    shared.enter(Mode.everything)
+    let end = now() + 3000
+    while shared.allDone.pointee < shared.allFrames, now() < end { usleep(20_000) }
+    shared.enter(Mode.silence)
+    guard shared.allDone.pointee == shared.allFrames else { return [] }
+    return (0..<32).map { Array(UnsafeBufferPointer(start: shared.all + $0 * shared.allFrames, count: shared.allFrames)) }
+}
+/// The record channels (1-based) that carry the tone at nearly its full level.
+func carryTone(_ inputs: [[Float]]) -> [Int] {
+    inputs.indices.filter { c in
+        var re = 0.0, im = 0.0
+        for (f, v) in inputs[c].enumerated() { let x = Double(f) * toneStep; re += Double(v) * cos(x); im += Double(v) * sin(x) }
+        return hypot(re, im) * 2 / Double(max(1, inputs[c].count)) > level * 0.5
+    }.map { $0 + 1 }
+}
+var inputRouting: [String: Any] = ["checked": false, "why": "no Symphony I/O routing to test"]
+let toneSource = UInt8(firstOutput)
+if firstOutput < 32, restoredLoop, wantsUnitLoop, saveRoutes(), let firstSource = routesToRestore[0] {
+    print("Input Routing: setting routes as Maestro's page does, and listening to what is recorded…")
+    let before = recordEverything()
+    // Record channels 2 and 31 from the played output; 32 from channel 1's own input.
+    let wrote = [(1, toneSource), (30, toneSource), (31, firstSource)].allSatisfy { writeRoute($0.1, entry: pageBase + $0.0) }
+    let during = recordEverything()
+    let backAgain = restoreRoute()
+    let after = recordEverything()
+    if before.count == 32, during.count == 32, after.count == 32 {
+        inputRouting = [
+            "checked": true, "accepted": wrote, "expected": [2, 31],
+            "toneBefore": carryTone(before), "toneDuring": carryTone(during), "toneAfter": carryTone(after),
+            // Channel 1 must carry something (a live input's own noise will do) for a copy of it to prove anything.
+            "inputsLive": before[0].contains { $0 != 0 } && during[0].contains { $0 != 0 },
+            "copyDifferedBefore": before[0] != before[31], "copySame": during[0] == during[31],
+            "copyDiffersAfter": after[0] != after[31], "restored": backAgain,
+        ]
+        print("Input Routing: the tone is on record channels \(carryTone(during)) (should be [2, 31]); channel 32 \(during[0] == during[31] ? "carries" : "does NOT carry") channel 1's input.")
+    } else { inputRouting["why"] = "the inputs could not be recorded" }
+}
+let restored = restoreRoute() && restoredLoop
+if wantsUnitLoop { print(restored ? "The Symphony's routes are as they were." : "") }
 AudioDeviceStop(device, procID)
 if let procID { AudioDeviceDestroyIOProcID(device, procID) }
 
@@ -451,7 +542,7 @@ let result: [String: Any] = [
     "delayMeanMs": rounded(meanLag), "delayMinMs": rounded(lags.first ?? 0), "delayMaxMs": rounded(lags.last ?? 0),
     "ticks": lags.count, "ticksMissed": missed, "ticksDisturbed": disturbed, "meterReads": reads, "meterReadsMidWrite": unreadable,
     "clockErrorPpm": rounded(rateError), "clockWanderSamples": rounded(wander), "overloads": shared.overloads.pointee, "interruptsPerSecond": rounded(interruptRate, 100),
-    "loopback": toneAnalysis, "inputsReadable": shared.heard.pointee, "routeRestored": restored,
+    "inputRouting": inputRouting, "loopback": toneAnalysis, "inputsReadable": shared.heard.pointee, "routeRestored": restored,
 ]
 let json = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
 try json.write(to: URL(fileURLWithPath: args[1]))

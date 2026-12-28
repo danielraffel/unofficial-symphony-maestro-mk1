@@ -505,6 +505,21 @@ int main(int argc, char **argv) {
     const uint8_t odd[] = { 0xC3 };                       // a lone byte is not a pair
     assert(!SymphonyNoteInputRoutes(sources, odd, sizeof(odd)));
 
+    // dext 172: record channel n is the unit's entry n on this link. Maestro's
+    // 192 + n becomes n; every other destination stays, and so do the sources.
+    for (unsigned d = 0; d < 256; d++)
+        assert(SymphonyUnitRoutingDest((uint8_t)d) == (d >= 192 && d < 224 ? d - 192 : d));
+    {
+        const uint8_t in[] = { 192, 200, 223, 236, 191, 192, 224, 193, 48, 5, 7 };
+        const uint8_t want[] = { 0, 200, 31, 236, 191, 192, 224, 193, 48, 5, 7 };
+        uint8_t out[sizeof(in)];
+        SymphonyUnitRoutingPayload(in, sizeof(in), out);
+        assert(!memcmp(out, want, sizeof(want)));
+        const uint8_t lone[] = { 192 };                   // not a pair: as it is
+        SymphonyUnitRoutingPayload(lone, 1, out);
+        assert(out[0] == 192);
+    }
+
     // Capture table, analog first (SymphonyCaptureSource, dext 150): host
     // input n <- the n-th board input in host order, None past the unit's
     // real inputs. The order is checked against an independent walk for
@@ -585,7 +600,7 @@ int main(int argc, char **argv) {
     // of 16 [dest, src] pairs (step 19b-2); the unit keeps every destination
     // it is not sent, so all 32 must be in them.
     {
-        uint8_t unit[32];                          // the Symphony's P2P sources
+        uint8_t unit[32];                          // the Symphony's entries 0-31
         uint8_t tracked[32];                       // the dext's inputRouteSource
         auto configure = [&](uint8_t t0, uint8_t t1, bool k) {
             const uint8_t t[2] = { t0, t1 };
@@ -594,10 +609,10 @@ int main(int argc, char **argv) {
                 uint8_t payload[32];
                 for (int n = 0; n < 16; n++) {
                     const unsigned host = (unsigned)(half * 16 + n);
-                    payload[n * 2] = (uint8_t)(kSymphonyRoutingDestP2P0 + host);
+                    payload[n * 2] = (uint8_t)(kSymphonyRoutingDestXLink0 + host);
                     payload[n * 2 + 1] = SymphonyCaptureSource(t, kk, host);
                 }
-                for (int i = 0; i < 32; i += 2) unit[payload[i] - kSymphonyRoutingDestP2P0] = payload[i + 1];
+                for (int i = 0; i < 32; i += 2) unit[payload[i] - kSymphonyRoutingDestXLink0] = payload[i + 1];
             }
             for (unsigned n = 0; n < 32; n++) tracked[n] = SymphonyCaptureSource(t, kk, n);
         };
@@ -799,6 +814,14 @@ assert "kSIOSrc_XLinkCh0 + n" not in playback and "kSIOSrc_XLinkCh0 + 16 + n" no
 capture = link[cap:link.index("19b-3. (dext 142) No mixer strip")]
 assert "SymphonyCaptureSource(slotType, slotTypeOK, host)" in capture
 assert "for (int half = 0; half < 2; half++)" in capture and "for (int n = 0; n < 16; n++)" in capture
+# dext 172: the unit's entries 0-31, never the USB ones, and no way round the
+# translation: nothing else in the driver may build a 192+ destination, and the
+# firmware's routing reset, which would wipe the table, is never sent.
+assert "(uint8_t)(kSIODest_XLinkCh0 + host)" in capture
+assert "kSIODest_P2PCh0 +" not in src and "kSymphonyRoutingDestP2P0 +" not in src
+assert "SymphonyUnitRoutingPayload(payload, payloadLen, routeCopy);" in src
+assert "SymphonyUnitRoutingDest((uint8_t)value)" in src
+assert src.count("kSIOCmd_ResetDefaultRouting") == 1   # its definition
 assert "kSIOSrc_IOBoard0Ch0 + n" not in capture and "kSIOSrc_IOBoard1Ch0 + n" not in capture
 # The order and types are latched only when all four 0x31 sends went out
 # (review m5); otherwise the previous latch stands, and the tracked sources

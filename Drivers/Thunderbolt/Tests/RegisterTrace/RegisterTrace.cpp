@@ -275,6 +275,48 @@ struct Port {
     // failWriteCmd goes busy at its command byte for one byte's whole wait, so
     // the driver's send fails there, and the unit drops the partial frame.
     std::vector<std::vector<uint8_t>> routingWrites;
+    // dext 172: the Symphony's one flat routing table, destination -> source,
+    // as its firmware keeps it (SymphonyIOMainFPGAHelper::setChannelRoute /
+    // getChannelRoute). What the Mac RECORDS on channel n over ThunderBridge or
+    // PCIe is entry n (0-31) and nothing else. Entries 192-223 feed USB only:
+    // the unit stores and reads them back like any other, and no sound changes.
+    // Judge routing by recorded(), never by a payload sent or a value read back.
+    // The mistake that lasted until build 171 passed every read-back.
+    std::map<uint8_t, uint8_t> unitRoutes;
+    bool unitRoutesReady = false;
+    // A copy of the firmware's own layout (SymphonyIOCore3OptionBoard.cpp),
+    // written out here so it is not the driver checking itself.
+    static void FirmwareInputs(uint8_t type, unsigned &analog, unsigned &digital) {
+        analog = digital = 0;
+        switch (type) {
+        case kSIOOptionBoard_AnalogAES: case kSIOOptionBoard_Optical: analog = 8; digital = 8; break;
+        case kSIOOptionBoard_TwoBySix: analog = 2; digital = 10; break;
+        case kSIOOptionBoard_AnalogAD16: case kSIOOptionBoard_AnalogADDA16: analog = 16; break;
+        case kSIOOptionBoard_AnalogDA16: digital = 16; break;
+        default: break;
+        }
+    }
+    // setDefaultSymphonyRouting's inputs: analog of slot 1, analog of slot 2,
+    // digital of slot 1, digital of slot 2. Entries past the last are left off.
+    static std::vector<uint8_t> FirmwareRecordTable(uint8_t slot1, uint8_t slot2) {
+        unsigned a[2], d[2];
+        FirmwareInputs(slot1, a[0], d[0]); FirmwareInputs(slot2, a[1], d[1]);
+        std::vector<uint8_t> t;
+        for (unsigned b = 0; b < 2; b++) for (unsigned i = 0; i < a[b]; i++) t.push_back((uint8_t)(32 + 16 * b + i));
+        for (unsigned b = 0; b < 2; b++) for (unsigned i = 0; i < d[b]; i++) t.push_back((uint8_t)(32 + 16 * b + a[b] + i));
+        t.resize(32, 236);
+        return t;
+    }
+    std::map<uint8_t, uint8_t> &routes() {
+        if (!unitRoutesReady) {   // power-on
+            unitRoutesReady = true;
+            unitRoutes.clear();
+            const auto t = FirmwareRecordTable(vendorValue(0xA1, 0, 1)[0], vendorValue(0xA1, 1, 1)[0]);
+            for (unsigned n = 0; n < 32; n++) unitRoutes[(uint8_t)n] = t[n];
+        }
+        return unitRoutes;
+    }
+    uint8_t recorded(unsigned n) { return routes()[(uint8_t)n]; }
     std::deque<int> boardTypeScript;
     uint8_t  failWriteCmd = 0;
     uint32_t failWriteSkip = 0;
@@ -357,6 +399,12 @@ struct Port {
     std::vector<uint8_t> vendorValue(uint8_t cmd, uint32_t nValue, uint16_t len) {
         auto it = stored.find(((uint64_t)cmd << 32) | nValue);
         std::vector<uint8_t> v;
+        if (cmd == 0x31) {   // the entry asked for, not the last payload
+            auto &r = routes();
+            v.assign(len, 0);
+            if (len) v[0] = r.count((uint8_t)nValue) ? r[(uint8_t)nValue] : (uint8_t)236;
+            return v;
+        }
         if (cmd == 0x20) {   // [is current, stored trim] for the level in bits 16-30
             const uint32_t ch = nValue & 0xFFFFu, level = (nValue >> 16) & 0x7FFFu;
             auto t = inputType.find(ch);
@@ -417,7 +465,11 @@ struct Port {
                 if (m != stored.end() && !m->second.empty() && m->second[0] == 0) return;
             }
             if (cmd == 0x50 && len >= 1) clockModes.push_back(c[8]);
-            if (cmd == 0x31) routingWrites.emplace_back(c + 8, c + 8 + len);
+            if (cmd == 0x31) {
+                routingWrites.emplace_back(c + 8, c + 8 + len);
+                auto &r = routes();
+                for (uint16_t i = 0; i + 1 < len; i += 2) r[c[8 + i]] = c[9 + i];
+            }
             if (cmd == 0x20 && len == 2 && (nValue & 0x80000000u)) {
                 const uint32_t ch = nValue & 0xFFFFu;
                 inputType[ch] = c[8];
@@ -7494,7 +7546,8 @@ static SymphonyChannelOrderOutput ChannelOrder(Run &r)
 }
 
 // The four 0x31 payloads a unit's configuration sends for these types:
-// playback board 0, playback board 1, capture P2P 0-15, capture P2P 16-31.
+// playback board 0, playback board 1, record channels 1-16, then 17-32: the
+// unit's entries 0-31, which are what it sends over the ThunderBridge.
 static std::vector<std::vector<uint8_t>> ExpectedRouting(const uint8_t type[2], const bool known[2])
 {
     std::vector<std::vector<uint8_t>> v;
@@ -7509,7 +7562,7 @@ static std::vector<std::vector<uint8_t>> ExpectedRouting(const uint8_t type[2], 
     for (unsigned half = 0; half < 2; half++) {
         std::vector<uint8_t> w;
         for (unsigned n = 0; n < 16; n++) {
-            w.push_back((uint8_t)(kSymphonyRoutingDestP2P0 + half * 16 + n));
+            w.push_back((uint8_t)(half * 16 + n));
             w.push_back(SymphonyCaptureSource(type, known, half * 16 + n));
         }
         v.push_back(w);
@@ -7545,6 +7598,10 @@ static void CheckOrderAgrees(Run &r, unsigned unit, const char *what, bool table
         CHECK(w.size() >= 4 && std::equal(want.begin(), want.end(), w.end() - 4),
               "%s: the last four 0x31 payloads are not the tables of types %u/%u known %u/%u (%zu sent)",
               what, type[0], type[1], known[0], known[1], w.size());
+        for (unsigned n = 0; n < 32; n++)
+            CHECK(r.card.port[unit].recorded(n) == SymphonyCaptureSource(type, known, n),
+                  "%s: record channel %u carries source %u, its table entry is %u", what, n + 1,
+                  r.card.port[unit].recorded(n), SymphonyCaptureSource(type, known, n));
     }
     SymphonyNamingState s = {};
     for (unsigned b = 0; b < 2; b++) { s.boardType[b] = type[b]; s.boardKnown[b] = known[b]; }
@@ -7581,10 +7638,118 @@ static void PowerCycleUnitA(Run &r, std::deque<int> script, uint8_t failCmd = 0,
     saved.failWriteCmd = failCmd;
     saved.failWriteSkip = failSkip;
     saved.routingWrites.clear();
+    saved.unitRoutesReady = false;   // the firmware sets its own table again
     saved.vendorReads.clear();
     r.card.port[0] = saved;
     r.drv->LinkWatchTimerOccurred(nullptr, 0);
     HostPump();
+}
+
+// ── What the Mac records (dext 172) ──────────────────────────────────────────
+// Over ThunderBridge and PCIe the unit sends entries 0-31. Until build 171 the
+// driver and the app wrote 192-223, which only USB uses: every write was
+// accepted and read back, and no recording ever changed. These checks look only
+// at the entries the unit sends.
+static void RunRecordRoutingChecks()
+{
+    const char *name = "record routing";
+    // The driver's default table must be the unit's own, card pair by card
+    // pair: writing it must move nobody's recording.
+    for (uint8_t a = 0; a <= kSIOOptionBoard_TwoBySix; a++)
+        for (uint8_t b = 0; b <= kSIOOptionBoard_TwoBySix; b++) {
+            const uint8_t type[2] = { a, b };
+            const bool known[2] = { true, true };
+            const auto want = Port::FirmwareRecordTable(a, b);
+            for (unsigned n = 0; n < 32; n++)
+                CHECK(SymphonyCaptureSource(type, known, n) == want[n],
+                      "%s: cards %u/%u, record channel %u: the driver writes %u, the unit's own default is %u",
+                      name, a, b, n + 1, SymphonyCaptureSource(type, known, n), want[n]);
+        }
+
+    Options o; o.name = "record routing"; o.shortFlow = true;
+    o.slotType[0] = kSIOOptionBoard_Optical; o.slotType[1] = kSIOOptionBoard_AnalogADDA16;
+    Run r;
+    RunScenario(o, r);
+    Port &unit = r.card.port[0];
+    const auto own = Port::FirmwareRecordTable(kSIOOptionBoard_Optical, kSIOOptionBoard_AnalogADDA16);
+    auto recordsOwn = [&](const char *when) {
+        for (unsigned n = 0; n < 32; n++)
+            CHECK(unit.recorded(n) == own[n], "%s: %s, record channel %u carries %u (want %u)", name, when, n + 1,
+                  unit.recorded(n), own[n]);
+    };
+    recordsOwn("after connecting");
+    // The driver itself fills the table: a unit whose entries another Mac left
+    // different is put right at connect.
+    for (unsigned n = 0; n < 32; n++) unit.routes()[(uint8_t)n] = 99;
+    auto read = [&](uint8_t dest, uint8_t port = 0) {
+        uint8_t v = 0xEE;
+        CHECK(r.drv->ReadVendorCommand(0x31, dest, &v, 1, port) == kIOReturnSuccess, "%s: read of %u failed", name, dest);
+        return v;
+    };
+    CHECK(read(192 + 4) == 99 && read(4) == 99, "%s: a read does not show what the unit records", name);
+    for (unsigned n = 0; n < 32; n++) unit.routes()[(uint8_t)n] = own[n];
+
+    // The Input Routing page: record channels 31 and 32 from slot 1's inputs
+    // 3 and 4, one pair per write.
+    const uint8_t left[] = { 192 + 30, 34 }, right[] = { 192 + 31, 35 };
+    CHECK(r.drv->SendVendorCommand(0x31, 0, left, 2) == kIOReturnSuccess &&
+          r.drv->SendVendorCommand(0x31, 0, right, 2) == kIOReturnSuccess, "%s: the page's writes failed", name);
+    HostPump();
+    CHECK(unit.recorded(30) == 34 && unit.recorded(31) == 35,
+          "%s: after the page's writes channels 31/32 record %u/%u (want 34/35)", name, unit.recorded(30), unit.recorded(31));
+    CHECK(read(192 + 30) == 34 && read(192 + 31) == 35, "%s: the page does not read its own choice back", name);
+    CHECK(!unit.routes().count(192 + 30), "%s: the USB entry was written", name);
+    CHECK(NameNow(r.card, "in", 31) == "A Line 3" && NameNow(r.card, "in", 32) == "A Line 4",
+          "%s: channels 31/32 are named \"%s\"/\"%s\"", name, NameNow(r.card, "in", 31).c_str(), NameNow(r.card, "in", 32).c_str());
+    // Several pairs in one write; an output's route in it stays an output's.
+    const uint8_t mixed[] = { 192, 50, 40, 3, 223, 236, 228, 1 };
+    CHECK(r.drv->SendVendorCommand(0x31, 0, mixed, sizeof(mixed)) == kIOReturnSuccess, "%s: mixed write", name);
+    CHECK(unit.recorded(0) == 50 && unit.recorded(31) == 236 && unit.routes()[40] == 3 && unit.routes()[228] == 1,
+          "%s: mixed write: channel 1 %u, channel 32 %u, output 40 %u, 228 %u", name, unit.recorded(0),
+          unit.recorded(31), unit.routes()[40], unit.routes()[228]);
+    CHECK(mixed[0] == 192, "%s: the caller's bytes were changed", name);
+
+    // Power cycle: the unit is back on its own table and so is the driver.
+    PowerCycleUnitA(r, {});
+    recordsOwn("after a power cycle");
+    // Link loss without a power cycle, over a table left edited: put right too.
+    {
+        Port saved = r.card.port[0];
+        saved.routes()[7] = 61;
+        r.card.port[0] = Port();
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        r.card.port[0] = saved;
+        r.drv->LinkWatchTimerOccurred(nullptr, 0); HostPump();
+        recordsOwn("after a link loss");
+    }
+    // One or two unanswered card type reads no longer change the order.
+    PowerCycleUnitA(r, { -1, -2, -1, -1, -2 });
+    recordsOwn("after unanswered card type reads");
+    CheckOrderAgrees(r, 0, "record routing: unanswered card type reads", true, 'A');
+    Finish(o, r);
+
+#if defined(TRACE_HAVE_PORT2_AUDIO) && defined(TRACE_HAVE_UNITB_CONFIG)
+    {
+        Options b; b.name = "record routing (unit B)"; b.port2 = Port::Symphony; b.portCountProperty = 2;
+        b.shortFlow = true;
+        Run rb;
+        RunScenario(b, rb);
+        rb.drv->StopDevice(1, IOUserAudioStartStopFlags::None);
+        for (unsigned n = 0; n < 32; n++) rb.card.port[1].routes()[(uint8_t)n] = 99;
+        Select(rb, 1, "record routing: unit B at 64");
+        HostPump();
+        CHECK(rb.card.port[1].recorded(0) != 99 && rb.card.port[1].recorded(31) != 99,
+              "%s: unit B's set-up did not write what it records", name);
+        const uint8_t a4 = rb.card.port[0].recorded(4), edit[] = { 192 + 4, 41 };
+        CHECK(rb.drv->SendVendorCommand(0x31, 0, edit, 2, 1) == kIOReturnSuccess && rb.card.port[1].recorded(4) == 41 &&
+              rb.card.port[0].recorded(4) == a4, "%s: unit B's channel 5 records %u, unit A's %u (was %u)", name,
+              rb.card.port[1].recorded(4), rb.card.port[0].recorded(4), a4);
+        uint8_t v = 0;
+        CHECK(rb.drv->ReadVendorCommand(0x31, 192 + 4, &v, 1, 1) == kIOReturnSuccess && v == 41,
+              "%s: unit B reads %u back", name, v);
+        Finish(b, rb);
+    }
+#endif
 }
 
 static void RunChannelOrderChecks()
@@ -7594,14 +7759,15 @@ static void RunChannelOrderChecks()
     o.slotType[0] = kSIOOptionBoard_Optical; o.slotType[1] = kSIOOptionBoard_Optical;
     // Step 19b reads slot 1, then slot 2's read goes unanswered; Start's own
     // reads afterwards answer both.
-    o.boardTypeScript = { -2, -1 };
+    // dext 172: 19b asks up to three times, so it is unread only after three.
+    o.boardTypeScript = { -2, -1, -1, -1 };
     Run r;
     RunScenario(o, r);
     uint8_t fitted[2] = {}, fittedValid[2] = {};
     r.drv->ReadBoardTypes(fitted, fittedValid);
     SymphonyChannelOrderOutput sel = ChannelOrder(r);
-    CHECK(r.card.port[0].boardTypeScript.empty() && BoardTypeReads(r.card.port[0]) == 4,
-          "%s: Start made %zu 0xA1 reads (want 19b's two, then Start's two)", name, BoardTypeReads(r.card.port[0]));
+    CHECK(r.card.port[0].boardTypeScript.empty() && BoardTypeReads(r.card.port[0]) == 6,
+          "%s: Start made %zu 0xA1 reads (want 19b's one and three, then Start's two)", name, BoardTypeReads(r.card.port[0]));
     // The two reads disagree: the tables saw slot 2 unread, the app sees it.
     CHECK(fittedValid[0] && fittedValid[1] && fitted[1] == kSIOOptionBoard_Optical,
           "%s: Start's own read of slot 2 did not answer", name);
@@ -8760,6 +8926,7 @@ int main(int argc, char **argv)
 
     RunNominalRateNames();
 #ifdef kSelectorReadChannelOrder
+    RunRecordRoutingChecks();
     RunChannelOrderChecks();
 #endif
 #ifdef TRACE_HAVE_CONVERTER_VOLUME

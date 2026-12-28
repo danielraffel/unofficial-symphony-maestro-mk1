@@ -1447,10 +1447,10 @@ static constexpr float    kMicGainMaxDb       = 85.0f;
 // on the ThunderBridge FPGA, which has its own routing registers).
 
 // Destinations: where audio goes TO on the Symphony IO
-static constexpr uint8_t kSIODest_XLinkCh0       = 0x00;  // XLink TX ch 0 (NOT used for capture — use P2P instead)
+static constexpr uint8_t kSIODest_XLinkCh0       = 0x00;  // XLink TX ch 0: record channel 1 over ThunderBridge and PCIe
 static constexpr uint8_t kSIODest_IOBoard0Ch0    = 0x20;  // IOBoard 0 DAC ch 0 (analog out 1)
 static constexpr uint8_t kSIODest_IOBoard1Ch0    = 0x30;  // IOBoard 1 DAC ch 0 (analog out 17)
-static constexpr uint8_t kSIODest_P2PCh0         = 0xC0;  // P2P ch 0 — abstract host interface (capture → ThunderBridge via XLink)
+static constexpr uint8_t kSIODest_P2PCh0         = 0xC0;  // P2P ch 0: record channel 1 over USB only (SymphonyUnitRoutingDest)
 static constexpr uint8_t kSIODest_Mix0SWReturnL  = 0xE4;  // Mixer0 AppInput Ch0 (SW Return Left)
 static constexpr uint8_t kSIODest_Mix0SWReturnR  = 0xE5;  // Mixer0 AppInput Ch1 (SW Return Right)
 
@@ -1460,13 +1460,13 @@ static constexpr uint8_t kSIOSrc_IOBoard0Ch0     = 0x20;  // IOBoard 0 ADC ch 0 
 static constexpr uint8_t kSIOSrc_IOBoard1Ch0     = 0x30;  // IOBoard 1 ADC ch 0 (analog in 17)
 static constexpr uint8_t kSIOSrc_Mix0OutL        = 0x40;  // Mixer0 Output Ch0 (Master Left)
 static constexpr uint8_t kSIOSrc_Mix0OutR        = 0x41;  // Mixer0 Output Ch1 (Master Right)
-static constexpr uint8_t kSIOSrc_P2PCh0          = 0xC0;  // P2P ch 0 — abstract host interface (from ThunderBridge playback via XLink)
+static constexpr uint8_t kSIOSrc_P2PCh0          = 0xC0;  // P2P ch 0: USB playback only
 static constexpr uint8_t kSIOSrc_None            = 0xEC;  // Digital silence (null route)
 // SymphonyChannelNames.h builds the routing tables with its own copies.
 static_assert(kSIOSrc_None == kSymphonyRoutingSourceNone && kSIOSrc_XLinkCh0 == kSymphonyRoutingSourceXLink0 &&
               kSIOSrc_IOBoard0Ch0 == kSymphonyRoutingSourceIOBoard0 && kSIOSrc_IOBoard1Ch0 == kSymphonyRoutingSourceIOBoard1 &&
               kSIODest_IOBoard0Ch0 == kSymphonyRoutingDestIOBoard0 && kSIODest_IOBoard1Ch0 == kSymphonyRoutingDestIOBoard1 &&
-              kSIODest_P2PCh0 == kSymphonyRoutingDestP2P0, "routing bytes match SymphonyChannelNames.h");
+              kSIODest_P2PCh0 == kSymphonyRoutingDestP2P0 && kSIODest_XLinkCh0 == kSymphonyRoutingDestXLink0, "routing bytes match SymphonyChannelNames.h");
 
 // ── CRC8 (polynomial 0x8380) ────────────────────────────────────────────
 // Matches Crc8.cpp in og_source — used by SimpleMessageProtocol framing.
@@ -4017,11 +4017,17 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         {
             const char* result[2] = { "skipped", "skipped" };
             for (uint32_t b = 0; b < 2; b++) {
+                // dext 172: asked up to three times. Unread, the capture table
+                // falls back to card by card, which moves the inputs of a unit
+                // with digital channels now that the table takes effect.
                 uint8_t bt = kSIOOptionBoard_None;
-                bool typeOK = ReadVendorRequest(ivars->pciDevice, ivars->barMemoryIndex,
-                                                symphonyAddr, kSIOCmd_OptionBoardType,
-                                                b, &bt, 1, txSeq,
-        ivars->isLegacyPCIe2100);
+                bool typeOK = false;
+                for (int attempt = 0; attempt < 3 && !typeOK; attempt++) {
+                    bt = kSIOOptionBoard_None;
+                    typeOK = ReadVendorRequest(ivars->pciDevice, ivars->barMemoryIndex,
+                                               symphonyAddr, kSIOCmd_OptionBoardType,
+                                               b, &bt, 1, txSeq, ivars->isLegacyPCIe2100);
+                }
                 slotType[b] = bt;
                 slotTypeOK[b] = typeOK;
                 if (!BootSendsOpticalFormat(typeOK, bt)) {
@@ -4114,14 +4120,12 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         }
 
         if (EndpointFoundGone(ivars)) return false;   // review 2
-        // ── 19b-2. Capture: board inputs → P2P ch 0-31, analog first ──
-        // Route hardware inputs to P2P (Peer-to-Peer) destinations.
-        // P2P (0xC0+) is the XMOS abstract host interface — the XMOS firmware
-        // routes P2P traffic to the active transport (XLink for Thunderbolt,
-        // USB for USB mode). Using XLink destinations (0x00+) does NOT work
-        // because XLink 0x00 as destination refers to the XLink control channel,
-        // not the audio data path. P2P is what the legacy PCIe routing controller
-        // used (SymphonyIOUSBAudioRoutingController.cpp:111, SymphonyIORouting.h:330).
+        // ── 19b-2. Capture: board inputs → record channels 1-32, analog first ──
+        // dext 172: into the unit's entries 0-31, which are what it sends over
+        // this link. Up to build 171 these went to 192-223, which only USB
+        // uses, so this table did nothing (SymphonyUnitRoutingDest). It is
+        // the firmware's own default for every pair of cards
+        // (RunRecordRoutingChecks), so writing it moves nobody's recording.
         //
         // dext 150: host input n ← the n-th board input in the unit's host
         // channel order, None past the unit's real inputs (SymphonyCaptureSource,
@@ -4131,21 +4135,21 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         // earlier configuration (e.g. 16 + 16 at a Start with the Symphony off,
         // then the types read on link recovery) leaves nothing behind.
         if (EndpointFoundGone(ivars)) return false;   // review 2
-        // ── 19b-2b. Second half (P2P 16-31) in its own 0x31 request ──────
+        // ── 19b-2b. Second half (channels 17-32) in its own 0x31 request ──
         {
             for (int half = 0; half < 2; half++) {
                 uint8_t captureRoutes[32];
                 for (int n = 0; n < 16; n++) {
                     const unsigned host = (unsigned)(half * 16 + n);
-                    captureRoutes[n * 2]     = (uint8_t)(kSIODest_P2PCh0 + host);
+                    captureRoutes[n * 2]     = (uint8_t)(kSIODest_XLinkCh0 + host);
                     captureRoutes[n * 2 + 1] = SymphonyCaptureSource(slotType, slotTypeOK, host);
                 }
                 bool ok = SendVendorRequest(ivars->pciDevice, ivars->barMemoryIndex,
                                              symphonyAddr, kSIOCmd_AudioRouting,
                                              0, captureRoutes, sizeof(captureRoutes), txSeq);
                 routingSent = routingSent && ok;
-                STLOG("SymphonyIO: Capture routing (P2P %d-%d, %{public}s): %{public}s",
-                      half * 16, half * 16 + 15,
+                STLOG("SymphonyIO: Capture routing (record channels %d-%d, %{public}s): %{public}s",
+                      half * 16 + 1, half * 16 + 16,
                       SymphonyAnalogFirstApplies(slotType, slotTypeOK) ? "analog first" : "card by card",
                       ok ? "OK" : "FAILED");
                 IOSleep(20);
@@ -5895,7 +5899,7 @@ static void ConfigureUnitB(SymphonyThunderbridge_IVars *ivars)
     for (int half = 0; half < 2; half++) {
         for (int n = 0; n < 16; n++) {
             const unsigned host = (unsigned)(half * 16 + n);
-            routes[n * 2] = (uint8_t)(kSIODest_P2PCh0 + host);
+            routes[n * 2] = (uint8_t)(kSIODest_XLinkCh0 + host);
             routes[n * 2 + 1] = SymphonyCaptureSource(ivars->unitBBoardType, ivars->unitBBoardValid, host);
         }
         const bool captureOK = send(kSIOCmd_AudioRouting, 0, routes, sizeof(routes));
@@ -12923,6 +12927,14 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             ivars->unitAClockKnown = true;
             sendPayload = clockCopy;
         }
+        // dext 172: the unit is told the entries this link uses. The names
+        // below still go by the caller's payload.
+        uint8_t routeCopy[64];
+        if (command == kSIOCmd_AudioRouting && payload && payloadLen > 0) {
+            if (payloadLen > sizeof(routeCopy)) { result = kIOReturnBadArgument; return; }
+            SymphonyUnitRoutingPayload(payload, payloadLen, routeCopy);
+            sendPayload = routeCopy;
+        }
         // dext 131: Symphony I/O vendor messages never go to converters (the
         // original sent them to Symphony I/O units only).
         if (port == 0 && ivars->convPort1) {
@@ -13350,10 +13362,14 @@ kern_return_t SymphonyThunderbridge::ReadVendorCommand(
             return;
         }
         uint8_t &seq = port ? ivars->runtimeTxSeq2 : ivars->runtimeTxSeq;
+        // dext 172: a route is read from the entry this link uses, so what
+        // Maestro shows is what is recorded.
+        const uint32_t unitValue = command == kSIOCmd_AudioRouting && value <= 0xFF
+            ? SymphonyUnitRoutingDest((uint8_t)value) : value;
         const bool ok = ReadVendorRequestOn(ivars->pciDevice, ivars->barMemoryIndex,
                               port ? kRegXLink2TX : kRegXLink1TX,
                               port ? kRegXLink2RX : kRegXLink1RX,
-                              port ? 1 : ivars->symphonyAddr, command, value,
+                              port ? 1 : ivars->symphonyAddr, command, unitValue,
                               response, responseLen, seq,
                               ivars->isLegacyPCIe2100);
         if (ok) {

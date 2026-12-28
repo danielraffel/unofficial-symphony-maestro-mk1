@@ -1,7 +1,7 @@
 #!/bin/bash
 # tb-meter-check.sh: DEV TOOL. Test a ThunderBridge / PCIe driver build on real
-# hardware: meter frame rate and delay, audio clock, overloads and, with a
-# loopback, the sound itself. See Tools/tb-meter-check/main.swift for how.
+# hardware: meter frame rate and delay, audio clock, overloads, that Input
+# Routing changes what is recorded and, with a loopback, the sound itself. See Tools/tb-meter-check/main.swift for how.
 #
 #   MAESTRO_ENV_FILE=/path/to/build.env Tools/tb-meter-check.sh --out before.json
 #   (install the driver to test)
