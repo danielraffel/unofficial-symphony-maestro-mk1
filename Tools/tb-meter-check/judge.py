@@ -36,13 +36,23 @@ def judge(result, baseline=None):
     check(abs(result["interruptsPerSecond"] - result["sampleRate"] / 8192) < 0.5,
           f"card interrupts: {result['interruptsPerSecond']:.2f} a second (audio alone needs {result['sampleRate'] / 8192:.2f})")
     loop = result["loopback"]
+    check(result["routeRestored"], "the unit's routing is as it was before the test")
+    if loop["found"] and loop["digital"]:
+        check(loop["changedSamples"] == 0,
+              f"sound through the card and the Symphony and back: {loop['changedSamples']} of {loop['samples']} samples changed")
+        if baseline and baseline["loopback"].get("digital"):
+            check(loop["roundTripSamples"] == baseline["loopback"]["roundTripSamples"],
+                  f"digital round trip: {loop['roundTripSamples']} samples, was {baseline['loopback']['roundTripSamples']}")
     if loop["found"]:
         check(loop["samples"] > 0 and loop["jumps"] == 0 and loop["missingBuffers"] == 0,
               f"looped sound on input {loop['input']}: {loop['jumps']} jumps and "
               f"{loop['missingBuffers']} missing buffers in {loop['samples']} samples")
     else:
-        check(None, "the sound itself (no loopback found)")
+        check(None, "the sound itself (" + ("no loopback found" if result["inputsReadable"]
+              else "every input reads exact zero: allow the microphone for this tool") + ")")
     if baseline:
+        check(result["driverBuild"] != baseline["driverBuild"],
+              f"a different driver from the baseline: build {result['driverBuild']}, was {baseline['driverBuild']}")
         for key, text in (("frameIntervalMs", "time between meter frames"),
                           ("delayMeanMs", "average delay to the meter"),
                           ("delayMaxMs", "longest delay to the meter")):

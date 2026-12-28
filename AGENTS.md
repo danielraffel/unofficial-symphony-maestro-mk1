@@ -35,6 +35,15 @@ Do not alter driver activation ownership, hardware timing or bundle identifiers 
 part of routine build cleanup. Verify the installed and loaded driver identity
 against the built artifact after any deliberate installation.
 
+Check every ThunderBridge driver change on hardware with
+`Tools/tb-meter-check.sh`, about a minute a run. It measures the meter delay,
+the audio clock, card interrupts and Core Audio overloads, and compares a tone
+sample by sample after a trip through the card and the Symphony and back, with
+no cable (the unit's own routing, restored afterwards). Run it on the driver in
+use first (`--out before.json`), then on the new one (`--out after.json
+--baseline before.json`). "Not checked" is not a pass, and someone still has to
+listen. `MeterCheck --self-test` proves the search for breaks can fail.
+
 ## Release safeguards
 
 Preserve established app, package, Sparkle and driver version sequences. Never derive

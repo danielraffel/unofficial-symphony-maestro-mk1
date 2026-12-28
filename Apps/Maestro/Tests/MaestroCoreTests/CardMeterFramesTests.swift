@@ -7,11 +7,11 @@ struct CardMeterFramesTests {
     func spacing() {
         var frames = CardMeterFrames()
         frames.note([1], now: 10)
-        #expect(!frames.shouldLook(now: 10.05))
-        #expect(frames.shouldLook(now: 10.085))
-        let same = frames.look([1], now: 10.085)
-        #expect(!same && !frames.shouldLook(now: 10.09))
-        #expect(frames.shouldLook(now: 10.096))
+        #expect(!frames.shouldLook(now: 10.035))
+        #expect(frames.shouldLook(now: 10.045))
+        let same = frames.look([1], now: 10.045)
+        #expect(!same && !frames.shouldLook(now: 10.05))
+        #expect(frames.shouldLook(now: 10.056))
     }
 
     @Test("a new frame is found; a refused one is not a frame")
@@ -31,7 +31,7 @@ struct CardMeterFramesTests {
         #expect(!frames.shouldLook(now: 15.005) && frames.shouldLook(now: 15.011))
     }
 
-    @Test("a buffer that changes all the time adds at most one pass per 80 ms")
+    @Test("a buffer that changes all the time adds at most one pass per 40 ms")
     func bounded() {
         var frames = CardMeterFrames(), passes = 0, now = 0.0, word: UInt32 = 0
         while now < 10 {
@@ -42,6 +42,30 @@ struct CardMeterFramesTests {
             }
             now += 0.005
         }
-        #expect(passes <= 126)
+        #expect(passes <= 251)
+    }
+
+    /// The meter loop against a card that writes a frame every `period`:
+    /// passes per second, and how late the frames were picked up.
+    private func run(period: Double) -> (passes: Double, late: Double, seen: Int) {
+        var frames = CardMeterFrames(), passes = 0, now = 0.0, passAt = 0.0, shown: UInt32 = 0
+        var late: [Double] = []
+        while now < 20 {
+            now += 0.0055   // the loop's 5 ms sleep, a little late
+            let word = UInt32(now / period)
+            let early = frames.shouldLook(now: now) && frames.look([word], now: now)
+            guard early || now - passAt >= CardMeterFrames.longestPause else { continue }
+            frames.note([word], now: now)
+            passes += 1; passAt = now
+            if word != shown { late.append(now - Double(word) * period); shown = word }
+        }
+        return (Double(passes) / 20, late.reduce(0, +) / Double(late.count), late.count)
+    }
+
+    @Test("both card speeds: every frame is shown, soon, without doubling the passes")
+    func paces() {
+        let fast = run(period: 0.0525), slow = run(period: 0.105)
+        #expect(fast.seen >= 378 && fast.late < 0.010 && fast.passes < 21)
+        #expect(slow.seen >= 188 && slow.late < 0.010 && slow.passes < 21)
     }
 }

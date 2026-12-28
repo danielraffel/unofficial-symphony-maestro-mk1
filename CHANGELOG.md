@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.7 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Faster meters on the ThunderBridge. This update replaces the ThunderBridge and PCIe driver (build 171). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **ThunderBridge: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast.** The card itself sends the meter levels to the Mac, and it did so about ten times a second, as set by Apogee's original driver. Each level arrived one to two of those steps late. The card now sends them about twenty times a second. The Input and Output pages of a Symphony I/O read the meters in the Symphony itself and do not change.
+- **The Symphony 64 PCIe card keeps its original meter speed,** because we have no card to test a change on.
+
 ## 1.0.6 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

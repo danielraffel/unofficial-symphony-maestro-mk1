@@ -8,9 +8,11 @@
 #   MAESTRO_ENV_FILE=... Tools/tb-meter-check.sh --out after.json --baseline before.json
 #
 # Before: Symphony on the ThunderBridge, in Symphony mode. Quiet clicks and a
-# tone (-30 dBFS) play on outputs 1-2; --output N picks another pair. Close other
-# apps that play sound. To check the sound too, loop one of those outputs to
-# any input (a cable, or an optical cable); the tool finds the input by itself.
+# tone (-30 dBFS) play on outputs 31-32, where nothing usually listens;
+# --output N picks another pair. No cable is needed: for the sound check the
+# Symphony's own routing sends the first output to record channel 32 and is
+# then put back. --cable looks for a real cable instead (and for converters,
+# which have no such routing), from the --output pair to any input.
 #
 # Exit status: 0 passed, 1 failed, 2 could not run. "Not checked" is printed
 # for anything that could not be tested, and is not a pass.
@@ -22,8 +24,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="" BASELINE="" TICKS=30 TONE=20 OUTPUT=1
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+OUT="" BASELINE="" TICKS=30 TONE=20 OUTPUT=31 LOOP=unit
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
@@ -31,6 +33,7 @@ while [ $# -gt 0 ]; do
         --ticks) TICKS="$2"; shift 2 ;;
         --tone) TONE="$2"; shift 2 ;;
         --output) OUTPUT="$2"; shift 2 ;;
+        --cable) LOOP=cable; shift ;;
         --compare) # judge two saved results; no hardware needed
             exec python3 "$ROOT/Tools/tb-meter-check/judge.py" "$2" ${3:+"$3"} ;;
         --help|-h) usage; exit 0 ;;
@@ -80,5 +83,5 @@ PLIST
 codesign --sign "$SIGNING_IDENTITY" --force --options runtime \
     --entitlements "$BUILD/MeterCheck.entitlements" --generate-entitlement-der "$APP"
 
-"$APP/Contents/MacOS/MeterCheck" "$OUT" "$TICKS" "$TONE" "$OUTPUT" || exit 2
+"$APP/Contents/MacOS/MeterCheck" "$OUT" "$TICKS" "$TONE" "$OUTPUT" "$LOOP" || exit 2
 python3 "$ROOT/Tools/tb-meter-check/judge.py" "$OUT" ${BASELINE:+"$BASELINE"}

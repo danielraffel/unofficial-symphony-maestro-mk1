@@ -5912,7 +5912,9 @@ final class AppState: @unchecked Sendable {
                         // Timed from the start of the poll: counting ten 5 ms
                         // sleeps, each a little late, gave 16 a second, not 20.
                         // At least 10 ms is always left for the interface.
-                        let next = max(pollStart + .milliseconds(50), .now + .milliseconds(10))
+                        let pause: Duration = cardMetersShown == nil
+                            ? .milliseconds(50) : .seconds(CardMeterFrames.longestPause)
+                        let next = max(pollStart + pause, .now + .milliseconds(10))
                         await self.waitForNextMeterPoll(until: next, cardMeters: cardMetersShown)
                     }
                 }

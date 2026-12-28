@@ -8,9 +8,15 @@
 //   4. that Core Audio reports no overload, while the meters are read;
 //   5. with an output looped back to an input, that the captured sound is
 //      whole (a steady tone, checked sample by sample for jumps).
-// It only reads from the driver (selectors 1, 3 and 6), and changes no setting.
 //
-//   main <result.json> [ticks] [tone seconds] [first output, 1-based]
+// The loopback needs no cable with a Symphony I/O: its own routing sends the
+// played channel to record channel 32 for the length of that check, so the
+// sound goes Mac, card, unit, card, Mac, all digital, and must come back equal
+// sample for sample. The route is read first, put back afterwards (also when
+// the tool is interrupted) and read again. Nothing else is changed. With
+// converters, or "cable" as the last argument, it looks for a cable instead.
+//
+//   main <result.json> [ticks] [tone seconds] [first output, 1-based] [unit|cable]
 
 import CoreAudio
 import Foundation
@@ -21,7 +27,54 @@ let args = CommandLine.arguments
 guard args.count > 1 else { print("usage: tb-meter-check <result.json> [ticks] [tone seconds] [first output]"); exit(2) }
 let tickCount: Int = args.count > 2 ? Int(args[2]) ?? 30 : 30
 let toneSeconds: Double = args.count > 3 ? Double(args[3]) ?? 20 : 20
-let firstOutput: Int = max(0, (args.count > 4 ? Int(args[4]) ?? 1 : 1) - 1)
+let firstOutput: Int = max(0, (args.count > 4 ? Int(args[4]) ?? 31 : 31) - 1)
+let wantsUnitLoop: Bool = !(args.count > 5 && args[5] == "cable")
+
+// MARK: Finding a break in a steady tone
+
+let toneHz: Double = 997
+let level: Double = 0.0316   // -30 dBFS: heard, not loud
+
+/// For a pure tone x[n] = 2cos(w)x[n-1] - x[n-2]. A lost, repeated or changed
+/// sample breaks that at one place; ordinary noise stays near its usual size.
+func findJumps(_ sound: [Double]) -> (at: [Int], peak: Double) {
+    guard sound.count > 1000 else { return ([], 0) }
+    let k: Double = 2 * cos(2 * Double.pi * toneHz / checkRate)
+    var errors = [0.0, 0.0], peak = 0.0
+    for i in 2..<sound.count {
+        errors.append(abs(sound[i] - k * sound[i - 1] + sound[i - 2]))
+        peak = max(peak, abs(sound[i]))
+    }
+    let limit = max(errors.sorted()[errors.count / 2] * 12, 2e-6)
+    var jumps: [Int] = []
+    for (i, e) in errors.enumerated() where e > limit {
+        if let last = jumps.last, i - last < 32 { continue }
+        jumps.append(i)
+    }
+    return (jumps, peak)
+}
+var checkRate: Double = 48000
+
+/// --self-test: the check for breaks finds each kind, and passes a clean tone
+/// with converter-like noise (-100 dBFS). Needs no hardware.
+if args[1] == "--self-test" {
+    var seed: UInt64 = 1
+    func noise() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return (Double(seed >> 33) / Double(1 << 31) - 0.5) * 2e-5 }
+    let step: Double = 2 * Double.pi * toneHz / checkRate
+    let clean: [Double] = (0..<480_000).map { sin(Double($0) * step) * level + noise() }
+    // Away from the steepest part of the wave a lost sample changes less, so
+    // every phase of the wave is tried.
+    var missedBreaks = 0
+    for at in 100_000..<100_048 {
+        var lost = clean; lost.remove(at: at)
+        var twice = clean; twice.insert(clean[at], at: at)
+        var zeroed = clean; for i in at..<(at + 16) { zeroed[i] = 0 }
+        for broken in [lost, twice, zeroed] where findJumps(broken).at.isEmpty { missedBreaks += 1 }
+    }
+    let falseAlarms = findJumps(clean).at.count
+    print("self-test: \(falseAlarms) false alarms, \(missedBreaks) of 144 breaks missed")
+    exit(falseAlarms == 0 && missedBreaks == 0 ? 0 : 1)
+}
 
 // MARK: Time
 
@@ -61,6 +114,7 @@ guard let device = thunderBridge() else { print("No ThunderBridge audio device."
 let rate: Double = value(device, kAudioDevicePropertyNominalSampleRate, global, Float64(0))
 let bufferFrames: UInt32 = value(device, kAudioDevicePropertyBufferFrameSize, global, UInt32(0))
 guard rate > 0 else { print("The device reports no sample rate."); exit(1) }
+checkRate = rate
 
 // MARK: Driver
 
@@ -83,6 +137,63 @@ func meters() -> [UInt32]? {
 }
 var build: UInt32 = 0
 if let words = read(6, words: 2) { build = words[1] }
+
+// MARK: The unit's own loopback
+
+/// Routing bytes of the Symphony I/O (command 0x31): host playback n over
+/// XLink is source n; host record channel n is destination 192 + n.
+let recordRoute: UInt32 = 192 + 31
+let routeNote = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    .appendingPathComponent("route-to-restore")
+
+func readRoute() -> UInt8? {
+    // SymphonyVendorReadInput: magic, command, port, 2 spare, value, length, padding.
+    var input: [UInt32] = [0x5359_4D50, 0x31, recordRoute, 1]
+    var output = [UInt8](repeating: 0, count: 72)
+    var size = output.count
+    guard IOConnectCallStructMethod(connection, 4, &input, 16, &output, &size) == KERN_SUCCESS,
+          output[0..<4].allSatisfy({ $0 == 0 }) else { return nil }
+    return output[8]
+}
+func writeRoute(_ source: UInt8) -> Bool {
+    // SymphonyVendorCommandInput, packed: magic, command, port, 2 spare, value, length, payload.
+    var input = [UInt8](repeating: 0, count: 78)
+    input.replaceSubrange(0..<5, with: [0x50, 0x4D, 0x59, 0x53, 0x31])
+    input[12] = 2; input[14] = UInt8(recordRoute); input[15] = source
+    var status: UInt32 = 1
+    var size = 4
+    return IOConnectCallStructMethod(connection, 0, &input, input.count, &status, &size) == KERN_SUCCESS && status == 0
+}
+let routeLock = NSLock()
+var routeToRestore: UInt8?
+/// True when the route is as it was found.
+@discardableResult func restoreRoute() -> Bool {
+    routeLock.lock(); defer { routeLock.unlock() }
+    guard let original = routeToRestore else { return true }
+    for _ in 0..<3 {
+        if writeRoute(original), readRoute() == original {
+            routeToRestore = nil
+            try? FileManager.default.removeItem(at: routeNote)
+            return true
+        }
+        usleep(100_000)
+    }
+    print("RECORD CHANNEL 32 WAS NOT PUT BACK (its source byte was \(original)). Run this tool again, or set it in Maestro's Input Routing.")
+    return false
+}
+// A run that was killed outright left its note behind.
+if let text = try? String(contentsOf: routeNote, encoding: .utf8), let original = UInt8(text) {
+    routeToRestore = original
+    print("Putting back the route an earlier run left: \(restoreRoute() ? "done" : "failed")")
+}
+atexit { restoreRoute() }
+var signalSources: [DispatchSourceSignal] = []
+for number in [SIGINT, SIGTERM, SIGHUP] {
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: DispatchQueue(label: "signal"))
+    source.setEventHandler { restoreRoute(); _exit(130) }
+    source.resume(); signalSources.append(source)
+}
 
 /// Interrupts the driver has handled since it started (selector 5).
 func interrupts() -> UInt64? {
@@ -109,6 +220,8 @@ final class Shared: @unchecked Sendable {
     let clockCapacity = 200_000
     let clocked = UnsafeMutablePointer<Int>.allocate(capacity: 1)
     let overloads = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let captureStart = UnsafeMutablePointer<Double>.allocate(capacity: 1)
+    let heard = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
     init(ticks: Int, captureCapacity: Int) {
         mode.pointee = Mode.silence; modeStart.pointee = -1
         tickAt = .allocate(capacity: ticks); tickAt.initialize(repeating: 0, count: ticks)
@@ -117,7 +230,7 @@ final class Shared: @unchecked Sendable {
         capture = .allocate(capacity: captureCapacity); capture.initialize(repeating: 0, count: captureCapacity)
         captured.pointee = 0; captureChannel.pointee = -1; captureHole.pointee = 0; captureNext.pointee = -1
         energy.initialize(repeating: 0, count: 512)
-        clock = .allocate(capacity: clockCapacity); clocked.pointee = 0; overloads.pointee = 0
+        clock = .allocate(capacity: clockCapacity); clocked.pointee = 0; overloads.pointee = 0; heard.pointee = false
     }
     func enter(_ next: Int) { modeStart.pointee = -1; mode.pointee = next }
 }
@@ -128,9 +241,7 @@ var tickTimes: [Double] = [1000]
 for i in 1..<tickCount { tickTimes.append(tickTimes[i - 1] + 750 + Double((i * 173) % 440)) }
 for i in 0..<tickCount { shared.tickAt[i] = Int(tickTimes[i] * rate / 1000) }
 
-let toneHz: Double = 997
 let toneStep: Double = 2 * Double.pi * toneHz / rate
-let level: Double = 0.0316   // -30 dBFS: heard, not loud
 let tickLength = Int(rate * 0.005)
 let samplesToHost: Double = 1000 / rate / msPerUnit
 
@@ -185,7 +296,7 @@ let created = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, inpu
                 var re = 0.0, im = 0.0
                 for f in 0..<frames {
                     let x: Double = ((inSample + Double(f)) * toneStep).truncatingRemainder(dividingBy: 2 * Double.pi)
-                    let v = Double(data[f * channels + c]); re += v * cos(x); im += v * sin(x)
+                    let v = Double(data[f * channels + c]); if v != 0 { s.heard.pointee = true }; re += v * cos(x); im += v * sin(x)
                 }
                 s.energy[(base + c) * 2] += re; s.energy[(base + c) * 2 + 1] += im
             }
@@ -193,6 +304,7 @@ let created = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, inpu
             let c = s.captureChannel.pointee - base
             if s.captureNext.pointee >= 0, inSample != s.captureNext.pointee { s.captureHole.pointee += 1 }
             s.captureNext.pointee = inSample + Double(frames)
+            if s.captured.pointee == 0 { s.captureStart.pointee = inSample }
             for f in 0..<frames where s.captured.pointee < s.captureCapacity {
                 s.capture[s.captured.pointee] = data[f * channels + c]; s.captured.pointee += 1
             }
@@ -210,11 +322,17 @@ var frames: [(at: Double, words: [UInt32])] = []
 var reads = 0, unreadable = 0
 func watch(for duration: Double) {
     let end = now() + duration
+    var answered = now()
     while now() < end {
         if let words = meters() {
-            reads += 1
+            reads += 1; answered = now()
             if frames.last?.words != words { frames.append((now(), words)) }
-        } else { unreadable += 1 }
+        } else {
+            unreadable += 1
+            // A replugged ThunderBridge gets a new driver process; this
+            // connection is dead, and nothing measured past here counts.
+            if now() - answered > 1000 { print("The driver stopped answering: the ThunderBridge was unplugged or its driver restarted. Run this again."); exit(1) }
+        }
         usleep(1000)
     }
 }
@@ -228,7 +346,15 @@ watch(for: tickTimes.last! + 1000)
 // so other channels in use cannot be mistaken for a click.
 let tickFrames = frames.map { (at: $0.at, level: max($0.words[64 + firstOutput], $0.words[65 + firstOutput]) >> 24) }
 
-print("Looking for a loopback (2 s of quiet tone)…")
+var unitLoop = false
+if wantsUnitLoop, let original = readRoute() {
+    try? String(original).write(to: routeNote, atomically: true, encoding: .utf8)
+    routeToRestore = original
+    unitLoop = writeRoute(UInt8(firstOutput)) && readRoute() == UInt8(firstOutput)
+    print(unitLoop ? "The Symphony now sends output \(firstOutput + 1) to record channel 32 (its source byte was \(original))."
+          : "The Symphony did not take the loopback route.")
+}
+print("Looking for the loopback (2 s of quiet tone)…")
 shared.enter(Mode.findLoop)
 watch(for: 2000)
 let strengths = (0..<256).map { (channel: $0, size: hypot(shared.energy[$0 * 2], shared.energy[$0 * 2 + 1]) * 2 / (rate * 2)) }
@@ -241,12 +367,16 @@ if let loop {
     shared.enter(Mode.tone)
     watch(for: toneSeconds * 1000)
 } else {
-    print("No loopback found: the sound itself was not checked.")
+    print(shared.heard.pointee ? "No loopback found: the sound itself was not checked."
+          : "Every input reads exact zero: macOS may be refusing this tool the microphone.")
 }
 var interruptRate = -1.0
 if let before = interruptsBefore, let after = interrupts(), after >= before {
     interruptRate = Double(after - before) / ((now() - interruptsFrom) / 1000)
 }
+let toneStart = shared.modeStart.pointee
+let restored = restoreRoute()
+if unitLoop { print(restored ? "Record channel 32 is back on its own source." : "") }
 AudioDeviceStop(device, procID)
 if let procID { AudioDeviceDestroyIOProcID(device, procID) }
 
@@ -284,25 +414,28 @@ let offset = (sy - measuredRate * sx) / count
 let wander = points.map { abs(($0.y - y0) - (measuredRate * ($0.x - x0) + offset)) }.max() ?? 0
 let rateError = (measuredRate / rate - 1) * 1e6
 
-// 5. For a pure tone x[n] = 2cos(w)x[n-1] - x[n-2]. A jump in the waveform
-// breaks that at one place; noise does not reach eight times the usual error.
+// 5. The looped sound.
 if let loop {
     let skip = Int(rate * 0.5), total = shared.captured.pointee
-    var errors: [Double] = []
-    errors.reserveCapacity(max(0, total - skip))
-    let k: Double = 2 * cos(toneStep)
-    var peak = 0.0
-    if total > skip + 1000 {
-        for i in (skip + 2)..<total {
-            let a = Double(shared.capture[i]), b = Double(shared.capture[i - 1]), c = Double(shared.capture[i - 2])
-            errors.append(abs(a - k * b + c)); peak = max(peak, abs(a))
+    let sound = total > skip ? (skip..<total).map { Double(shared.capture[$0]) } : []
+    let (jumps, peak) = findJumps(sound)
+    // Digital all the way: find the delay, then compare every sample with the
+    // one that was played.
+    var changed = -1, roundTrip = -1
+    if unitLoop, best.channel == 31, sound.count > 30_000 {
+        func played(_ n: Double) -> Float {
+            let x: Double = (n * toneStep).truncatingRemainder(dividingBy: 2 * Double.pi)
+            return Float(sin(x) * level)
         }
+        let first: Double = shared.captureStart.pointee + Double(skip) - toneStart
+        let same: Double = 3.0 / 8_388_608   // three steps of 24 bits: float and integer rounding
+        for delay in 0..<20_000 {
+            if (0..<64).allSatisfy({ abs(sound[$0] - Double(played(first + Double($0 - delay)))) <= same }) { roundTrip = delay; break }
+        }
+        changed = roundTrip < 0 ? sound.count
+            : sound.indices.reduce(0) { $0 + (abs(sound[$1] - Double(played(first + Double($1 - roundTrip)))) <= same ? 0 : 1) }
     }
-    let usual = percentile(errors.sorted(), 0.5)
-    let limit = max(usual * 12, peak * 0.004)
-    var jumps: [Int] = []
-    for (i, e) in errors.enumerated() where e > limit { if let last = jumps.last, i - last < 32 { continue }; jumps.append(i) }
-    toneAnalysis = ["found": true, "input": loop + 1, "samples": errors.count, "jumps": jumps.count,
+    toneAnalysis = ["changedSamples": changed, "roundTripSamples": roundTrip, "digital": unitLoop, "found": true, "input": loop + 1, "samples": sound.count, "jumps": jumps.count,
                     "missingBuffers": shared.captureHole.pointee, "firstJumps": Array(jumps.prefix(8)),
                     "peakDb": rounded(20 * log10(max(peak, 1e-9)))]
 }
@@ -313,7 +446,7 @@ let result: [String: Any] = [
     "delayMeanMs": rounded(meanLag), "delayMinMs": rounded(lags.first ?? 0), "delayMaxMs": rounded(lags.last ?? 0),
     "ticks": lags.count, "ticksMissed": missed, "ticksDisturbed": disturbed, "meterReads": reads, "meterReadsMidWrite": unreadable,
     "clockErrorPpm": rounded(rateError), "clockWanderSamples": rounded(wander), "overloads": shared.overloads.pointee, "interruptsPerSecond": rounded(interruptRate, 100),
-    "loopback": toneAnalysis,
+    "loopback": toneAnalysis, "inputsReadable": shared.heard.pointee, "routeRestored": restored,
 ]
 let json = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
 try json.write(to: URL(fileURLWithPath: args[1]))

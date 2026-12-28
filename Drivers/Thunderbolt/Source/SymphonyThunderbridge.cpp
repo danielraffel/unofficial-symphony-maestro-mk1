@@ -6687,7 +6687,8 @@ static void ReprogramCardAfterReset(SymphonyThunderbridge_IVars *ivars, uint32_t
     ApplyConverterRouting(ivars, "card reprogrammed after reset", true);
     // Meter DMA registers (buffer retained).
     if (ivars->meterDMAActive) {
-        WriteRegister(dev, mi, kRegMeterTimer, kMeterTimerValue);
+        WriteRegister(dev, mi, kRegMeterTimer,
+                      ivars->isLegacyPCIe2100 ? kMeterTimerPCIeCard : kMeterTimerThunderBridge);
         WriteRegister(dev, mi, kRegMeterHBA, (uint32_t)ivars->meterPhysAddr);
     }
     // Audio DMA registers (buffers retained).
@@ -9227,19 +9228,11 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
     // any FPGA version, so meter DMA runs unconditionally here (this dev unit is FPGA v17).
     ivars->meterDMAActive = false;
     ivars->meterWords = nullptr;
-    // TEMPORARILY DISABLED (2026-07-15) — meter DMA corrupts the audio clock.
-    // The card FPGA meter DMA is TIMER-triggered (~64 Hz, kMeterTimerValue=12800) and
-    // raises the SHARED FPGA interrupt. InterruptOccurred() treats EVERY interrupt as an
-    // audio A2H buffer wrap: it advances zeroTimestampSampleTime by count*kNumSampleFrames
-    // (8192) and clears all IntStatus bits, with NO way to tell a meter IRQ from an audio
-    // wrap. With metering on, ~64 meter IRQs/sec each add 8192 frames to the reported clock,
-    // so CoreAudio derives ~64*8192 ≈ 527 kHz (~11x real 48 kHz). Logic rejects that
-    // ("Sample Rate 5xx,xxx recognized — check conflict") and the meter buffer reads
-    // full-scale garbage. Light CoreAudio clients (Spotify/browser) tolerated it; Logic
-    // hard-validates the clock, so ADAT/Logic broke the moment metering shipped (v48).
-    // Re-enable ONLY after InterruptOccurred distinguishes meter IRQs from audio wraps
-    // (read IntStatus, advance the audio clock only on the A2H-wrap bit), or the meter
-    // trigger is changed to not raise the audio IRQ. See Docs/thunderbolt-learnings.md.
+    // 2026-07-15 (v48): with meter DMA on, InterruptOccurred counted every
+    // interrupt as an audio wrap of 8192 frames, and Core Audio saw a clock about
+    // 11 times too fast; Logic refused the rate. It now reads IntStatus before
+    // clearing it and advances the clock only on the A2H-wrap bit. Any change
+    // to the timer needs Tools/tb-meter-check.sh on hardware: it checks that clock.
     static constexpr bool kMeterDMAEnabled = true;
     if (kMeterDMAEnabled && (!ivars->isLegacyPCIe2100 || ivars->fpgaVersion >= 20)) {
         kern_return_t mret = AllocateDMABuffer(this, ivars->pciDevice, kMeterBufferBytes,
@@ -9253,13 +9246,15 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
                 kIOMemoryMapCacheModeInhibit, 0, 0, 0, 0, &ivars->meterMap);
             if (mret == kIOReturnSuccess) {
                 ivars->meterWords = (uint32_t *)ivars->meterMap->GetAddress();
+                const uint32_t meterTimer =
+                    ivars->isLegacyPCIe2100 ? kMeterTimerPCIeCard : kMeterTimerThunderBridge;
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
-                              kRegMeterTimer, kMeterTimerValue);
+                              kRegMeterTimer, meterTimer);
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
                               kRegMeterHBA, (uint32_t)ivars->meterPhysAddr);
                 ivars->meterDMAActive = true;
                 STLOG("Meter DMA: buffer io=0x%llx timer=%u mapped — ready (FPGA v%u)",
-                      ivars->meterPhysAddr, (uint32_t)kMeterTimerValue, ivars->fpgaVersion);
+                      ivars->meterPhysAddr, meterTimer, ivars->fpgaVersion);
             } else {
                 STERR("Meter DMA: CreateMapping failed 0x%x — metering off", mret);
             }
@@ -10830,8 +10825,8 @@ void IMPL(SymphonyThunderbridge, InterruptOccurred)
 
     // ── METERING FIX — read interrupt status BEFORE clearing it (do NOT remove) ──
     // This read is REQUIRED for the card meter DMA to coexist with audio. Without it, the
-    // blind write-clear below lets the meter interrupt condition re-assert at the ~64 Hz
-    // meter-timer rate; those coalesce into the audio-wrap handler (count≈11), inflating the
+    // blind write-clear below lets the meter interrupt condition re-assert (about 64 a
+    // second were seen); those coalesce into the audio-wrap handler (count≈11), inflating the
     // reported sample clock to ~527 kHz and breaking ADAT/DAWs (Logic rejects the rate).
     // Reading the status first acknowledges the condition so metering runs with the audio
     // clock correct at 48 kHz. Hardware-validated 2026-07-15 (Logic + ADAT + Silent Way,

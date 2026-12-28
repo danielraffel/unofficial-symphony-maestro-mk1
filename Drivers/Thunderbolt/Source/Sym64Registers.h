@@ -19,12 +19,20 @@ static constexpr uint64_t kRegClkCtrl         = 0x14;  // Clock control
 static constexpr uint64_t kRegJam             = 0x18;  // Sample phase jam
 static constexpr uint64_t kRegMeterTimer      = 0x1C;  // Metering timer
 static constexpr uint64_t kRegMeterHBA        = 0x20;  // Meter DMA host base address
-// Meter DMA: 256-word (1 KB) buffer; timer = METER_DMA_FREQUENCY(100 ms) *
-// METER_CLOCK_FREQUENCY(66000/512=128) = 12800 (~100 ms). Requires FPGA >= 20
-// (FIRMWARE_SUPPORTS_METERING). Per word: peak = bits[31:24], over = bit1.
+// Meter DMA: 256-word (1 KB) buffer. The original sets the timer to
+// METER_DMA_FREQUENCY (100 ms, "this is setable") * METER_CLOCK_FREQUENCY
+// (66000/512 = 128) = 12800. Per word: peak = bits[31:24], over = bit1.
+//
+// The card fills one frame while it sends the one before, so a sound shows one
+// to two timer periods late: 108 to 206 ms at 12800, measured on a ThunderBridge
+// with Tools/tb-meter-check.sh (2026-12-28; a frame every 105 ms). dext 171
+// halves the period on the ThunderBridge. The PCIe card keeps the original's
+// value: no one here can measure one. The meter timer raises no interrupt of
+// its own (kRegIntMask enables only the A2H wrap; 5.86 a second measured).
 static constexpr uint32_t kMeterBufferWords   = 256;
 static constexpr uint64_t kMeterBufferBytes   = 1024;
-static constexpr uint32_t kMeterTimerValue    = 12800;
+static constexpr uint32_t kMeterTimerThunderBridge = 6400;   // 50 ms
+static constexpr uint32_t kMeterTimerPCIeCard      = 12800;  // 100 ms, the original's
 static constexpr uint32_t kMeterFPGAMinVersion = 20;
 static constexpr uint32_t kMeterPeakShift     = 24;   // peak magnitude in top 8 bits
 static constexpr uint32_t kMeterOverMask      = 0x2;  // over-level latched flag
