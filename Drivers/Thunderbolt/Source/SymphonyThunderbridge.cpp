@@ -2035,6 +2035,19 @@ static bool ReadVendorRequest(IOPCIDevice *dev, uint8_t memIndex,
                                command, value, outData, outLen, txSequence, pcieOrder);
 }
 
+// A slot's card type (0xA1), asked up to three times: what is recorded and
+// which strips play follow from it (dext 172).
+static bool ReadBoardType(IOPCIDevice *dev, uint8_t memIndex, uint8_t xlinkAddr, uint32_t slot,
+                          uint8_t *type, uint8_t &txSequence, bool pcieOrder)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        *type = kSIOOptionBoard_None;
+        if (ReadVendorRequest(dev, memIndex, xlinkAddr, kSIOCmd_OptionBoardType, slot, type, 1,
+                              txSequence, pcieOrder)) return true;
+    }
+    return false;
+}
+
 // ── Sample Rate Change ──────────────────────────────────────────────────────
 // Maps a CoreAudio sample rate (double) to an XLink rate code.
 // Returns 0xFF if the rate is unsupported.
@@ -2701,6 +2714,19 @@ static void LatchChannelOrder(SymphonyThunderbridge_IVars *ivars, uint32_t unit,
 {
     if (__atomic_exchange_n(&ivars->channelOrderLatch[unit & 1], word, __ATOMIC_ACQ_REL) != word)
         __atomic_add_fetch(&ivars->channelOrderGeneration, 1u, __ATOMIC_ACQ_REL);
+}
+
+// A slot of unit A that did not answer a later read still holds the card its
+// tables were built for. Were it unknown, the app would write no mixer, and
+// strips waiting for one would stay silent, until the next recovery.
+static bool LatchedBoardType(SymphonyThunderbridge_IVars *ivars, uint32_t slot, uint8_t *type)
+{
+    uint8_t last[2];
+    bool known[2];
+    LatchedChannelOrder(ivars, 0, last, known);
+    if (ivars->convPort1 || !known[slot & 1]) return false;
+    *type = last[slot & 1];
+    return true;
 }
 
 static void RecomputeCardMixer(SymphonyThunderbridge_IVars *iv,
@@ -4020,16 +4046,10 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         {
             const char* result[2] = { "skipped", "skipped" };
             for (uint32_t b = 0; b < 2; b++) {
-                // dext 172: asked up to three times; see 19b-1 for a card
-                // that still does not answer.
+                // See 19b-1 for a card that does not answer.
                 uint8_t bt = kSIOOptionBoard_None;
-                bool typeOK = false;
-                for (int attempt = 0; attempt < 3 && !typeOK; attempt++) {
-                    bt = kSIOOptionBoard_None;
-                    typeOK = ReadVendorRequest(ivars->pciDevice, ivars->barMemoryIndex,
-                                               symphonyAddr, kSIOCmd_OptionBoardType,
-                                               b, &bt, 1, txSeq, ivars->isLegacyPCIe2100);
-                }
+                const bool typeOK = ReadBoardType(ivars->pciDevice, ivars->barMemoryIndex, symphonyAddr,
+                                                  b, &bt, txSeq, ivars->isLegacyPCIe2100);
                 slotType[b] = bt;
                 slotTypeOK[b] = typeOK;
                 if (!BootSendsOpticalFormat(typeOK, bt)) {
@@ -6169,6 +6189,11 @@ static bool EnablePort2Audio(SymphonyThunderbridge_IVars *ivars)
     }
     WriteRegister(dev, mi, kRegIntStatus, 0xFFFFFFFF);
     Port2SetCardMode(ivars, 64);
+    // Unit B's strips are written only at 64 channels, so the ones its set-up
+    // has just silenced (MixerInputHeld) still have their earlier levels.
+    if (ivars->port2UnitCount > 0 && Port2UnitIsSymphony(ivars->port2Unit[0]))
+        for (uint16_t mixerID = 1; mixerID <= 2; mixerID++)
+            if (ivars->mixerStateValid[mixerID - 1]) RecomputeCardMixer(ivars, dev, mi, mixerID);
     UpdateStatusLEDs(ivars, true, ivars->port2ClockingProblem);
     Port2StartBothEngines(ivars);
     Port2AudioNote(ivars, 0, kSymphonyPort2ReasonNone);
@@ -6965,6 +6990,7 @@ static void RunLinkRecoveryOnQueue(SymphonyThunderbridge_IVars *ivars, SymphonyT
                                          ivars->symphonyAddr, kSIOCmd_OptionBoardType,
                                          b, &bt, 1, ivars->runtimeTxSeq,
         ivars->isLegacyPCIe2100);
+            if (!okb) okb = LatchedBoardType(ivars, b, &bt);
             ivars->optionBoardType[b]     = okb ? bt : 0;
             ivars->optionBoardTypeValid[b] = okb;
         }
@@ -10141,6 +10167,7 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
                                         /*nValue=board*/ b, &bt, /*wLength*/1,
                                         ivars->runtimeTxSeq,
         ivars->isLegacyPCIe2100);
+            if (!ok) ok = LatchedBoardType(ivars, b, &bt);
             ivars->optionBoardType[b]      = ok ? bt : 0;
             ivars->optionBoardTypeValid[b]  = ok;
             if (!ok || !BoardHasOpticalFormat(bt)) {

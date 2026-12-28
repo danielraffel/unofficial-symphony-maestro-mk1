@@ -729,6 +729,34 @@ struct CardOutputTableGuardTests {
         #expect(state.restoreStatusNote == nil)
     }
 
+    @Test("a refused input route is written again, and then both mixers, so no strip stays silent")
+    func refusedInputRoute() async {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let (state, tb, driver) = makeState(identity: 0xF2C0_0017, mixer1ToLine12: true)
+        // Saved before the mixers are written: they do not differ from the saved
+        // routes afterwards, so only the refusal can make them owed.
+        state.peripheralRoutingCache(direction: "input").save([0: 1])
+        state.thunderboltInputRoutingWritten = true
+        await settle(state, tb)
+        await drain(state)
+        #expect(!tb.cardMixers.needsRestore)
+        // The page sent pair 1 from column 1 again; its left half landed, its right was refused.
+        state.thunderboltInputRouteFailed()
+        #expect(state.inputRoutingReplayNeeded && !state.thunderboltInputRoutingWritten)
+        let mark = driver.sent.count
+        state.inputRoutingReplayNeeded = false   // as the health loop does
+        await state.syncInputRoutingToHardware()
+        await drain(state)
+        #expect(!tb.cardMixers.needsRestore)
+        let sent = Array(driver.sent[mark...])
+        let route = sent.lastIndex { $0.command == SymphonyIOCommand.audioRouting.rawValue }
+        #expect(route != nil && state.thunderboltInputRoutingWritten)
+        for mixer in 1...2 {
+            #expect(sent[(route ?? 0)...].contains { $0.command == 0xB3 && $0.value >> 16 == UInt32(mixer) }, "mixer \(mixer)")
+        }
+    }
+
     // MARK: Owed work, and the cases that cannot proceed
 
     @Test("owed work is never dropped: after many interrupted attempts the restore still completes")

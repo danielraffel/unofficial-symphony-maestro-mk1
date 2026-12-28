@@ -247,10 +247,12 @@ struct InputRoutingView: View {
                             userChosenRows.formUnion(preset.keys)
                             persistChosenRows()
                             Task {
+                                var allWritten = true
                                 for (row, col) in preset.sorted(by: { $0.key < $1.key }) {
-                                    await writeRoute(row: row, col: col, notifyMixer: false)
+                                    if await !writeRoute(row: row, col: col, notifyMixer: false) { allWritten = false }
                                 }
-                                if appState.transportType == .thunderbolt {
+                                // With a refused one the mixers follow its retry.
+                                if allWritten, appState.transportType == .thunderbolt {
                                     appState.thunderboltInputRoutingDidChange()
                                 }
                             }
@@ -452,15 +454,16 @@ struct InputRoutingView: View {
     ///
     /// Evidence: `og_source/maestrolink/Software/SymphonyIO/SymphonyIORouting.h`
     /// Evidence: `og_source/maestrolink/Software/SymphonyIOUSBAudioRoutingController.cpp`
-    private func writeRoute(row: Int, col: Int, notifyMixer: Bool = true) async {
-        guard !isLoadingRoutes, canWrite, let device else { return }
+    @discardableResult
+    private func writeRoute(row: Int, col: Int, notifyMixer: Bool = true) async -> Bool {
+        guard !isLoadingRoutes, canWrite, let device else { return false }
         let board1 = self.board1
         let board2 = self.board2
 
         guard row >= 0, row < pairCount, col >= 0, col < columns.count else {
             print("[Maestro] InputRouting: col \(col) out of range for board types \(board1)/\(board2)")
             errorMessage = "Invalid routing column"
-            return
+            return true   // nothing to send, now or later
         }
         let srcLeft = columns[col].routingByte
 
@@ -484,8 +487,11 @@ struct InputRoutingView: View {
                 appState.thunderboltInputRoutingDidChange()
             }
             print("[Maestro] InputRouting: wrote row \(row) → col \(col) (dest \(destLeft), src \(srcLeft))")
+            return true
         } catch {
             errorMessage = "Error: \(error.localizedDescription)"
+            appState.thunderboltInputRouteFailed()
+            return false
         }
     }
 
@@ -615,8 +621,10 @@ struct InputRoutingView: View {
             errorMessage = "\(failures) of \(routeList.count) routes failed to write"
             return
         }
-        // A partial B reset must not discard the choices needed for retry.
-        if unit == .b && failures > 0 {
+        // A partial reset must not discard the choices needed for retry; over
+        // ThunderBridge the saved routes go back on, and the mixers with them.
+        if failures > 0, unit == .b || appState.transportType == .thunderbolt {
+            appState.thunderboltInputRouteFailed()
             errorMessage = "\(failures) of \(routeList.count) routes failed to write"
             return
         }

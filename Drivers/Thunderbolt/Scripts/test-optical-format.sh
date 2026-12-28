@@ -107,8 +107,8 @@ assert '#include "SymphonyOptionBoard.h"' in src
 assert 'static constexpr bool BoardHasOpticalFormat' not in src
 boot = src[src.index("19b-0c. Set optical format"):src.index("19b-1. Playback routing")]
 assert "BootSendsOpticalFormat(typeOK, bt)" in boot
-assert "kSIOCmd_OptionBoardType" in boot
-assert boot.index("kSIOCmd_OptionBoardType") < boot.index("kSIOCmd_OpticalFormat")
+assert "ReadBoardType(" in boot
+assert boot.index("ReadBoardType(") < boot.index("kSIOCmd_OpticalFormat")
 assert "!BoardHasOpticalFormat(bt)" in src
 PY
 echo "OpticalFormat trace: PASS"

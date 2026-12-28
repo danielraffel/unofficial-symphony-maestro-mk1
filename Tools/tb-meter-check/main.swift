@@ -182,8 +182,10 @@ var routesToRestore: [UInt32: UInt8] = [:]
     routeLock.lock(); defer { routeLock.unlock() }
     guard !routesToRestore.isEmpty else { return true }
     for _ in 0..<3 {
+        // As Maestro writes it, so that the driver's names and MicPre controls
+        // follow too: from driver 172 on, 192 + n is entry n.
         for (entry, source) in routesToRestore where readRoute(entry) != source {
-            _ = writeRoute(source, entry: entry)
+            _ = writeRoute(source, entry: build >= 172 ? pageBase + entry : entry)
         }
         if routesToRestore.allSatisfy({ readRoute($0.key) == $0.value }) {
             routesToRestore = [:]

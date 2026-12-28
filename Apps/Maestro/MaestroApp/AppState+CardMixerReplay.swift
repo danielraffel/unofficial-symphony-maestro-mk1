@@ -229,6 +229,17 @@ extension AppState {
         thunderboltCaptureTableDidChange()
     }
 
+    /// An input route was refused, so the unit and the saved routes differ and
+    /// a strip may be silent in the driver. The health loop writes the saved
+    /// routes again and then, since the table was not known, both mixers.
+    @MainActor
+    func thunderboltInputRouteFailed() {
+        guard device is ThunderboltDeviceConnection else { return }
+        thunderboltInputRoutingWritten = false
+        invalidateThunderboltInputMeterMap()
+        if usesTwoUnitReplay { twoUnitReplayNeeded = true } else { inputRoutingReplayNeeded = true }
+    }
+
     /// What arrives on the card's receive slots has changed (an Input
     /// Routing write, the connect-time replay landing or failing), so each
     /// Mixer strip's card input may have moved. The mixers are written again

@@ -802,7 +802,7 @@ assert "Scope::Output" in out and "Scope::Input" not in out
 # SymphonyCaptureSource / SymphonyPlaybackSource (analog first, dext 150), and
 # the tracked sources follow the table actually sent.
 link = src[src.index("static bool ConfigureSymphonyLink"):src.index("// ── Status LED: link OK")]
-read = link.index("kSIOCmd_OptionBoardType")
+read = link.index("ReadBoardType(")
 play = link.index("19b-1. Playback routing")
 cap = link.index("19b-2. Capture")
 assert read < play < cap

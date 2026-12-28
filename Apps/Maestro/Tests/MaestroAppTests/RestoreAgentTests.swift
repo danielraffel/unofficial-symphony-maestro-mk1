@@ -1,3 +1,4 @@
+import Synchronization
 import CoreAudio
 import Foundation
 import Testing
@@ -462,6 +463,33 @@ struct RestoreAgentTests {
                 "the input routing was written")
         #expect(driver.timingHealthReadCount == 0, "no round trip over XLink while the unit was off")
         #expect(count(agent, .fresh) == 1)
+        await stop(run)
+    }
+
+    @Test("a route refused during a recovery is tried again: with Maestro closed nothing else would open its strip")
+    func recoveryRetriesARefusedInputRoute() async throws {
+        let restore = restoringDefaults()
+        defer { restore() }
+        let url = try scratchLock()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        saveState(AppState())
+        let driver = FakeThunderboltDriver()
+        let agent = makeAgent(driver, lock: url)
+        let run = Task { await agent.run() }
+        #expect(await until { agent.phase == .ownerIdle })
+        driver.linkUp = false
+        #expect(await until { agent.phase == .unitOff })
+        let mark = driver.sent.count
+        let refusals = Mutex(0)
+        driver.shouldFail = { command in
+            guard command.command == SymphonyIOCommand.audioRouting.rawValue else { return false }
+            return refusals.withLock { $0 += 1; return $0 <= 3 }
+        }
+        driver.simulateLinkRecovery()
+        driver.linkUp = true
+        #expect(await until { agent.phase == .ownerIdle && agent.history.contains(.recovery) })
+        let routes = driver.sent[mark...].filter { $0.command == SymphonyIOCommand.audioRouting.rawValue }
+        #expect(refusals.withLock { $0 } > 3 && !routes.isEmpty, "the refused routes were not sent again")
         await stop(run)
     }
 

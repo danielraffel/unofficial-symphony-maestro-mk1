@@ -7782,6 +7782,23 @@ static void RunRecordRoutingChecks()
         Select(rb, 1, "record routing: unit B again");
         HostPump();
         CHECK(rb.drv->SendVendorCommand(0x31, 0, edit, 2, 1) == kIOReturnSuccess, "%s: unit B's route after its return", name);
+        // Channel 5's strip is open and set for input 41. 32 and back to 64: unit
+        // B has its own table again, so the strip is off before audio starts.
+        {
+            const uint32_t strip = (1u << 16) | (32 + 4);
+            const uint8_t level = 48, pan = 64, on = 0;
+            rb.drv->SendVendorCommand(0xB0, strip, &level, 1); rb.drv->SendVendorCommand(0xB1, strip, &pan, 1);
+            rb.drv->SendVendorCommand(0xB3, strip, &on, 1);
+            auto coef = [&] { return rb.card.reg[MixerCoefOffset(0, 36)] | rb.card.reg[MixerCoefOffset(1, 36)]; };
+            CHECK(coef() != 0, "%s: unit B's strip does not play", name);
+            Select(rb, 0, "record routing: back to 32 with a strip open");
+            Select(rb, 1, "record routing: 64 with unit B on its own table");
+            HostPump();
+            CHECK(rb.card.port[1].recorded(4) != 41 && coef() == 0,
+                  "%s: unit B's strip plays input %u, it was set for 41", name, rb.card.port[1].recorded(4));
+            CHECK(rb.drv->SendVendorCommand(0x31, 0, edit, 2, 1) == kIOReturnSuccess && coef() != 0,
+                  "%s: unit B's strip stays off with its input back", name);
+        }
         uint8_t v = 0;
         CHECK(rb.drv->ReadVendorCommand(0x31, 192 + 4, &v, 1, 1) == kIOReturnSuccess && v == 41,
               "%s: unit B reads %u back", name, v);
@@ -7894,13 +7911,15 @@ static void RunChannelOrderChecks()
           NameNow(r.card, "out", 9).c_str(), NameNow(r.card, "out", 17).c_str());
     uint32_t generation = sel.generation;
 
-    // The reverse: the recovery's 19b reads answer, its later read of slot 2 does not.
+    // The reverse: the recovery's 19b reads answer, its later read of slot 2
+    // does not. The app still sees the card the tables were built for.
     PowerCycleUnitA(r, { -2, -2, -2, -1 });
     r.drv->ReadBoardTypes(fitted, fittedValid);
     sel = ChannelOrder(r);
     CHECK(r.card.port[0].boardTypeScript.empty() && BoardTypeReads(r.card.port[0]) == 4,
           "%s: the recovery made %zu 0xA1 reads", name, BoardTypeReads(r.card.port[0]));
-    CHECK(fittedValid[0] && !fittedValid[1], "%s: the recovery's own read of slot 2 answered", name);
+    CHECK(fittedValid[0] && fittedValid[1] && fitted[1] == kSIOOptionBoard_Optical,
+          "%s: slot 2 is unknown to the app after a missed read", name);
     CHECK(sel.unit[0].order == kSymphonyChannelOrderAnalogFirst && sel.unit[0].boardKnown[1] == 1 &&
           sel.unit[0].boardType[1] == kSIOOptionBoard_Optical && sel.generation == generation + 1,
           "%s: recovery with both 19b reads: order %u, generation %u (was %u)", name, sel.unit[0].order,

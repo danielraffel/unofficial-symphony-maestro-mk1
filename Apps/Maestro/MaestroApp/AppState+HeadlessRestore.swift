@@ -481,29 +481,36 @@ extension AppState {
     func headlessReplayInputRouting(_ tb: ThunderboltDeviceConnection) async {
         headlessInputRoutingWritten = false
         guard connectedUnit == nil else { return }
-        await refreshThunderboltChannelOrder(tb)
-        if let reason = thunderboltChannelOrderUnknownReason {
-            Self.restoreNote("input routing not written: \(reason)")
-            return
-        }
-        let cache = peripheralRoutingCache(direction: "input")
-        let writes = InputRoutingReplay.writes(
-            saved: cache.load() ?? [:], columns: cardLayout.inputRoutingColumns,
-            pairCount: tb.identifier.mode.channelCount / 2)
-        var written = 0
-        for write in writes {
-            guard device === tb else { return }
-            do {
-                try await tb.setProperty(
-                    PropertyAddress(selector: .routing, scope: .input, element: UInt32(write.destination)),
-                    value: .uint32(UInt32(write.source)))
-                written += 1
-            } catch {
-                print("[Maestro] restore agent: input route \(write.destination) refused: \(error)")
+        // The driver keeps a strip silent until its input is back, and with
+        // Maestro closed nothing else brings it: a refused route is tried again.
+        for attempt in 0..<6 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+            guard device === tb, !headlessWriteStop.isStopped else { return }
+            await refreshThunderboltChannelOrder(tb)
+            if let reason = thunderboltChannelOrderUnknownReason {
+                Self.restoreNote("input routing not written: \(reason)")
+                continue
             }
+            let writes = InputRoutingReplay.writes(
+                saved: peripheralRoutingCache(direction: "input").load() ?? [:],
+                columns: cardLayout.inputRoutingColumns, pairCount: tb.identifier.mode.channelCount / 2)
+            var written = 0
+            for write in writes {
+                guard device === tb, !headlessWriteStop.isStopped else { return }
+                do {
+                    try await tb.setProperty(
+                        PropertyAddress(selector: .routing, scope: .input, element: UInt32(write.destination)),
+                        value: .uint32(UInt32(write.source)))
+                    written += 1
+                } catch {
+                    print("[Maestro] restore agent: input route \(write.destination) refused: \(error)")
+                }
+            }
+            Self.restoreNote("input routing: wrote \(written) of \(writes.count)")
+            headlessInputRoutingWritten = device === tb && written == writes.count
+            if headlessInputRoutingWritten { break }
         }
-        Self.restoreNote("input routing: wrote \(written) of \(writes.count)")
-        headlessInputRoutingWritten = device === tb && written == writes.count
+        guard device === tb else { return }
         await replaySymphonyCardInputs()
     }
 
