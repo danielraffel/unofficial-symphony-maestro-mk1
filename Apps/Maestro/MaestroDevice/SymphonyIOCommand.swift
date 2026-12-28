@@ -250,7 +250,7 @@ public enum SymphonyIORoutingAddress {
     /// As a record destination this is Maestro's own name for "host record
     /// channel n" on every transport. Only the USB firmware records from these
     /// entries; over ThunderBridge and PCIe the unit records from entries 0-31,
-    /// and the driver (build 172 and later, `SymphonyUnitRoutingDest`) turns
+    /// and the driver (build 173 and later, `SymphonyUnitRoutingDest`) turns
     /// 192 + n into entry n for writes and reads alike. The unit stores and
     /// reads back entries that do nothing, so a value read back never proves a
     /// route: `Tools/tb-meter-check.sh` listens to what is recorded.

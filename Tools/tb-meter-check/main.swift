@@ -148,7 +148,7 @@ if let words = read(6, words: 2) { build = words[1] }
 /// XLink is source n, and entry n (0-31) is what the unit sends to the card for
 /// host record channel n. The loopback writes that entry directly, so it works
 /// on every driver. Maestro writes record channel n as 192 + n, which driver
-/// 172 and later turn into entry n; the Input Routing check goes that way.
+/// 173 and later turn into entry n; the Input Routing check goes that way.
 let recordRoute: UInt32 = 31
 let pageBase: UInt32 = 192
 /// Beside the app, not in it: a file inside stops the next run being signed.
@@ -175,7 +175,7 @@ func writeRoute(_ source: UInt8, entry: UInt32 = recordRoute) -> Bool {
 }
 let routeLock = NSLock()
 /// Every entry this run may change, as found: 0-31, which are what is recorded,
-/// and, for drivers before 172, 192-223, which those write.
+/// and, for drivers before 173, 192-223, which those write.
 var routesToRestore: [UInt32: UInt8] = [:]
 /// True when the routes are as they were found.
 @discardableResult func restoreRoute() -> Bool {
@@ -183,9 +183,9 @@ var routesToRestore: [UInt32: UInt8] = [:]
     guard !routesToRestore.isEmpty else { return true }
     for _ in 0..<3 {
         // As Maestro writes it, so that the driver's names and MicPre controls
-        // follow too: from driver 172 on, 192 + n is entry n.
+        // follow too: from driver 173 on, 192 + n is entry n.
         for (entry, source) in routesToRestore where readRoute(entry) != source {
-            _ = writeRoute(source, entry: build >= 172 ? pageBase + entry : entry)
+            _ = writeRoute(source, entry: build >= 173 ? pageBase + entry : entry)
         }
         if routesToRestore.allSatisfy({ readRoute($0.key) == $0.value }) {
             routesToRestore = [:]
@@ -199,8 +199,8 @@ var routesToRestore: [UInt32: UInt8] = [:]
 }
 func saveRoutes() -> Bool {
     var found: [UInt32: UInt8] = [:]
-    // From driver 172 on, 192 + n is entry n itself.
-    for entry in Array(0..<UInt32(32)) + (build >= 172 ? [] : Array(pageBase..<pageBase + 32)) {
+    // From driver 173 on, 192 + n is entry n itself.
+    for entry in Array(0..<UInt32(32)) + (build >= 173 ? [] : Array(pageBase..<pageBase + 32)) {
         guard let source = readRoute(entry) ?? readRoute(entry) else { return false }
         found[entry] = source
     }
@@ -213,7 +213,7 @@ if let note = try? Data(contentsOf: routeNote), let found = try? JSONDecoder().d
     let written = (try? FileManager.default.attributesOfItem(atPath: routeNote.path)[.modificationDate]) as? Date
     // An old note may undo routing chosen since, or belong to another unit.
     if let written, -written.timeIntervalSinceNow < 3600 {
-        routesToRestore = found.filter { $0.key < 32 || build < 172 }
+        routesToRestore = found.filter { $0.key < 32 || build < 173 }
         guard restoreRoute() else { print("Nothing was tested."); exit(1) }
         print("Put back the routes an interrupted run left.")
     } else {

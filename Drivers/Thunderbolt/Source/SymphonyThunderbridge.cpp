@@ -2036,7 +2036,7 @@ static bool ReadVendorRequest(IOPCIDevice *dev, uint8_t memIndex,
 }
 
 // A slot's card type (0xA1), asked up to three times: what is recorded and
-// which strips play follow from it (dext 172).
+// which strips play follow from it (dext 173).
 static bool ReadBoardType(IOPCIDevice *dev, uint8_t memIndex, uint8_t xlinkAddr, uint32_t slot,
                           uint8_t *type, uint8_t &txSequence, bool pcieOrder)
 {
@@ -4096,7 +4096,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
         }
 
         if (EndpointFoundGone(ivars)) return false;   // review 2
-        // dext 172: a card that did not answer now is still the one this driver
+        // dext 173: a card that did not answer now is still the one this driver
         // last built the tables for. Without this a recovery in which a read
         // is missed would move the unit to the card by card order, and with it
         // what every channel records, until the next recovery.
@@ -4158,7 +4158,7 @@ static bool ConfigureSymphonyLink(SymphonyThunderbridge_IVars *ivars, double rat
 
         if (EndpointFoundGone(ivars)) return false;   // review 2
         // ── 19b-2. Capture: board inputs → record channels 1-32, analog first ──
-        // dext 172: into the unit's entries 0-31, which are what it sends over
+        // dext 173: into the unit's entries 0-31, which are what it sends over
         // this link. Up to build 171 these went to 192-223, which only USB
         // uses, so this table did nothing (SymphonyUnitRoutingDest). It is
         // the firmware's own default for every pair of cards
@@ -12387,7 +12387,7 @@ static void WriteMixerCoefPair(IOPCIDevice *dev, uint8_t mi,
     WriteRegister(dev, mi, offR, cR);
 }
 
-// ── A strip plays only the input it was set for (dext 172) ───────────────────
+// ── A strip plays only the input it was set for (dext 173) ───────────────────
 // The card's mixers take what arrives on a channel, whichever input that is. A
 // strip's level and mute were chosen for one input; when the unit's routing puts
 // another there, they are the wrong ones, and a muted microphone would play in
@@ -13028,7 +13028,7 @@ kern_return_t SymphonyThunderbridge::SendVendorCommand(
             ivars->unitAClockKnown = true;
             sendPayload = clockCopy;
         }
-        // dext 172: the unit is told the entries this link uses. The names
+        // dext 173: the unit is told the entries this link uses. The names
         // below still go by the caller's payload.
         uint8_t routeCopy[64];
         if (command == kSIOCmd_AudioRouting && payload && payloadLen > 0) {
@@ -13474,7 +13474,7 @@ kern_return_t SymphonyThunderbridge::ReadVendorCommand(
             return;
         }
         uint8_t &seq = port ? ivars->runtimeTxSeq2 : ivars->runtimeTxSeq;
-        // dext 172: a route is read from the entry this link uses, so what
+        // dext 173: a route is read from the entry this link uses, so what
         // Maestro shows is what is recorded.
         const uint32_t unitValue = command == kSIOCmd_AudioRouting && value <= 0xFF
             ? SymphonyUnitRoutingDest((uint8_t)value) : value;

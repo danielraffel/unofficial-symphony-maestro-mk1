@@ -505,7 +505,7 @@ int main(int argc, char **argv) {
     const uint8_t odd[] = { 0xC3 };                       // a lone byte is not a pair
     assert(!SymphonyNoteInputRoutes(sources, odd, sizeof(odd)));
 
-    // dext 172: record channel n is the unit's entry n on this link. Maestro's
+    // dext 173: record channel n is the unit's entry n on this link. Maestro's
     // 192 + n becomes n; every other destination stays, and so do the sources.
     for (unsigned d = 0; d < 256; d++)
         assert(SymphonyUnitRoutingDest((uint8_t)d) == (d >= 192 && d < 224 ? d - 192 : d));
@@ -815,7 +815,7 @@ capture = link[cap:link.index("19b-3. (dext 142) No mixer strip")]
 assert "SymphonyCaptureSource(slotType, slotTypeOK, host)" in capture
 # With a card never read nothing is sent: the unit keeps its own order.
 assert "for (int half = 0; half < 2 && orderKnown; half++)" in capture and "for (int n = 0; n < 16; n++)" in capture
-# dext 172: the unit's entries 0-31, never the USB ones, and no way round the
+# dext 173: the unit's entries 0-31, never the USB ones, and no way round the
 # translation: nothing else in the driver may build a 192+ destination, and the
 # firmware's routing reset, which would wipe the table, is never sent.
 assert "(uint8_t)(kSIODest_XLinkCh0 + host)" in capture

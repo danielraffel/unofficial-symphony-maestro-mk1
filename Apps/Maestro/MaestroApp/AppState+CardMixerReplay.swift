@@ -220,7 +220,7 @@ extension AppState {
     /// Input routing changes the receive slots under the card mixer. Rebuild
     /// both mixers immediately after a successful route write; the rewrite also
     /// mutes and unsolos every input left without a strip. Until it lands the
-    /// driver keeps each strip whose input changed silent (dext 172).
+    /// driver keeps each strip whose input changed silent (dext 173).
     @MainActor
     func thunderboltInputRoutingDidChange() {
         thunderboltInputRoutingWritten = true

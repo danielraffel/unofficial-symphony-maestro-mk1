@@ -276,7 +276,7 @@ struct Port {
     // the driver's send fails there, and the unit drops the partial frame.
     std::vector<std::vector<uint8_t>> routingWrites;
     std::function<void()> onRouting;   // called as a 0x31 arrives, before it is applied
-    // dext 172: the Symphony's one flat routing table, destination -> source,
+    // dext 173: the Symphony's one flat routing table, destination -> source,
     // as its firmware keeps it (SymphonyIOMainFPGAHelper::setChannelRoute /
     // getChannelRoute). What the Mac RECORDS on channel n over ThunderBridge or
     // PCIe is entry n (0-31) and nothing else. Entries 192-223 feed USB only:
@@ -7647,7 +7647,7 @@ static void PowerCycleUnitA(Run &r, std::deque<int> script, uint8_t failCmd = 0,
     HostPump();
 }
 
-// ── What the Mac records (dext 172) ──────────────────────────────────────────
+// ── What the Mac records (dext 173) ──────────────────────────────────────────
 // Over ThunderBridge and PCIe the unit sends entries 0-31. Until build 171 the
 // driver and the app wrote 192-223, which only USB uses: every write was
 // accepted and read back, and no recording ever changed. These checks look only
@@ -7878,7 +7878,7 @@ static void RunChannelOrderChecks()
     o.slotType[0] = kSIOOptionBoard_Optical; o.slotType[1] = kSIOOptionBoard_Optical;
     // Step 19b reads slot 1, then slot 2's read goes unanswered; Start's own
     // reads afterwards answer both.
-    // dext 172: 19b asks up to three times, so it is unread only after three.
+    // dext 173: 19b asks up to three times, so it is unread only after three.
     o.boardTypeScript = { -2, -1, -1, -1 };
     Run r;
     RunScenario(o, r);

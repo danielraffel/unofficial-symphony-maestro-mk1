@@ -164,7 +164,7 @@ static constexpr uint8_t kSymphonyRoutingSourceNone     = 236;
 static constexpr uint8_t kSymphonyRoutingDestP2P0       = 0xC0;
 static constexpr uint8_t kSymphonyRoutingDestXLink0     = 0x00;   // XLink TX 0: what the unit sends the card
 
-// ── Which entry of the unit's table a record channel is (dext 172) ───────────
+// ── Which entry of the unit's table a record channel is (dext 173) ───────────
 // The unit keeps one flat table, destination -> source. Over ThunderBridge and
 // PCIe it sends the Mac entries 0-31 (XLink TX), and only those; entries
 // 192-223 (P2P) are what it sends over USB. Nothing copies one to the other
