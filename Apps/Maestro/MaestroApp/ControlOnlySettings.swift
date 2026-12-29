@@ -609,11 +609,19 @@ extension AppState {
                 && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         guard current() else { return }
-        let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
+        // One request, as the original. In Pro Tools HD mode it took the clock
+        // from 0x28 alone (SymphonyIO.cpp:6459-6471) and never sent 0x51, whose
+        // answer 0x28 already carries. Sending 0x51 every ten seconds as well
+        // ended with the unit answering nothing until it was switched off and on
+        // (one Symphony with no Avid card, three runs, 2026-12-29).
+        var rate: Data?
         var updates: SymphonyIOParameterUpdates?
-        if current(), unit.supportsHDClockStatus,
-           let bytes = try? await unit.read(SymphonyIOParameterUpdates.readRequest) {
-            updates = SymphonyIOParameterUpdates(data: bytes)
+        if unit.supportsHDClockStatus {
+            if let bytes = try? await unit.read(SymphonyIOParameterUpdates.readRequest) {
+                updates = SymphonyIOParameterUpdates(data: bytes)
+            }
+        } else {
+            rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
         }
         if current() { session.clock = ControlOnlyClock(rate, mode: unit.identifier.mode, updates: updates) }
     }
@@ -804,8 +812,10 @@ extension AppState {
 
     private func controlDetails(_ unit: ControlOnlyConnection, session: ControlOnlySession) -> [String] {
         var lines: [String] = []
-        let bytes = session.clock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
-        lines.append("0x51: \(bytes ?? "not read")")
+        if !unit.supportsHDClockStatus {   // otherwise never asked for
+            let bytes = session.clock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
+            lines.append("0x51: \(bytes ?? "not read")")
+        }
         if unit.identifier.mode == .proToolsHD {
             let packet = session.clock?.updates.map { "source \($0.clockSource), external lock \($0.externalClockLocked ? 1 : 0), measured \($0.measuredSampleRate) Hz" }
             lines.append("0x28: \(packet ?? "not read")")

@@ -406,6 +406,18 @@ struct DeviceSettingsView: View {
         }
     }
 
+    /// A section with no rows would leave its heading on its own: a unit that
+    /// has not answered yet, or has stopped answering, has no settings to show.
+    static func showsClock(_ page: ControlOnlyPage?) -> Bool {
+        guard let page else { return true }
+        return page.session.clock?.measuredRate != nil || page.settings[.loopSync] != nil
+    }
+
+    static func showsFrontPanel(_ page: ControlOnlyPage?) -> Bool {
+        guard let page else { return true }
+        return [ControlOnlyKey.bank(1), .bank(2), .peakHold, .overHold].contains { page.settings[$0] != nil }
+    }
+
     private func settingsForm(_ page: ControlOnlyPage?) -> some View {
         Form {
             if page != nil { Text(appState.controlOnlySettingsCaption).font(.caption) }
@@ -415,11 +427,11 @@ struct DeviceSettingsView: View {
                 OriginalApogeeDriversWarning(finding: found, conflict: appState.apogeeDriverConflict)
                     .unredacted()
             }
-            clockSection(page)
+            if Self.showsClock(page) { clockSection(page) }
             connectionSection
             vbusSection
             if showsVolumeKeys || reservesVolumeKeys { volumeKeysSection }
-            frontPanelSection(page)
+            if Self.showsFrontPanel(page) { frontPanelSection(page) }
             cardsSection(page)
             if page == nil {
                 namingSection

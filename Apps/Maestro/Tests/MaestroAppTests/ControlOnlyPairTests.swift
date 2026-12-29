@@ -193,7 +193,7 @@ private enum Acting { @TaskLocal static var unit: Int? }
         let reply = try bus.units[i].read(op, value: wValue, index: wIndex, length: dataLength)
         for _ in 0..<bus.delay() { await Task.yield() }
         await bus.pause(i, op, write: false)
-        if op == 0xde {
+        if op == 0xde, reply.status == 0 {
             return XPCPropertyReply(status: 0, data: Data(reply.data.prefix(2)) + Data(bus.holdBytes[i]))
         }
         return reply
@@ -954,6 +954,31 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
 }
 
 extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func pairFollowsTheSingleUnitFixes() async throws {
+        let bus = PairBus()
+        let s = await bus.start()
+        s.usbMeterWindowVisible = { true }
+        let pages = NavigationArea.visible(forControlOnly: true)
+        s.selectedArea = pages[0]
+        for area in pages {
+            #expect(s.selectedArea == area)
+            bus.time += 10
+            await s.pollControlOnlyPresence(); await bus.settle(s)
+            #expect(SidebarFocus.moveSelection(in: s, down: true))
+        }
+        for index in 0...1 {
+            #expect(bus.units[index].readOps.contains(0x28))
+            #expect(!bus.units[index].events.contains(.get(Transfer(0x51, [5]))))
+        }
+        bus.units[1].failReads = true
+        let second = try page(s, 1)
+        await s.refreshControlOnlySettings(second.unit, session: second.session)
+        await s.refreshControlOnlyFrontPanel(second.unit, session: second.session)
+        let first = try page(s, 0), silent = try page(s, 1)
+        #expect(DeviceSettingsView.showsClock(first) && DeviceSettingsView.showsFrontPanel(first))
+        #expect(!DeviceSettingsView.showsClock(silent) && !DeviceSettingsView.showsFrontPanel(silent))
+    }
+
     @Test func diagnosticsKeepCapturedNumbers() async throws {
         let bus = PairBus()
         bus.ready[0] = false
@@ -973,7 +998,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         let report = try #require(s.controlOnlyDiagnostics)
         #expect(report.contains("Symphony 1 · First ready: 30.000 s"))
         for slot in ["Symphony 1 · ", "Symphony 2 · "] {
-            for field in ["Cards:", "0x51:", "0x28:", "Bank 1 unit reported", "HD headphone source re-write:",
+            for field in ["Cards:", "0x28:", "Bank 1 unit reported", "HD headphone source re-write:",
                           "Control-only meter reads:", "First ready:", "Refused helper requests:"] {
                 #expect(report.contains(slot + field))
             }

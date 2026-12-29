@@ -851,13 +851,18 @@ enum SidebarFocus {
                   let window = event.window, window === mainWindow, window.attachedSheet == nil,
                   !(window.firstResponder is NSText), !(window.firstResponder is NSTextField)
             else { return event }
-            let pages = appState.controlOnlyPair == nil ? NavigationArea.allCases : NavigationArea.visible(forControlOnly: true)
-            guard let i = pages.firstIndex(of: appState.selectedArea) else { return event }
-            let next = i + (event.keyCode == 125 ? 1 : -1)
-            guard pages.indices.contains(next) else { return nil }
-            appState.selectedArea = pages[next]
-            return nil
+            return moveSelection(in: appState, down: event.keyCode == 125) ? nil : event
         }
+    }
+
+    /// Steps through the sidebar's own list, or the keys stop on pages it hides.
+    /// False when the open page is not in it.
+    static func moveSelection(in appState: AppState, down: Bool) -> Bool {
+        let pages = NavigationArea.visible(forControlOnly: appState.isControlOnlyUnit)
+        guard let i = pages.firstIndex(of: appState.selectedArea) else { return false }
+        let next = i + (down ? 1 : -1)
+        if pages.indices.contains(next) { appState.selectedArea = pages[next] }
+        return true
     }
 
     /// The window holding the sidebar; other windows (Help) keep their keys.

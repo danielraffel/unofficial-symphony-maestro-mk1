@@ -602,21 +602,61 @@ struct ControlOnlyTests {
         let state = await launch(fixture)
         #expect(state.controlOnlyMeasuredRate == 48000)
         let report = state.diagnosticsText
-        for item in ["0x51: 01 00 01 77 00", "0x28: source 2, external lock 1, measured 48000 Hz",
+        for item in ["0x28: source 2, external lock 1, measured 48000 Hz",
                      "unit reported at connect:", "last set in Maestro:"] {
             #expect(report.contains(item))
         }
+        #expect(!report.contains("0x51"))
     }
 
-    @Test func hdClockStillShowsParameterUpdatesWhenRateReadFails() async throws {
+    /// The original never sent 0x51, and a real unit in Pro Tools HD mode stopped
+    /// answering everything at that request. 0x28 carries the same clock.
+    @Test func hdClockUsesOnlyTheOriginalsRequest() async throws {
         let fixture = ControlFixture()
-        fixture.version = 14
-        fixture.failRead = 0x51
-        fixture.updatesRate = [0, 0, 0xbb, 0x80]
+        fixture.version = 17
+        fixture.supportsMeters = true
         let state = await launch(fixture)
-        #expect(state.controlOnlyMeasuredRate == 48000)
-        #expect(state.diagnosticsText.contains("0x51: not read"))
-        #expect(state.diagnosticsText.contains("0x28: source 2, external lock 1, measured 48000 Hz"))
+        let unit = try #require(state.controlOnly)
+        state.usbMeterWindowVisible = { true }
+        for area in NavigationArea.visible(forControlOnly: true) {
+            state.selectedArea = area
+            let count = fixture.readOps.filter { $0 == 0x28 }.count
+            fixture.clock += 10
+            await state.pollControlOnlyPresence()
+            #expect(fixture.readOps.filter { $0 == 0x28 }.count == count + 1)
+        }
+        await state.refreshControlOnlySettings(unit)
+        #expect(state.controlOnlyMeasuredRate == 96000)
+        #expect(!fixture.events.contains(.get(Transfer(0x51, [5]))) && !fixture.readOps.contains(0x51))
+    }
+
+    @Test func deviceSettingsHidesHeadingsWithNoRows() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 17
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        #expect(DeviceSettingsView.showsClock(page) && DeviceSettingsView.showsFrontPanel(page))
+        #expect(DeviceSettingsView.showsClock(nil) && DeviceSettingsView.showsFrontPanel(nil))
+        fixture.failReads = true
+        await state.refreshControlOnlySettings(page.unit)
+        await state.refreshControlOnlyFrontPanel(page.unit)
+        let silent = try #require(ControlOnlyPage(state))
+        #expect(!DeviceSettingsView.showsClock(silent) && !DeviceSettingsView.showsFrontPanel(silent))
+    }
+
+    @Test func arrowKeysFollowTheSidebar() async throws {
+        let state = await launch(ControlFixture())
+        try #require(state.isControlOnlyUnit)
+        let pages = NavigationArea.visible(forControlOnly: true)
+        state.selectedArea = pages[0]
+        #expect(SidebarFocus.moveSelection(in: state, down: false) && state.selectedArea == pages[0])
+        for page in pages.dropFirst() {
+            #expect(SidebarFocus.moveSelection(in: state, down: true) && state.selectedArea == page)
+        }
+        #expect(SidebarFocus.moveSelection(in: state, down: true) && state.selectedArea == pages.last)
+        for page in pages.reversed().dropFirst() {
+            #expect(SidebarFocus.moveSelection(in: state, down: false) && state.selectedArea == page)
+        }
     }
 
     @Test func controlMeterFallUsesElapsedTime() async throws {
@@ -971,7 +1011,7 @@ struct ControlOnlyTests {
         #expect(!report.contains("enumerated unrelated") && !report.contains("proxy row 100\n"))
         if connected {
             for item in ["Pro Tools HD", "0x0F", "Helper version: 16", "token: non-zero", "first connect",
-                         "0x51:", "0x28: source", "unit reported at connect:", "last set in Maestro:",
+                         "0x28: source", "unit reported at connect:", "last set in Maestro:",
                          "headphone source re-write: 4 of 4", "Control-only meter reads", "attempted=", "completed=",
                          "failed=", "mean=", "max=", "skipped="] { let found = report.contains(item); #expect(found, "\(item)") }
         } else {
@@ -1669,13 +1709,13 @@ struct ControlOnlyTests {
             fixture.clock += 10
             fixture.events = []
             await state.pollControlOnlyPresence()
-            #expect(fixture.events.contains(.get(Transfer(0x51, [5]))))
+            #expect(fixture.events.contains { if case .get(let t) = $0 { t.op == 0x28 } else { false } })
             #expect(status().rateText == "48 kHz" && status().locked == (fixture.externalLock == 1))
         }
         fixture.failRead = 0x28
         fixture.clock += 10
         await state.pollControlOnlyPresence()
-        #expect(status().rateText == "48 kHz" && status().locked == nil)
+        #expect(status().rateText == "—" && status().locked == nil)
         state.suspendTwoUnitReplay()
         fixture.clockBytes = [1, 0, 1, 0x77, 0]
         fixture.failRead = nil
@@ -2867,7 +2907,7 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         let format = try #require(page.settings[.mainFormat])
         let hold = HD2Hold()
         defer { hold.resume() }
-        bus.heldRead = (operation == "panel" ? 0x51 : operation == "format" ? 0x25 : 0xa1, hold)
+        bus.heldRead = (operation == "panel" ? 0x28 : operation == "format" ? 0x25 : 0xa1, hold)
         let read = Task {
             switch operation {
             case "settings": await state.refreshControlOnlySettings(page.unit)
@@ -3311,7 +3351,7 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         fixture.cards = [0, 0]
         fixture.listed = [ControlOnlyUnitInfo(registryID: 1, locationID: 10, productID: 15, mode: .proToolsHD, isCurrent: true)]
         let state = await launch(fixture)
-        // Captured with this fixture on origin/dev. Only the version changes.
+        // Captured with this fixture on origin/dev, less the 0x51 line: it is no longer sent.
         let summary = """
         Mode: Pro Tools HD
         USB product ID: 0x0F
@@ -3322,7 +3362,6 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         let diagnostics = """
         \(summary)
         Helper version: 16; token: non-zero
-        0x51: 01 00 01 77 00
         0x28: source 2, external lock 1, measured 96000 Hz
         HD headphone source re-write: 0 of 4 destinations confirmed
         Bank 1 last set in Maestro: no recorded edit
