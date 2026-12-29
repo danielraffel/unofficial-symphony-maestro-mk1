@@ -4,7 +4,7 @@
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
-Input Routing now works over ThunderBridge and PCIe. This update replaces the ThunderBridge and PCIe driver (build 173). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
+Input Routing now works over ThunderBridge and PCIe. This update replaces the ThunderBridge and PCIe driver (build 176). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
 
 ### Changes that may affect your setup
 
