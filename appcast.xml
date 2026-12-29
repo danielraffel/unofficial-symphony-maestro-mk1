@@ -7,6 +7,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.9</title>
+      <pubDate>Tue, 29 Dec 2026 08:36:37 GMT</pubDate>
+      <sparkle:version>1.0.9</sparkle:version>
+      <sparkle:shortVersionString>1.0.9</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.9</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Control two Symphony I/Os in Pro Tools HD mode. If you use one Symphony, nothing changes. The ThunderBridge and PCIe driver is the same as in 1.0.8 (build 176), so there is nothing to unplug if you already run that version. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: choose between two Symphony I/Os connected by USB.** Maestro used to find only one of them. A **Symphony 1 / Symphony 2** picker now appears above Input, Output and Device Settings. You control one unit at a time, and the other keeps its settings. The audio of both units still goes through your Avid card.
+- **This was tested with simulated units, not with two real ones.** If you have two Symphony I/Os in Pro Tools HD mode, please tell us how it works. Help explains how to see which unit you picked.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.9/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="d913uhKBtKhZVK+Gmx+6Xy4PU746eF6yh6nNpf6TufNVUJ470h0CF0jFuXqYmDmpX/FFf+x/5Xc6QmnCKy4+Cw==" length="8139315" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.8</title>
       <pubDate>Tue, 29 Dec 2026 00:20:39 GMT</pubDate>
       <sparkle:version>1.0.8</sparkle:version>
@@ -3166,6 +3187,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: ThLz5jxnz3ZekwzA7zLAGLNAFWcL9AAlHowWU5rV+sFiU2R2Pqt8mTz052U3E2uQSUAhZbZfnFINa86VgDOyBg==
-length: 334124
+edSignature: OoEXwuujbCsrklKd4r/5Q+ZqKxeP3bUFM1/QnFLaZgqzYfxLqLg3KLAanJjuBg2TKRKADC3fe+6lqDsjwkqiCQ==
+length: 336218
 -->
