@@ -369,10 +369,27 @@ static unsigned direct_route_table(uint8_t table[DIRECT_ROUTE_COUNT][2])
 static IOUSBDeviceInterface245 **gUSBDev = NULL;
 static uint64_t gUSBRegistryID;  /* Enumeration opened by gUSBDev; 0 = unknown. */
 
-/* This EP0 handle is never installed as gUSBDev. The audio recovery,
-   configure, volume, power and timer paths cannot transfer to it. */
-static IOUSBDeviceInterface245 **gControlDev;
-static uint64_t gControlRegistryID, gControlRetryAt, gControlMetadataRetryAt;
+typedef struct {
+    /* This EP0 handle is never installed as gUSBDev. The audio recovery,
+       configure, volume, power and timer paths cannot transfer to it. */
+    IOUSBDeviceInterface245 **dev;
+    uint64_t registryID;
+    _Atomic uint16_t pid;
+    uint64_t identity, token;
+    char firmware[16];
+    uint8_t cards[2]; /* verified slot reads for this enumeration */
+    uint64_t openedNs, retryAt, metadataRetryAt;
+    unsigned retrySeconds;
+    /* Discovery log state for one control-only enumeration (registry entry). */
+    unsigned openFailures, readAttempts;
+    bool openFailureLogged, openLogged, openRecoveryLogged;
+    bool failureLogged;
+    unsigned slowLogged;
+    bool hpVerified, lastReplyWasHP;
+    int lastReplyByte, lastWriteByte;
+} ControlOnlySession;
+static ControlOnlySession gControl = { .lastReplyByte = -1, .lastWriteByte = -1 };
+
 typedef struct {
     uint64_t registryID;
     uint32_t locationID;
@@ -385,22 +402,12 @@ static unsigned gControlUnitCount;
    devices. A new enumeration at the chosen USB location inherits the choice. */
 static ControlOnlyUnit gControlChoice;
 static uint64_t gControlChoiceGeneration;
-static unsigned gControlRetrySeconds;
 static uint64_t gHelperStartNs;  /* 0 until main has logged the start line */
-/* Discovery log state for one control-only enumeration (registry entry). */
-static unsigned gControlOpenFailures, gControlReadAttempts;
-static bool gControlOpenFailureLogged, gControlOpenLogged, gControlOpenRecoveryLogged;
 static unsigned gRegistryLineMinute;  /* last minute after start considered */
-static bool gControlHPVerified, gControlLastReplyWasHP;
-static int gControlLastReplyByte = -1, gControlLastWriteByte = -1;
-static uint8_t gControlCards[2]; /* verified slot reads for this enumeration */
-static _Atomic uint16_t gControlPID;
 static pthread_mutex_t gControlStatusLock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t gControlIdentity, gControlToken;
-static char gControlFirmware[16];
 static uint64_t gRefusalCount;
 static xpc_object_t gRefusals; /* counts by command and opcode since launch */
-static bool reconcile_control_only_usb(bool periodicTick);
+static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodicTick);
 static void repeat_registry_line_while_absent(void);
 
 static os_log_t sLog;
@@ -1896,7 +1903,7 @@ static AudioObjectID find_usb_device(void)
 /* Create and start a HAL output AudioUnit targeting the USB device. */
 static void start_audio_output(MaestroAudioShm* shm)
 {
-    if (gControlPID) return;
+    if (gControl.pid) return;
     AudioObjectID devID = find_usb_device();
     if (devID == kAudioObjectUnknown) {
         LOG("start_audio_output: USB device not yet available — listener will retry");
@@ -2232,7 +2239,7 @@ static int ensure_audio_ring(void)
     }
     gAudioRing = (MaestroAudioShm*)addr;
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
-    if (gControlPID) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+    if (gControl.pid) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -2259,7 +2266,7 @@ static void restart_if_device_list_is_stale(AudioObjectID symphony);
 
 static void reconcile_audio_binding(void)
 {
-    const bool controlOnly = reconcile_control_only_usb(true);
+    const bool controlOnly = reconcile_control_only_usb(&gControl, true);
     repeat_registry_line_while_absent();
     if (controlOnly) {
         maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
@@ -3240,16 +3247,13 @@ enum { ControlRequestMS = 150, ControlBootMS = 30000 };
    short deadline at all. Evidence: og_source/symphonymk1/ext/maestro2/
    generic/USB/ApoUSB.cpp:580 (DeviceRequest). */
 #define CONTROL_GRACE_NS (30 * NSEC_PER_SEC)
-static uint64_t gControlOpenedNs;
-static bool gControlFailureLogged;
-static unsigned gControlSlowLogged;
 
-static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_t index,
+static bool control_transfer(ControlOnlySession *session, bool read, uint8_t command, uint16_t value, uint16_t index,
                              void *data, uint16_t length, uint32_t timeoutMS)
 {
-    if (!gControlDev) return false;
+    if (!session->dev) return false;
     const uint64_t began = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    const bool settling = began - gControlOpenedNs < CONTROL_GRACE_NS;
+    const bool settling = began - session->openedNs < CONTROL_GRACE_NS;
     const bool firstRead = timeoutMS == ControlBootMS;   /* logs its own outcome */
     if (settling && timeoutMS < ControlBootMS) timeoutMS = ControlBootMS;
     IOUSBDevRequestTO req = {
@@ -3259,27 +3263,27 @@ static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_
     };
     /* A write that reports success with fewer bytes than sent did not land:
        a sequence such as "clear Dim, clear Mute, change format" must stop there. */
-    const IOReturn result = (*gControlDev)->DeviceRequestTO(gControlDev, &req);
+    const IOReturn result = (*session->dev)->DeviceRequestTO(session->dev, &req);
     bool ok = result == kIOReturnSuccess && req.wLenDone == length;
     const uint64_t tookMS = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - began) / NSEC_PER_MSEC;
-    const uint64_t sinceOpenMS = (began - gControlOpenedNs) / NSEC_PER_MSEC;
+    const uint64_t sinceOpenMS = (began - session->openedNs) / NSEC_PER_MSEC;
     if (firstRead) {
-    } else if (!ok && !gControlFailureLogged) {
+    } else if (!ok && !session->failureLogged) {
         /* Once per attachment: the report then names the request that failed first. */
-        gControlFailureLogged = true;
+        session->failureLogged = true;
         LOG_KEEP("Control-only request 0x%02X index %u failed (0x%08X) after %llu ms, %llu ms after opening; "
                  "later failures on this connection are not logged", command, index, result, tookMS, sinceOpenMS);
-    } else if (ok && settling && tookMS >= 100 && gControlSlowLogged < 8) {
-        ++gControlSlowLogged;
+    } else if (ok && settling && tookMS >= 100 && session->slowLogged < 8) {
+        ++session->slowLogged;
         LOG_KEEP("Control-only request 0x%02X index %u answered after %llu ms, %llu ms after opening",
                  command, index, tookMS, sinceOpenMS);
     }
     if (read || !ok) {
-        gControlLastReplyWasHP = false;
-        gControlLastReplyByte = ok && length ? *(uint8_t *)data : -1;
-        gControlLastWriteByte = -1;
+        session->lastReplyWasHP = false;
+        session->lastReplyByte = ok && length ? *(uint8_t *)data : -1;
+        session->lastWriteByte = -1;
     } else {
-        gControlLastWriteByte = length ? *(uint8_t *)data : -1;
+        session->lastWriteByte = length ? *(uint8_t *)data : -1;
     }
     return ok;
 }
@@ -3287,19 +3291,19 @@ static bool control_transfer(bool read, uint8_t command, uint16_t value, uint16_
 /* XMOS can return the previous transfer's bytes for an unsupported GET.
    Prove this address overwrites that buffer, while gQueue owns EP0. The
    comparison reads are existing, read-only main-board/status registers. */
-static bool control_read(uint8_t command, uint16_t value, uint16_t index,
+static bool control_read(ControlOnlySession *session, uint8_t command, uint16_t value, uint16_t index,
                          uint8_t *bytes, size_t length)
 {
     uint8_t again[8], other[8];
     const struct { uint8_t op, length; } probes[] = {{0xa0, 3}, {0xc0, 8}, {0xde, 4}};
     if (!length || length > sizeof again ||
-        !control_transfer(true, command, value, index, bytes, length, ControlRequestMS)) return false;
+        !control_transfer(session, true, command, value, index, bytes, length, ControlRequestMS)) return false;
     for (size_t i = 0; i < sizeof probes / sizeof *probes; ++i) {
         if (probes[i].op == command) continue;
         size_t commonLength = length < probes[i].length ? length : probes[i].length;
-        if (control_transfer(true, probes[i].op, 0, 0, other, probes[i].length, ControlRequestMS) &&
+        if (control_transfer(session, true, probes[i].op, 0, 0, other, probes[i].length, ControlRequestMS) &&
             memcmp(other, bytes, commonLength) != 0)
-            return control_transfer(true, command, value, index, again, length, ControlRequestMS) &&
+            return control_transfer(session, true, command, value, index, again, length, ControlRequestMS) &&
                    memcmp(bytes, again, length) == 0;
     }
     return false;
@@ -3310,34 +3314,34 @@ static unsigned control_bcd(uint8_t byte)
     return 10 * (byte >> 4) + (byte & 15);
 }
 
-static void refresh_control_metadata(void)
+static void refresh_control_metadata(ControlOnlySession *session)
 {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    if ((gControlIdentity && *gControlFirmware) || now < gControlMetadataRetryAt) return;
+    if ((session->identity && *session->firmware) || now < session->metadataRetryAt) return;
     uint8_t uid[8], fw[3];
     uint64_t identity = 0;
-    if (!gControlIdentity && control_read(0xc0, 0, 0, uid, sizeof uid))
+    if (!session->identity && control_read(session, 0xc0, 0, 0, uid, sizeof uid))
         for (unsigned i = 0; i < sizeof uid; ++i) identity = (identity << 8) | uid[i];
-    bool firmware = !*gControlFirmware && control_read(0xa0, 0, 0, fw, sizeof fw);
+    bool firmware = !*session->firmware && control_read(session, 0xa0, 0, 0, fw, sizeof fw);
     pthread_mutex_lock(&gControlStatusLock);
-    if (identity) gControlIdentity = identity;
-    if (firmware) snprintf(gControlFirmware, sizeof gControlFirmware, "%u.%u.%u",
+    if (identity) session->identity = identity;
+    if (firmware) snprintf(session->firmware, sizeof session->firmware, "%u.%u.%u",
                            control_bcd(fw[0]), control_bcd(fw[1]), control_bcd(fw[2]));
     pthread_mutex_unlock(&gControlStatusLock);
-    if (!gControlToken || identity || firmware) {
+    if (!session->token || identity || firmware) {
         char id[24] = "unavailable";
-        if (gControlIdentity) snprintf(id, sizeof id, "0x%016llX", gControlIdentity);
-        LOG("Control-only unit: identity %s, firmware %s", id, *gControlFirmware ? gControlFirmware : "unavailable");
+        if (session->identity) snprintf(id, sizeof id, "0x%016llX", session->identity);
+        LOG("Control-only unit: identity %s, firmware %s", id, *session->firmware ? session->firmware : "unavailable");
     }
-    gControlMetadataRetryAt = now + 2 * NSEC_PER_SEC;
+    session->metadataRetryAt = now + 2 * NSEC_PER_SEC;
 }
 
-static void close_control_device(void)
+static void close_control_device(ControlOnlySession *session)
 {
-    if (!gControlDev) return;
-    (*gControlDev)->USBDeviceClose(gControlDev);
-    (*gControlDev)->Release(gControlDev);
-    gControlDev = NULL;
+    if (!session->dev) return;
+    (*session->dev)->USBDeviceClose(session->dev);
+    (*session->dev)->Release(session->dev);
+    session->dev = NULL;
 }
 
 static bool registry_number(io_registry_entry_t entry, CFStringRef key, uint32_t *value)
@@ -3537,13 +3541,13 @@ static void repeat_registry_line_while_absent(void)
     const uint64_t minute = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / (60 * NSEC_PER_SEC);
     if (minute <= gRegistryLineMinute) return;
     gRegistryLineMinute = minute > Minutes ? Minutes : (unsigned)minute;
-    if (minute > Minutes || gControlPID || gUSBDev) return;
+    if (minute > Minutes || gControl.pid || gUSBDev) return;
     log_apogee_usb_registry(true);
 }
 
 /* Only the four non-audio PIDs in ApogeeUSBProductID.h are new matches.
    The existing audio path still matches exactly 0x10. */
-static bool reconcile_control_only_usb(bool periodicTick)
+static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodicTick)
 {
     io_service_t svc = 0;
     uint16_t pid = 0;
@@ -3551,7 +3555,7 @@ static bool reconcile_control_only_usb(bool periodicTick)
     ControlOnlyUnit discovered[CONTROL_ONLY_UNIT_LIMIT] = {0};
     unsigned discoveredCount = 0;
     if (!discover_control_only_units(discovered, &discoveredCount, &audioPresent))
-        return gControlDev != NULL;
+        return session->dev != NULL;
     ControlOnlyUnit selected = {0};
     pthread_mutex_lock(&gControlStatusLock);
     const uint64_t generation = gControlChoiceGeneration;
@@ -3562,56 +3566,56 @@ static bool reconcile_control_only_usb(bool periodicTick)
         for (unsigned i = 0; i < discoveredCount; ++i) {
             ControlOnlyUnit unit = discovered[i];
             if (control_choice_matches(unit)) { selected = unit; break; }
-            if (unit.registryID == gControlRegistryID) selected = unit;
+            if (unit.registryID == session->registryID) selected = unit;
         }
     }
     pthread_mutex_unlock(&gControlStatusLock);
     if (selected.registryID) {
         svc = control_service_for(&selected);
-        if (!svc) return gControlDev != NULL; // Bus changed mid-pass. Retry next tick.
+        if (!svc) return session->dev != NULL; // Bus changed mid-pass. Retry next tick.
         pid = selected.productID;
     }
     uint64_t registry = svc ? usb_registry_entry_id(svc) : 0;
-    if (svc && registry && pid == gControlPID && registry == gControlRegistryID) {
-        if (gControlDev) {
+    if (svc && registry && pid == session->pid && registry == session->registryID) {
+        if (session->dev) {
             IOObjectRelease(svc);
-            refresh_control_metadata();
+            refresh_control_metadata(session);
             return true;
         }
-        if (!(periodicTick && gControlOpenFailures) && clock_gettime_nsec_np(CLOCK_MONOTONIC) < gControlRetryAt) {
+        if (!(periodicTick && session->openFailures) && clock_gettime_nsec_np(CLOCK_MONOTONIC) < session->retryAt) {
             IOObjectRelease(svc);
             return true;
         }
     } else {
-        gControlRetrySeconds = 0;
-        gControlRetryAt = gControlMetadataRetryAt = 0;
-        gControlOpenFailures = gControlReadAttempts = 0;
-        gControlOpenFailureLogged = gControlOpenLogged = gControlOpenRecoveryLogged = false;
-        gControlFailureLogged = false;
-        gControlSlowLogged = 0;
+        session->retrySeconds = 0;
+        session->retryAt = session->metadataRetryAt = 0;
+        session->openFailures = session->readAttempts = 0;
+        session->openFailureLogged = session->openLogged = session->openRecoveryLogged = false;
+        session->failureLogged = false;
+        session->slowLogged = 0;
     }
-    if (gControlToken) LOG_KEEP("Control-only unit: detached PID 0x%02X", (unsigned)gControlPID);
-    if (pid && (pid != gControlPID || registry != gControlRegistryID)) {
+    if (session->token) LOG_KEEP("Control-only unit: detached PID 0x%02X", (unsigned)session->pid);
+    if (pid && (pid != session->pid || registry != session->registryID)) {
         LOG_KEEP("Control-only PID 0x%02X: seen %llu s after helper start", pid,
                  (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
     }
-    if (gControlPID || pid) {
+    if (session->pid || pid) {
         pthread_mutex_lock(&gControlStatusLock);
         if (pid && generation != gControlChoiceGeneration) {
             pthread_mutex_unlock(&gControlStatusLock);
             IOObjectRelease(svc);
             return true;
         }
-        gControlRegistryID = registry;
-        gControlPID = pid;
-        gControlToken = gControlIdentity = 0;
-        gControlFirmware[0] = 0;
+        session->registryID = registry;
+        session->pid = pid;
+        session->token = session->identity = 0;
+        session->firmware[0] = 0;
         pthread_mutex_unlock(&gControlStatusLock);
-        gControlHPVerified = false;
-        gControlLastReplyByte = gControlLastWriteByte = -1;
-        memset(gControlCards, 0xff, sizeof gControlCards);
+        session->hpVerified = false;
+        session->lastReplyByte = session->lastWriteByte = -1;
+        memset(session->cards, 0xff, sizeof session->cards);
     }
-    close_control_device();
+    close_control_device(session);
     if (!svc) return false;
     if (gOutputUnit) { unregister_rate_listener(); stop_audio_output(); }
     if (gUSBDev) close_usb_device();
@@ -3619,52 +3623,52 @@ static bool reconcile_control_only_usb(bool periodicTick)
     // Restore enrollment belongs to the live peer. Its old unlock was
     // retired above, and a later USB Audio configure consults that peer again.
     if (!registry) { IOObjectRelease(svc); return true; }
-    gControlDev = open_ep0(svc, false, gControlOpenFailureLogged);
-    if (!gControlDev) {
+    session->dev = open_ep0(svc, false, session->openFailureLogged);
+    if (!session->dev) {
         // IOKit can publish the registry entry before its user client opens.
         // Registry callbacks may coincide with an open failure. The periodic
         // 2 s reconcile tick can retry it immediately, regardless of timer jitter.
-        gControlRetryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
-        ++gControlOpenFailures;
-        if (!gControlOpenFailureLogged) {
-            gControlOpenFailureLogged = true;
+        session->retryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
+        ++session->openFailures;
+        if (!session->openFailureLogged) {
+            session->openFailureLogged = true;
             LOG_KEEP("Control-only PID 0x%02X: open failed, nothing sent; "
                      "trying again every 2 s, not logged again until it opens", pid);
         }
         return true;
     }
-    if (!gControlOpenRecoveryLogged && gControlOpenFailures) {
-        gControlOpenRecoveryLogged = true;
-        LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, gControlOpenFailures);
-    } else if (!gControlOpenLogged) {
+    if (!session->openRecoveryLogged && session->openFailures) {
+        session->openRecoveryLogged = true;
+        LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, session->openFailures);
+    } else if (!session->openLogged) {
         LOG_KEEP("Control-only PID 0x%02X: opened", pid);
     }
-    gControlOpenLogged = true;
-    gControlOpenFailures = 0;
-    gControlOpenedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    session->openLogged = true;
+    session->openFailures = 0;
+    session->openedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint8_t card;
     LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
-             pid, ++gControlReadAttempts);
+             pid, ++session->readAttempts);
     const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // Same packet as the audio path's first slot read. DeviceRequest has
     // a platform default no-data deadline; explicitly allow 30 seconds here.
-    if (!control_transfer(true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
-        close_control_device();
-        if (!gControlRetrySeconds) gControlRetrySeconds = 2;
-        else if (gControlRetrySeconds < 8) gControlRetrySeconds *= 2;
-        else gControlRetrySeconds = 15;
+    if (!control_transfer(session, true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
+        close_control_device(session);
+        if (!session->retrySeconds) session->retrySeconds = 2;
+        else if (session->retrySeconds < 8) session->retrySeconds *= 2;
+        else session->retrySeconds = 15;
         const uint64_t failed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        gControlRetryAt = failed + gControlRetrySeconds * NSEC_PER_SEC;
+        session->retryAt = failed + session->retrySeconds * NSEC_PER_SEC;
         LOG_KEEP("Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
-                 (failed - started) / NSEC_PER_MSEC, gControlRetrySeconds);
+                 (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
         return true;
     }
     LOG_KEEP("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
         (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
         (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
-    refresh_control_metadata();
+    refresh_control_metadata(session);
     pthread_mutex_lock(&gControlStatusLock);
-    do { arc4random_buf(&gControlToken, sizeof gControlToken); } while (!gControlToken);
+    do { arc4random_buf(&session->token, sizeof session->token); } while (!session->token);
     pthread_mutex_unlock(&gControlStatusLock);
     return true;
 }
@@ -4903,7 +4907,7 @@ static int set_hw_mute(uint32_t output, bool muted)
    Called when USB device appears (from CoreAudio device listener). */
 static void init_usb_hardware(void)
 {
-    if (reconcile_control_only_usb(false)) return;
+    if (reconcile_control_only_usb(&gControl, false)) return;
     if (open_usb_device() != 0) return;
 
     IOReturn probe = ep0_probe();
@@ -5081,7 +5085,7 @@ static OSStatus devices_changed_callback(
     dispatch_async(gQueue, ^{
         AudioObjectID devID = find_usb_device();
 
-        if (reconcile_control_only_usb(false)) {
+        if (reconcile_control_only_usb(&gControl, false)) {
             maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
             return;
         }
@@ -5207,7 +5211,7 @@ static void setup_audio_shmem(xpc_connection_t peer)
        clockGen stays 0 until the render callback first publishes, which is how
        the plugin knows the hardware clock is not live yet. */
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
-    if (gControlPID) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+    if (gControl.pid) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -5644,7 +5648,7 @@ static bool control_insert_value(uint8_t op, uint8_t byte)
    soft limit and reference levels 535-788, headphones 826-856,
    optical/coax 1301-1458, MicPre 1605-1786 and 1862-1887.
    HD alone uses inverse Loop Sync (SymphonyIO.cpp:1863-1874). */
-static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
+static bool control_command_allowed(const ControlOnlySession *session, uint8_t op, bool read, uint16_t pid,
                                     uint16_t value, uint16_t index, size_t length,
                                     const uint8_t *payload)
 {
@@ -5665,20 +5669,20 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
     // Channel counts in DeviceDescriptor.IOCardType, in wire-enum order.
     static const uint8_t inputs[] = {0, 0, 8, 8, 16, 0, 16, 2};
     static const uint8_t outputs[] = {0, 0, 8, 8, 0, 16, 16, 6};
-    bool known = gControlCards[0] < sizeof inputs && gControlCards[1] < sizeof inputs;
-    unsigned inputCount = known ? inputs[gControlCards[0]] + inputs[gControlCards[1]] : 0;
-    unsigned outputCount = known ? outputs[gControlCards[0]] + outputs[gControlCards[1]] : 0;
+    bool known = session->cards[0] < sizeof inputs && session->cards[1] < sizeof inputs;
+    unsigned inputCount = known ? inputs[session->cards[0]] + inputs[session->cards[1]] : 0;
+    unsigned outputCount = known ? outputs[session->cards[0]] + outputs[session->cards[1]] : 0;
     bool channel = !value && index < inputCount;
     bool input = (value & 0x8000) != 0;
     bool analog = (value == 0 || value == 0x8000) && index < (input ? inputCount : outputCount);
     bool board = !value && index < 2;
-    unsigned card = board ? gControlCards[index] : UINT8_MAX;
+    unsigned card = board ? session->cards[index] : UINT8_MAX;
     bool coax = card >= 2 && card <= 7;
     bool optical = card == 3 || card == 4 || card == 5 || card == 7;
-    bool preampChannel = known && gControlCards[1] == 1 && index < 8 && index < inputs[gControlCards[0]];
+    bool preampChannel = known && session->cards[1] == 1 && index < 8 && index < inputs[session->cards[0]];
     bool preamp = !value && preampChannel;
     bool hd = pid == 0x0f || pid == 0x09;
-    bool insert = !value && index < 8 && gControlCards[1] == 1;
+    bool insert = !value && index < 8 && session->cards[1] == 1;
     switch (op) {
     case 0x10: return !read && board && byte <= 15;
     case 0x11: return !read && global && byte <= 2;
@@ -5716,7 +5720,7 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
         if (source >= 32 || (source & 1) != (byte & 1)) return false;
         // Each converter card (IDs 2..7) exposes 16 output channels in its
         // XLink bank; an empty slot or the delegate-only Mic Pre exposes none.
-        uint8_t sourceCard = gControlCards[source / 16];
+        uint8_t sourceCard = session->cards[source / 16];
         return sourceCard >= 2 && sourceCard <= 7;
     }
     case 0x53: return global && byte <= 1 && hd;
@@ -5733,10 +5737,10 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
     }
 }
 
-static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount)
+static void control_status_reply(const ControlOnlySession *session, xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount)
 {
     pthread_mutex_lock(&gControlStatusLock);
-    uint16_t pid = gControlToken ? gControlPID : 0;
+    uint16_t pid = session->token ? session->pid : 0;
     if (pid) {
         xpc_dictionary_set_bool(reply, "controlOnlyHeadphonesAndInserts", true);
         xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true);
@@ -5745,9 +5749,9 @@ static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *list
         xpc_dictionary_set_bool(reply, "controlOnlyMeters", true);
         xpc_dictionary_set_uint64(reply, "controlOnlyProductID", pid);
         xpc_dictionary_set_string(reply, "controlOnlyMode", pid == 0x0f || pid == 0x09 ? "proToolsHD" : "standalone");
-        xpc_dictionary_set_uint64(reply, "controlOnlyToken", gControlToken);
-        if (gControlIdentity) xpc_dictionary_set_uint64(reply, "controlOnlyIdentity", gControlIdentity);
-        if (*gControlFirmware) xpc_dictionary_set_string(reply, "controlOnlyFirmware", gControlFirmware);
+        xpc_dictionary_set_uint64(reply, "controlOnlyToken", session->token);
+        if (session->identity) xpc_dictionary_set_uint64(reply, "controlOnlyIdentity", session->identity);
+        if (*session->firmware) xpc_dictionary_set_string(reply, "controlOnlyFirmware", session->firmware);
     }
     xpc_dictionary_set_bool(reply, "controlOnly", pid != 0);
     xpc_object_t units = xpc_array_create(NULL, 0);
@@ -5758,7 +5762,7 @@ static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *list
         xpc_dictionary_set_uint64(unit, "registryID", source[i].registryID);
         xpc_dictionary_set_uint64(unit, "productID", source[i].productID);
         xpc_dictionary_set_uint64(unit, "locationID", source[i].locationID);
-        xpc_dictionary_set_bool(unit, "current", pid && source[i].registryID == gControlRegistryID);
+        xpc_dictionary_set_bool(unit, "current", pid && source[i].registryID == session->registryID);
         /* A failed discovery uses gControlUnits, the last good list. Keep
            reporting the remembered choice against that list so a pending app
            switch does not look like a fallback to the old unit. With no choice
@@ -5772,7 +5776,7 @@ static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *list
     }
     xpc_dictionary_set_value(reply, "controlOnlyUnits", units);
     xpc_release(units);
-    if (pid) xpc_dictionary_set_uint64(reply, "controlOnlyCurrentRegistryID", gControlRegistryID);
+    if (pid) xpc_dictionary_set_uint64(reply, "controlOnlyCurrentRegistryID", session->registryID);
     xpc_dictionary_set_uint64(reply, "controlOnlyRefusedRequests", gRefusalCount);
     if (gRefusals) {
         xpc_object_t copy = xpc_copy(gRefusals);
@@ -5788,7 +5792,7 @@ static bool has_uint64(xpc_object_t message, const char *key)
     return field && xpc_get_type(field) == XPC_TYPE_UINT64;
 }
 
-static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool flagged)
+static void handle_control_request(ControlOnlySession *session, xpc_connection_t peer, xpc_object_t msg, bool flagged)
 {
     const bool signedApp = flagged && signed_maestro_message(msg);
     xpc_retain(peer);
@@ -5805,19 +5809,19 @@ static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool
         const void *payload = xpc_dictionary_get_data(msg, "data", &length);
         if (read) length = xpc_dictionary_get_uint64(msg, "dataLength");
         bool hpEdit = xpc_dictionary_get_bool(msg, "headphoneEdit");
-        bool singleHPRead = read && op == 0x54 && (gControlPID == 0x0f || gControlPID == 0x09) &&
-            gControlHPVerified && gControlLastReplyByte >= 0;
+        bool singleHPRead = read && op == 0x54 && (session->pid == 0x0f || session->pid == 0x09) &&
+            session->hpVerified && session->lastReplyByte >= 0;
         const char *refusal = NULL;
         if (!flagged) refusal = "missing control-only flag";
         else if (!signedApp) refusal = "unsigned peer";
-        else if (!gControlDev || !gControlToken) refusal = "unit not ready";
-        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != gControlToken) refusal = "stale attachment";
+        else if (!session->dev || !session->token) refusal = "unit not ready";
+        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != session->token) refusal = "stale attachment";
         else if (!read && !write) refusal = "unsupported command";
         else if (hpEdit && !singleHPRead) refusal = "headphone edit read unavailable";
         else if (!has_uint64(msg, "bRequest") || !has_uint64(msg, "wValue") || !has_uint64(msg, "wIndex") ||
                  op > UINT8_MAX || value > UINT16_MAX || index > UINT16_MAX ||
                  !length || length > sizeof bytes || (write && !payload)) refusal = "malformed request";
-        else if (!control_command_allowed(op, read, gControlPID, value, index, length, payload))
+        else if (!control_command_allowed(session, op, read, session->pid, value, index, length, payload))
             refusal = "command, address or payload outside allowlist";
         bool ok = false;
         if (!refusal) {
@@ -5826,25 +5830,25 @@ static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool
                 // This enumeration has already answered a verified 0x54. Keep
                 // the edit to one GET. An indistinguishable echo of a different
                 // register is a failed edit; the app then does a verified refresh.
-                int previous = gControlLastReplyByte, previousWrite = gControlLastWriteByte;
-                bool wasHP = gControlLastReplyWasHP;
-                ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS) &&
+                int previous = session->lastReplyByte, previousWrite = session->lastWriteByte;
+                bool wasHP = session->lastReplyWasHP;
+                ok = control_transfer(session, true, op, value, index, bytes, length, ControlRequestMS) &&
                      (bytes[0] != previous || wasHP) && bytes[0] != previousWrite;
             } else if (read && op == 0x28) {
                 // This register clears panel events on read. Prime EP0 with the
                 // firmware version so an echo cannot pass as a clock update.
                 uint8_t firmware[3];
-                ok = control_transfer(true, 0xa0, 0, 0, firmware, sizeof firmware, ControlRequestMS) &&
-                     control_transfer(true, op, value, index, bytes, length, ControlRequestMS) &&
+                ok = control_transfer(session, true, 0xa0, 0, 0, firmware, sizeof firmware, ControlRequestMS) &&
+                     control_transfer(session, true, op, value, index, bytes, length, ControlRequestMS) &&
                      memcmp(bytes, firmware, sizeof firmware) != 0;
             } else if (read && op == 0x30) {
                 // Live samples change between reads. Never run the static-register echo probe here.
-                ok = control_transfer(true, op, value, index, bytes, length, ControlRequestMS);
+                ok = control_transfer(session, true, op, value, index, bytes, length, ControlRequestMS);
             } else {
-                ok = read ? control_read(op, value, index, bytes, length)
-                          : control_transfer(false, op, value, index, bytes, length, ControlRequestMS);
+                ok = read ? control_read(session, op, value, index, bytes, length)
+                          : control_transfer(session, false, op, value, index, bytes, length, ControlRequestMS);
             }
-            if (read && op == 0x54) gControlLastReplyWasHP = gControlHPVerified = ok;
+            if (read && op == 0x54) session->lastReplyWasHP = session->hpVerified = ok;
             if (ok && read && (op == 0xc8 || op == 0xc9)) ok = control_insert_value(op, bytes[0]);
             if (write) {
                 char hex[3 * sizeof bytes];
@@ -5854,8 +5858,8 @@ static void handle_control_request(xpc_connection_t peer, xpc_object_t msg, bool
                     op, index, value, hex, ok ? "OK" : "FAILED");
             }
             if (read && op == 0xa1) {
-                uint8_t previous = gControlCards[index];
-                gControlCards[index] = ok ? bytes[0] : UINT8_MAX;
+                uint8_t previous = session->cards[index];
+                session->cards[index] = ok ? bytes[0] : UINT8_MAX;
                 if (ok && previous != bytes[0])
                     LOG("Control-only unit: card in slot %llu = %u", index + 1, bytes[0]);
             }
@@ -5925,9 +5929,9 @@ static void handle_peer(xpc_connection_t peer) {
         if (!cmd) return;
 
         const bool flagged = xpc_dictionary_get_bool(msg, "controlOnly");
-        if (flagged || (gControlPID && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
+        if (flagged || (gControl.pid && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
                         strcmp(cmd, "requestAudioShmem"))) {
-            handle_control_request(peer, msg, flagged);
+            handle_control_request(&gControl, peer, msg, flagged);
             return;
         }
         const bool isPluginCommand = plugin_command(cmd);
@@ -5962,7 +5966,7 @@ static void handle_peer(xpc_connection_t peer) {
 
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
-                if (gControlPID) { xpc_release(peer); return; }
+                if (gControl.pid) { xpc_release(peer); return; }
                 /* Speakers chosen in Line mode: the set is ignored, as the
                    original did (SymphonyIO.cpp:2345-2351). Nothing is kept
                    either, so the speaker level is what it was. */
@@ -6020,7 +6024,7 @@ static void handle_peer(xpc_connection_t peer) {
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-                if (gControlPID) { xpc_release(peer); return; }
+                if (gControl.pid) { xpc_release(peer); return; }
                 if (startup_mute_refusal_should_report(nowNs, muted) ||
                     (gMuteWaitUntilNs != 0 &&
                      !slider_set_admitted(nowNs, &gMuteWaitUntilNs,
@@ -6564,7 +6568,7 @@ static void handle_peer(xpc_connection_t peer) {
                     pthread_mutex_lock(&gControlStatusLock);
                     gControlChoice = listed[i];
                     generation = ++gControlChoiceGeneration;
-                    current = gControlToken && gControlRegistryID == requested;
+                    current = gControl.token && gControl.registryID == requested;
                     pthread_mutex_unlock(&gControlStatusLock);
                     accepted = true;
                     LOG_KEEP("Control-only unit: chose PID 0x%02X at USB location 0x%08X, %u listed%s",
@@ -6583,7 +6587,7 @@ static void handle_peer(xpc_connection_t peer) {
                 pthread_mutex_lock(&gControlStatusLock);
                 bool latest = generation == gControlChoiceGeneration;
                 pthread_mutex_unlock(&gControlStatusLock);
-                if (latest) reconcile_control_only_usb(false); // Fresh listing, never the peer's.
+                if (latest) reconcile_control_only_usb(&gControl, false); // Fresh listing, never the peer's.
             });
         } else if (strcmp(cmd, "helperVersion") == 0) {
             /* This probe must remain independent of gQueue.  Configure and
@@ -6598,9 +6602,9 @@ static void handle_peer(xpc_connection_t peer) {
                     bool audioPresent = false;
                     const bool listedOK = discover_control_only_units(listed, &listedCount, &audioPresent);
                     if (listedOK)
-                        control_status_reply(reply, listed, listedCount);
+                        control_status_reply(&gControl, reply, listed, listedCount);
                     else
-                        control_status_reply(reply, NULL, 0);
+                        control_status_reply(&gControl, reply, NULL, 0);
                     xpc_dictionary_set_bool(reply, "controlOnlyListingFailed", !listedOK);
                 }
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
@@ -7124,7 +7128,7 @@ static void log_helper_start(void)
     gControlUnitCount = 0;
     gControlChoice = (ControlOnlyUnit){0};
     gControlChoiceGeneration = 0;
-    gControlRegistryID = 0;
+    gControl.registryID = 0;
     pthread_mutex_unlock(&gControlStatusLock);
     struct stat st;
     gHelperLogStart = fstat(fileno(stderr), &st) == 0 && S_ISREG(st.st_mode) ? st.st_size : -1;
@@ -7176,7 +7180,7 @@ int main(void) {
     dispatch_async(gQueue, ^{ first_usb_pass(); });
 
     /* Also try daemon connection as fallback (may not work on macOS 26) */
-    dispatch_async(gQueue, ^{ if (!gControlPID) daemon_connect(&gDaemon); });
+    dispatch_async(gQueue, ^{ if (!gControl.pid) daemon_connect(&gDaemon); });
 
     /* Register CoreAudio device listener — handles USB plug/unplug/sleep/wake */
     dispatch_async(gQueue, ^{

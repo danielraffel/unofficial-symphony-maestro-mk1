@@ -1127,7 +1127,7 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
     RestoreTransfer *trace = &unit->trace[unit->transfers++];
     *trace = (RestoreTransfer){.read = r->bmRequestType == 0xc0, .request = r->bRequest,
                                .index = r->wIndex, .length = r->wLength};
-    CHECK((gControlDev || !r->wValue || (r->bRequest >= 0xb0 && r->bRequest <= 0xb3) || r->bRequest == 0x20 || r->bRequest == 0x21) && r->wLength <= sizeof trace->bytes, "configure request bounds");
+    CHECK((gControl.dev || !r->wValue || (r->bRequest >= 0xb0 && r->bRequest <= 0xb3) || r->bRequest == 0x20 || r->bRequest == 0x21) && r->wLength <= sizeof trace->bytes, "configure request bounds");
     if (r->wLength > sizeof trace->bytes) return trace->status = kIOReturnError;
     if (!trace->read) memcpy(trace->bytes, r->pData, r->wLength);
     EndpointResult result = endpointFault ? endpointFault(r) : EndNormal;
@@ -1219,7 +1219,7 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
     if (controlBootEnd && (scriptedNowNs < controlBootEnd || controlNeverAnswers || controlWedged)) {
         ++bootRequests;
         CHECK(request->bmRequestType == 0xc0 && request->bRequest == 0xa1 && !request->wIndex &&
-              !request->wValue && request->wLength == 1 && !gControlToken,
+              !request->wValue && request->wLength == 1 && !gControl.token,
               "boot receives only a patient slot-zero GET before publication");
         uint64_t deadline = scriptedNowNs + (uint64_t)transferTimeout * NSEC_PER_MSEC;
         if (transferTimeout && deadline < controlBootEnd) controlWedged = true;
@@ -1296,7 +1296,7 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
                      request->wValue, request->wIndex, request->wLength,
                      request->noDataTimeout, request->completionTimeout);
         }
-        if (hd2Reading && hd2Handle == 102 && request->bRequest == 0xa1 && !gControlToken) {
+        if (hd2Reading && hd2Handle == 102 && request->bRequest == 0xa1 && !gControl.token) {
             dispatch_semaphore_signal(hd2Reading);
             dispatch_semaphore_wait(hd2Release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
             hd2ReadEnded = true;
@@ -1306,11 +1306,11 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
     static void *patientHandle;
     const bool patient = request->bRequest == 0xa1 && request->bmRequestType == 0xc0 &&
                          !request->wIndex && !request->wValue && request->wLength == 1;
-    if (gControlDev && !gControlToken && (patient || patientHandle != (void *)gControlDev)) {
+    if (gControl.dev && !gControl.token && (patient || patientHandle != (void *)gControl.dev)) {
         CHECK(patient, "only the patient slot GET may be sent before it is answered");
         CHECK(request->noDataTimeout == 30000 && request->completionTimeout == 30000,
               "both deadlines allow the unit to boot");
-    } else if (gControlDev && !gControlToken) {
+    } else if (gControl.dev && !gControl.token) {
         CHECK(request->bmRequestType == 0xc0 && !request->wIndex && !request->wValue &&
               ((request->bRequest == 0xc0 && request->wLength == 8) ||
                (request->bRequest == 0xa0 && request->wLength == 3)),
@@ -1319,8 +1319,8 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
               "metadata reads follow the first answer at once, so they are patient too");
     } else {
         /* Patient for 30 s after opening, the 150 ms bound afterwards. */
-        const uint32_t bound = self == (void *)gControlDev &&
-            test_monotonic_clock(CLOCK_MONOTONIC) - gControlOpenedNs < 30 * NSEC_PER_SEC ? 30000 : 150;
+        const uint32_t bound = self == (void *)gControl.dev &&
+            test_monotonic_clock(CLOCK_MONOTONIC) - gControl.openedNs < 30 * NSEC_PER_SEC ? 30000 : 150;
         CHECK(request->noDataTimeout == bound && request->completionTimeout == bound,
               "ready control-only transfers are patient just after opening and bounded afterwards");
     }
@@ -1333,9 +1333,9 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
     IOReturn result = scripted_control(self, &untimed);
     transferTimeout = 0;
     request->wLenDone = untimed.wLenDone;
-    if (gControlDev && !gControlToken && patient)
-        patientHandle = result == kIOReturnSuccess && untimed.wLenDone == 1 ? (void *)gControlDev : NULL;
-    if (gControlToken) patientHandle = NULL;
+    if (gControl.dev && !gControl.token && patient)
+        patientHandle = result == kIOReturnSuccess && untimed.wLenDone == 1 ? (void *)gControl.dev : NULL;
+    if (gControl.token) patientHandle = NULL;
     return result;
 }
 
@@ -2791,14 +2791,14 @@ static int control_property_fixture(uint8_t request, bool read, bool controlOnly
 static void report_control_cards(void)
 {
     for (unsigned slot = 0; slot < 2; ++slot)
-        CHECK(control_address_fixture(0xa1, true, true, true, gControlToken, 1, 0, slot) == 0,
+        CHECK(control_address_fixture(0xa1, true, true, true, gControl.token, 1, 0, slot) == 0,
               "verified slot reads describe the installed preamp channels");
 }
 
 static int send_control_property(uint8_t request, bool read, bool controlOnly, bool signedPeer)
 {
     size_t length = request == 0x20 ? 2 : request == 0xa0 ? 3 : 1;
-    return control_property_fixture(request, read, controlOnly, signedPeer, gControlToken, length);
+    return control_property_fixture(request, read, controlOnly, signedPeer, gControl.token, length);
 }
 
 static void test_control_only_boot_and_matching(void)
@@ -2809,19 +2809,19 @@ static void test_control_only_boot_and_matching(void)
     scriptedJAM = true;
     scriptedOpens = 0;
     endpoint = &(RestoreEndpoint){.unit = 42};
-    CHECK(!reconcile_control_only_usb(false) && !scriptedOpens && !endpoint->transfers && !gControlToken,
+    CHECK(!reconcile_control_only_usb(&gControl, false) && !scriptedOpens && !endpoint->transfers && !gControl.token,
           "a JAM alone is never opened or addressed");
     scriptedSecondProductID = 14;
-    reconcile_control_only_usb(false);
-    CHECK(gControlPID == 14 && gControlToken, "Standalone is selected alongside JAM");
+    reconcile_control_only_usb(&gControl, false);
+    CHECK(gControl.pid == 14 && gControl.token, "Standalone is selected alongside JAM");
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedSecondProductID = 0;
     scriptedJAM = scriptedUSBMissing = false;
     scriptedProductID = 15;
     scriptedUSBMissing = true;
     init_usb_hardware();
-    CHECK(!gControlToken, "startup before registry publication has no attachment");
+    CHECK(!gControl.token, "startup before registry publication has no attachment");
     scriptedUSBMissing = false;
     scriptedNowNs = 100 * NSEC_PER_SEC;
     scriptedOpenUnavailable = true;
@@ -2829,39 +2829,39 @@ static void test_control_only_boot_and_matching(void)
     reconcile_audio_binding();
     scriptedNowNs += 2 * NSEC_PER_SEC;
     reconcile_audio_binding();
-    CHECK(!gControlToken && endpoint->transfers == beforeOpen,
+    CHECK(!gControl.token && endpoint->transfers == beforeOpen,
           "published registry entry without a usable handle sends nothing");
     scriptedNowNs += 2 * NSEC_PER_SEC;
     scriptedOpenUnavailable = false;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
     metadataOffline = true;
     reconcile_audio_binding();
-    CHECK(bootRequests == 1 && !controlWedged && scriptedNowNs == controlBootEnd && gControlToken,
+    CHECK(bootRequests == 1 && !controlWedged && scriptedNowNs == controlBootEnd && gControl.token,
           "publish only after waiting 3.4 seconds for the slot answer");
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     metadataOffline = false;
     scriptedNowNs += 2 * NSEC_PER_SEC;
-    reconcile_control_only_usb(false);
-    CHECK(gControlIdentity == 42 && gControlFirmware[0] && gControlToken == token,
+    reconcile_control_only_usb(&gControl, false);
+    CHECK(gControl.identity == 42 && gControl.firmware[0] && gControl.token == token,
           "a later tick fills missing identity and firmware on the same attachment");
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedUSBMissing = false;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
     controlNeverAnswers = true;
     controlWedged = false;
     bootRequests = 0;
-    reconcile_control_only_usb(false);
-    reconcile_control_only_usb(false);
-    CHECK(!gControlToken && !gControlDev && bootRequests == 1, "silent unit closes and backs off");
+    reconcile_control_only_usb(&gControl, false);
+    reconcile_control_only_usb(&gControl, false);
+    CHECK(!gControl.token && !gControl.dev && bootRequests == 1, "silent unit closes and backs off");
     scriptedNowNs += 16 * NSEC_PER_SEC;
-    reconcile_control_only_usb(false);
-    CHECK(!gControlToken && !gControlDev && !controlWedged && bootRequests == 2,
+    reconcile_control_only_usb(&gControl, false);
+    CHECK(!gControl.token && !gControl.dev && !controlWedged && bootRequests == 2,
           "same enumeration retries patiently without app access");
     controlNeverAnswers = controlWedged = false;
     controlBootEnd = scriptedNowNs = 0;
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedUSBMissing = scriptedUSBEnvironment = false;
     scriptedProductID = 0;
     endpoint = NULL;
@@ -2940,14 +2940,14 @@ static void check_control_only_hold_after_first_answer(unsigned holdAfterMS, con
     scriptedNowNs = 500 * NSEC_PER_SEC;
     controlEndpointDead = false;
     controlHoldStart = controlHoldEnd = 0;
-    reconcile_control_only_usb(false);
-    CHECK(gControlDev && gControlToken, "the unit is opened and published");
+    reconcile_control_only_usb(&gControl, false);
+    CHECK(gControl.dev && gControl.token, "the unit is opened and published");
     scriptedNowNs += (uint64_t)holdAfterMS * NSEC_PER_MSEC;
     controlHoldStart = scriptedNowNs;
     controlHoldEnd = scriptedNowNs + 2 * NSEC_PER_SEC;
     uint8_t card = 0xff;
     capture_log();
-    bool ok = control_read(0xa1, 0, 0, &card, 1);
+    bool ok = control_read(&gControl, 0xa1, 0, 0, &card, 1);
     const char *log = captured_log();
     CHECK(ok && card == 3 && !controlEndpointDead, what);
     CHECK(strstr(log, "answered after 2000 ms"), "a slow answer soon after power-on is kept in the log");
@@ -2956,8 +2956,8 @@ static void check_control_only_hold_after_first_answer(unsigned holdAfterMS, con
     controlHoldStart = scriptedNowNs;
     controlHoldEnd = scriptedNowNs + 2 * NSEC_PER_SEC;
     capture_log();
-    ok = control_read(0xa1, 0, 0, &card, 1);
-    bool again = control_read(0xa1, 0, 0, &card, 1);
+    ok = control_read(&gControl, 0xa1, 0, 0, &card, 1);
+    bool again = control_read(&gControl, 0xa1, 0, 0, &card, 1);
     log = captured_log();
     CHECK(!ok && !again && controlEndpointDead, "after the grace period a request is bounded as before");
     CHECK(occurrences(log, "Control-only request 0xA1 index 0 failed") == 1,
@@ -2965,7 +2965,7 @@ static void check_control_only_hold_after_first_answer(unsigned holdAfterMS, con
     controlEndpointDead = false;
     controlHoldStart = controlHoldEnd = 0;
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedUSBMissing = scriptedUSBEnvironment = false;
     scriptedProductID = 0;
     scriptedNowNs = 0;
@@ -2985,7 +2985,7 @@ static void end_control_discovery_test(void)
     scriptedOpenNs = 0;
     controlBootEnd = scriptedNowNs = 0;
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedUSBMissing = scriptedUSBEnvironment = false;
     scriptedProductID = 0;
     scriptedApogeeCount = 0;
@@ -3006,16 +3006,16 @@ static void test_control_open_retry_next_tick(void)
     scriptedOpenNs = 1300 * NSEC_PER_MSEC;
     scriptedOpens = 0;
     reconcile_audio_binding();
-    CHECK(scriptedOpens == 1 && !gControlDev, "the first tick's open fails");
+    CHECK(scriptedOpens == 1 && !gControl.dev, "the first tick's open fails");
     scriptedNowNs = tick + scriptedOpenNs + 100 * NSEC_PER_MSEC;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     CHECK(scriptedOpens == 1, "a Core Audio callback right after a failed open does not open again");
     for (unsigned n = 2; n <= 4; ++n) {
         scriptedNowNs = tick += (n % 2 ? 2010 : 1990) * NSEC_PER_MSEC;
         reconcile_audio_binding();
         CHECK(scriptedOpens == n, "L1: each 2 s tick after a failed open tries the open again");
     }
-    CHECK(!endpoint->transfers && !gControlToken && !gControlRetrySeconds,
+    CHECK(!endpoint->transfers && !gControl.token && !gControl.retrySeconds,
           "failed opens send nothing and start no first-read back-off");
 
     /* The back-off after a failed FIRST READ is unchanged: 2, 4, 8, 15, 15 s. */
@@ -3028,7 +3028,7 @@ static void test_control_open_retry_next_tick(void)
     for (unsigned i = 0; i < sizeof backoff / sizeof *backoff; ++i) {
         reconcile_audio_binding();
         const uint64_t failedAt = scriptedNowNs;
-        CHECK(bootRequests == i + 1 && gControlRetrySeconds == backoff[i] && !gControlDev,
+        CHECK(bootRequests == i + 1 && gControl.retrySeconds == backoff[i] && !gControl.dev,
               "an unanswered first read closes the handle and backs off 2/4/8/15 s");
         scriptedNowNs = failedAt + backoff[i] * NSEC_PER_SEC - NSEC_PER_MSEC;
         reconcile_audio_binding();
@@ -3070,7 +3070,7 @@ static void test_control_open_failure_logged_once(void)
     controlBootEnd = (scriptedNowNs = tick += 2 * NSEC_PER_SEC) + 3400 * NSEC_PER_MSEC;
     reconcile_audio_binding();
     controlBootEnd = 0;
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     /* A new enumeration (replug) may log its own failure once. */
     scriptedUSBMissing = true;
     scriptedNowNs = tick += 6 * NSEC_PER_SEC;
@@ -3096,7 +3096,7 @@ static void test_control_open_failure_logged_once(void)
     scriptedNowNs += 2 * NSEC_PER_SEC;
     reconcile_audio_binding();
     const char *log = captured_log();
-    CHECK(scriptedOpens == 12 && token && gControlToken, "both enumerations eventually answer");
+    CHECK(scriptedOpens == 12 && token && gControl.token, "both enumerations eventually answer");
     CHECK(occurrences(log, "USBDeviceOpen failed: 0xE00002D8") == 2,
           "L2: USBDeviceOpen failed is logged once per enumeration, not on every attempt");
     CHECK(occurrences(log, "Control-only PID 0x0F: open failed, nothing sent") == 2 &&
@@ -3228,7 +3228,7 @@ static void test_control_discovery_kept_log(void)
     CHECK(occurrences(keptLog, "Apogee USB registry could not be read: 0xE00002BC\n") == 1,
           "a registry failure is said, not reported as an empty bus");
     CHECK(!scriptedIteratorsOpen && !scriptedEntriesOpen, "every iterator and registry entry is released");
-    CHECK(!scriptedOpens && !endpoint->transfers && !gControlPID,
+    CHECK(!scriptedOpens && !endpoint->transfers && !gControl.pid,
           "listing the registry opens nothing and sends nothing");
 
     /* (c), (d), (e): the unit appears 12 s after start and answers after 3.4 s. */
@@ -3244,7 +3244,7 @@ static void test_control_discovery_kept_log(void)
     const char *opened = strstr(keptLog, "Control-only PID 0x0F: opened\n");
     const char *sent = strstr(keptLog, "Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s\n");
     const char *answered = strstr(keptLog, "Control-only unit: Pro Tools HD, PID 0x0F: first read answered after 3400 ms\n");
-    CHECK(seen && opened && sent && answered && seen < opened && opened < sent && sent < answered && gControlToken,
+    CHECK(seen && opened && sent && answered && seen < opened && opened < sent && sent < answered && gControl.token,
           "M4c-e: seen, opened, first read sent and its answer are kept, in that order");
     CHECK(occurrences(keptLog, "seen ") == 1 && occurrences(keptLog, ": opened") == 1 &&
           occurrences(keptLog, "first read sent") == 1,
@@ -3286,7 +3286,7 @@ static void test_control_discovery_kept_log(void)
         CHECK(found == at, expected[i]);
         at = found ? found + strlen(expected[i]) : NULL;
     }
-    CHECK(at && !*at && gControlToken, "M4e: nothing else is kept for a slow attach, and it ends attached");
+    CHECK(at && !*at && gControl.token, "M4e: nothing else is kept for a slow attach, and it ends attached");
 
     /* (f) no unit: the registry line once a minute for ten minutes, then never. */
     scriptedUSBMissing = true;
@@ -3345,7 +3345,7 @@ static void test_control_addresses(void)
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
         xpc_object_t m = test_restore_command("setProperty");
         xpc_dictionary_set_bool(m, "controlOnly", true);
-        xpc_dictionary_set_uint64(m, "controlOnlyToken", gControlToken);
+        xpc_dictionary_set_uint64(m, "controlOnlyToken", gControl.token);
         xpc_dictionary_set_uint64(m, "bRequest", invalid[i].op);
         if (invalid[i].value >= 0) xpc_dictionary_set_uint64(m, "wValue", invalid[i].value);
         if (invalid[i].index >= 0) xpc_dictionary_set_uint64(m, "wIndex", invalid[i].index);
@@ -3362,7 +3362,7 @@ static void test_control_addresses(void)
     };
     for (size_t i = 0; i < sizeof invalidReads / sizeof *invalidReads; ++i) {
         unsigned before = endpoint->transfers;
-        CHECK(control_address_fixture(invalidReads[i].op, true, true, true, gControlToken,
+        CHECK(control_address_fixture(invalidReads[i].op, true, true, true, gControl.token,
                                       invalidReads[i].length, invalidReads[i].value, invalidReads[i].index) != 0 &&
               endpoint->transfers == before, "invalid read address never transfers");
     }
@@ -3375,7 +3375,7 @@ static void test_control_addresses(void)
     };
     for (unsigned op = 0; op < 256; ++op) {
         endpoint->transfers = 0;
-        int status = control_property_fixture(op, true, true, true, gControlToken, lengths[op] ? lengths[op] : 1);
+        int status = control_property_fixture(op, true, true, true, gControl.token, lengths[op] ? lengths[op] : 1);
         CHECK(lengths[op] ? (status == 0 && (op == 0x30 ? endpoint->transfers == 1 : endpoint->transfers >= 3)) : (status != 0 && !endpoint->transfers),
               "only enumerated reads reach the endpoint");
     }
@@ -3385,7 +3385,7 @@ static void check_control_transfer(uint8_t op, bool read, uint16_t value, uint16
                                    const uint8_t *data, size_t size, bool allowed)
 {
     unsigned before = endpoint->transfers;
-    int status = control_payload_fixture(op, read, true, true, gControlToken, size, value, index, data);
+    int status = control_payload_fixture(op, read, true, true, gControl.token, size, value, index, data);
     CHECK(allowed ? status == 0 && endpoint->transfers > before : status != 0 && endpoint->transfers == before,
           "control-only handler enforces headphone and insert bounds before USB");
 }
@@ -3395,7 +3395,7 @@ static int headphone_edit_get(void)
     xpc_object_t m = test_restore_command("getProperty");
     xpc_dictionary_set_bool(m, "controlOnly", true);
     xpc_dictionary_set_bool(m, "headphoneEdit", true);
-    xpc_dictionary_set_uint64(m, "controlOnlyToken", gControlToken);
+    xpc_dictionary_set_uint64(m, "controlOnlyToken", gControl.token);
     xpc_dictionary_set_uint64(m, "bRequest", 0x54);
     xpc_dictionary_set_uint64(m, "wValue", 0);
     xpc_dictionary_set_uint64(m, "wIndex", 0);
@@ -3436,9 +3436,9 @@ static void test_control_headphones_and_inserts(bool hd)
         if (hd) {
             CHECK(endpoint->routes[dest] == route[1], "headphone crosspoint receives exact pair");
             unsigned before = endpoint->transfers;
-            CHECK(control_payload_fixture(0x31, false, false, true, gControlToken, 2, 0, 0, route) != 0 &&
-                  control_payload_fixture(0x31, false, true, true, gControlToken ^ 1, 2, 0, 0, route) != 0 &&
-                  control_payload_fixture(0x31, false, true, false, gControlToken, 2, 0, 0, route) != 0 &&
+            CHECK(control_payload_fixture(0x31, false, false, true, gControl.token, 2, 0, 0, route) != 0 &&
+                  control_payload_fixture(0x31, false, true, true, gControl.token ^ 1, 2, 0, 0, route) != 0 &&
+                  control_payload_fixture(0x31, false, true, false, gControl.token, 2, 0, 0, route) != 0 &&
                   endpoint->transfers == before, "flag, live token and signed sender required");
         }
     }
@@ -3462,7 +3462,7 @@ static void test_control_headphones_and_inserts(bool hd)
         CHECK(reply && length == 1 && reply[0] == data, "read back the stored insert mask or return");
         uint8_t *reg = op == 0xc8 ? controlInsert : controlReturn;
         reg[7] = 3;
-        CHECK(control_address_fixture(op, true, true, true, gControlToken, 1, 0, 7) != 0,
+        CHECK(control_address_fixture(op, true, true, true, gControl.token, 1, 0, 7) != 0,
               "malformed insert replies are not published");
         reg[7] = data;
         check_control_transfer(op, false, 0, 8, &data, 1, false);
@@ -3536,10 +3536,10 @@ static void test_control_speaker_clears(void)
             check_control_transfer(op, true, 0, wrong, NULL, 1, false);
         }
         before = endpoint->transfers;
-        CHECK(control_payload_fixture(op, false, false, true, gControlToken, 1, 0, index, off) != 0 &&
+        CHECK(control_payload_fixture(op, false, false, true, gControl.token, 1, 0, index, off) != 0 &&
               control_payload_fixture(op, false, true, true, 0, 1, 0, index, off) != 0 &&
-              control_payload_fixture(op, false, true, true, gControlToken ^ 1, 1, 0, index, off) != 0 &&
-              control_payload_fixture(op, false, true, false, gControlToken, 1, 0, index, off) != 0 &&
+              control_payload_fixture(op, false, true, true, gControl.token ^ 1, 1, 0, index, off) != 0 &&
+              control_payload_fixture(op, false, true, false, gControl.token, 1, 0, index, off) != 0 &&
               endpoint->transfers == before, "each clear requires the flag, current token and signed sender");
     }
     gSpeakerMuted = savedMute;
@@ -3572,17 +3572,17 @@ static void test_control_monitor_and_meters(void)
                 check_control_transfer(op, read, 0, index, bytes, len + 1, false);
                 check_control_transfer(op, read, 0, rules[r].lastIndex + 1, bytes, len, false);
                 unsigned before = endpoint->transfers;
-                CHECK(control_payload_fixture(op, read, false, true, gControlToken, len, 0, index, bytes) != 0 &&
+                CHECK(control_payload_fixture(op, read, false, true, gControl.token, len, 0, index, bytes) != 0 &&
                       control_payload_fixture(op, read, true, true, 0, len, 0, index, bytes) != 0 &&
-                      control_payload_fixture(op, read, true, false, gControlToken, len, 0, index, bytes) != 0 &&
+                      control_payload_fixture(op, read, true, false, gControl.token, len, 0, index, bytes) != 0 &&
                       endpoint->transfers == before, "monitor and meter requests require flag, token and signature");
-                uint16_t savedPID = gControlPID;
-                gControlPID = 0x10;
+                uint16_t savedPID = gControl.pid;
+                gControl.pid = 0x10;
                 check_control_transfer(op, read, 0, index, bytes, len, false);
-                gControlPID = savedPID;
+                gControl.pid = savedPID;
                 if (!read) {
                     endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return EndShort; };
-                    CHECK(control_payload_fixture(op, false, true, true, gControlToken, len, 0, index, bytes) != 0,
+                    CHECK(control_payload_fixture(op, false, true, true, gControl.token, len, 0, index, bytes) != 0,
                           "a short monitor write is reported as failed");
                     endpointFault = NULL;
                     bytes[0] = max + 1;
@@ -3601,12 +3601,12 @@ static void test_control_logs(void)
     int saved = dup(STDERR_FILENO);
     assert(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
     scriptedUSBMissing = true;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     scriptedUSBMissing = false;
     uint64_t previousTime = scriptedNowNs;
     scriptedNowNs = 100 * NSEC_PER_SEC;
     controlBootEnd = scriptedNowNs + 3400 * NSEC_PER_MSEC;
-    reconcile_control_only_usb(false);
+    reconcile_control_only_usb(&gControl, false);
     controlBootEnd = 0;
     report_control_cards();
     long before = ftell(log);
@@ -3614,7 +3614,7 @@ static void test_control_logs(void)
     CHECK(before == ftell(log), "routine card refreshes stay quiet");
     check_control_transfer(0x20, false, 0x8000, 2, (uint8_t[]){1, 127}, 2, true);
     endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return r->bRequest == 0x25 ? EndTimeout : EndNormal; };
-    CHECK(control_payload_fixture(0x25, false, true, true, gControlToken, 1, 0, 0, (uint8_t[]){2}) != 0,
+    CHECK(control_payload_fixture(0x25, false, true, true, gControl.token, 1, 0, 0, (uint8_t[]){2}) != 0,
           "failed forwarded write returns failure");
     endpointFault = NULL;
     check_control_transfer(0xe8, false, 0, 2, (uint8_t[]){0}, 1, true);
@@ -3667,7 +3667,7 @@ static void test_control_only_lifecycle_and_handlers(void)
         scriptedProductID = pids[i];
         scriptedOpens = scriptedCloses = 0;
         init_usb_hardware();
-        CHECK(gControlDev && gControlPID == pids[i] && scriptedOpens == 1,
+        CHECK(gControl.dev && gControl.pid == pids[i] && scriptedOpens == 1,
               "control-only PID opens on the endpoint without entering audio setup");
         CHECK(!gUSBDev, "audio handle remains closed");
         CHECK(gRefusalCount == 0, "a fresh control-only attach has no refused requests");
@@ -3688,7 +3688,7 @@ static void test_control_only_lifecycle_and_handlers(void)
         unsigned opensBeforeUnknownPick = scriptedOpens;
         xpc_object_t unknownPick = test_restore_command("selectControlOnlyUnit");
         xpc_dictionary_set_uint64(unknownPick, "registryID", UINT64_MAX);
-        CHECK(send_pair_message(unknownPick) != 0 && scriptedOpens == opensBeforeUnknownPick && gControlToken,
+        CHECK(send_pair_message(unknownPick) != 0 && scriptedOpens == opensBeforeUnknownPick && gControl.token,
               "an unknown control-only registry ID is refused without changing the attachment");
         unsigned starts = scriptedAudioStarts;
         scriptedAudioDevice = 254; // A stale HAL device must not make this AIM playable.
@@ -3705,7 +3705,7 @@ static void test_control_only_lifecycle_and_handlers(void)
         reconcile_audio_binding();
         scriptedUSBMissing = true;
         reconcile_audio_binding();
-        CHECK(!gControlDev && !gUSBDev && !gOutputUnit, "unplug retires the non-audio handle");
+        CHECK(!gControl.dev && !gUSBDev && !gOutputUnit, "unplug retires the non-audio handle");
         for (unsigned t = 0; t < lifecycleEndpoint.transfers; ++t)
             CHECK(lifecycleEndpoint.trace[t].read, "attach, wake, polling and unplug only read");
         scriptedUSBMissing = false;
@@ -3716,7 +3716,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     scriptedProductID = 0x0f;
     for (uint16_t other = 0x10; other <= 0x12; ++other) {
         scriptedSecondProductID = other;
-        CHECK(!reconcile_control_only_usb(false) && !gControlDev && !gUSBDev,
+        CHECK(!reconcile_control_only_usb(&gControl, false) && !gControl.dev && !gUSBDev,
               "an enumerated audio PID wins without opening a control handle");
     }
     scriptedSecondProductID = 0;
@@ -3747,8 +3747,8 @@ static void test_control_only_lifecycle_and_handlers(void)
           "a request without the explicit control-only flag is refused");
     CHECK(send_control_property(0xa0, true, false, true) != 0 && endpoint->transfers == sizeof allowed,
           "unflagged reads do not reach the control-only endpoint");
-    CHECK(control_property_fixture(0x20, false, true, true, gControlToken, 1) == -1 &&
-          control_property_fixture(0x53, false, true, true, gControlToken ^ 1, 1) == -1 &&
+    CHECK(control_property_fixture(0x20, false, true, true, gControl.token, 1) == -1 &&
+          control_property_fixture(0x53, false, true, true, gControl.token ^ 1, 1) == -1 &&
           endpoint->transfers == sizeof allowed, "malformed and stale edits never transfer");
     useFixtureRequirement = false;
     CHECK(send_control_property(0xa0, true, true, false) != 0 && endpoint->transfers == sizeof allowed,
@@ -3804,7 +3804,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     test_control_headphones_and_inserts(true);
     test_control_addresses();
     endpoint->transfers = 0;
-    CHECK(control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 1) == 0 &&
+    CHECK(control_address_fixture(0x28, true, true, true, gControl.token, 12, 0, 1) == 0 &&
           endpoint->transfers == 2 && endpoint->trace[0].read && endpoint->trace[0].request == 0xa0 &&
           endpoint->trace[1].read && endpoint->trace[1].request == 0x28,
           "HD reads parameter updates at the original clock status address");
@@ -3814,15 +3814,15 @@ static void test_control_only_lifecycle_and_handlers(void)
           memcmp(clockData, (uint8_t[]){0,0,0xbb,0x80,0,1,0,0,0,20,0,0}, 12) == 0,
           "clock status returns the unit's 48 kHz internal clock and external lock byte");
     echoControlCommand = 0x28;
-    CHECK(control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 1) != 0 &&
+    CHECK(control_address_fixture(0x28, true, true, true, gControl.token, 12, 0, 1) != 0 &&
           endpoint->transfers == 4, "a clock update that echoes the decoy is rejected without consuming it twice");
     echoControlCommand = 0;
     unsigned afterClock = endpoint->transfers;
     uint8_t packet[12] = {0};
-    CHECK(control_payload_fixture(0x28, false, true, true, gControlToken, 12, 0, 1, packet) != 0 &&
-          control_address_fixture(0x28, true, true, true, gControlToken, 12, 0, 0) != 0 &&
-          control_address_fixture(0x28, true, true, true, gControlToken, 12, 1, 1) != 0 &&
-          control_address_fixture(0x28, true, true, true, gControlToken, 11, 0, 1) != 0 &&
+    CHECK(control_payload_fixture(0x28, false, true, true, gControl.token, 12, 0, 1, packet) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControl.token, 12, 0, 0) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControl.token, 12, 1, 1) != 0 &&
+          control_address_fixture(0x28, true, true, true, gControl.token, 11, 0, 1) != 0 &&
           endpoint->transfers == afterClock, "clock updates require exact read shape");
     endpoint->cards[1] = 0;
     report_control_cards();
@@ -3844,7 +3844,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     restorePosition = 0;
     strictRestoreScript = true;
     init_usb_hardware();
-    CHECK(!gControlDev && gUSBDev && restorePosition == restoreLength,
+    CHECK(!gControl.dev && gUSBDev && restorePosition == restoreLength,
           "HD to audio runs the unmodified full configure oracle");
     strictRestoreScript = false;
     endpoint = &lifecycleEndpoint;
@@ -3856,7 +3856,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     CHECK(app_requested_restore_hold(), "the outgoing audio app holds the unlock");
     gUnlockOwed = true;
     reconcile_audio_binding();
-    CHECK(!gUSBDev && gControlDev && !gHeadphoneMuteRestorePending[0] && !gConfigurePairMask &&
+    CHECK(!gUSBDev && gControl.dev && !gHeadphoneMuteRestorePending[0] && !gConfigurePairMask &&
           !gUnlockOwed && app_requested_restore_hold(), "HD clears only the departed unit obligation");
     for (unsigned t = 0; t < lifecycleEndpoint.transfers; ++t)
         CHECK(lifecycleEndpoint.trace[t].read, "audio to HD never writes");
@@ -3973,10 +3973,10 @@ static void hd2_second_arrival_does_not_switch(void)
     hd2_bus(1);
     scriptedApogee[0] = hd2B;
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     hd2_bus(2);
     hd2_tick();
-    CHECK(token && token == gControlToken && !hd2Counts[102].closes && !hd2Counts[101].opens &&
+    CHECK(token && token == gControl.token && !hd2Counts[102].closes && !hd2Counts[101].opens &&
           !hd2Counts[101].transfers, "hd2 2: higher-priority arrival leaves the open unit alone");
 }
 
@@ -3986,13 +3986,13 @@ static void hd2_default_stable_across_ticks(void)
     scriptedApogee[0] = hd2B;
     scriptedApogee[1] = hd2A;
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     hd2_bus(2);
     hd2_tick();
     scriptedApogee[0] = hd2B;
     scriptedApogee[1] = hd2A;
     hd2_tick();
-    CHECK(token && token == gControlToken && hd2Counts[101].opens == 1 && !hd2Counts[102].opens,
+    CHECK(token && token == gControl.token && hd2Counts[101].opens == 1 && !hd2Counts[102].opens,
           "hd2 3: PID priority and attachment survive reverse enumeration");
 }
 
@@ -4001,13 +4001,13 @@ static void hd2_pick_and_pick_back(void)
     hd2_bus(2);
     scriptedApogee[1].pid = hd2A.pid;
     hd2_tick();
-    uint64_t a = gControlToken;
+    uint64_t a = gControl.token;
     hd2_switch(102);
-    uint64_t b = gControlToken;
+    uint64_t b = gControl.token;
     hd2_switch(101);
     CHECK(!strcmp(hd2Events, "+101 -101 +102 -102 +101 ") && hd2Counts[102].transfers == 7 &&
           hd2Counts[101].transfers == 14, "hd2 4: same-PID switches close the old handle before each open");
-    CHECK(a && b && gControlToken && a != b && b != gControlToken && a != gControlToken,
+    CHECK(a && b && gControl.token && a != b && b != gControl.token && a != gControl.token,
           "hd2 4: all three attachments have distinct live tokens");
 }
 
@@ -4015,10 +4015,10 @@ static void hd2_pick_current_no_reopen(void)
 {
     hd2_bus(2);
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     hd2_switch(101);
     CHECK(xpc_dictionary_get_uint64(hd2_status(), "controlOnlySelectedRegistryID") == 101 &&
-          token == gControlToken && !strcmp(hd2Events, "+101 ") && hd2Counts[101].transfers == 7,
+          token == gControl.token && !strcmp(hd2Events, "+101 ") && hd2Counts[101].transfers == 7,
           "hd2 5: picking current records the preference without opening again");
 }
 
@@ -4026,7 +4026,7 @@ static void hd2_pick_refused(void)
 {
     hd2_bus(2);
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     CHECK(hd2_pick(999) == -1 && hd2_pick(0) == -1, "hd2 6: unknown and zero IDs refused");
     xpc_object_t unsignedPick = test_restore_command("selectControlOnlyUnit");
     xpc_dictionary_set_uint64(unsignedPick, "registryID", 102);
@@ -4039,7 +4039,7 @@ static void hd2_pick_refused(void)
     scriptedApogeeCount = 3;
     CHECK(hd2_pick(102) == -1, "hd2 6: USB Audio blocks selection");
     hd2_drain();
-    CHECK(token == gControlToken && !strcmp(hd2Events, "+101 ") &&
+    CHECK(token == gControl.token && !strcmp(hd2Events, "+101 ") &&
           !xpc_dictionary_get_value(testVolumeState, "controlOnlySelectedRegistryID"),
           "hd2 6: refusals change neither attachment nor preference");
 }
@@ -4051,7 +4051,7 @@ static void hd2_chosen_removed_other_opens_then_returns(void)
     hd2_switch(102);
     scriptedApogeeCount = 1;
     hd2_tick();
-    CHECK(gControlToken && hd2Counts[101].opens == 2 && hd2Counts[102].closes == 1 &&
+    CHECK(gControl.token && hd2Counts[101].opens == 2 && hd2Counts[102].closes == 1 &&
           !xpc_dictionary_get_value(hd2_status(), "controlOnlySelectedRegistryID"),
           "hd2 7: absent choice hidden while fallback opens");
     scriptedApogee[1].registry = 103;
@@ -4066,7 +4066,7 @@ static void hd2_old_token_refused_nothing_sent(void)
 {
     hd2_bus(2);
     hd2_tick();
-    uint64_t stale = gControlToken;
+    uint64_t stale = gControl.token;
     hd2_switch(102);
     unsigned before = hd2Counts[102].transfers;
     CHECK(control_property_fixture(0x23, true, true, true, stale, 1) == -1,
@@ -4085,11 +4085,11 @@ static void hd2_open_failure_then_pick_other(void)
     hd2_tick();
     scriptedOpenUnavailable = true;
     hd2_switch(102);
-    CHECK(!gControlToken && hd2Counts[102].opens == 1 && !hd2Counts[102].transfers,
+    CHECK(!gControl.token && hd2Counts[102].opens == 1 && !hd2Counts[102].transfers,
           "hd2 9: failed open sends nothing");
     scriptedOpenUnavailable = false;
     hd2_switch(101);
-    CHECK(gControlToken && hd2Counts[101].opens == 2 && hd2Counts[102].opens == 1,
+    CHECK(gControl.token && hd2Counts[101].opens == 2 && hd2Counts[102].opens == 1,
           "hd2 9: pick away from failed open without waiting for a tick");
 }
 
@@ -4107,7 +4107,7 @@ static void hd2_first_read_unanswered_then_pick_other(void)
     dispatch_semaphore_signal(hd2Release);
     hd2_drain();
     CHECK(hd2ReadEnded && hd2Counts[102].transfers == 1 && hd2Counts[102].closes == 1 &&
-          hd2Counts[101].opens == 2 && gControlToken, "hd2 10: unanswered unit closes and the other reopens");
+          hd2Counts[101].opens == 2 && gControl.token, "hd2 10: unanswered unit closes and the other reopens");
     dispatch_release(hd2Reading);
     dispatch_release(hd2Release);
     hd2Reading = hd2Release = NULL;
@@ -4138,11 +4138,11 @@ static void hd2_latest_pick_wins(void)
     scriptedVanishedRegistry = 102;
     unsigned matches = scriptedProductListings;
     hd2_tick();
-    CHECK(!strcmp(hd2Events, "+101 ") && gControlToken && scriptedProductListings == matches + 1,
+    CHECK(!strcmp(hd2Events, "+101 ") && gControl.token && scriptedProductListings == matches + 1,
           "hd2 11: disappearance during matching waits for next tick without trying a fallback");
     scriptedVanishedRegistry = 0;
     hd2_tick();
-    CHECK(hd2Counts[102].opens == 1 && gControlToken, "hd2 11: fresh tick finds choice");
+    CHECK(hd2Counts[102].opens == 1 && gControl.token, "hd2 11: fresh tick finds choice");
 }
 
 static void hd2_audio_unit_arrives_closes_control(void)
@@ -4152,7 +4152,7 @@ static void hd2_audio_unit_arrives_closes_control(void)
     scriptedApogee[1] = (ScriptedApogeeEntry){0x10, 0x2000, 102, false};
     scriptedApogeeCount = 2;
     hd2_tick();
-    CHECK(hd2Counts[101].closes == 1 && !gControlDev && !gControlToken && !hd2Counts[102].transfers,
+    CHECK(hd2Counts[101].closes == 1 && !gControl.dev && !gControl.token && !hd2Counts[102].transfers,
           "hd2 12a: USB Audio arrival closes control without an app question");
 }
 
@@ -4164,7 +4164,7 @@ static void hd2_audio_leaves_opens_control(void)
     CHECK(!hd2Counts[101].opens, "hd2 12b: no control open while audio present");
     scriptedApogeeCount = 1;
     hd2_tick();
-    CHECK(gControlToken && hd2Counts[101].opens == 1 && hd2Counts[101].transfers == 7,
+    CHECK(gControl.token && hd2Counts[101].opens == 1 && hd2Counts[101].transfers == 7,
           "hd2 12b: control opens when audio leaves without an app question");
 }
 
@@ -4192,13 +4192,13 @@ static void hd2_mode_change_one_unit(void)
 {
     hd2_bus(1);
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     hd2_switch(101);
     scriptedApogee[0] = (ScriptedApogeeEntry){0x08, hd2A.location, 103, false};
     hd2_tick();
     xpc_object_t reply = hd2_status();
     const char *mode = xpc_dictionary_get_string(reply, "controlOnlyMode");
-    CHECK(mode && !strcmp(mode, "standalone") && gControlToken && token != gControlToken &&
+    CHECK(mode && !strcmp(mode, "standalone") && gControl.token && token != gControl.token &&
           !strcmp(hd2Events, "+101 -101 +103 ") && xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID") == 103,
           "hd2 14: same location changes HD to Standalone with a fresh token");
 }
@@ -4207,14 +4207,14 @@ static void hd2_listing_failure_keeps_unit(void)
 {
     hd2_bus(1);
     hd2_tick();
-    uint64_t token = gControlToken;
+    uint64_t token = gControl.token;
     keptLength = 0;
     for (unsigned episode = 1; episode <= 2; ++episode) {
         scriptedListingFails = true;
         hd2_tick();
         hd2_tick();
         xpc_object_t list = xpc_dictionary_get_array(hd2_status(), "controlOnlyUnits");
-        CHECK(list && xpc_array_get_count(list) == 1 && token && token == gControlToken &&
+        CHECK(list && xpc_array_get_count(list) == 1 && token && token == gControl.token &&
               !strcmp(hd2Events, "+101 "), "hd2 15: enumeration failure keeps open handle, token and list");
         CHECK(occurrences(keptLog, "registry could not be read") == episode,
               "hd2 15: registry failure logged once per episode");
