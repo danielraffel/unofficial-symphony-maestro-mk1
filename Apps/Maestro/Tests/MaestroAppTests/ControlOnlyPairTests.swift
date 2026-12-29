@@ -2158,14 +2158,16 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         bus.version = 16
         bus.ready = [false, false]
         let s = await bus.start()
+        bus.time += 4 // the picker appears after three seconds
         await s.pollControlOnlyPresence()
-        try #require(s.controlOnly == nil && s.controlOnlyUnits.count == 2)
-        let task = s.selectControlOnlyUnit(s.controlOnlyUnits[0])
+        try #require(s.controlOnly == nil && s.controlOnlyUnitPickerVisible)
         bus.ready = [true, true]
         bus.audio = true
-        await task?.value
+        let pick = try #require(s.selectControlOnlyUnit(s.controlOnlyUnits[0]))
+        await pick.value
         await s.pollControlOnlyPresence()
         #expect(s.controlOnlyPending == nil)
+        #expect(s.controlOnly != nil)
     }
 
     /// One HD unit stays connected until the helper itself lets it go, as in 1.0.9.
@@ -2200,5 +2202,81 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         status.release()
         await poll.value
         #expect(s.controlOnlyPair == nil && s.controlOnly == nil && s.secondControlOnlySession == nil)
+    }
+}
+
+// Found by the second round of reviews, with one unit.
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    private func one(_ f: ControlFixture, version: UInt64 = 17, pid: UInt16 = 15) async -> AppState {
+        f.pid = pid
+        f.supportsMonitor = true
+        f.supportsMeters = true
+        f.version = version
+        let s = AppState(defaults: f.defaults)
+        s.launchDiscoveryOperation = { [] }
+        s.controlOnlyNow = { f.clock }
+        s.controlOnlyDiscovery = { true }
+        s.controlOnlyTransport = { f }
+        s.launchDiscoveryPending = true
+        s.usbMeterWindowVisible = { true }
+        await s.completeLaunchDiscovery()
+        return s
+    }
+
+    @Test(arguments: [1, 5]) func oneUnitRescanConnectsWhenReady(readyOn: Int) async throws {
+        let f = ControlFixture()
+        let s = await one(f, version: readyOn == 1 ? 16 : 17, pid: readyOn == 1 ? 15 : 14)
+        let old = try #require(s.controlOnly)
+        let mark = s.viewReloadToken
+        var attempts = 0
+        s.launchDiscoveryOperation = {
+            attempts += 1
+            f.clock += 2
+            f.token = attempts < readyOn ? 0 : 456
+            return []
+        }
+        await s.reconnectHardware()
+        #expect(s.controlOnly !== old && s.controlOnly?.token == 456 && s.connectionMode == .hardware)
+        #expect(s.statusMessage == "Connected via USB" && s.viewReloadToken != mark && attempts == readyOn)
+    }
+
+    /// The other headphone's source changed on the unit: an edit leaves it alone.
+    @Test func oneUnitEditLeavesTheOtherHeadphone() async throws {
+        let f = ControlFixture()
+        let s = await one(f)
+        let unit = try #require(s.controlOnly)
+        let row = try #require(s.controlOnlyRows.first { $0.key == .headphone(1) })
+        f.headphones = 0x13
+        await s.editControlOnly(row, to: 4, on: unit)
+        f.writes = []
+        f.clock += 2
+        await s.pollControlOnlyPresence()
+        #expect(f.writes.isEmpty)
+    }
+
+    /// The same with two units, after an edit that finished and one that failed.
+    @Test func pairEditLeavesTheOtherHeadphone() async throws {
+        let bus = PairBus(), s = await bus.start()
+        let b = try page(s, 1)
+        bus.units[1].headphones = 0x20
+        await b.edit(try #require(b.settings[.headphone(1)]), to: 4).value
+        let count = bus.units[1].writes.count
+        bus.time += 20
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        #expect(bus.units[1].writes.count == count && b.session.routingHeadphones.isEmpty)
+    }
+
+    /// USB Audio seen at launch, gone before Core Audio lists it.
+    @Test func unitLoadsAfterAudioLeaves() async throws {
+        let bus = PairBus()
+        bus.listed = [0]
+        bus.audio = true
+        let s = await bus.start()
+        #expect(s.controlOnly == nil)
+        bus.audio = false
+        bus.tokens[0] = 456
+        for _ in 0..<3 { bus.time += 16; await s.pollControlOnlyPresence(); await bus.settle(s) }
+        #expect(s.controlOnly?.token == 456 && !s.controlOnlyRows.isEmpty && bus.rejected == 0)
     }
 }

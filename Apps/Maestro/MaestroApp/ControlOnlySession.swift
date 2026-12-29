@@ -79,6 +79,8 @@ final class ControlOnlySession {
     @ObservationIgnored var ambiguousMeterIdentities: Set<UInt64> = []
     @ObservationIgnored var connectRoutes: [UInt8: Bool] = [:]
     @ObservationIgnored var appliedRoutes: [UInt8: UInt8] = [:]
+    // With two units: a source change that had begun and not yet ended.
+    @ObservationIgnored var routingHeadphones: Set<SymphonyIOHeadphoneRouting.Headphone> = []
     @ObservationIgnored var meterPoll: ControlOnlyMeterPoll?
     @ObservationIgnored var firstReadyDelay: TimeInterval?
     @ObservationIgnored var retryCount = 0

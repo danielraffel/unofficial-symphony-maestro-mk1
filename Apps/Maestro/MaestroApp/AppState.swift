@@ -3997,7 +3997,9 @@ final class AppState: @unchecked Sendable {
         if info.controlOnlyAudioPresent, pending == nil, controlOnly == nil, info.token != 0 {
             // Refuse only a new fallback bind. A live pair has already been
             // collapsed or disconnected above, while a lone control-only unit
-            // keeps the 1.0.9 attachment until its own poll changes it.
+            // keeps the 1.0.9 attachment until its own poll changes it. This
+            // peer is bound to a token that is about to end: start afresh.
+            controlOnlyProbe = nil
             return false
         }
         var fallback: String?
@@ -4167,6 +4169,7 @@ final class AppState: @unchecked Sendable {
             session.ambiguousMeterIdentities.removeAll()
             session.connectRoutes.removeAll()
             session.appliedRoutes.removeAll()
+            session.routingHeadphones.removeAll()
             session.failedEdits.removeAll()
         }
         updateControlOnlyReport(report, unit: connection, session: session)

@@ -2,9 +2,9 @@ import AppKit
 import CoreServices
 import MaestroDevice
 
-/// Wait for an app-owned format task without putting a non-cancellable task
-/// inside a task group. A late completion only releases this waiter once.
-final class QuitFormatWriteDeadline: @unchecked Sendable {
+/// Wait for writes at Quit, but never longer than the time given. A task group
+/// can't do this: it waits for all its tasks, even when cancelled.
+final class QuitDeadline: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Never>?
     private var completed = false
@@ -29,7 +29,7 @@ final class QuitFormatWriteDeadline: @unchecked Sendable {
     }
 
     static func wait(for writes: [Task<Void, Error>], timeout: Duration) async {
-        let deadline = QuitFormatWriteDeadline()
+        let deadline = QuitDeadline()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             deadline.install(continuation)
             Task {
@@ -175,23 +175,15 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
                 // A format task owns the gate until it completes. Give both
                 // units a shared two-second budget, then retire and drain as
                 // usual so a stuck EP0 cannot hold up quitting forever.
-                await QuitFormatWriteDeadline.wait(for: formatWrites, timeout: .seconds(2))
+                await QuitDeadline.wait(for: formatWrites, timeout: .seconds(2))
             }
             if plan { await appState.flushPendingUSBPlanForQuit() }
             if identify {
-                let lights = Task { @MainActor in
+                let lights = Task<Void, Error> { @MainActor in
                     await a?.value
                     await b?.value
                 }
-                let bound = Task { try? await Task.sleep(for: .milliseconds(1500)) }
-                // Whichever ends first.
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { await lights.value }
-                    group.addTask { await bound.value }
-                    await group.next()
-                    group.cancelAll()
-                }
-                bound.cancel()
+                await QuitDeadline.wait(for: [lights], timeout: .milliseconds(1500))
             }
             _ = await appState.retireAndDrainHardwareWritesForQuit()
             sender.reply(toApplicationShouldTerminate: true)

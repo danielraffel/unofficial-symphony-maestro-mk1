@@ -96,7 +96,7 @@ struct QuitDrainTests {
         let start = clock.now
         let first = Task { try await Task.sleep(for: .milliseconds(80)) }
         let second = Task { try await Task.sleep(for: .milliseconds(220)) }
-        await QuitFormatWriteDeadline.wait(for: [first, second], timeout: .seconds(20))
+        await QuitDeadline.wait(for: [first, second], timeout: .seconds(20))
         let elapsed = clock.now - start
         #expect(elapsed >= .milliseconds(180))
         #expect(elapsed < .seconds(20))
@@ -105,7 +105,7 @@ struct QuitDrainTests {
             try await Task.sleep(for: .seconds(60))
         }
         let boundedStart = clock.now
-        await QuitFormatWriteDeadline.wait(for: [stuck], timeout: .milliseconds(120))
+        await QuitDeadline.wait(for: [stuck], timeout: .milliseconds(120))
         let bounded = clock.now - boundedStart
         #expect(bounded >= .milliseconds(120))
         #expect(bounded < .seconds(20))

@@ -127,6 +127,7 @@ struct ControlOnlyEdit {
         _ = try await unit.read(SymphonyIORequestBuilder.getHeadphoneAssignments())
         guard !session.requiresValidation || current() else { throw DeviceConnectionError.notConnected }
         let saved = try await unit.headphoneAssignmentForEdit()
+        if session.requiresValidation { session.routingHeadphones.insert(hp) }
         try await write(SymphonyIORequestBuilder.setHeadphoneAssignments(
             hp1: hp == .headphone1 ? pair : saved & 15,
             hp2: hp == .headphone2 ? pair : saved >> 4))
@@ -552,10 +553,13 @@ extension AppState {
         guard current() else { return }
         session.rows = rows
         for (hp, pair) in savedHeadphones {
-            let leftSource = 2 * pair
-            let rightSource = leftSource + 1
-            if session.appliedRoutes[hp.destinations.left] == leftSource &&
-               session.appliedRoutes[hp.destinations.right] == rightSource { continue }
+            if session.routingHeadphones.contains(hp) {
+                // The other unit left while this source was being changed.
+                session.appliedRoutes[hp.destinations.left] = nil
+                session.appliedRoutes[hp.destinations.right] = nil
+            }
+            if session.appliedRoutes[hp.destinations.left] != nil &&
+               session.appliedRoutes[hp.destinations.right] != nil { continue }
             // Needs only the card reads and this headphone's 0x54 read (both
             // behind savedHeadphones), as the original: an unrelated setting
             // the unit does not answer must not keep the saved source from
@@ -570,6 +574,7 @@ extension AppState {
                     guard current() else { return }
                     session.connectRoutes[destination] = true
                     noteHDHeadphoneRoute(route, token: unit.token, session: session)
+                    if destination == hp.destinations.right { session.routingHeadphones.remove(hp) }
                 } catch {
                     guard current() else { return }
                     session.connectRoutes[destination] = false
@@ -693,6 +698,7 @@ extension AppState {
             // crosspoint failed. Leave the user a way to finish the operation.
             if current(), row.retryOnFailure { session.failedEdits[row.id] = value }
         }
+        if current(), case .headphone = row.key { session.routingHeadphones.removeAll() }
         if !prefix.isEmpty {
             session.editCount += 1
             noteUSBEvent(prefix + "\(row.id) edit \(acknowledged ? "acknowledged" : "unconfirmed")")
