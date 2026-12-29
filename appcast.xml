@@ -7,6 +7,31 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.8</title>
+      <pubDate>Tue, 29 Dec 2026 00:20:39 GMT</pubDate>
+      <sparkle:version>1.0.8</sparkle:version>
+      <sparkle:shortVersionString>1.0.8</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.8</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Input Routing now works over ThunderBridge and PCIe. This update replaces the ThunderBridge and PCIe driver (build 176). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
+
+### Changes that may affect your setup
+
+- **If you ever changed Input Routing for a Symphony I/O, that choice now takes effect over ThunderBridge and PCIe.** Until now it was shown but not used there. It counts if you made it over USB, or with a routing preset or a setup file. After this update your DAW may record different inputs, and the Mixer may monitor different ones. Check the Input Routing page before you record. **Reset Routing** there goes back to the standard order. If you never changed Input Routing, nothing moves.
+
+### What's changed
+
+- **ThunderBridge and PCIe: Input Routing for a Symphony I/O changes what you record.** The page showed your choice, but the Symphony kept recording its inputs in the standard order. Maestro was writing the routing list the Symphony uses for USB instead of the one it uses for ThunderBridge. Input Routing over USB, Output Routing, and Input Routing for Apogee converters were not affected.
+- **When you change an input's route, its Mixer strip is silent until the strip's own level and mute are in place,** so an input you muted is not heard in your monitors for a moment. The same goes for the time after you switch the Symphony off and on. Recording is not interrupted.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.8/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="tnuq8SQ4ZPBSxfkqW/MKCVRNYxsGPPvLGV6ZOFZSPjc3j2VA9pl4Yr/jR3jyklYARO9U0X7St/hCzgAbqdYVDg==" length="8080367" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.7</title>
       <pubDate>Mon, 28 Dec 2026 19:52:08 GMT</pubDate>
       <sparkle:version>1.0.7</sparkle:version>
@@ -3141,6 +3166,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: NR3x0cR9JgtP82DuQnYhtcBD3WEhcSeSgHq5MNmaENUoMiGyndGePsxt/MM6osv+mTcuaXYOgGPfr7VAQ6SZDw==
-length: 331507
+edSignature: ThLz5jxnz3ZekwzA7zLAGLNAFWcL9AAlHowWU5rV+sFiU2R2Pqt8mTz052U3E2uQSUAhZbZfnFINa86VgDOyBg==
+length: 334124
 -->
