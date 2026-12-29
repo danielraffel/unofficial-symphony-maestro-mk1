@@ -689,6 +689,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
             case 10: forget(); log.append("forgotten")
             case 12: state.selectedArea = state.selectedArea == .input ? .output : .input
             case 11: state.selectedUnit = d.roll(2) == 0 ? .a : .b
+            case 13: bus.audio = d.roll(2) == 0; if bus.audio { forget() }; log.append("audio \(bus.audio)")
             default: break
             }
             if d.roll(2) == 0 { running.append(Task { @MainActor in await state.pollControlOnlyPresence() }) }
@@ -706,7 +707,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
             #expect(state.controlOnlySession !== state.secondControlOnlySession)
             if let a = state.controlOnly, let b = state.secondControlOnlySession?.secondaryConnection { #expect(a !== b && a.token != b.token, Comment(rawValue: "\(a.token) \(b.token) \(bus.tokens) " + log.suffix(12).joined(separator: "; "))) }
         }
-        bus.listed = [1, 0]; bus.ready = [true, true]; bus.missing = false; bus.receipt = .accepted; bus.dropRequest = false; bus.delay = { 0 }
+        bus.listed = [1, 0]; bus.ready = [true, true]; bus.missing = false; bus.receipt = .accepted; bus.dropRequest = false; bus.audio = false; bus.delay = { 0 }
         for t in running { await t.value }
         for _ in 0..<3000 where state.hardwareWritesSuspended || state.isReconnecting { try await Task.sleep(for: .milliseconds(5)) }
         for _ in 0..<6 { bus.time += 12; await state.pollControlOnlyPresence(); await bus.settle(state) }
@@ -2278,5 +2279,29 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         bus.tokens[0] = 456
         for _ in 0..<3 { bus.time += 16; await s.pollControlOnlyPresence(); await bus.settle(s) }
         #expect(s.controlOnly?.token == 456 && !s.controlOnlyRows.isEmpty && bus.rejected == 0)
+    }
+}
+
+// Mute is off for a moment during a format change: the other unit leaving then
+// must not leave it off with the old format.
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func formatChangeFinishesWhenTheOtherUnitLeaves() async throws {
+        let bus = PairBus()
+        bus.units[1].mute = 1
+        let s = await bus.start()
+        let b = try page(s, 1), row = try #require(b.settings[.mainFormat])
+        let to = try #require(row.choices.first { $0.0 != row.value && $0.0 != 0 }?.0)
+        let hold = bus.hold(1, 0x27, write: true)
+        let edit = b.edit(row, to: to)
+        try await hold.wait()
+        try #require(bus.units[1].mute == 0 && bus.units[1].format == row.value)
+        bus.listed = [1]
+        await s.pollControlOnlyPresence()
+        hold.release()
+        await edit.value
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        #expect(bus.units[1].format == to || bus.units[1].mute == 1)
+        #expect(s.controlOnly === b.unit)
     }
 }

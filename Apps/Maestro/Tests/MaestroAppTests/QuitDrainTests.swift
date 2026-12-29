@@ -90,6 +90,25 @@ struct QuitDrainTests {
         #expect(state.device?.hardwareWriteGate?.allowsWrites == false)
     }
 
+    @Test("Identify that never answers holds up Quit for 1.5 seconds, not longer")
+    func identifyBound() async throws {
+        let device = IdentifyStateTests.RecordingDevice()
+        let state = AppState(defaults: try #require(ScratchUserDefaults(suiteName: "quit-identify-\(UUID())")))
+        state.device = device
+        state.connectionMode = .hardware
+        state.transportType = .thunderbolt
+        await state.identifyA.toggle(device: device).value
+        let delegate = MaestroAppDelegate()
+        delegate.appState = state
+        device.suspendWrite = true
+        try #require(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateLater)
+        // The next step of the quit starts although the reply never came.
+        for _ in 0..<1000 where state.ownerStampAtQuit == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(state.ownerStampAtQuit != nil && device.hold != nil && device.writes == [true, false])
+        device.hold?.resume()
+        device.hold = nil
+    }
+
     @Test("format writes share one real quit deadline and wait for both when they finish")
     func formatWriteDeadline() async throws {
         let clock = ContinuousClock()
