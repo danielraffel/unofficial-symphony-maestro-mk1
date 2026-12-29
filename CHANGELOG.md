@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.9 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Control two Symphony I/Os in Pro Tools HD mode. If you use one Symphony, nothing changes. The ThunderBridge and PCIe driver is the same as in 1.0.8 (build 176), so there is nothing to unplug if you already run that version. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: choose between two Symphony I/Os connected by USB.** Maestro used to find only one of them. A **Symphony 1 / Symphony 2** picker now appears above Input, Output and Device Settings. You control one unit at a time, and the other keeps its settings. The audio of both units still goes through your Avid card.
+- **This was tested with simulated units, not with two real ones.** If you have two Symphony I/Os in Pro Tools HD mode, please tell us how it works. Help explains how to see which unit you picked.
+
 ## 1.0.8 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
