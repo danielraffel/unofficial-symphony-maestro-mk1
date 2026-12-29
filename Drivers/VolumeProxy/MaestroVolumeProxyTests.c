@@ -1,6 +1,9 @@
 /* Execute the real proxy render callback without starting its daemon or opening
    hardware. Synthetic shmem and output buffers cover both AudioUnit layouts. */
 #include <Block.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -12,7 +15,8 @@
 
 static AudioObjectID scriptedAudioDevice, scriptedBoundDevice;
 static uint64_t scriptedRegistryID;
-static unsigned scriptedOpens, scriptedCloses, scriptedAudioStops, scriptedAudioStarts;
+static _Atomic unsigned scriptedOpens, scriptedCloses;
+static unsigned scriptedAudioStops, scriptedAudioStarts;
 static bool testingDeviceChange;
 static bool scriptedUSBEnvironment, scriptedUSBMissing;
 static bool scriptedJAM;
@@ -20,10 +24,12 @@ static bool scriptedRateUnreadable;
 /* The scripted Symphony as macOS leaves it before it has selected a configuration. */
 static bool scriptedUnconfigured;
 static uint16_t scriptedProductID, scriptedSecondProductID;
-static uint64_t scriptedNowNs;
+static _Atomic uint64_t scriptedNowNs;
 static unsigned scriptedSleeps;
 static dispatch_source_t capturedUnlockTimer;
-static dispatch_block_t unlockTick;
+static dispatch_block_t unlockTick, scheduledReconcile;
+static dispatch_source_t scheduledTimer;
+static bool captureReconcile;
 
 static uint64_t test_monotonic_clock(clockid_t clock)
 {
@@ -41,6 +47,13 @@ static int test_usleep(useconds_t micros)
 static void test_dispatch_source_set_timer(dispatch_source_t timer, dispatch_time_t start,
                                            uint64_t interval, uint64_t leeway)
 {
+    if (captureReconcile) {
+        assert(start >= dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC) &&
+               start <= dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        assert(interval == 2 * NSEC_PER_SEC && leeway == 500 * NSEC_PER_MSEC);
+        scheduledTimer = timer;
+        start = DISPATCH_TIME_FOREVER;
+    }
     if (scriptedNowNs && interval == NSEC_PER_SEC) {
         capturedUnlockTimer = timer;
         start = DISPATCH_TIME_FOREVER; /* Drive the real handler with the fake clock. */
@@ -50,6 +63,7 @@ static void test_dispatch_source_set_timer(dispatch_source_t timer, dispatch_tim
 
 static void test_dispatch_source_set_event_handler(dispatch_source_t timer, dispatch_block_t handler)
 {
+    if (captureReconcile && timer == scheduledTimer) scheduledReconcile = Block_copy(handler);
     if (scriptedNowNs && timer == capturedUnlockTimer) {
         if (unlockTick) Block_release(unlockTick);
         unlockTick = Block_copy(handler);
@@ -65,7 +79,10 @@ enum { ScriptedOtherDevice = 77 };
 static unsigned helperExits;
 
 static unsigned scriptedApogeeCount;
-static uint64_t scriptedNextRegistry, scriptedVanishedRegistry;
+static _Thread_local uint64_t scriptedNextRegistry;
+static uint64_t scriptedVanishedRegistry;
+static bool hd2Recording, independentFixtures;
+static IOUSBDeviceInterface245 **fixture_handle(unsigned id);
 static struct { uint64_t registry; uint16_t vendor, bcdDevice; CFStringRef name; } scriptedJamDevice;
 
 static unsigned listenerProbeFailures, listenerProbes;
@@ -215,13 +232,15 @@ static CFStringRef scripted_product_name(ScriptedApogeeEntry entry)
 
 static bool scripted_entry(io_object_t object)
 {
-    return object >= ScriptedEntry && object < ScriptedEntry + ScriptedEntryLimit;
+    return object >= ScriptedEntry && object < ScriptedEntry + 256 * ScriptedEntryLimit;
 }
 
 static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
 {
     if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IORegistryEntryGetRegistryEntryID(service, id);
-    *id = scripted_entry(service) ? scriptedMatches[service - ScriptedEntry].registry : scriptedRegistryID;
+    *id = !scripted_entry(service) ? scriptedRegistryID :
+          hd2Recording ? (service - ScriptedEntry) / ScriptedEntryLimit :
+          scriptedMatches[service - ScriptedEntry].registry;
     return kIOReturnSuccess;
 }
 
@@ -282,7 +301,12 @@ static io_object_t test_iterator_next(io_iterator_t iterator)
     if (iterator != ScriptedIterator) return IOIteratorNext(iterator);
     if (scriptedApogeeNext >= scriptedMatchCount) return 0;
     ++scriptedEntriesOpen;
-    return ScriptedEntry + scriptedApogeeNext++;
+    /* Retained service names must survive a handoff to another thread.
+       Only property reads during the walk use the thread-local index. */
+    unsigned index = scriptedApogeeNext++;
+    uint64_t id = hd2Recording ? scriptedMatches[index].registry : 0;
+    assert(id < 256);
+    return ScriptedEntry + index + (unsigned)id * ScriptedEntryLimit;
 }
 
 static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef key,
@@ -295,7 +319,7 @@ static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef k
         return CFNumberCreate(NULL, kCFNumberIntType, &configuration);
     }
     if (!scripted_entry(entry)) return IORegistryEntryCreateCFProperty(entry, key, allocator, options);
-    unsigned i = entry - ScriptedEntry;
+    unsigned i = (entry - ScriptedEntry) % ScriptedEntryLimit;
     int value;
     if (CFEqual(key, CFSTR("USB Product Name"))) return CFRetain(scripted_product_name(scriptedMatches[i]));
     if (CFEqual(key, CFSTR("bcdDevice")) && scriptedJamDevice.registry && scriptedMatches[i].registry == scriptedJamDevice.registry)
@@ -309,17 +333,20 @@ static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef k
 /* What the helper logs at the level the system log stores. */
 static char keptLog[32768];
 static size_t keptLength;
+static pthread_mutex_t fixtureLock = PTHREAD_MUTEX_INITIALIZER;
 static void test_kept_log(const char *line)
 {
+    pthread_mutex_lock(&fixtureLock);
     int n = snprintf(keptLog + keptLength, sizeof keptLog - keptLength, "%s\n", line);
     if (n > 0 && keptLength + (size_t)n < sizeof keptLog) keptLength += (size_t)n;
+    pthread_mutex_unlock(&fixtureLock);
 }
 #define KEPT_LOG_LINE(text) test_kept_log(text)
 
 static HRESULT test_query_usb_interface(void *self, REFIID iid, LPVOID *out)
 {
     (void)self; (void)iid;
-    *out = &scriptedHandle;
+    *out = hd2Recording ? fixture_handle((unsigned)scriptedNextRegistry) : &scriptedHandle;
     return S_OK;
 }
 
@@ -341,6 +368,12 @@ static kern_return_t test_destroy_usb_plugin(IOCFPlugInInterface **plugin)
     return (scriptedAudioDevice || scriptedUSBEnvironment) ? kIOReturnSuccess : IODestroyPlugInInterface(plugin);
 }
 
+/* XPC crosses a process boundary even with an in-process listener.
+   Account for both handoffs explicitly. The fixture publisher finishes
+   setting up its bus before delivery, the reader waits for the response
+   before inspecting it. No lock spans a callback or an XPC call. */
+static _Atomic unsigned requestsInTransit, repliesInTransit;
+static dispatch_group_t fixturePeers;
 static xpc_connection_t testPeer;
 static xpc_handler_t testPeerHandler;
 static xpc_object_t testVolumeState;
@@ -352,7 +385,14 @@ static xpc_object_t test_create_reply(xpc_object_t message)
 static void test_set_event_handler(xpc_connection_t peer, xpc_handler_t handler)
 {
     if (peer == testPeer) testPeerHandler = Block_copy(handler);
-    else xpc_connection_set_event_handler(peer, handler);
+    else {
+        dispatch_group_enter(fixturePeers);
+        xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+            if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY) assert(atomic_fetch_sub(&requestsInTransit, 1));
+            handler(msg);
+            if (msg == XPC_ERROR_CONNECTION_INVALID) dispatch_group_leave(fixturePeers);
+        });
+    }
 }
 static void test_resume(xpc_connection_t peer)
 {
@@ -361,6 +401,7 @@ static void test_resume(xpc_connection_t peer)
 static void test_send_message(xpc_connection_t peer, xpc_object_t message)
 {
     if (peer != testPeer) {
+        ++repliesInTransit;
         xpc_connection_send_message(peer, message);
         return;
     }
@@ -481,11 +522,36 @@ static void test_replay_after(uint64_t delay, dispatch_block_t block)
     replayDue = scriptedNowNs + delay;
 }
 #define REPLAY_AFTER(delay, block) test_replay_after(delay,block)
+static unsigned workersCreated, sleepAcks;
+static char workerKey;
+static dispatch_queue_t fixture_queue(const char *label, dispatch_queue_attr_t attr)
+{
+    dispatch_queue_t queue = dispatch_queue_create(label, attr);
+    if (!strcmp(label, "com.danielraffel.Maestro.control")) {
+        ++workersCreated;
+        dispatch_queue_set_specific(queue, &workerKey, queue, NULL);
+    }
+    return queue;
+}
+static IOReturn fixture_allow_power(io_connect_t root, long argument)
+{
+    (void)root; (void)argument;
+    ++sleepAcks;
+    return kIOReturnSuccess;
+}
+#define IOAllowPowerChange fixture_allow_power
+#define dispatch_queue_create fixture_queue
+#define MAESTRO_CONTROL_PAIR_TEST 1
+static dispatch_queue_t check_enqueue(dispatch_queue_t queue);
+#define dispatch_async(queue, ...) dispatch_async(check_enqueue(queue), __VA_ARGS__)
 #define main maestro_proxy_daemon_main
 /* A real exit here would end the suite early and pass it. */
 #define HELPER_EXIT() ((void)++helperExits)
 #include "MaestroVolumeProxy.c"
+#undef dispatch_async
 #undef main
+#undef IOAllowPowerChange
+#undef dispatch_queue_create
 #undef fsync
 #undef fgetxattr
 #undef fremovexattr
@@ -505,10 +571,24 @@ static void test_replay_after(uint64_t delay, dispatch_block_t block)
 #undef dispatch_source_set_event_handler
 #include <assert.h>
 
-static int failures;
+static _Atomic int failures;
 #define CHECK(condition, message) do { \
     if (!(condition)) { fprintf(stderr, "FAIL: %s\n", message); ++failures; } \
 } while (0)
+
+/* Arm only for one request after fencing both workers and discovery. Probe
+   at dispatch itself, so moving the unlock past an earlier hook cannot pass. */
+static _Atomic(dispatch_queue_t) watchedOwner;
+static dispatch_queue_t check_enqueue(dispatch_queue_t queue)
+{
+    if (queue && queue == watchedOwner) {
+        int result = pthread_mutex_trylock(&gControlStatusLock);
+        if (!result) pthread_mutex_unlock(&gControlStatusLock);
+        CHECK(result == EBUSY, "request enqueue must hold the status lock");
+        watchedOwner = NULL;
+    }
+    return queue;
+}
 
 static void check_render(int planar, float left, float right)
 {
@@ -1099,6 +1179,7 @@ typedef struct {
     uint8_t cards[2], startup, routes[256], atUnlock[256], residue[64];
     uint8_t hpLevel[2], hpMute[2];
     unsigned hpLevelWrites, hpMuteWrites;
+    uint8_t headphones, inserts[8], returns[8], meter;
     bool locked;
     unsigned unlocks, transfers;
     bool selectedDirect[256];
@@ -1106,7 +1187,6 @@ typedef struct {
 typedef enum { EndNormal, EndTimeout, EndUnplug, EndShort } EndpointResult;
 static RestoreEndpoint *endpoint;
 static uint8_t echoControlCommand;
-static uint8_t controlHeadphones, controlInsert[8], controlReturn[8];
 static bool controlFirmwareFixture, controlNeverAnswers, controlWedged, metadataOffline;
 static uint64_t controlBootEnd;
 /* A unit that has just powered on can hold a request made after its first
@@ -1118,16 +1198,15 @@ static bool controlEndpointDead;
 static unsigned bootRequests;
 static uint32_t transferTimeout;
 static EndpointResult (^endpointFault)(IOUSBDevRequest *);
-static IOReturn endpoint_control(IOUSBDevRequest *r)
+static IOReturn endpoint_control(RestoreEndpoint *unit, IOUSBDevRequest *r)
 {
-    RestoreEndpoint *unit = endpoint;
     assert(unit->transfers < sizeof unit->trace / sizeof *unit->trace);
     unit->submittedAt[unit->transfers] = scriptedNowNs;
     unit->values[unit->transfers] = r->wValue;
     RestoreTransfer *trace = &unit->trace[unit->transfers++];
     *trace = (RestoreTransfer){.read = r->bmRequestType == 0xc0, .request = r->bRequest,
                                .index = r->wIndex, .length = r->wLength};
-    CHECK((gControl.dev || !r->wValue || (r->bRequest >= 0xb0 && r->bRequest <= 0xb3) || r->bRequest == 0x20 || r->bRequest == 0x21) && r->wLength <= sizeof trace->bytes, "configure request bounds");
+    CHECK((independentFixtures || gControl.dev || !r->wValue || (r->bRequest >= 0xb0 && r->bRequest <= 0xb3) || r->bRequest == 0x20 || r->bRequest == 0x21) && r->wLength <= sizeof trace->bytes, "configure request bounds");
     if (r->wLength > sizeof trace->bytes) return trace->status = kIOReturnError;
     if (!trace->read) memcpy(trace->bytes, r->pData, r->wLength);
     EndpointResult result = endpointFault ? endpointFault(r) : EndNormal;
@@ -1155,17 +1234,18 @@ static IOReturn endpoint_control(IOUSBDevRequest *r)
             if (r->bRequest != echoControlCommand)
                 memcpy(unit->residue, (uint8_t[]){0,0,0xbb,0x80,0,1,0,0,0,20,0,0}, 12);
             break;
-        case 0xc8: if (r->wIndex < 8) unit->residue[0] = controlInsert[r->wIndex]; break;
-        case 0xc9: if (r->wIndex < 8) unit->residue[0] = controlReturn[r->wIndex]; break;
-        case 0x54: unit->residue[0] = controlHeadphones; break;
+        case 0xc8: if (r->wIndex < 8) unit->residue[0] = unit->inserts[r->wIndex]; break;
+        case 0xc9: if (r->wIndex < 8) unit->residue[0] = unit->returns[r->wIndex]; break;
+        case 0x30: unit->residue[0] = unit->meter; break;
+        case 0x54: unit->residue[0] = unit->headphones; break;
         case 0x31: if (r->wIndex < 256) unit->residue[0] = unit->routes[r->wIndex]; break;
         }
         memcpy(bytes, unit->residue, r->wLength);
         memcpy(trace->bytes, bytes, r->wLength);
     } else {
-        if (r->bRequest == 0xc8 && r->wIndex < 8) controlInsert[r->wIndex] = bytes[0];
-        if (r->bRequest == 0xc9 && r->wIndex < 8) controlReturn[r->wIndex] = bytes[0];
-        if (r->bRequest == 0x54) controlHeadphones = bytes[0];
+        if (r->bRequest == 0xc8 && r->wIndex < 8) unit->inserts[r->wIndex] = bytes[0];
+        if (r->bRequest == 0xc9 && r->wIndex < 8) unit->returns[r->wIndex] = bytes[0];
+        if (r->bRequest == 0x54) unit->headphones = bytes[0];
         if (r->bRequest == 0x31) {
             for (unsigned i = 0; i+1 < r->wLength; i+=2) {
                 unit->routes[bytes[i]] = bytes[i+1];
@@ -1194,9 +1274,22 @@ static bool modeChangeOnFailedProbe; /* ...and the unit re-enumerates as Pro Too
 static uint8_t heldRequest;
 static uint64_t heldRequestNs;
 
+typedef struct {
+    IOUSBDeviceInterface245 *handle;  /* must be first: this is the IOKit self */
+    RestoreEndpoint unit;
+    dispatch_queue_t owner;
+    uint64_t opened;
+    unsigned successful, releases;
+    bool live, first, failOpen, silent, noMetadata;
+    int hold;
+    dispatch_semaphore_t entered, resume;
+} FixtureDevice;
+static FixtureDevice devices[256];
+
 static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 {
     (void)self;
+    CHECK(!independentFixtures || self == &devices[107].handle, "no untimed audio traffic on a control handle");
     if (controlEndpointDead) return kIOReturnNotResponding;
     if (heldRequest && request->bRequest == heldRequest && scriptedNowNs) {
         scriptedNowNs += heldRequestNs;
@@ -1230,7 +1323,8 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
         scriptedNowNs = controlBootEnd;
     }
     if (metadataOffline && (request->bRequest == 0xc0 || request->bRequest == 0xa0)) return kIOReturnTimeout;
-    if (endpoint) return endpoint_control(request);
+    if (hd2Recording) return endpoint_control(&((FixtureDevice *)self)->unit, request);
+    if (endpoint) return endpoint_control(endpoint, request);
     bool read = (request->bmRequestType & 0x80) != 0;
     if (testingDeviceChange && scriptedOpens == 1 && read && request->bRequest == VCMD_SPEAKER_VOL) {
         if (++listenerProbes <= listenerProbeFailures) return kIOReturnNotResponding;
@@ -1270,8 +1364,26 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
 // the destination of a transfer from the helper's advertised token or PID.
 typedef struct { unsigned opens, closes, transfers; } HD2Counts;
 static HD2Counts hd2Counts[256];
-static unsigned hd2Handle;
-static bool hd2Recording, hd2Trace;
+static bool hd2Trace;
+static IOUSBDeviceInterface245 **fixture_handle(unsigned id)
+{
+    assert(id < 256);
+    devices[id].handle = scriptedHandle;
+    return &devices[id].handle;
+}
+
+static dispatch_time_t fixture_deadline(void)
+{
+    return dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+}
+
+static void fixture_hold(FixtureDevice *d, int op)
+{
+    if (!d->entered || d->hold != op) return;
+    d->hold = -1;
+    dispatch_semaphore_signal(d->entered);
+    assert(!dispatch_semaphore_wait(d->resume, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)));
+}
 static char hd2Requests[1024], hd2Events[128];
 static dispatch_semaphore_t hd2Reading, hd2Release;
 static _Atomic bool hd2ReadEnded;
@@ -1288,6 +1400,10 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
        else may reach the unit. After it, the helper reads identity and
        firmware and only then publishes the token (the order 0.9.45 shipped). */
     if (hd2Recording) {
+        FixtureDevice *d = self;
+        unsigned hd2Handle = (unsigned)(d - devices);
+        CHECK(d->live && d->owner == dispatch_get_specific(&workerKey), "only the live owner transfers");
+        pthread_mutex_lock(&fixtureLock);
         ++hd2Counts[hd2Handle].transfers;
         if (hd2Trace) {
             size_t n = strlen(hd2Requests);
@@ -1295,6 +1411,25 @@ static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
                      scriptedNowNs / NSEC_PER_SEC, request->bmRequestType, request->bRequest,
                      request->wValue, request->wIndex, request->wLength,
                      request->noDataTimeout, request->completionTimeout);
+        }
+        pthread_mutex_unlock(&fixtureLock);
+        fixture_hold(d, request->bRequest);
+        if (independentFixtures && hd2Handle != 107) {
+            if (d->first) {
+                CHECK(request->bmRequestType == 0xc0 && request->bRequest == 0xa1 && !request->wValue &&
+                      !request->wIndex && request->wLength == 1, "each open starts with the patient slot-zero GET");
+            }
+            uint32_t ms = d->first || scriptedNowNs - d->opened < 30 * NSEC_PER_SEC ? 30000 : 150;
+            CHECK(request->noDataTimeout == ms && request->completionTimeout == ms,
+                  "both deadlines use this handle's own grace period");
+            if (d->silent || (d->noMetadata && (request->bRequest == 0xa0 || request->bRequest == 0xc0)))
+                return kIOReturnTimeout;
+            d->first = false;
+            IOUSBDevRequest r = { .bmRequestType = request->bmRequestType, .bRequest = request->bRequest,
+                .wValue = request->wValue, .wIndex = request->wIndex, .wLength = request->wLength, .pData = request->pData };
+            IOReturn result = endpoint_control(&d->unit, &r);
+            request->wLenDone = r.wLenDone;
+            return result;
         }
         if (hd2Reading && hd2Handle == 102 && request->bRequest == 0xa1 && !gControl.token) {
             dispatch_semaphore_signal(hd2Reading);
@@ -1345,10 +1480,21 @@ static IOReturn scripted_open(void *self)
 {
     (void)self;
     if (hd2Recording) {
-        assert(scriptedNextRegistry < 256);
-        hd2Handle = (unsigned)scriptedNextRegistry;
-        ++hd2Counts[hd2Handle].opens;
-        hd2_event('+', hd2Handle);
+        FixtureDevice *d = self;
+        unsigned id = (unsigned)(d - devices);
+        CHECK(!d->live && id == scriptedNextRegistry, "open uses a distinct resolved service");
+        d->owner = dispatch_get_specific(&workerKey);
+        pthread_mutex_lock(&fixtureLock);
+        ++hd2Counts[id].opens;
+        hd2_event('+', id);
+        pthread_mutex_unlock(&fixtureLock);
+        fixture_hold(d, 0);
+        if (d->failOpen) return kIOReturnNotReady;
+        if (!scriptedOpenUnavailable) {
+            d->live = d->first = true;
+            d->opened = scriptedNowNs;
+            ++d->successful;
+        }
     }
     ++scriptedOpens;
     if (scriptedNowNs) scriptedNowNs += scriptedOpenNs;
@@ -1358,8 +1504,14 @@ static IOReturn scripted_close(void *self)
 {
     (void)self;
     if (hd2Recording) {
-        ++hd2Counts[hd2Handle].closes;
-        hd2_event('-', hd2Handle);
+        FixtureDevice *d = self;
+        unsigned id = (unsigned)(d - devices);
+        CHECK(d->live && d->owner == dispatch_get_specific(&workerKey), "close exactly once on owner");
+        d->live = false;
+        pthread_mutex_lock(&fixtureLock);
+        ++hd2Counts[id].closes;
+        hd2_event('-', id);
+        pthread_mutex_unlock(&fixtureLock);
     }
     ++scriptedCloses;
     return kIOReturnSuccess;
@@ -1367,7 +1519,15 @@ static IOReturn scripted_close(void *self)
 static IOReturn scriptedResetResult = kIOReturnError;
 static unsigned scriptedResets;
 static IOReturn scripted_reset(void *self) { (void)self; ++scriptedResets; return scriptedResetResult; }
-static ULONG scripted_release(void *self) { (void)self; return 0; }
+static ULONG scripted_release(void *self)
+{
+    if (hd2Recording) {
+        FixtureDevice *d = self;
+        CHECK(!d->live && d->owner == dispatch_get_specific(&workerKey), "release follows close on owner");
+        ++d->releases;
+    }
+    return 0;
+}
 static IOUSBDeviceInterface245 scriptedDevice = {
     .DeviceRequest = scripted_control, .DeviceRequestTO = scripted_control_timed,
     .USBDeviceOpen = scripted_open, .USBDeviceClose = scripted_close, .ResetDevice = scripted_reset,
@@ -1741,6 +1901,7 @@ static void test_followed_unmute_survives_connect_mute(void)
 
 static void open_test_peer(void)
 {
+    fixturePeers = dispatch_group_create();
     gQueue = dispatch_queue_create("maestro.test-peer", DISPATCH_QUEUE_SERIAL);
     /* An opaque retainable token. The wrappers give it a handler and
        capture sends without starting a real XPC connection. */
@@ -1748,6 +1909,7 @@ static void open_test_peer(void)
     assert(testPeer);
     handle_peer(testPeer);
     assert(testPeerHandler);
+    dispatch_sync(gQueue, ^{});  /* registration precedes direct fixture work */
 }
 
 static void send_test_event(xpc_object_t event)
@@ -1757,8 +1919,17 @@ static void send_test_event(xpc_object_t event)
     dispatch_sync(gQueue, ^{});
 }
 
+static void drain_fixture_peers(void)
+{
+    assert(!dispatch_group_wait(fixturePeers, fixture_deadline()));
+    dispatch_sync(gQueue, ^{});
+    CHECK(!requestsInTransit && !repliesInTransit, "all fixture messages delivered");
+}
+
 static void close_test_peer(void)
 {
+    drain_fixture_peers();
+    dispatch_release(fixturePeers);
     if (testPeer && gQueue) dispatch_sync(gQueue, ^{ peer_record_remove(testPeer); });
     /* Let the production save timer drain before releasing this queue and
        reusing the state globals in another test. */
@@ -2753,7 +2924,18 @@ static void check_reset_output_once(void)
     CHECK(!reset_output_still_needed(6, 7), "an output rebuilt while the request waited is not restarted again");
 }
 
+static void send_fixture_message(xpc_connection_t client, xpc_object_t msg, dispatch_queue_t queue,
+                                 xpc_handler_t receive)
+{
+    ++requestsInTransit;
+    xpc_connection_send_message_with_reply(client, msg, queue, ^(xpc_object_t reply) {
+        assert(atomic_fetch_sub(&repliesInTransit, 1));
+        receive(reply);
+    });
+}
+#define xpc_connection_send_message_with_reply send_fixture_message
 #include "USBProtectedPairsTests.h"
+#undef xpc_connection_send_message_with_reply
 
 static int control_payload_fixture(uint8_t request, bool read, bool controlOnly, bool signedPeer,
                                    uint64_t token, size_t length, uint16_t address, uint16_t index,
@@ -3405,7 +3587,7 @@ static int headphone_edit_get(void)
 
 static void test_hd_headphone_edit_transfers(void)
 {
-    controlHeadphones = 0x36;
+    endpoint->headphones = 0x36;
     for (unsigned hp = 0; hp < 2; ++hp) {
         check_control_transfer(0x54, true, 0, 0, NULL, 1, true);
         endpoint->transfers = 0;
@@ -3416,16 +3598,25 @@ static void test_hd_headphone_edit_transfers(void)
         check_control_transfer(0x31, false, 0, 0, (uint8_t[]){dest, 14}, 2, true);
         check_control_transfer(0x31, false, 0, 0, (uint8_t[]){dest + 1, 15}, 2, true);
         CHECK(endpoint->transfers == 4 && endpoint->trace[0].read && endpoint->trace[0].request == 0x54 &&
-              !endpoint->trace[1].read && endpoint->trace[1].request == 0x54 && controlHeadphones == packed &&
+              !endpoint->trace[1].read && endpoint->trace[1].request == 0x54 && endpoint->headphones == packed &&
               endpoint->trace[2].request == 0x31 && endpoint->trace[3].request == 0x31 &&
               endpoint->routes[dest] == 14 && endpoint->routes[dest + 1] == 15,
               "exactly GET, packed SET, left route, right route on EP0");
     }
     check_control_transfer(0x53, true, 0, 0, NULL, 1, true); // different register, byte zero
-    controlHeadphones = 0;
+    endpoint->headphones = 0;
     unsigned before = endpoint->transfers;
     CHECK(headphone_edit_get() != 0 && endpoint->transfers == before + 1,
           "ambiguous single read refuses the edit until a verified refresh");
+
+    check_control_transfer(0x54, true, 0, 0, NULL, 1, true);
+    before = endpoint->transfers;
+    endpointFault = ^EndpointResult(IOUSBDevRequest *r) { return r->bRequest == 0x30 ? EndTimeout : EndNormal; };
+    CHECK(control_address_fixture(0x30, true, true, true, gControl.token, 64, 0, 0) == -1 &&
+          endpoint->transfers == before + 1, "meter transfer timed out after verified headphone recall");
+    endpointFault = NULL;
+    CHECK(headphone_edit_get() == -1 && endpoint->transfers == before + 1,
+          "failed transfer invalidates headphone edit before USB");
 }
 
 static void test_control_headphones_and_inserts(bool hd)
@@ -3460,7 +3651,7 @@ static void test_control_headphones_and_inserts(bool hd)
         size_t length = 0;
         const uint8_t *reply = xpc_dictionary_get_data(testVolumeState, "data", &length);
         CHECK(reply && length == 1 && reply[0] == data, "read back the stored insert mask or return");
-        uint8_t *reg = op == 0xc8 ? controlInsert : controlReturn;
+        uint8_t *reg = op == 0xc8 ? endpoint->inserts : endpoint->returns;
         reg[7] = 3;
         CHECK(control_address_fixture(op, true, true, true, gControl.token, 1, 0, 7) != 0,
               "malformed insert replies are not published");
@@ -3834,6 +4025,9 @@ static void test_control_only_lifecycle_and_handlers(void)
     xpc_connection_cancel(pairListener);
     xpc_release(pairClient);
     xpc_release(pairListener);
+    xpc_connection_cancel(secondAppClient);
+    xpc_release(secondAppClient);
+    drain_fixture_peers();
     endpoint = NULL;
     scriptedProductID = SYMPH_IO_PID;
     gHeadphones = (HeadphoneBlock){0};
@@ -4307,6 +4501,744 @@ static void hd2_status_reply(void)
     hd2_check_status(102, 102, "hd2 16: current and selected after attachment");
 }
 
+static void arm_hold(unsigned id, int op)
+{
+    FixtureDevice *d = &devices[id];
+    d->entered = dispatch_semaphore_create(0);
+    d->resume = dispatch_semaphore_create(0);
+    d->hold = op;
+}
+
+static void await_hold(unsigned id)
+{
+    assert(!dispatch_semaphore_wait(devices[id].entered, fixture_deadline()));
+}
+
+static void finish_hold(unsigned id)
+{
+    dispatch_release(devices[id].entered);
+    dispatch_release(devices[id].resume);
+    devices[id].entered = devices[id].resume = NULL;
+}
+
+/* Also compiled against 1.0.9. The power/termination event arrives during
+   the first GET but must run after it, just like any other gQueue work. */
+static void serial_first_read(bool sleep)
+{
+    hd2_bus(1);
+    unsigned acks = sleepAcks, exits = helperExits;
+    arm_hold(101, 0xa1);
+    dispatch_async(gQueue, ^{ first_usb_pass(); });
+    await_hold(101);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(gQueue, ^{
+        CHECK(gControl.token && hd2Counts[101].transfers == 7, "first read and metadata precede power/stop");
+        if (sleep) power_callback(NULL, 0, kIOMessageSystemWillSleep, NULL);
+        else stop_helper("fixture");
+        dispatch_semaphore_signal(done);
+    });
+    CHECK(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0, "singleton event waits on gQueue");
+    dispatch_semaphore_signal(devices[101].resume);
+    assert(!dispatch_semaphore_wait(done, fixture_deadline()));
+    CHECK(sleepAcks == acks + sleep && helperExits == exits + !sleep && gControl.token &&
+          !hd2Counts[101].closes && !devices[101].owner, "original sleep acknowledgement or exit with handle intact");
+    if (sleep) dispatch_sync(gQueue, ^{ power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL); });
+    helperExits = exits;  /* this simulated termination belongs only to this case */
+    dispatch_release(done);
+    finish_hold(101);
+}
+
+static void serial_schedule(void)
+{
+    dispatch_sync(gQueue, ^{
+        scriptedUSBMissing = true;
+        first_usb_pass();
+        captureReconcile = true;
+        start_reconcile_timer();
+        captureReconcile = false;
+        assert(scheduledReconcile && scheduledTimer == gReconcileTimer);
+        scriptedUSBMissing = false;
+        hd2_bus(1);
+        scriptedNowNs += 5 * NSEC_PER_SEC;
+        scheduledReconcile();
+        scriptedNowNs += 2 * NSEC_PER_SEC;
+        scheduledReconcile();
+        CHECK(gControl.token && hd2Counts[101].transfers == 7 && !devices[101].owner &&
+              devices[101].opened == 505 * NSEC_PER_SEC, "first scheduled pass opens synchronously, next is idle");
+        dispatch_source_cancel(gReconcileTimer);
+        dispatch_release(gReconcileTimer);
+        scheduledTimer = gReconcileTimer = NULL;
+        Block_release(scheduledReconcile);
+        scheduledReconcile = NULL;
+    });
+}
+
+static void serial_sleep(void) { serial_first_read(true); }
+static void serial_stop(void) { serial_first_read(false); }
+
+#ifdef MAESTRO_CONTROL_PAIR_TEST
+/* Only the test thread waits. These fences also cover close acknowledgements
+   and the fresh listing they may schedule. Never fence the blocked side. */
+static void fixture_fence(dispatch_queue_t queue, const char *why)
+{
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(queue, ^{ dispatch_semaphore_signal(done); });
+    if (dispatch_semaphore_wait(done, fixture_deadline())) {
+        fprintf(stderr, "FAIL: %s did not progress within 2 s\n", why);
+        abort();
+    }
+    dispatch_release(done);
+}
+
+static ControlOnlySession *fixture_slot(unsigned id)
+{
+    return gControl.registryID == id ? &gControl : gSecond.registryID == id ? &gSecond : NULL;
+}
+
+static void fence_unit(unsigned id)
+{
+    __block dispatch_queue_t queue = NULL;
+    dispatch_async(gQueue, ^{
+        ControlOnlySession *s = fixture_slot(id);
+        queue = s && s->worker ? s->worker : gQueue;
+        dispatch_retain(queue);
+    });
+    fixture_fence(gQueue, "gQueue");
+    fixture_fence(queue, "independent USB queue");
+    dispatch_release(queue);
+}
+
+static void fence_all(void)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        dispatch_queue_t storage[2], *owners = storage;
+        dispatch_async(gQueue, ^{
+            for (int i = 0; i < 2; ++i) {
+                owners[i] = controlSlots[i]->worker;
+                if (owners[i]) dispatch_retain(owners[i]);
+            }
+        });
+        fixture_fence(gQueue, "gQueue");
+        for (int i = 0; i < 2; ++i) if (owners[i]) {
+            fixture_fence(owners[i], "worker");
+            dispatch_release(owners[i]);
+        }
+    }
+    fixture_fence(gQueue, "close acknowledgement");
+}
+
+static void pair_pass(void)
+{
+    dispatch_async(gQueue, ^{ reconcile_audio_binding(); });
+    fixture_fence(gQueue, "discovery");
+}
+
+static uint64_t fixture_token(unsigned id)
+{
+    pthread_mutex_lock(&gControlStatusLock);
+    ControlOnlySession *s = fixture_slot(id);
+    uint64_t token = s ? s->token : 0;
+    pthread_mutex_unlock(&gControlStatusLock);
+    return token;
+}
+
+/* Real ad-hoc signed fixture peers. Separate replies let a second client
+   exercise the other unit even while the first one is stalled. */
+typedef struct { dispatch_semaphore_t done; xpc_object_t reply; } PendingReply;
+
+static void fixture_send(PendingReply *p, xpc_connection_t client, xpc_object_t msg)
+{
+    p->done = dispatch_semaphore_create(0);
+    xpc_dictionary_set_value(msg, "testReply", NULL);
+    send_fixture_message(client, msg, NULL, ^(xpc_object_t r) {
+        p->reply = xpc_retain(r);
+        dispatch_semaphore_signal(p->done);
+    });
+    xpc_release(msg);
+}
+
+static xpc_object_t fixture_reply(PendingReply *p)
+{
+    assert(!dispatch_semaphore_wait(p->done, fixture_deadline()));
+    assert(xpc_get_type(p->reply) == XPC_TYPE_DICTIONARY);
+    dispatch_release(p->done);
+    return p->reply;
+}
+
+static xpc_object_t fixture_request(uint64_t token, uint8_t op, unsigned index, int byte)
+{
+    xpc_object_t m = test_restore_command(byte < 0 ? "getProperty" : "setProperty");
+    xpc_dictionary_set_bool(m, "controlOnly", true);
+    xpc_dictionary_set_uint64(m, "controlOnlyToken", token);
+    xpc_dictionary_set_uint64(m, "bRequest", op);
+    xpc_dictionary_set_uint64(m, "wValue", 0);
+    xpc_dictionary_set_uint64(m, "wIndex", index);
+    if (byte < 0) xpc_dictionary_set_uint64(m, "dataLength", op == 0x30 ? 64 : op == 0x28 ? 12 : 1);
+    else xpc_dictionary_set_data(m, "data", &(uint8_t){byte}, 1);
+    return m;
+}
+
+static int fixture_result(PendingReply *p, int meter)
+{
+    xpc_object_t r = fixture_reply(p);
+    assert(xpc_dictionary_get_value(r, "status"));
+    int status = (int)xpc_dictionary_get_int64(r, "status");
+    if (meter >= 0) {
+        size_t n = 0;
+        const uint8_t *data = xpc_dictionary_get_data(r, "data", &n);
+        CHECK(!status && n == 64 && data && data[0] == meter, "meter bytes came from the requested endpoint");
+    } else if (status) CHECK(!xpc_dictionary_get_value(r, "data"), "failed or retired read publishes no bytes");
+    xpc_release(r);
+    return status;
+}
+
+static int fixture_command(xpc_object_t m, int meter)
+{
+    PendingReply p;
+    fixture_send(&p, secondAppClient, m);
+    return fixture_result(&p, meter);
+}
+
+static void prove_progress(unsigned id)
+{
+    PendingReply p;
+    fixture_send(&p, secondAppClient, test_restore_command("helperVersion"));
+    xpc_object_t r = fixture_reply(&p);
+    CHECK(xpc_dictionary_get_uint64(r, "helperVersion") == 16 &&
+          xpc_array_get_count(xpc_dictionary_get_array(r, "controlOnlyUnits")) == 2,
+          "status available during a hold without a protocol change");
+    xpc_release(r);
+    fence_unit(id);
+    uint64_t token = fixture_token(id);
+    assert(token);
+    FixtureDevice *d = &devices[id];
+    unsigned before = d->unit.transfers;
+    CHECK(!fixture_command(fixture_request(token, 0x23, 0, id - 80), -1), "other unit edits while peer held");
+    CHECK(!fixture_command(fixture_request(token, 0x30, 1, -1), id), "other unit meters while peer held");
+    CHECK(d->unit.transfers == before + 2 && d->unit.hpLevel[0] == id - 80 &&
+          d->unit.trace[before].request == 0x23 && d->unit.trace[before + 1].request == 0x30,
+          "only that handle received the edit and the single meter sample");
+}
+
+static void begin_pair(void)
+{
+    scriptedNowNs = 500 * NSEC_PER_SEC;
+    hd2_bus(2);
+    scriptedApogee[1].pid = hd2A.pid;
+    hd2Events[0] = 0;
+    memset(hd2Counts, 0, sizeof hd2Counts);
+    for (unsigned id = 101; id <= 107; ++id) {
+        FixtureDevice *d = &devices[id];
+        memset(d, 0, sizeof *d);
+        d->unit.unit = id;
+        d->unit.cards[0] = id == 101 ? 3 : 6;
+        d->unit.cards[1] = id == 101 ? 1 : 0;
+        d->unit.meter = id;
+        d->unit.headphones = id;
+    }
+}
+
+static void end_pair(void)
+{
+    dispatch_async(gQueue, ^{
+        scriptedApogeeCount = 0;
+        scriptedVanishedRegistry = 0;
+        reconcile_control_only_usb(&gControl, false);
+    });
+    fence_all();
+    CHECK(!control_reserved() && !gControl.worker && !gSecond.worker && !gUSBDev &&
+          !scriptedEntriesOpen && !scriptedIteratorsOpen, "drained both slots and every retained service");
+    for (unsigned id = 101; id <= 107; ++id) {
+        CHECK(!devices[id].live && devices[id].successful == hd2Counts[id].closes &&
+              devices[id].releases == hd2Counts[id].opens, "one close per successful open and release per interface");
+    }
+}
+
+static void test_independence(void)
+{
+    const int holds[] = {0, 0xa1, 0xc0, 0x23, 0x28, 0x30};
+    for (unsigned stalled = 101; stalled <= 102; ++stalled)
+    for (unsigned later = 0; later < 2; ++later)
+    for (unsigned i = 0; i < sizeof holds / sizeof *holds; ++i) {
+        begin_pair();
+        unsigned freeID = 203 - stalled;
+        if (later) scriptedVanishedRegistry = freeID;
+        int op = holds[i];
+        PendingReply pending;
+        if (i < 3) {
+            arm_hold(stalled, op);
+            dispatch_async(gQueue, ^{ first_usb_pass(); });
+        } else {
+            pair_pass();
+            fence_all();
+            scriptedNowNs += 30 * NSEC_PER_SEC;
+            arm_hold(stalled, op);
+            fixture_send(&pending, pairClient, fixture_request(fixture_token(stalled), op, op == 0x28, -1));
+        }
+        await_hold(stalled);
+        if (later) {
+            fixture_fence(gQueue, "initial exact matches");
+            CHECK(!hd2Counts[freeID].opens, "second service missing from initial exact match");
+            scriptedApogee[freeID-101].pid = 0;
+            pair_pass();
+            CHECK(gControlUnitCount == 1, "only the stalled worker remains");
+            scriptedApogee[freeID-101].pid = 0x0f;
+            scriptedVanishedRegistry = 0;
+        }
+        for (int tick = 0; tick < 3; ++tick) pair_pass();
+        CHECK(control_reserved() && !gUSBDev, "audio excluded through open and transfer");
+        prove_progress(freeID);
+        CHECK(devices[stalled].owner && devices[freeID].owner &&
+              devices[stalled].owner != devices[freeID].owner, "different worker per handle");
+        PendingReply queued;
+        const bool readyHold = i >= 3;
+        if (readyHold) {
+            fixture_send(&queued, secondAppClient, fixture_request(fixture_token(stalled), 0x23, 0, 45));
+            CHECK(dispatch_semaphore_wait(queued.done, DISPATCH_TIME_NOW) != 0,
+                  "an edit waits behind the held operation");
+        }
+        dispatch_semaphore_signal(devices[stalled].resume);
+        if (i >= 3) CHECK(!fixture_result(&pending, op == 0x30 ? (int)stalled : -1), "held command completes");
+        if (readyHold) CHECK(!fixture_result(&queued, -1), "the queued edit runs after the held operation");
+        fence_all();
+        finish_hold(stalled);
+        CHECK(fixture_token(101) && fixture_token(102) && fixture_token(101) != fixture_token(102) &&
+              devices[stalled].unit.hpLevelWrites == (readyHold ? 1u : 0u) && hd2Counts[stalled].opens == 1,
+              "queued edit, duplicate open and token collision checks pass");
+        if (op == 0x28) {
+            RestoreEndpoint *u = &devices[stalled].unit;
+            bool primer = false;
+            for (unsigned t = 1; t < u->transfers; ++t)
+                if (u->trace[t - 1].request == 0xa0 && u->trace[t].request == 0x28) primer = true;
+            CHECK(primer,
+                  "panel event has a local firmware primer");
+        }
+        end_pair();
+    }
+}
+
+static void test_control_request_queue(void)
+{
+    begin_pair();
+    pair_pass();
+    fence_all();
+    scriptedNowNs += 30 * NSEC_PER_SEC;
+    const uint64_t token = fixture_token(101);
+    arm_hold(101, 0x30);
+    PendingReply held;
+    fixture_send(&held, pairClient, fixture_request(token, 0x30, 0, -1));
+    await_hold(101);
+    PendingReply ordered[4];
+    fixture_send(&ordered[0], secondAppClient, fixture_request(token, 0x23, 0, 41));
+    fixture_send(&ordered[1], secondAppClient, fixture_request(token, 0x23, 0, 42));
+    fixture_send(&ordered[2], secondAppClient, fixture_request(token, 0x23, 0, 43));
+    fixture_send(&ordered[3], secondAppClient, fixture_request(token, 0x30, 0, -1));
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(dispatch_semaphore_wait(ordered[i].done, DISPATCH_TIME_NOW) != 0,
+              "several requests wait in order behind a meter read");
+    const unsigned before = devices[101].unit.transfers;
+    dispatch_semaphore_signal(devices[101].resume);
+    CHECK(!fixture_result(&held, 101), "the held meter read completes");
+    for (unsigned i = 0; i < 4; ++i) CHECK(!fixture_result(&ordered[i], -1), "queued request completes");
+    fence_all();
+    CHECK(devices[101].unit.transfers == before + 5 &&
+          devices[101].unit.trace[before].request == 0x30 && devices[101].unit.trace[before].read &&
+          devices[101].unit.trace[before + 1].request == 0x23 && !devices[101].unit.trace[before + 1].read &&
+          devices[101].unit.trace[before + 2].request == 0x23 && !devices[101].unit.trace[before + 2].read &&
+          devices[101].unit.trace[before + 3].request == 0x23 && !devices[101].unit.trace[before + 3].read &&
+          devices[101].unit.trace[before + 4].request == 0x30 && devices[101].unit.trace[before + 4].read,
+          "queued edits and settings read reach only that unit in order");
+
+    arm_hold(101, 0x30);
+    PendingReply heldAgain;
+    fixture_send(&heldAgain, pairClient, fixture_request(token, 0x30, 0, -1));
+    await_hold(101);
+    PendingReply full[CONTROL_WAITING_LIMIT];
+    for (unsigned i = 0; i < CONTROL_WAITING_LIMIT - 1; ++i)
+        fixture_send(&full[i], secondAppClient, fixture_request(token, 0x23, 0, i % 64));
+    PendingReply refused;
+    fixture_send(&refused, secondAppClient, fixture_request(token, 0x23, 0, 63));
+    CHECK(fixture_result(&refused, -1) != 0, "the fixed waiting bound refuses the next request");
+    dispatch_semaphore_signal(devices[101].resume);
+    CHECK(!fixture_result(&heldAgain, 101), "the bound test held read completes");
+    for (unsigned i = 0; i < CONTROL_WAITING_LIMIT - 1; ++i)
+        CHECK(!fixture_result(&full[i], -1), "requests below the bound complete");
+    fence_all();
+    end_pair();
+}
+
+static void test_retire_during_boot(void)
+{
+    const int holds[] = {0, 0xa1, 0xc0};
+    for (unsigned i = 0; i < 3; ++i) {
+        begin_pair();
+        arm_hold(101, holds[i]);
+        pair_pass();
+        await_hold(101);
+        uint64_t old = fixture_token(101);
+        fence_unit(102);
+        uint64_t b = fixture_token(102);
+        unsigned submitted = hd2Counts[101].transfers;
+        scriptedApogee[0].registry = 103;
+        pair_pass();
+        CHECK(!fixture_token(101) && !hd2Counts[101].closes && !hd2Counts[103].opens,
+              "replacement cannot reuse the held boot slot");
+        prove_progress(102);
+        PendingReply queued[3];
+        for (unsigned q = 0; q < 3; ++q)
+            fixture_send(&queued[q], secondAppClient, fixture_request(old, 0x23, 0, 20 + q));
+        dispatch_semaphore_signal(devices[101].resume);
+        fence_all();
+        finish_hold(101);
+        CHECK(!fixture_token(101) && fixture_token(103) && fixture_token(102) == b &&
+              hd2Counts[101].closes == 1 && hd2Counts[101].transfers == submitted &&
+              hd2Counts[103].transfers == 7 && fixture_slot(103)->identity == 103,
+              "late open, slot or identity cannot publish or send another packet");
+        for (unsigned q = 0; q < 3; ++q)
+            CHECK(fixture_result(&queued[q], -1) != 0, "retirement discards every admitted request");
+        end_pair();
+    }
+}
+
+static void test_pair_binding(void)
+{
+    begin_pair();
+    scriptedApogee[0].noLocation = scriptedApogee[1].noLocation = true;
+    scriptedApogee[2] = scriptedApogee[0];
+    scriptedApogeeCount = 3;
+    pair_pass();
+    fence_all();
+    uint64_t a = fixture_token(101), b = fixture_token(102);
+    CHECK(a && b && a != b && gControl.identity == 101 && gSecond.identity == 102 &&
+          gControlUnitCount == 2, "unknown locations remain distinct, duplicate registry is ignored");
+    scriptedApogee[0] = scriptedApogee[1];
+    scriptedApogee[1] = scriptedApogee[2];
+    pair_pass();
+    fence_all();
+    scriptedListingFails = true;
+    pair_pass();
+    fence_all();
+    scriptedListingFails = false;
+    scriptedVanishedRegistry = 101;
+    pair_pass();
+    fence_all();
+    scriptedVanishedRegistry = 0;
+    scriptedAudioDevice = 249;
+    g_transport_query = mock_transport_query;
+    mock_transport = kAudioDeviceTransportTypePCI;
+    devices_changed_callback(0, 0, NULL, NULL);
+    fence_all();
+    CHECK(fixture_token(101) == a && fixture_token(102) == b &&
+          hd2Counts[101].opens == 1 && hd2Counts[102].opens == 1 && !gOutputUnit && !gUSBDev,
+          "reorder, stale listing, missing service and PCI arrival preserve the pair");
+    g_transport_query = query_device_transport;
+    scriptedAudioDevice = kAudioObjectUnknown;
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        CHECK(!fixture_command(fixture_request(a, 0xa1, slot, -1), -1) &&
+              !fixture_command(fixture_request(b, 0xa1, slot, -1), -1), "each slot verified on its own endpoint");
+    }
+    unsigned before = devices[102].unit.transfers;
+    CHECK(!fixture_command(fixture_request(a, 0xc3, 1, 20), -1) &&
+          fixture_command(fixture_request(b, 0xc3, 1, 20), -1) && devices[102].unit.transfers == before,
+          "only the preamp unit allows a gain edit");
+    CHECK(!fixture_command(fixture_request(a, 0x54, 0, -1), -1), "verified headphone read");
+    xpc_object_t edit = fixture_request(b, 0x54, 0, -1);
+    xpc_dictionary_set_bool(edit, "headphoneEdit", true);
+    CHECK(fixture_command(edit, -1) && devices[102].unit.transfers == before, "verification cannot authorize the peer");
+    CHECK(!fixture_command(fixture_request(b, 0x23, 0, 101 % 64), -1), "peer write independent of edit history");
+    edit = fixture_request(a, 0x54, 0, -1);
+    xpc_dictionary_set_bool(edit, "headphoneEdit", true);
+    CHECK(!fixture_command(edit, -1), "verified edit history survives other unit's write");
+    end_pair();
+}
+
+static void test_pair_retry(void)
+{
+    begin_pair();
+    devices[101].failOpen = true;
+    devices[102].noMetadata = true;
+    pair_pass();
+    fence_all();
+    uint64_t b = fixture_token(102);
+    CHECK(!fixture_token(101) && b && !hd2Counts[101].transfers && !gSecond.identity &&
+          !gSecond.firmware[0] && control_reserved(), "open failure sends nothing, peer awaits metadata only");
+    devices[101].failOpen = false;
+    devices[101].silent = true;
+    devices[102].noMetadata = false;
+    unsigned metadata = hd2Counts[102].transfers;
+    scriptedNowNs += 2 * NSEC_PER_SEC - 1;
+    dispatch_async(gQueue, ^{ reconcile_control_only_usb(&gControl, false); });
+    fence_all();
+    CHECK(hd2Counts[101].opens == 1 && hd2Counts[102].transfers == metadata, "early event cannot retry");
+    ++scriptedNowNs;
+    const unsigned seconds[] = {2, 4, 8, 15, 15};
+    for (unsigned i = 0; i < 5; ++i) {
+        pair_pass();
+        fence_all();
+        CHECK(gControl.retrySeconds == seconds[i] && hd2Counts[101].transfers == i+1 &&
+              hd2Counts[101].closes == i+1 && fixture_token(102) == b && gSecond.identity == 102 &&
+              *gSecond.firmware && hd2Counts[102].opens == 1, "independent retries, metadata and close");
+        prove_progress(102);
+        scriptedNowNs += seconds[i] * NSEC_PER_SEC - 1;
+        pair_pass();
+        fence_all();
+        CHECK(hd2Counts[101].transfers == i+1, "patient retry never early");
+        ++scriptedNowNs;
+    }
+    CHECK(strstr(keptLog, "Control-only slot 1 PID 0x0F: first read failed") != NULL,
+          "pair retry log names its slot");
+    devices[101].silent = false;
+    pair_pass();
+    fence_all();
+    prove_progress(101);  /* still patient */
+    prove_progress(102);  /* already settled */
+    end_pair();
+}
+
+static void test_pair_failed_requests(void)
+{
+    begin_pair();
+    pair_pass();
+    fence_all();
+    const uint64_t token = fixture_token(101);
+    ControlOnlySession *session = fixture_slot(101);
+    watchedOwner = session->worker;
+    CHECK(!fixture_command(fixture_request(token, 0xa1, 0, -1), -1) && !watchedOwner,
+          "observed the first card request enqueue on its worker");
+    CHECK(!fixture_command(fixture_request(token, 0xa1, 1, -1), -1) &&
+          session->cards[0] == 3 && session->cards[1] == 1, "verify both cards before failure");
+    const uint8_t card0 = session->cards[0], card1 = session->cards[1];
+    IOUSBDeviceInterface245 **handle = session->dev;
+    unsigned transfers = devices[101].unit.transfers;
+
+    devices[101].silent = true;
+    CHECK(fixture_command(fixture_request(token, 0xa1, 0, -1), -1) != 0,
+          "a stalled register read fails by itself");
+    devices[101].silent = false;
+    CHECK(fixture_token(101) == token && session->dev == handle && session->cards[0] == UINT8_MAX &&
+          session->cards[1] == card1 && hd2Counts[101].transfers == transfers + 1,
+          "a stalled card read invalidates only slot zero without refresh traffic");
+    CHECK(!fixture_command(fixture_request(token, 0x30, 0, -1), 101),
+          "the next request works after a stalled read");
+
+    CHECK(!fixture_command(fixture_request(token, 0xa1, 0, -1), -1) && session->cards[0] == card0,
+          "reverify slot zero before timing out slot one");
+    endpointFault = ^EndpointResult(IOUSBDevRequest *r) {
+        return (r->bmRequestType & 0x80) ? EndTimeout : EndNormal;
+    };
+    transfers = devices[101].unit.transfers;
+    CHECK(fixture_command(fixture_request(token, 0xa1, 1, -1), -1) != 0,
+          "a timed-out register read fails by itself");
+    endpointFault = NULL;
+    CHECK(fixture_token(101) == token && session->dev == handle && session->cards[0] == card0 &&
+          session->cards[1] == UINT8_MAX && devices[101].unit.transfers == transfers + 1,
+          "a timed-out card read invalidates only slot one without refresh traffic");
+    CHECK(!fixture_command(fixture_request(token, 0xa1, 1, -1), -1) && session->cards[1] == card1,
+          "reverify slot one before the failed write");
+    CHECK(!fixture_command(fixture_request(token, 0x30, 0, -1), 101),
+          "the next request works after a timed-out read");
+
+    endpointFault = ^EndpointResult(IOUSBDevRequest *r) {
+        return (r->bmRequestType & 0x80) ? EndNormal : EndShort;
+    };
+    transfers = devices[101].unit.transfers;
+    CHECK(fixture_command(fixture_request(token, 0x23, 0, 44), -1) != 0,
+          "a failed write fails by itself");
+    endpointFault = NULL;
+    CHECK(fixture_token(101) == token && session->dev == handle && session->cards[0] == card0 &&
+          session->cards[1] == card1 && devices[101].unit.transfers == transfers + 1,
+          "a failed write keeps the token, cards and handle without refresh traffic");
+    CHECK(!fixture_command(fixture_request(token, 0x30, 0, -1), 101),
+          "the next request works after a failed write");
+    end_pair();
+}
+
+static void test_pair_retirement(void)
+{
+    enum { Loss, Replug, Mode, Sleep, Audio, Stop };
+    for (int event = Loss; event <= Stop; ++event) {
+        begin_pair();
+        pair_pass();
+        fence_all();
+        uint64_t old = fixture_token(101), other = fixture_token(102);
+        unsigned acks = sleepAcks, exits = helperExits;
+        CHECK(!fixture_command(fixture_request(old, 0x54, 0, -1), -1), "prime the old attachment");
+        ControlOnlySession *original = fixture_slot(101);
+        PendingReply pending;
+        arm_hold(101, 0x23);
+        fixture_send(&pending, pairClient, fixture_request(old, 0x23, 0, -1));
+        await_hold(101);
+        unsigned inFlight = hd2Counts[101].transfers;
+        dispatch_async(gQueue, ^{
+            switch (event) {
+            case Sleep: power_callback(NULL, 0, kIOMessageSystemWillSleep, NULL); return;
+            case Stop: stop_helper("fixture"); return;
+            case Audio:
+                for (unsigned i = 2; i < 6; ++i)
+                    scriptedApogee[i] = (ScriptedApogeeEntry){0x0f, 0x3000+i, 101+i, false};
+                scriptedApogee[6] = (ScriptedApogeeEntry){0x10, 0x5000, 107, false};
+                scriptedApogeeCount = 7;
+                break;
+            case Loss: scriptedApogee[0].pid = 0; break;
+            case Replug: scriptedApogee[0].registry = 103; break;
+            case Mode: scriptedApogee[0].pid = 0x0e; break;
+            }
+            reconcile_audio_binding();
+        });
+        fixture_fence(gQueue, "retirement");
+        CHECK(!fixture_token(101) && control_reserved() && !hd2Counts[101].closes &&
+              !gUSBDev && helperExits == exits, "withdrawal before drain and no premature audio or exit");
+        CHECK(fixture_command(fixture_request(old, 0x23, 0, 10), -1), "revoked token cannot enqueue a write");
+        if (event >= Sleep) {
+            CHECK(!fixture_token(102) && sleepAcks == acks + (event == Sleep), "both withdrawn before completion");
+            if (event == Sleep) pair_pass();
+        } else {
+            fence_unit(102);
+            CHECK(fixture_token(102) == other && hd2Counts[102].opens == 1 &&
+                  !fixture_command(fixture_request(other, 0x30, 0, -1), 102), "survivor remains responsive");
+        }
+        if (event == Audio) {
+            /* The wildcard walk found audio beyond the four-unit cap.
+               Make that exact service available before the delayed ack. */
+            dispatch_sync(gQueue, ^{
+                scriptedApogeeCount = 0;
+                scriptedProductID = 0x10;
+                scriptedRegistryID = 107;
+                devices[107].unit.startup = 2;
+                CHECK(open_usb_device() != 0 && !gUSBDev, "even direct audio open waits for both acknowledgements");
+            });
+        }
+        dispatch_semaphore_signal(devices[101].resume);
+        CHECK(fixture_result(&pending, -1) != 0, "drop late success and its data");
+        fence_all();
+        finish_hold(101);
+        /* Loss leaves this slot vacant. Even if the outer request gate
+           suppresses its reply, the late 0x23 must not overwrite history. */
+        if (event == Loss)
+            CHECK(!original->pid && original->lastReplyWasHP && original->lastReplyByte == 101,
+                  "retired transfer must not consume the late reply");
+        CHECK(hd2Counts[101].closes == 1 && hd2Counts[101].transfers == inFlight + (event == Mode ? 7 : 0),
+              "one close, no echo continuation on the old handle");
+        if (event == Sleep) {
+            CHECK(!control_reserved() && !fixture_token(101), "no reopening during sleep");
+            dispatch_async(gQueue, ^{ power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL); });
+            fence_all();
+            CHECK(fixture_token(102) && fixture_token(102) != other, "wake relists both");
+        }
+        if (event == Replug || event == Mode || event == Sleep) {
+            unsigned id = event == Replug ? 103 : 101;
+            ControlOnlySession *s = fixture_slot(id);
+            CHECK(s && fixture_token(id) && fixture_token(id) != old && s->identity == id &&
+                  s->pid == (event == Mode ? 0x0e : 0x0f) && !s->hpVerified &&
+                  s->cards[0] == UINT8_MAX && s->cards[1] == UINT8_MAX, "replacement resets binding and history");
+        }
+        if (event == Audio) {
+            CHECK(!control_reserved() && hd2Counts[102].closes == 1 && !hd2Counts[103].opens &&
+                  hd2Counts[107].opens == 1 && gUSBDev == &devices[107].handle && devices[107].unit.transfers > 10,
+                  "only the audio endpoint is configured, after both closes");
+            dispatch_sync(gQueue, ^{
+                clear_owed_unlock("fixture", false);
+                close_usb_device();
+                scriptedProductID = 0;
+            });
+        }
+        if (event == Stop) {
+            CHECK(helperExits == exits + 1 && !control_reserved(), "bounded exit after both acknowledgements");
+            dispatch_sync(gQueue, ^{ helperExits = exits; gPairStopping = false; });
+        }
+        end_pair();
+    }
+}
+
+static void test_retry_alone(void)
+{
+    for (unsigned id = 101; id <= 102; id++) {
+        begin_pair();
+        devices[id].silent = true;
+        pair_pass();
+        fence_all();
+        unsigned queues = workersCreated, exits = helperExits;
+        scriptedApogee[0] = scriptedApogee[id-101];
+        scriptedApogeeCount = 1;
+        pair_pass();
+        fence_all();
+        CHECK(hd2Counts[id].opens == 1 && control_reserved(), "singleton retry preserves backoff and reservation");
+        devices[id].silent = false;
+        scriptedNowNs += 2 * NSEC_PER_SEC;
+        pair_pass();
+        fence_all();
+        uint64_t token = fixture_token(id);
+        CHECK(token && !devices[id].owner && workersCreated == queues, "failed worker retries alone on gQueue");
+        dispatch_async(gQueue, ^{
+            power_callback(NULL, 0, kIOMessageSystemWillSleep, NULL);
+            power_callback(NULL, 0, kIOMessageSystemHasPoweredOn, NULL);
+            stop_helper("fixture");
+        });
+        fence_all();
+        CHECK(fixture_token(id) == token && helperExits == exits + 1 && hd2Counts[id].closes == 1,
+              "a new synchronous open keeps singleton power and stop semantics in either slot");
+        helperExits = exits;
+        end_pair();
+    }
+}
+
+static void test_mixed_owners(void)
+{
+    for (int fail = 0; fail <= 1; ++fail) {
+        begin_pair();
+        scriptedApogeeCount = 1;
+        unsigned before = workersCreated;
+        devices[101].silent = fail;
+        arm_hold(101, 0xa1);
+        dispatch_async(gQueue, ^{ first_usb_pass(); });
+        await_hold(101);
+        CHECK(workersCreated == before && !devices[101].owner, "listed alone boots synchronously");
+        dispatch_async(gQueue, ^{
+            hd2_bus(2);
+            devices[101].silent = false;
+            scriptedNowNs += 2 * NSEC_PER_SEC;
+            reconcile_audio_binding();
+        });
+        dispatch_semaphore_signal(devices[101].resume);
+        fence_all();
+        finish_hold(101);
+        CHECK(workersCreated == before + 1 + fail && !!devices[101].owner == !!fail &&
+              devices[102].owner && hd2Counts[101].opens == 1u + fail, "only a new open chooses a new queue");
+        prove_progress(102);
+        prove_progress(101);
+        end_pair();
+    }
+}
+
+static void test_pair_workers(void)
+{
+    scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
+    independentFixtures = hd2Recording = true;
+    gPairRequested = true;
+    open_test_peer();
+    open_pair_client();
+    test_independence();
+    test_control_request_queue();
+    test_retire_during_boot();
+    test_pair_binding();
+    test_pair_retry();
+    test_pair_failed_requests();
+    test_pair_retirement();
+    test_mixed_owners();
+    test_retry_alone();
+    xpc_connection_cancel(pairClient);
+    xpc_connection_cancel(secondAppClient);
+    xpc_connection_cancel(pairListener);
+    xpc_release(pairClient);
+    xpc_release(secondAppClient);
+    xpc_release(pairListener);
+    close_test_peer();
+    gPairRequested = false;
+    independentFixtures = hd2Recording = useFixtureRequirement = controlFirmwareFixture = false;
+    end_control_discovery_test();
+}
+#endif
+
 static void test_hd2(void)
 {
     void (*cases[])(void) = {
@@ -4316,7 +5248,7 @@ static void test_hd2(void)
         hd2_open_failure_then_pick_other, hd2_first_read_unanswered_then_pick_other, hd2_latest_pick_wins,
         hd2_audio_unit_arrives_closes_control, hd2_audio_leaves_opens_control, hd2_jam_not_listed,
         hd2_mode_change_one_unit, hd2_listing_failure_keeps_unit, hd2_listing_failure_keeps_choice,
-        hd2_status_reply
+        hd2_status_reply, serial_schedule, serial_sleep, serial_stop
     };
     scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
     hd2Recording = true;
@@ -4328,12 +5260,20 @@ static void test_hd2(void)
         memset(hd2Counts, 0, sizeof hd2Counts);
         hd2Endpoint = (RestoreEndpoint){.unit = 42, .cards = {3, 7}};
         endpoint = &hd2Endpoint;
+        for (unsigned id = 101; id <= 104; ++id) devices[id].unit = hd2Endpoint;
         pthread_mutex_lock(&gControlStatusLock);
         gControlChoice = (ControlOnlyUnit){0};
         pthread_mutex_unlock(&gControlStatusLock);
+#ifdef MAESTRO_CONTROL_PAIR_TEST
+        gPairRequested = cases[i] == serial_schedule || cases[i] == serial_sleep || cases[i] == serial_stop;
+#endif
         cases[i]();
         scriptedApogeeCount = scriptedProductID = 0;
         hd2_tick();
+        CHECK(!workersCreated, "v16 and singleton cases create no worker or asynchronous drain");
+#ifdef MAESTRO_CONTROL_PAIR_TEST
+        gPairRequested = false;
+#endif
         CHECK(!scriptedEntriesOpen && !scriptedIteratorsOpen, "hd2: every registry object released");
     }
     xpc_connection_cancel(pairClient);
@@ -4594,8 +5534,21 @@ int main(void)
     test_control_discovery_kept_log();
     test_log_cap_keeps_current_start();
     test_log_cap_requires_verified_stderr();
+    /* Sleep, stop and audio takeover can flush pending volume state. */
+    char controlDir[] = "/tmp/maestro-control-tests-XXXXXX";
+    assert(mkdtemp(controlDir));
+    gVolumeStateDirectory = controlDir;
     test_control_only_lifecycle_and_handlers();
     test_hd2();
+#ifdef MAESTRO_CONTROL_PAIR_TEST
+    test_pair_workers();
+#endif
+    int dir = open_volume_state_directory();
+    assert(dir >= 0);
+    unlinkat(dir, VOLUME_STATE_NAME, 0);
+    close(dir);
+    assert(!rmdir(controlDir));
+    gVolumeStateDirectory = VOLUME_STATE_DIR;
     test_latency_defaults_scale_with_rate();
     test_power_actions();
     test_startup_volume_window();

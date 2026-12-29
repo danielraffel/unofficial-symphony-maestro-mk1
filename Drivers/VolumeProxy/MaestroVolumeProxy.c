@@ -387,8 +387,40 @@ typedef struct {
     unsigned slowLogged;
     bool hpVerified, lastReplyWasHP;
     int lastReplyByte, lastWriteByte;
+    /* A NULL owner means the original synchronous gQueue path. A worker
+       keeps this storage (including PID and registry ID) until close ack.
+       Retirement invalidates that entire generation, including queued work. */
+    dispatch_queue_t worker;
+    _Atomic bool retiring;
+    unsigned admitted; /* worker operations queued or running, under the status lock */
+    uint64_t refusals;
 } ControlOnlySession;
 static ControlOnlySession gControl = { .lastReplyByte = -1, .lastWriteByte = -1 };
+
+static ControlOnlySession gSecond;
+static ControlOnlySession *const controlSlots[] = { &gControl, &gSecond };
+#ifdef MAESTRO_CONTROL_PAIR_TEST
+static bool gPairRequested;   /* C fixtures only, set between scenarios */
+#else
+static const bool gPairRequested = false;
+#endif
+static _Atomic bool gPairActive;  /* includes retry and drain, even without a token */
+static bool gPairSleeping, gPairStopping, gResumeAudio;  /* gQueue */
+
+static bool pair_active(void)
+{
+    return gPairRequested && gPairActive;
+}
+
+static bool control_retiring(const ControlOnlySession *session)
+{
+    return gPairRequested && session->retiring;
+}
+
+static bool control_reserved(void)
+{
+    return pair_active() || gControl.pid;
+}
 
 typedef struct {
     uint64_t registryID;
@@ -396,10 +428,11 @@ typedef struct {
     uint16_t productID;
 } ControlOnlyUnit;
 #define CONTROL_ONLY_UNIT_LIMIT 4u
+#define CONTROL_WAITING_LIMIT 32u
 static ControlOnlyUnit gControlUnits[CONTROL_ONLY_UNIT_LIMIT];
 static unsigned gControlUnitCount;
-/* Peer queues record choices under gControlStatusLock. Only gQueue opens
-   devices. A new enumeration at the chosen USB location inherits the choice. */
+/* Peer queues record choices under gControlStatusLock. gQueue owns
+   discovery. A new enumeration at the chosen USB location inherits the choice. */
 static ControlOnlyUnit gControlChoice;
 static uint64_t gControlChoiceGeneration;
 static uint64_t gHelperStartNs;  /* 0 until main has logged the start line */
@@ -1903,7 +1936,7 @@ static AudioObjectID find_usb_device(void)
 /* Create and start a HAL output AudioUnit targeting the USB device. */
 static void start_audio_output(MaestroAudioShm* shm)
 {
-    if (gControl.pid) return;
+    if (control_reserved()) return;
     AudioObjectID devID = find_usb_device();
     if (devID == kAudioObjectUnknown) {
         LOG("start_audio_output: USB device not yet available — listener will retry");
@@ -2239,7 +2272,7 @@ static int ensure_audio_ring(void)
     }
     gAudioRing = (MaestroAudioShm*)addr;
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
-    if (gControl.pid) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+    if (control_reserved()) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -3111,7 +3144,7 @@ static uint64_t usb_registry_entry_id(io_service_t svc)
 }
 
 /* quiet: the caller has already logged a failed open of this enumeration. */
-static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool quiet)
+static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool quiet, const bool *unlockOwed)
 {
     /* Create plugin interface → USB device interface */
     IOCFPlugInInterface **plugin = NULL;
@@ -3122,7 +3155,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
     IOObjectRelease(svc);
 
     if (kr != kIOReturnSuccess || !plugin) {
-        if (!gUnlockOwed && !quiet) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
+        if (!*unlockOwed && !quiet) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
         return NULL;
     }
 
@@ -3134,7 +3167,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
     IODestroyPlugInInterface(plugin);
 
     if (hr != S_OK || !dev) {
-        if (!gUnlockOwed && !quiet) LOG_ERR("QueryInterface for USB device failed");
+        if (!*unlockOwed && !quiet) LOG_ERR("QueryInterface for USB device failed");
         return NULL;
     }
 
@@ -3145,7 +3178,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
         kr = (*dev)->USBDeviceOpenSeize(dev);
     }
     if (kr != kIOReturnSuccess) {
-        if (!gUnlockOwed && !quiet) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
+        if (!*unlockOwed && !quiet) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
         (*dev)->Release(dev);
         return NULL;
     }
@@ -3180,6 +3213,7 @@ static bool usb_device_configured(io_service_t svc)
 /* Open the Symphony IO USB device by VID/PID.  Returns 0 on success. */
 static int open_usb_device(void)
 {
+    if (pair_active()) return -1;  /* includes asynchronous close */
     if (gUSBDev) return 0;  /* already open */
 
     CFMutableDictionaryRef matchDict = usb_device_matching();
@@ -3203,7 +3237,7 @@ static int open_usb_device(void)
         IOObjectRelease(svc);
         return -1;
     }
-    IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false);
+    IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false, &gUnlockOwed);
     if (!dev) return -1;
     gReplayAudioDevice = find_usb_device();
     gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -3263,7 +3297,9 @@ static bool control_transfer(ControlOnlySession *session, bool read, uint8_t com
     };
     /* A write that reports success with fewer bytes than sent did not land:
        a sequence such as "clear Dim, clear Mute, change format" must stop there. */
+    if (control_retiring(session)) return false;
     const IOReturn result = (*session->dev)->DeviceRequestTO(session->dev, &req);
+    if (control_retiring(session)) return false;  /* do not consume a late completion */
     bool ok = result == kIOReturnSuccess && req.wLenDone == length;
     const uint64_t tookMS = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - began) / NSEC_PER_MSEC;
     const uint64_t sinceOpenMS = (began - session->openedNs) / NSEC_PER_MSEC;
@@ -3289,7 +3325,7 @@ static bool control_transfer(ControlOnlySession *session, bool read, uint8_t com
 }
 
 /* XMOS can return the previous transfer's bytes for an unsupported GET.
-   Prove this address overwrites that buffer, while gQueue owns EP0. The
+   Prove this address overwrites that buffer, on the handle's serial queue. The
    comparison reads are existing, read-only main-board/status registers. */
 static bool control_read(ControlOnlySession *session, uint8_t command, uint16_t value, uint16_t index,
                          uint8_t *bytes, size_t length)
@@ -3324,11 +3360,19 @@ static void refresh_control_metadata(ControlOnlySession *session)
         for (unsigned i = 0; i < sizeof uid; ++i) identity = (identity << 8) | uid[i];
     bool firmware = !*session->firmware && control_read(session, 0xa0, 0, 0, fw, sizeof fw);
     pthread_mutex_lock(&gControlStatusLock);
+    if (control_retiring(session)) {
+        pthread_mutex_unlock(&gControlStatusLock);
+        return;
+    }
+    /* A worker can be revoked immediately after unlock. gQueue remains
+       the sole writer on the synchronous path. */
+    const bool worker = gPairRequested && session->worker;
+    const bool first = worker && !session->token;
     if (identity) session->identity = identity;
     if (firmware) snprintf(session->firmware, sizeof session->firmware, "%u.%u.%u",
                            control_bcd(fw[0]), control_bcd(fw[1]), control_bcd(fw[2]));
     pthread_mutex_unlock(&gControlStatusLock);
-    if (!session->token || identity || firmware) {
+    if ((worker ? first : !session->token) || identity || firmware) {
         char id[24] = "unavailable";
         if (session->identity) snprintf(id, sizeof id, "0x%016llX", session->identity);
         LOG("Control-only unit: identity %s, firmware %s", id, *session->firmware ? session->firmware : "unavailable");
@@ -3541,8 +3585,270 @@ static void repeat_registry_line_while_absent(void)
     const uint64_t minute = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / (60 * NSEC_PER_SEC);
     if (minute <= gRegistryLineMinute) return;
     gRegistryLineMinute = minute > Minutes ? Minutes : (unsigned)minute;
-    if (minute > Minutes || gControl.pid || gUSBDev) return;
+    if (minute > Minutes || control_reserved() || gUSBDev) return;
     log_apogee_usb_registry(true);
+}
+
+static void leave_audio_for_control(void)
+{
+    if (gOutputUnit) { unregister_rate_listener(); stop_audio_output(); }
+    if (gUSBDev) close_usb_device();
+    clear_owed_unlock("audio enumeration ended", false);
+}
+
+static uint64_t control_backoff(ControlOnlySession *session)
+{
+    if (!session->retrySeconds) session->retrySeconds = 2;
+    else if (session->retrySeconds < 8) session->retrySeconds *= 2;
+    else session->retrySeconds = 15;
+    const uint64_t failed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    session->retryAt = failed + session->retrySeconds * NSEC_PER_SEC;
+    return failed;
+}
+
+/* Under gControlStatusLock. The other slot may finish its first read
+   concurrently. Never publish a token after retirement was requested. */
+static void publish_control_token(ControlOnlySession *session)
+{
+    if (control_retiring(session)) return;
+    const ControlOnlySession *other = session == &gControl ? &gSecond : &gControl;
+    do { arc4random_buf(&session->token, sizeof session->token); }
+    while (!session->token || (pair_active() && session->token == other->token));
+}
+
+static bool open_control(ControlOnlySession *session, io_service_t svc, uint16_t pid, const bool *unlockOwed)
+{
+    session->dev = open_ep0(svc, false, session->openFailureLogged, unlockOwed);
+    if (control_retiring(session)) return true;
+    if (!session->dev) {
+        // IOKit can publish the registry entry before its user client opens.
+        // Registry callbacks may coincide with an open failure. The periodic
+        // 2 s reconcile tick can retry it immediately, regardless of timer jitter.
+        session->retryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
+        ++session->openFailures;
+        if (!session->openFailureLogged) {
+            session->openFailureLogged = true;
+            if (gPairRequested && session->worker)
+                LOG_KEEP("Control-only slot %u PID 0x%02X: open failed, nothing sent; "
+                         "trying again every 2 s, not logged again until it opens",
+                         session == &gControl ? 1u : 2u, pid);
+            else
+                LOG_KEEP("Control-only PID 0x%02X: open failed, nothing sent; "
+                         "trying again every 2 s, not logged again until it opens", pid);
+        }
+        return true;
+    }
+    if (!session->openRecoveryLogged && session->openFailures) {
+        session->openRecoveryLogged = true;
+        if (gPairRequested && session->worker)
+            LOG_KEEP("Control-only slot %u PID 0x%02X: opened after %u failed attempts",
+                     session == &gControl ? 1u : 2u, pid, session->openFailures);
+        else
+            LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, session->openFailures);
+    } else if (!session->openLogged) {
+        LOG_KEEP("Control-only PID 0x%02X: opened", pid);
+    }
+    session->openLogged = true;
+    session->openFailures = 0;
+    session->openedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint8_t card;
+    LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
+             pid, ++session->readAttempts);
+    const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    // Same packet as the audio path's first slot read. DeviceRequest has
+    // a platform default no-data deadline; explicitly allow 30 seconds here.
+    if (!control_transfer(session, true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
+        close_control_device(session);
+        if (control_retiring(session)) return true;
+        const uint64_t failed = control_backoff(session);
+        if (gPairRequested && session->worker)
+            LOG_KEEP("Control-only slot %u PID 0x%02X: first read failed after %llu ms, retry in %u s",
+                     session == &gControl ? 1u : 2u, pid,
+                     (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
+        else
+            LOG_KEEP("Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
+                     (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
+        return true;
+    }
+    if (pair_active()) session->retrySeconds = 0;
+    LOG_KEEP("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
+        (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
+        (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
+    refresh_control_metadata(session);
+    pthread_mutex_lock(&gControlStatusLock);
+    publish_control_token(session);
+    pthread_mutex_unlock(&gControlStatusLock);
+    return true;
+}
+
+#ifndef HELPER_EXIT
+#define HELPER_EXIT() _exit(0)
+#endif
+
+/* gQueue owns membership. A slot is its own generation: registry, PID
+   and queue cannot change until the last block on that queue acknowledges
+   close. No work can be admitted past the token withdrawal. */
+static void drain_control(ControlOnlySession *session)
+{
+    if (!session->worker) {
+        close_control_device(session);
+        pthread_mutex_lock(&gControlStatusLock);
+        session->registryID = session->pid = 0;
+        session->retiring = false;
+        pthread_mutex_unlock(&gControlStatusLock);
+        return;
+    }
+    dispatch_async(session->worker, ^{
+        close_control_device(session);
+        dispatch_async(gQueue, ^{
+            dispatch_queue_t owner = session->worker;
+            pthread_mutex_lock(&gControlStatusLock);
+            session->worker = NULL;
+            session->registryID = session->pid = 0;
+            session->retiring = false;
+            gPairActive = gControl.worker || gSecond.pid;
+            pthread_mutex_unlock(&gControlStatusLock);
+            dispatch_release(owner);
+            if (gPairStopping) {
+                if (!gPairActive) HELPER_EXIT();
+            } else if (!gPairSleeping) {
+                /* Never reuse an old listing after a delayed close. */
+                if (gResumeAudio && !gPairActive) init_usb_hardware();
+                else reconcile_control_only_usb(&gControl, false);
+            }
+        });
+    });
+}
+
+static void retire_controls(bool first, bool second)
+{
+    bool retire[2] = { first, second };
+    pthread_mutex_lock(&gControlStatusLock);
+    for (unsigned i = 0; i < 2; ++i) {
+        ControlOnlySession *s = controlSlots[i];
+        retire[i] = retire[i] && s->pid && !s->retiring;
+        if (retire[i]) {
+            s->token = 0;
+            s->retiring = true;
+        }
+    }
+    pthread_mutex_unlock(&gControlStatusLock);
+    for (unsigned i = 0; i < 2; ++i) if (retire[i]) drain_control(controlSlots[i]);
+}
+
+static void service_control_slot(ControlOnlySession *session, io_service_t svc, bool periodicTick,
+                                 bool unlockOwed)
+{
+    if (control_retiring(session)) { IOObjectRelease(svc); return; }
+    if (session->dev) {
+        IOObjectRelease(svc);
+        refresh_control_metadata(session);
+    } else if (!(periodicTick && session->openFailures) &&
+               clock_gettime_nsec_np(CLOCK_MONOTONIC) < session->retryAt) {
+        IOObjectRelease(svc);
+    } else {
+        session->hpVerified = session->lastReplyWasHP = false;
+        session->lastReplyByte = session->lastWriteByte = -1;
+        memset(session->cards, 0xff, sizeof session->cards);
+        open_control(session, svc, session->pid, &unlockOwed);
+    }
+}
+
+/* Fresh discovery and service resolution belong to gQueue. Only enqueue
+   one operation per slot, so a hung boot cannot accumulate timer work. */
+static bool reconcile_pair(const ControlOnlyUnit *units, unsigned count, bool audio, bool tick)
+{
+    gResumeAudio = audio;
+    if (!gPairActive) {
+        gPairActive = true;
+        leave_audio_for_control();
+    }
+    bool used[CONTROL_ONLY_UNIT_LIMIT] = {0};
+    const ControlOnlyUnit *matches[2] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        ControlOnlySession *s = controlSlots[i];
+        if (!s->pid) continue;
+        for (unsigned j = 0; j < count; ++j) {
+            if (units[j].registryID != s->registryID || units[j].productID != s->pid) continue;
+            used[j] = true;
+            if (!s->retiring) matches[i] = &units[j];
+            break;
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        ControlOnlySession *s = controlSlots[i];
+        if (matches[i]) continue;
+        pthread_mutex_lock(&gControlStatusLock);
+        const bool wasReady = s->token != 0;
+        pthread_mutex_unlock(&gControlStatusLock);
+        if (wasReady)
+            LOG_KEEP("Control-only slot %u: detached PID 0x%02X", i + 1, (unsigned)s->pid);
+    }
+    retire_controls(!matches[0], !matches[1]);
+    /* Give both survivors priority over any newcomers. Never open a
+       replacement of the same registry entry while its old PID drains. */
+    ControlOnlySession *sync = NULL;
+    io_service_t syncService = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        ControlOnlySession *s = controlSlots[i];
+        if (s->retiring) continue;
+        const ControlOnlyUnit *unit = matches[i];
+        if (!unit) {
+            for (unsigned j = 0; j < count; ++j) {
+                if (used[j] || units[j].registryID == controlSlots[1-i]->registryID) continue;
+                used[j] = true;
+                unit = &units[j];
+                break;
+            }
+        }
+        if (!unit) continue;
+        io_service_t svc = control_service_for(unit);
+        if (!svc) continue;
+        if (!s->pid || s->pid != unit->productID || s->registryID != unit->registryID)
+            LOG_KEEP("Control-only slot %u PID 0x%02X: seen %llu s after helper start", i + 1,
+                     (unsigned)unit->productID,
+                     (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
+        pthread_mutex_lock(&gControlStatusLock);
+        if (s->admitted || (s->token && s->identity && *s->firmware)) {
+            pthread_mutex_unlock(&gControlStatusLock);
+            IOObjectRelease(svc);
+            continue;
+        }
+        if (!s->pid) {
+            s->pid = unit->productID;
+            s->registryID = unit->registryID;
+            s->identity = s->refusals = 0;
+            s->firmware[0] = 0;
+            s->retryAt = s->metadataRetryAt = s->retrySeconds = 0;
+            s->openFailures = s->readAttempts = s->slowLogged = 0;
+            s->openFailureLogged = s->openLogged = s->openRecoveryLogged = s->failureLogged = false;
+        }
+        /* An unsuccessful attempt has no handle. Choose again on retry
+           from this listing, retaining the enumeration's backoff. */
+        if (!s->dev && count >= 2 && !s->worker)
+            s->worker = dispatch_queue_create("com.danielraffel.Maestro.control", DISPATCH_QUEUE_SERIAL);
+        if (!s->dev && count == 1 && s->worker) {
+            dispatch_release(s->worker);
+            s->worker = NULL;
+        }
+        s->admitted = s->worker != NULL;
+        pthread_mutex_unlock(&gControlStatusLock);
+        if (!s->worker) {
+            sync = s;
+            syncService = svc;
+            continue;
+        }
+        const bool owed = gUnlockOwed;
+        dispatch_async(s->worker, ^{
+            service_control_slot(s, svc, tick, owed);
+            pthread_mutex_lock(&gControlStatusLock);
+            if (s->admitted) --s->admitted;
+            pthread_mutex_unlock(&gControlStatusLock);
+        });
+    }
+    if (sync) service_control_slot(sync, syncService, tick, gUnlockOwed);
+    gPairActive = gControl.worker || gSecond.pid;
+    return control_reserved() || count;
 }
 
 /* Only the four non-audio PIDs in ApogeeUSBProductID.h are new matches.
@@ -3554,8 +3860,9 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
     bool audioPresent = false;
     ControlOnlyUnit discovered[CONTROL_ONLY_UNIT_LIMIT] = {0};
     unsigned discoveredCount = 0;
+    if (gPairRequested && (gPairSleeping || gPairStopping)) return true;
     if (!discover_control_only_units(discovered, &discoveredCount, &audioPresent))
-        return session->dev != NULL;
+        return pair_active() || session->dev != NULL;
     ControlOnlyUnit selected = {0};
     pthread_mutex_lock(&gControlStatusLock);
     const uint64_t generation = gControlChoiceGeneration;
@@ -3570,6 +3877,10 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
         }
     }
     pthread_mutex_unlock(&gControlStatusLock);
+    if (gPairRequested && (gPairActive || (discoveredCount >= 2 && !audioPresent))) {
+        if (gPowerLockRequested) return true;
+        return reconcile_pair(discovered, audioPresent ? 0 : discoveredCount, audioPresent, periodicTick);
+    }
     if (selected.registryID) {
         svc = control_service_for(&selected);
         if (!svc) return session->dev != NULL; // Bus changed mid-pass. Retry next tick.
@@ -3617,60 +3928,11 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
     }
     close_control_device(session);
     if (!svc) return false;
-    if (gOutputUnit) { unregister_rate_listener(); stop_audio_output(); }
-    if (gUSBDev) close_usb_device();
-    clear_owed_unlock("audio enumeration ended", false);
+    leave_audio_for_control();
     // Restore enrollment belongs to the live peer. Its old unlock was
     // retired above, and a later USB Audio configure consults that peer again.
     if (!registry) { IOObjectRelease(svc); return true; }
-    session->dev = open_ep0(svc, false, session->openFailureLogged);
-    if (!session->dev) {
-        // IOKit can publish the registry entry before its user client opens.
-        // Registry callbacks may coincide with an open failure. The periodic
-        // 2 s reconcile tick can retry it immediately, regardless of timer jitter.
-        session->retryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
-        ++session->openFailures;
-        if (!session->openFailureLogged) {
-            session->openFailureLogged = true;
-            LOG_KEEP("Control-only PID 0x%02X: open failed, nothing sent; "
-                     "trying again every 2 s, not logged again until it opens", pid);
-        }
-        return true;
-    }
-    if (!session->openRecoveryLogged && session->openFailures) {
-        session->openRecoveryLogged = true;
-        LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, session->openFailures);
-    } else if (!session->openLogged) {
-        LOG_KEEP("Control-only PID 0x%02X: opened", pid);
-    }
-    session->openLogged = true;
-    session->openFailures = 0;
-    session->openedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    uint8_t card;
-    LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
-             pid, ++session->readAttempts);
-    const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    // Same packet as the audio path's first slot read. DeviceRequest has
-    // a platform default no-data deadline; explicitly allow 30 seconds here.
-    if (!control_transfer(session, true, 0xa1, 0, 0, &card, 1, ControlBootMS)) {
-        close_control_device(session);
-        if (!session->retrySeconds) session->retrySeconds = 2;
-        else if (session->retrySeconds < 8) session->retrySeconds *= 2;
-        else session->retrySeconds = 15;
-        const uint64_t failed = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        session->retryAt = failed + session->retrySeconds * NSEC_PER_SEC;
-        LOG_KEEP("Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
-                 (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
-        return true;
-    }
-    LOG_KEEP("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
-        (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
-        (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
-    refresh_control_metadata(session);
-    pthread_mutex_lock(&gControlStatusLock);
-    do { arc4random_buf(&session->token, sizeof session->token); } while (!session->token);
-    pthread_mutex_unlock(&gControlStatusLock);
-    return true;
+    return open_control(session, svc, pid, &gUnlockOwed);
 }
 
 typedef struct {
@@ -4988,14 +5250,16 @@ static bool configured_usb_audio_unit_in_registry(void)
     return configured;
 }
 
-#ifndef HELPER_EXIT
-#define HELPER_EXIT() _exit(0)
-#endif
 
 /* Leave the hardware alone on daemon replacement, but finish any deferred
    volume-state write before launchd starts the next instance. On gQueue. */
 static void stop_helper(const char *reason)
 {
+    if (pair_active() && (gControl.worker || gSecond.worker)) {
+        if (gPairStopping) return;
+        gPairStopping = true;
+        retire_controls(true, true);
+    }
     stop_replay(reason);
     /* Never exit with a unit left muted by an unlock this helper owes. */
     /* One bounded attempt; never a recovery on the way out. */
@@ -5004,6 +5268,14 @@ static void stop_helper(const char *reason)
         service_owed_unlock();
     }
     flush_volume_state();
+    if (gPairRequested && gPairStopping) {
+        /* Give an already submitted patient transfer its full deadline,
+           but never let a stuck USB stack prevent process replacement. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 31 * NSEC_PER_SEC), gQueue, ^{
+            if (gPairStopping && gPairActive) HELPER_EXIT();
+        });
+        return;
+    }
     HELPER_EXIT();
 }
 
@@ -5211,7 +5483,7 @@ static void setup_audio_shmem(xpc_connection_t peer)
        clockGen stays 0 until the render callback first publishes, which is how
        the plugin knows the hardware clock is not live yet. */
     memset(gAudioRing, 0, sizeof(MaestroAudioShm));
-    if (gControl.pid) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
+    if (control_reserved()) maestro_shm_set_presence(gAudioRing, MAESTRO_DEVICE_ABSENT);
     gAudioRing->magic         = MAESTRO_SHM_MAGIC;
     gAudioRing->version       = MAESTRO_SHM_VERSION;
     gAudioRing->ringFrames    = MAESTRO_SHM_RING_FRAMES;
@@ -5792,12 +6064,59 @@ static bool has_uint64(xpc_object_t message, const char *key)
     return field && xpc_get_type(field) == XPC_TYPE_UINT64;
 }
 
+static void record_control_refusal(ControlOnlySession *session, const char *cmd, bool read, bool write,
+                                   uint64_t op, const char *refusal)
+{
+    char key[96];
+    if (read || write) snprintf(key, sizeof key, "%s 0x%02llX", cmd, op);
+    else snprintf(key, sizeof key, "%.64s", cmd);
+    LOG("Control-only refused %s: %s", key, refusal);
+    pthread_mutex_lock(&gControlStatusLock);
+    ++gRefusalCount;
+    if (session) ++session->refusals;
+    if (!gRefusals) gRefusals = xpc_dictionary_create(NULL, NULL, 0);
+    if (!xpc_dictionary_get_value(gRefusals, key) && xpc_dictionary_get_count(gRefusals) >= 600)
+        strcpy(key, "other requests");
+    xpc_dictionary_set_uint64(gRefusals, key, 1 + xpc_dictionary_get_uint64(gRefusals, key));
+    pthread_mutex_unlock(&gControlStatusLock);
+}
+
 static void handle_control_request(ControlOnlySession *session, xpc_connection_t peer, xpc_object_t msg, bool flagged)
 {
     const bool signedApp = flagged && signed_maestro_message(msg);
     xpc_retain(peer);
     xpc_retain(msg);
-    dispatch_async(gQueue, ^{
+    /* Stage 2 exercises this with fixture tokens only. No wire change.
+       Serialize admission and enqueue with retirement, never the I/O. */
+    const bool paired = pair_active();
+    const uint64_t requested = paired ? xpc_dictionary_get_uint64(msg, "controlOnlyToken") : 0;
+    dispatch_queue_t owner = NULL;
+    if (paired) {
+        pthread_mutex_lock(&gControlStatusLock);
+        if (requested && requested == gSecond.token) session = &gSecond;
+        owner = session->worker;
+        const bool stale = !owner || !requested || requested != session->token || session->retiring;
+        const bool full = owner && !stale && session->admitted >= CONTROL_WAITING_LIMIT;
+        if (owner && (stale || full)) {
+            pthread_mutex_unlock(&gControlStatusLock);
+            const char *cmd = xpc_dictionary_get_string(msg, "command");
+            record_control_refusal(session, cmd, !strcmp(cmd, "getProperty"), !strcmp(cmd, "setProperty"),
+                                   xpc_dictionary_get_uint64(msg, "bRequest"), full ? "too many waiting requests" : "stale attachment");
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            if (reply) {
+                xpc_dictionary_set_int64(reply, "status", -1);
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+            }
+            xpc_release(msg);
+            xpc_release(peer);
+            return;
+        }
+        if (owner) ++session->admitted;
+        /* Keep the lock until the block is queued. Otherwise a retirement could
+           close, free this queue and reuse the slot before the block lands. */
+    }
+    dispatch_async(owner ?: gQueue, ^{
         const char *cmd = xpc_dictionary_get_string(msg, "command");
         bool read = strcmp(cmd, "getProperty") == 0;
         bool write = strcmp(cmd, "setProperty") == 0;
@@ -5809,13 +6128,18 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
         const void *payload = xpc_dictionary_get_data(msg, "data", &length);
         if (read) length = xpc_dictionary_get_uint64(msg, "dataLength");
         bool hpEdit = xpc_dictionary_get_bool(msg, "headphoneEdit");
-        bool singleHPRead = read && op == 0x54 && (session->pid == 0x0f || session->pid == 0x09) &&
+        /* An old gQueue message may precede promotion of a failed open. */
+        const bool wrongQueue = gPairRequested && !owner && session->worker;
+        const bool onWorker = gPairRequested && owner;
+        bool singleHPRead = !wrongQueue && read && op == 0x54 && (session->pid == 0x0f || session->pid == 0x09) &&
             session->hpVerified && session->lastReplyByte >= 0;
         const char *refusal = NULL;
         if (!flagged) refusal = "missing control-only flag";
         else if (!signedApp) refusal = "unsigned peer";
-        else if (!session->dev || !session->token) refusal = "unit not ready";
-        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != session->token) refusal = "stale attachment";
+        else if (wrongQueue || !session->dev || (onWorker ? control_retiring(session) : !session->token))
+            refusal = "unit not ready";
+        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != (onWorker ? requested : session->token))
+            refusal = "stale attachment";
         else if (!read && !write) refusal = "unsupported command";
         else if (hpEdit && !singleHPRead) refusal = "headphone edit read unavailable";
         else if (!has_uint64(msg, "bRequest") || !has_uint64(msg, "wValue") || !has_uint64(msg, "wIndex") ||
@@ -5864,16 +6188,12 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
                     LOG("Control-only unit: card in slot %llu = %u", index + 1, bytes[0]);
             }
         } else {
-            char key[96];
-            if (read || write) snprintf(key, sizeof key, "%s 0x%02llX", cmd, op);
-            else snprintf(key, sizeof key, "%.64s", cmd);
-            LOG("Control-only refused %s: %s", key, refusal);
+            record_control_refusal(gPairRequested && paired ? session : NULL, cmd, read, write, op, refusal);
+        }
+        if (onWorker) {
             pthread_mutex_lock(&gControlStatusLock);
-            ++gRefusalCount;
-            if (!gRefusals) gRefusals = xpc_dictionary_create(NULL, NULL, 0);
-            if (!xpc_dictionary_get_value(gRefusals, key) && xpc_dictionary_get_count(gRefusals) >= 600)
-                strcpy(key, "other requests");
-            xpc_dictionary_set_uint64(gRefusals, key, 1 + xpc_dictionary_get_uint64(gRefusals, key));
+            if (control_retiring(session)) ok = false;
+            if (session->admitted) --session->admitted;
             pthread_mutex_unlock(&gControlStatusLock);
         }
         xpc_object_t reply = xpc_dictionary_create_reply(msg);
@@ -5886,6 +6206,7 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
         xpc_release(msg);
         xpc_release(peer);
     });
+    if (paired) pthread_mutex_unlock(&gControlStatusLock);
 }
 
 static void handle_peer(xpc_connection_t peer) {
@@ -5929,7 +6250,7 @@ static void handle_peer(xpc_connection_t peer) {
         if (!cmd) return;
 
         const bool flagged = xpc_dictionary_get_bool(msg, "controlOnly");
-        if (flagged || (gControl.pid && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
+        if (flagged || (control_reserved() && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
                         strcmp(cmd, "requestAudioShmem"))) {
             handle_control_request(&gControl, peer, msg, flagged);
             return;
@@ -5966,7 +6287,7 @@ static void handle_peer(xpc_connection_t peer) {
 
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
-                if (gControl.pid) { xpc_release(peer); return; }
+                if (control_reserved()) { xpc_release(peer); return; }
                 /* Speakers chosen in Line mode: the set is ignored, as the
                    original did (SymphonyIO.cpp:2345-2351). Nothing is kept
                    either, so the speaker level is what it was. */
@@ -6024,7 +6345,7 @@ static void handle_peer(xpc_connection_t peer) {
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-                if (gControl.pid) { xpc_release(peer); return; }
+                if (control_reserved()) { xpc_release(peer); return; }
                 if (startup_mute_refusal_should_report(nowNs, muted) ||
                     (gMuteWaitUntilNs != 0 &&
                      !slider_set_admitted(nowNs, &gMuteWaitUntilNs,
@@ -7090,6 +7411,10 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
     (void)refcon; (void)service;
     const PowerAction action = power_action(message);
     if (action == POWER_LOCK) {
+        if (pair_active() && (gControl.worker || gSecond.worker)) {
+            gPairSleeping = true;
+            retire_controls(true, true);
+        }
         flush_volume_state();
         set_power_lock(true);
     }
@@ -7100,11 +7425,19 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), gQueue, ^{
             if (gLockedForPower) { LOG("Power: still running a minute after shutdown/restart was announced; unlocking"); set_power_lock(false); }
             else gPowerLockRequested = false;
+            if (gPairRequested && gPairSleeping) {
+                gPairSleeping = false;
+                init_usb_hardware();
+            }
         });
     }
     else if (action == POWER_UNLOCK) {
         if (gLockedForPower) set_power_lock(false);
         else gPowerLockRequested = false;
+        if (gPairRequested && gPairSleeping) {
+            gPairSleeping = false;
+            init_usb_hardware();
+        }
     }
     if (message == kIOMessageCanSystemSleep || message == kIOMessageSystemWillSleep)
         IOAllowPowerChange(gPowerRoot, (long)argument);
@@ -7180,7 +7513,7 @@ int main(void) {
     dispatch_async(gQueue, ^{ first_usb_pass(); });
 
     /* Also try daemon connection as fallback (may not work on macOS 26) */
-    dispatch_async(gQueue, ^{ if (!gControl.pid) daemon_connect(&gDaemon); });
+    dispatch_async(gQueue, ^{ if (!control_reserved()) daemon_connect(&gDaemon); });
 
     /* Register CoreAudio device listener — handles USB plug/unplug/sleep/wake */
     dispatch_async(gQueue, ^{
