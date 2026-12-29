@@ -4754,6 +4754,11 @@ static void begin_pair(void)
     scriptedNowNs = 500 * NSEC_PER_SEC;
     hd2_bus(2);
     scriptedApogee[1].pid = hd2A.pid;
+    gPairActive = false;
+    gPairPeers = 0;
+    gPairConfirmed = false;
+    gKeepSurvivor = false;
+    gControlChoiceGeneration = 0;
     gControlChoice = (ControlOnlyUnit){0};
     keptLog[0] = 0;
     keptLength = 0;
@@ -5225,6 +5230,30 @@ static void test_retry_alone(void)
     }
 }
 
+/* A singleton keeps the 1.0.9 first-pass timing. Two listed units get one
+   non-timer pass for the app's pair request, then the first timer tick opens
+   the default unit when no app asks. */
+static void test_pair_first_pass_grace(void)
+{
+    begin_pair();
+    hd2_bus(1);
+    dispatch_sync(gQueue, ^{ first_usb_pass(); });
+    fence_all();
+    CHECK(hd2Counts[101].opens == 1 && fixture_token(101),
+          "one listed unit opens on the first pass without a grace delay");
+    end_pair();
+
+    begin_pair();
+    dispatch_sync(gQueue, ^{ reconcile_control_only_usb(&gControl, false); });
+    fence_all();
+    CHECK(!hd2Counts[101].opens && !hd2Counts[102].opens,
+          "two listed units wait through the first non-timer pass");
+    hd2_tick();
+    CHECK(hd2Counts[101].opens == 1 && !hd2Counts[102].opens,
+          "the first timer tick opens one unit when the app never asks");
+    end_pair();
+}
+
 static void test_mixed_owners(void)
 {
     for (int fail = 0; fail <= 1; ++fail) {
@@ -5467,6 +5496,49 @@ static void test_pair_disconnect(void)
     end_pair();
 }
 
+/* Between a change on the bus and the helper's next pass. */
+static void test_status_before_reconcile(void)
+{
+    begin_pair();
+    ask_pair();
+    fence_all();
+    const uint64_t tokenB = fixture_token(102);
+    CHECK(fixture_token(101) && tokenB, "both units open");
+    scriptedApogee[0].pid = 0;
+    xpc_object_t reply = hd2_status();
+    CHECK(xpc_dictionary_get_uint64(reply, "controlOnlyToken") == tokenB &&
+          xpc_dictionary_get_uint64(status_row(reply, 102), "sessionToken") == tokenB,
+          "the unit that stays is the current one as soon as the other is unlisted");
+    scriptedApogee[0].pid = 0x0f;
+    hd2_switch(102);
+    CHECK(!fixture_command(fixture_request(tokenB, 0xa1, 0, -1), -1), "card read before USB Audio");
+    scriptedApogee[0].pid = 0x10;
+    reply = hd2_status();
+    CHECK(xpc_dictionary_get_bool(reply, "controlOnlyAudioPresent"), "USB Audio seen");
+    xpc_object_t route = fixture_request(tokenB, 0x31, 0, 0);
+    xpc_dictionary_set_value(route, "sessionToken", NULL);
+    xpc_dictionary_set_value(route, "registryID", NULL);
+    xpc_dictionary_set_uint64(route, "controlOnlyToken", tokenB);
+    const uint8_t bytes[] = {224, 4};
+    xpc_dictionary_set_data(route, "data", bytes, 2);
+    const unsigned before = hd2Counts[102].transfers;
+    const int refused = fixture_command(route, -1);
+    CHECK(refused && hd2Counts[102].transfers == before, "no HD route write once a unit is in USB Audio mode");
+    end_pair();
+}
+
+static void test_trace_withholds(void)
+{
+    static const char *const keys[] = {"sessionToken", "controlOnlyToken", "registryID", "registryIDs"};
+    for (unsigned i = 0; i < 4; ++i) {
+        xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
+        CHECK(!trace_withheld(msg), "an ordinary message may be traced");
+        xpc_dictionary_set_uint64(msg, keys[i], 7);
+        CHECK(trace_withheld(msg), "a message naming a unit is not traced");
+        xpc_release(msg);
+    }
+}
+
 static void test_pair_workers(void)
 {
     scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
@@ -5484,6 +5556,9 @@ static void test_pair_workers(void)
     test_pair_failed_requests();
     test_pair_retirement();
     test_mixed_owners();
+    test_pair_first_pass_grace();
+    test_status_before_reconcile();
+    test_trace_withholds();
     test_retry_alone();
     test_pair_disconnect();
     dispatch_release(peerGone);

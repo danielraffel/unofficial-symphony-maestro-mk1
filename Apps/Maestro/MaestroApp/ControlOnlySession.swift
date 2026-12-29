@@ -73,6 +73,10 @@ final class ControlOnlySession {
     @ObservationIgnored var latestBanks: [UInt8]?
     // A successful edit can precede the helper's first successful hardware ID read.
     @ObservationIgnored var unidentifiedBankEdits: [Int: (byte: UInt8, date: Date)] = [:]
+    // Hardware IDs are not usable as saved-state keys while two listed units
+    // share one. Keep that knowledge with the surviving attachment so a later
+    // singleton report cannot flush an edit into the ambiguous key.
+    @ObservationIgnored var ambiguousMeterIdentities: Set<UInt64> = []
     @ObservationIgnored var connectRoutes: [UInt8: Bool] = [:]
     @ObservationIgnored var appliedRoutes: [UInt8: UInt8] = [:]
     @ObservationIgnored var meterPoll: ControlOnlyMeterPoll?

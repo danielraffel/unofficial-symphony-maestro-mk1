@@ -424,7 +424,13 @@ struct ClearMetersCommand: View {
 
     var body: some View {
         let disabled = appState.isControlOnlyUnit ? !appState.canClearControlOnlyMeters : appState.hardwareWritesSuspended
-        let clear = { appState.clearMeters() }
+        let drawnAsControlOnly = appState.isControlOnlyUnit
+        let drawnSession = appState.controlOnlySession
+        let drawnUnit = drawnAsControlOnly ? drawnSession.connection(in: appState) : nil
+        let clear = {
+            appState.clearMetersForDrawnControlOnly(unit: drawnUnit, session: drawnSession,
+                                                    drawnAsControlOnly: drawnAsControlOnly)
+        }
         #if DEBUG
         let _ = DrawnControls.record?("⌘K " + appState.clearMetersTitle, .toggle(clear))
         #endif

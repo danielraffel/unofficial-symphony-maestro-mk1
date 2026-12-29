@@ -348,6 +348,11 @@ extension AppState {
 }
 
 extension AppState {
+    @MainActor
+    var controlOnlyFormatWritesForQuit: [Task<Void, Error>] {
+        [controlOnlySession.formatWrites, secondControlOnlySession?.formatWrites].compactMap { $0 }
+    }
+
     /// Admit no new hardware write on either unit's connection; the gates
     /// that still have a write in the driver (empty: nothing to wait for).
     @MainActor

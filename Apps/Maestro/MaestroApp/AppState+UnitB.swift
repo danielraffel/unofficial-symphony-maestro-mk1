@@ -839,6 +839,23 @@ extension AppState {
         }
     }
 
+    /// Use the attachment that a toolbar or status row captured when it was
+    /// drawn. A control-only control never falls through to the global
+    /// ThunderBridge/USB clear if that unit has since gone away. Likewise, a
+    /// control drawn for the ordinary audio path does nothing if a picker unit
+    /// appears before the click.
+    @MainActor
+    func clearMetersForDrawnControlOnly(unit: ControlOnlyConnection?, session: ControlOnlySession,
+                                        drawnAsControlOnly: Bool) {
+        if drawnAsControlOnly {
+            guard isControlOnlyUnit, let unit else { return }
+            _ = clearMeters(on: unit, session: session)
+        } else {
+            guard !isControlOnlyUnit else { return }
+            clearMeters()
+        }
+    }
+
     // MARK: Simulation (debug only)
 
     /// `-MaestroSimulateSecondUnit "analogADDA16+optical"` (or "16x16"):

@@ -2,6 +2,48 @@ import AppKit
 import CoreServices
 import MaestroDevice
 
+/// Wait for an app-owned format task without putting a non-cancellable task
+/// inside a task group. A late completion only releases this waiter once.
+final class QuitFormatWriteDeadline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var completed = false
+
+    private func install(_ value: CheckedContinuation<Void, Never>) {
+        let alreadyCompleted = lock.withLock {
+            if completed { return true }
+            continuation = value
+            return false
+        }
+        if alreadyCompleted { value.resume() }
+    }
+
+    private func finish() {
+        let pending = lock.withLock {
+            completed = true
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        pending?.resume()
+    }
+
+    static func wait(for writes: [Task<Void, Error>], timeout: Duration) async {
+        let deadline = QuitFormatWriteDeadline()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            deadline.install(continuation)
+            Task {
+                for write in writes { _ = await write.result }
+                deadline.finish()
+            }
+            Task {
+                try? await Task.sleep(for: timeout)
+                deadline.finish()
+            }
+        }
+    }
+}
+
 @MainActor
 final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
     var appState: AppState? {
@@ -120,11 +162,21 @@ final class MaestroAppDelegate: NSObject, NSApplicationDelegate {
         // An edit's USB plan still waiting to be published goes to the helper
         // first, so the next launch can skip the restore (1.5 s at most).
         let plan = appState.usbPlanPublishPendingForQuit
-        // Nothing to send and nothing in the driver: quit now.
-        if !identify, !plan, appState.retireHardwareWritesForQuit().isEmpty { return .terminateNow }
+        let formatWrites = appState.controlOnlyFormatWritesForQuit
+        // Nothing to send and nothing in the driver: quit now. Do not retire a
+        // gate merely to inspect it, because an admitted format change must be
+        // allowed to finish before the quit drain begins.
+        if !identify, !plan, formatWrites.isEmpty,
+           appState.retireHardwareWritesForQuit().isEmpty { return .terminateNow }
         let a = identify ? appState.identifyA.reset() : nil
         let b = identify ? appState.identifyB.reset() : nil
         Task { @MainActor in
+            if !formatWrites.isEmpty {
+                // A format task owns the gate until it completes. Give both
+                // units a shared two-second budget, then retire and drain as
+                // usual so a stuck EP0 cannot hold up quitting forever.
+                await QuitFormatWriteDeadline.wait(for: formatWrites, timeout: .seconds(2))
+            }
             if plan { await appState.flushPendingUSBPlanForQuit() }
             if identify {
                 let lights = Task { @MainActor in

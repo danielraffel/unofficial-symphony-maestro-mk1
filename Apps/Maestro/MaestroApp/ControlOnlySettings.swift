@@ -226,6 +226,7 @@ extension AppState {
     private func meterSourceKey(bank: Int, unit: ControlOnlyConnection, session: ControlOnlySession) -> String? {
         guard let report = session.report, report.token == unit.token,
               let identity = report.controlOnlyIdentity, identity != 0 else { return nil }
+        if session.ambiguousMeterIdentities.contains(identity) { return nil }
         // A shared identity in the same mode cannot identify whose history this is.
         if controlOnlyPair != nil, controlOnlyUnits.contains(where: {
             $0.registryID != unit.registryID && $0.mode == unit.identifier.mode && $0.session?.identity == identity
@@ -239,6 +240,11 @@ extension AppState {
         session.report = report
         controlOnlyUnits = report.controlOnlyUnits
         if session === controlOnlySession { unitAIdentity = report.controlOnlyIdentity }
+        let duplicateIdentities = Set(report.controlOnlyUnits.compactMap { $0.session?.identity })
+            .filter { identity in
+                report.controlOnlyUnits.filter { $0.session?.identity == identity }.count > 1
+            }
+        session.ambiguousMeterIdentities.formUnion(duplicateIdentities)
         if report.controlOnlyIdentity != nil {
             for (bank, value) in session.unidentifiedBankEdits {
                 saveControlOnlyMeterSource(value.byte, bank: bank, unit: unit, session: session, at: value.date)
@@ -546,8 +552,10 @@ extension AppState {
         guard current() else { return }
         session.rows = rows
         for (hp, pair) in savedHeadphones {
-            if session.appliedRoutes[hp.destinations.left] != nil &&
-               session.appliedRoutes[hp.destinations.right] != nil { continue }
+            let leftSource = 2 * pair
+            let rightSource = leftSource + 1
+            if session.appliedRoutes[hp.destinations.left] == leftSource &&
+               session.appliedRoutes[hp.destinations.right] == rightSource { continue }
             // Needs only the card reads and this headphone's 0x54 read (both
             // behind savedHeadphones), as the original: an unrelated setting
             // the unit does not answer must not keep the saved source from

@@ -79,6 +79,16 @@ struct StatusBarView: View {
 
     var body: some View {
         let clock = StatusBarClock(state: appState, observedRate: sampleRate, observedSource: clockSourceDisplayName, observedLock: clockLocked)
+        // The status row is drawn for Symphony 1. Keep that exact attachment
+        // for its Clear Meters action so a delayed click cannot target a new
+        // unit occupying the same slot.
+        let drawnAsControlOnly = appState.isControlOnlyUnit
+        let drawnSession = appState.controlOnlySession
+        let drawnUnit = drawnAsControlOnly ? drawnSession.connection(in: appState) : nil
+        let clearMeters = {
+            appState.clearMetersForDrawnControlOnly(unit: drawnUnit, session: drawnSession,
+                                                    drawnAsControlOnly: drawnAsControlOnly)
+        }
         // A control-only unit can be present before its clock read succeeds.
         let hardwareAvailable = clock.locked != nil
         let shownClockLocked = clock.locked == true
@@ -206,7 +216,7 @@ struct StatusBarView: View {
 
             // Clear Meters — resets all peak hold and over indicators (fixed position, far right)
             Button {
-                appState.clearMeters()
+                clearMeters()
             } label: {
                 Text(appState.clearMetersTitle)
                     .font(.system(size: 11))

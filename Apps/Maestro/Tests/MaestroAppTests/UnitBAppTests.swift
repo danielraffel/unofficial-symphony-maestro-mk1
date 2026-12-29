@@ -51,7 +51,7 @@ struct UnitBAppTests {
         #expect(units.contains("unitBMonitor = monitor"))
         #expect(units.contains("await monitor.refresh(from: connection)"))
         for file in ["MonitorViews.swift", "MaestroApp.swift"] {
-            #expect(try source(file).contains("appState.clearMeters()"))
+            #expect(try source(file).contains("appState.clearMetersForDrawnControlOnly("))
         }
     }
 

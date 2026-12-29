@@ -3896,21 +3896,27 @@ final class AppState: @unchecked Sendable {
             disconnectControlOnlyPair()
         }
         let epoch = controlOnlyDiscoveryEpoch
+        let wake = wakeValidationGeneration
         let session = controlOnlySession
         let pending = controlOnlyPending
+        let pendingID = pending?.id
+        let generation = session.generation(in: self)
+        let pair = controlOnlyPair
         if pending == nil, controlOnlySimulation != nil, !controlOnlyPairEnabled { return session.isActive(in: self) }
         if let pending, pending.receipt == nil {
             // While the format writes still own the gate, a poll may update
             // the list for the queued pick. It cannot settle an unsent pick.
             if session.formatWrites != nil, let unit = session.connection(in: self),
                let info = await unit.transport.helperVersionInfo(),
-               session.formatWrites != nil, controlOnlyPending?.id == pending.id,
-               session.connection(in: self) === unit, !info.controlOnlyListingFailed {
+               epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+               generation == session.generation(in: self), controlOnlyPending?.id == pendingID,
+               controlOnlyPair === pair, session.formatWrites != nil,
+               session.connection(in: self) === unit, !hardwareWritesSuspended,
+               !Task.isCancelled, !info.controlOnlyListingFailed {
                 controlOnlyUnits = info.controlOnlyUnits
             }
             return true
         }
-        let generation = session.generation(in: self)
         guard controlOnlyDiscovery() else {
             noteControlPresence(present: false, token: nil)
             return missedControlOnlyProbe()
@@ -3926,7 +3932,12 @@ final class AppState: @unchecked Sendable {
         else { transport = controlOnlyTransport(); controlOnlyProbe = transport }
         let peerEpoch = transport.helperEpoch
         let reply = await transport.helperVersionInfo()
-        guard epoch == controlOnlyDiscoveryEpoch else { return false }
+        guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+              controlOnlyPair === pair,
+              !hardwareWritesSuspended, !Task.isCancelled else { return false }
+        // A newer pick owns the next poll. Leave the current attachment alone
+        // while that pick is being settled, as the singleton path did before
+        // the two-unit picker was added.
         guard pending?.id == controlOnlyPending?.id else { return true }
         guard let info = reply else {
             noteControlPresence(present: true, token: nil)
@@ -3935,7 +3946,8 @@ final class AppState: @unchecked Sendable {
             return missedControlOnlyProbe()
         }
         guard generation == session.generation(in: self),
-              device === previous, admitConnectionWork(), !Task.isCancelled else {
+              device === previous, controlOnlyPair === pair,
+              wake == wakeValidationGeneration, admitConnectionWork(), !Task.isCancelled else {
             // The transport binds to the first token it sees; do not reuse it for a later unit.
             if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
             return false
@@ -3953,10 +3965,18 @@ final class AppState: @unchecked Sendable {
                 let owner = controlOnlyPair == nil && controlOnly != nil
                     ? controlOnlyTransport() as? any ControlOnlyPairDiscovery : discovery
                 guard let owner else { return false }
-                if await reconcileControlOnlyPair(info, set: set, discovery: owner) { return true }
+                let reconcileEpoch = controlOnlyDiscoveryEpoch
+                let reconcileWake = wakeValidationGeneration
+                if await reconcileControlOnlyPair(info, set: set, discovery: owner) {
+                    guard reconcileEpoch == controlOnlyDiscoveryEpoch,
+                          reconcileWake == wakeValidationGeneration, !Task.isCancelled else { return false }
+                    return true
+                }
                 // Retry only after an actual refusal. A card owning the
                 // display must not send us back through pair discovery.
                 guard controlOnlyPairRefusedSet == set, controlOnlyNow() < controlOnlyPairRetryAt else { return false }
+                guard reconcileEpoch == controlOnlyDiscoveryEpoch,
+                      reconcileWake == wakeValidationGeneration, !Task.isCancelled else { return false }
                 return await connectControlOnlyIfPresent()
             }
             if controlOnlyPair != nil {
@@ -3972,6 +3992,12 @@ final class AppState: @unchecked Sendable {
         guard info.version >= ControlOnlyConnection.minimumHelperVersion else {
             // Keep the probe peer. A helper upgrade can answer the next poll.
             endControlOnlyWaiting()
+            return false
+        }
+        if info.controlOnlyAudioPresent, pending == nil, controlOnly == nil, info.token != 0 {
+            // Refuse only a new fallback bind. A live pair has already been
+            // collapsed or disconnected above, while a lone control-only unit
+            // keeps the 1.0.9 attachment until its own poll changes it.
             return false
         }
         var fallback: String?
@@ -4057,9 +4083,17 @@ final class AppState: @unchecked Sendable {
            session.connection(in: self)?.identifier.mode == info.controlOnlyMode {
             updateControlOnlyReport(info, unit: unit, session: session)
             if !session.busy, session.levelGesture == nil {
-                if controlOnlyNow() >= session.retryAt { await refreshControlOnlySettings(unit, session: session) }
+                if controlOnlyNow() >= session.retryAt {
+                    await refreshControlOnlySettings(unit, session: session)
+                    guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+                          controlOnlyPair === pair, generation == session.generation(in: self),
+                          session.connection(in: self) === unit, !Task.isCancelled else { return false }
+                }
                 else if controlOnlyNow() >= session.panelPollAt, usbMeterWindowVisible() {
                     await refreshControlOnlyFrontPanel(unit, session: session)
+                    guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+                          controlOnlyPair === pair, generation == session.generation(in: self),
+                          session.connection(in: self) === unit, !Task.isCancelled else { return false }
                 }
             }
             return true
@@ -4069,6 +4103,9 @@ final class AppState: @unchecked Sendable {
         let reuseProbe = controlOnly == nil || pending != nil
         let fresh = reuseProbe ? transport : controlOnlyTransport()
         let report = reuseProbe ? info : await fresh.helperVersionInfo()
+        guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+              controlOnlyPair === pair,
+              !hardwareWritesSuspended, !Task.isCancelled else { return false }
         guard pending?.id == controlOnlyPending?.id else { return true }
         guard let report, report.token == info.token, generation == session.generation(in: self), device === previous,
               admitConnectionWork(), !Task.isCancelled,
@@ -4101,6 +4138,9 @@ final class AppState: @unchecked Sendable {
                          + String(format: " after %.1f s", controlOnlyNow() - pending.started))
         }
         await refreshControlOnlySettings(connection, session: session)
+        guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+              controlOnlyPair === pair, generation == session.generation(in: self),
+              session.connection(in: self) === connection, !Task.isCancelled else { return false }
         if pending != nil && info.controlOnlyUnits.count < 2 { controlOnlyUnits = [] }
         return session.connection(in: self) === connection
     }
@@ -4132,6 +4172,7 @@ final class AppState: @unchecked Sendable {
             session.connectBanks = nil
             session.latestBanks = nil
             session.unidentifiedBankEdits.removeAll()
+            session.ambiguousMeterIdentities.removeAll()
             session.connectRoutes.removeAll()
             session.appliedRoutes.removeAll()
             session.failedEdits.removeAll()
@@ -4178,7 +4219,16 @@ final class AppState: @unchecked Sendable {
     @MainActor
     private func checkControlOnlyPresence() async {
         let previous = controlOnly
+        let epoch = controlOnlyDiscoveryEpoch
+        let wake = wakeValidationGeneration
+        let pair = controlOnlyPair
+        let pendingID = controlOnlyPending?.id
+        let generation = controlOnlySession.generation(in: self)
         if await connectControlOnlyIfPresent() { return }
+        guard epoch == controlOnlyDiscoveryEpoch, wake == wakeValidationGeneration,
+              controlOnlyPair === pair, controlOnlySession.generation(in: self) == generation,
+              controlOnlyPending == nil || controlOnlyPending?.id == pendingID, // no newer pick
+              !Task.isCancelled else { return }
         if let previous, device === previous, isControlOnlyUnit, !isReconnecting, !Task.isCancelled, !hardwareWritesSuspended {
             // The old attachment is retired on a zero-token restart, but keep
             // the fresh two-unit discovery so the picker can appear once the

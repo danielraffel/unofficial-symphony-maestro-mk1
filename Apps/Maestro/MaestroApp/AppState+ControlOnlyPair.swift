@@ -92,7 +92,9 @@ extension AppState {
         // The helper forgets the request when its own listing changes, even
         // between two polls here, and a request can be lost. Asking again for a
         // pair it still holds changes nothing.
-        if controlOnlyPair?.listed != set || !info.controlOnlyPairActive {
+        // So does a request whose acceptance this app never saw (Rescan or sleep
+        // came first): nothing can be placed until it has.
+        if controlOnlyPair?.listed != set || !info.controlOnlyPairActive || controlOnlyPair?.requested != true {
             let pair: ControlOnlyPair
             if let existing = controlOnlyPair, existing.listed == set { pair = existing }
             else { pair = ControlOnlyPair(discovery, listed: set) }
@@ -117,10 +119,18 @@ extension AppState {
                 controlOnlyPairRetryAt = controlOnlyNow() + 10
                 return false
             }
-            pair.requested = true
             guard let fresh = await discovery.helperVersionInfo(),
                   current(), fresh.eligiblePair == set else { return true }
-            if receipt == .accepted || fresh.controlOnlyPairActive { status = fresh }
+            // A positive receipt is the app's recorded acceptance. A no-reply
+            // result only counts once a fresh status proves the helper kept the
+            // pair request. Refusals were handled above and are retried later.
+            if receipt == .accepted || fresh.controlOnlyPairActive {
+                pair.requested = true
+                status = fresh
+            } else {
+                pair.requested = false
+                return true
+            }
         }
         guard let pair = controlOnlyPair else { return false }
         pair.missed = false

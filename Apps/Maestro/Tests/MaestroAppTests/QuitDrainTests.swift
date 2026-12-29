@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MaestroApp
@@ -76,6 +77,39 @@ struct QuitDrainTests {
         #expect(gate.inFlightWrites == 0)
         for _ in 0..<200 where !finished.value { try await Task.sleep(for: .milliseconds(5)) }
         #expect(finished.value)
+    }
+
+    @Test("an immediate Quit still decides the stamp and retires the writes")
+    func immediateQuitRetires() throws {
+        let driver = FakeThunderboltDriver()
+        let state = connectedState(driver)
+        let delegate = MaestroAppDelegate()
+        delegate.appState = state
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
+        #expect(state.ownerStampAtQuit != nil)
+        #expect(state.device?.hardwareWriteGate?.allowsWrites == false)
+    }
+
+    @Test("format writes share one real quit deadline and wait for both when they finish")
+    func formatWriteDeadline() async throws {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let first = Task { try await Task.sleep(for: .milliseconds(80)) }
+        let second = Task { try await Task.sleep(for: .milliseconds(220)) }
+        await QuitFormatWriteDeadline.wait(for: [first, second], timeout: .seconds(20))
+        let elapsed = clock.now - start
+        #expect(elapsed >= .milliseconds(180))
+        #expect(elapsed < .seconds(20))
+
+        let stuck = Task<Void, Error> {
+            try await Task.sleep(for: .seconds(60))
+        }
+        let boundedStart = clock.now
+        await QuitFormatWriteDeadline.wait(for: [stuck], timeout: .milliseconds(120))
+        let bounded = clock.now - boundedStart
+        #expect(bounded >= .milliseconds(120))
+        #expect(bounded < .seconds(20))
+        stuck.cancel()
     }
 }
 

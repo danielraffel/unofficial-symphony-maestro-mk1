@@ -94,7 +94,7 @@ In **Device Settings**, choose **Symphony 1** or **Symphony 2**. This doesn’t 
 
 Meters can stay blank for about three seconds after a unit connects. Switching in Device Settings doesn’t restart that delay. If one unit takes longer, use the other. Check power, mode and USB on the missing unit, then choose **Rescan** (⌘R). If you disconnect one unit, the other stays on screen.
 
-If Maestro shows a **Symphony 1 / Symphony 2** picker above every page, part of an older version is still running. You can control one unit at a time with it. To see both, restart the Mac or install Maestro again. We haven’t checked two units together on real hardware yet.
+If Maestro shows a **Symphony 1 / Symphony 2** picker above every page, it could not open both units yet. You can control one at a time. Maestro tries again by itself after a few seconds. If the picker stays, restart the Mac. We haven’t checked two units together on real hardware yet.
 
 | Where | What you set there |
 |---|---|

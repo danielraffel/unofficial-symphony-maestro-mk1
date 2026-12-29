@@ -404,6 +404,7 @@ static ControlOnlySession gSecond;
 static ControlOnlySession *const controlSlots[] = { &gControl, &gSecond };
 static _Atomic bool gPairActive;  /* includes retry and drain, even without a token */
 static bool gPairSleeping, gPairStopping, gResumeAudio;  /* gQueue */
+static _Atomic bool gControlAudioPresent;
 
 static bool pair_active(void)
 {
@@ -3523,6 +3524,7 @@ static bool discover_control_only_units(ControlOnlyUnit *units, unsigned *unitCo
         }
         units[j] = value;
     }
+    atomic_store_explicit(&gControlAudioPresent, *audioPresent, memory_order_release);
     return true;
 }
 
@@ -3931,6 +3933,14 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
     }
     gPairConfirmed = !audioPresent && matches_pair(discovered, discoveredCount);
     const bool both = gPairConfirmed;
+    if (!gPairActive && !both && !gPairPeers && discoveredCount == 2 && !session->pid &&
+        !audioPresent && !periodicTick && !generation) {
+        /* The first non-timer pass gives Maestro a short chance to opt in to
+           both units. The first reconcile timer remains the bounded fallback
+           for a helper with no app peer. */
+        pthread_mutex_unlock(&gControlStatusLock);
+        return true;
+    }
     if (!both && gPairPeers) {
         gKeepSurvivor = true;
         gPairPeers = 0;
@@ -6020,6 +6030,10 @@ static bool control_command_allowed(const ControlOnlySession *session, uint8_t o
                                     const uint8_t *payload)
 {
     if (pid != 0x0f && pid != 0x09 && pid != 0x0e && pid != 0x08) return false;
+    /* USB Audio owns the unit as soon as discovery sees it.  Do not let a
+       stale control-only token write an HD crosspoint during that handoff. */
+    if (atomic_load_explicit(&gControlAudioPresent, memory_order_acquire) && op == 0x31 && !read)
+        return false;
     size_t expected = 1;
     switch (op) {
     case 0x28: expected = 12; break;
@@ -6116,8 +6130,28 @@ static void control_features(xpc_object_t reply)
 static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount, bool audio)
 {
     pthread_mutex_lock(&gControlStatusLock);
-    const ControlOnlySession *session = gCurrentID && gSecond.registryID == gCurrentID ? &gSecond : &gControl;
+    const ControlOnlySession *session = NULL;
+    /* During the one-unit survivor window gCurrentID can still name the unit
+       that just left.  The only listed ready row is the authoritative current
+       attachment.  With the original two-row listing, retain the old choice
+       logic byte-for-byte. */
+    if (listed && listedCount == 1 && !audio) {
+        for (unsigned i = 0; i < 2; ++i) {
+            const ControlOnlySession *candidate = controlSlots[i];
+            if (!candidate->retiring && candidate->token &&
+                candidate->registryID == listed[0].registryID &&
+                candidate->pid == listed[0].productID) {
+                session = candidate;
+                break;
+            }
+        }
+    }
+    if (!session) session = gCurrentID && gSecond.registryID == gCurrentID ? &gSecond : &gControl;
     uint16_t pid = session->token && !session->retiring && session->registryID == gCurrentID ? session->pid : 0;
+    if (listed && listedCount == 1 && session->registryID == listed[0].registryID &&
+        session->pid == listed[0].productID && session->token && !session->retiring) {
+        pid = session->pid;
+    }
     xpc_dictionary_set_bool(reply, "controlOnlyPairSupported", true);
     xpc_dictionary_set_bool(reply, "controlOnlyPairActive",
                             listed && !audio && gPairConfirmed && matches_pair(listed, listedCount));
@@ -6380,6 +6414,19 @@ static void open_control_pair(xpc_connection_t peer, xpc_object_t msg, uint64_t 
     });
 }
 
+/* The optional raw trace never prints a unit's token, registry ID or serial. */
+static bool trace_withheld(xpc_object_t msg)
+{
+    static const char *const keys[] = {
+        "controlOnly", "sessionToken", "controlOnlyToken",
+        "registryID", "registryIDs", "serial", "controlOnlyIdentity"
+    };
+    if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return false;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i)
+        if (xpc_dictionary_get_value(msg, keys[i])) return true;
+    return false;
+}
+
 static void handle_peer(xpc_connection_t peer) {
     __block uint64_t interest = 0;
     LOG("New XPC peer connected");
@@ -6422,9 +6469,7 @@ static void handle_peer(xpc_connection_t peer) {
            xpc_copy_description allocates and formats the entire dictionary, and
            its output is multi-line, so an always-on copy of this was ~95% of the
            log file by volume at metering rate. */
-        if (sTrace && !(xpc_get_type(msg) == XPC_TYPE_DICTIONARY &&
-                        (xpc_dictionary_get_bool(msg, "controlOnly") ||
-                         xpc_dictionary_get_value(msg, "sessionToken")))) {
+        if (sTrace && !trace_withheld(msg)) {
             char *desc = xpc_copy_description(msg);
             LOG("XPC raw event: type=%s desc=%.200s",
                 xpc_get_type(msg) == XPC_TYPE_DICTIONARY ? "dict" : "other",

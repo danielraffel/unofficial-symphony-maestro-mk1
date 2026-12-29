@@ -1908,3 +1908,294 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
     }
 }
 #endif
+
+// Found by the final reviews of the two-unit work: each failed before its fix.
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func Review2LateStatusAfterRescan() async throws {
+        let bus = PairBus()
+        bus.units[1].mute = 1
+        let s = await bus.start()
+        let a = try page(s, 0), b = try page(s, 1)
+        let status = ReplyHold()
+        bus.statusHold = status
+        let poll = Task { await s.pollControlOnlyPresence() }
+        try await status.wait()
+        await s.reconnectHardware()
+        await bus.settle(s)
+        try #require(s.controlOnly === a.unit && s.secondControlOnlySession === b.session)
+        try #require(!s.isReconnecting)
+        let now = try page(s, 1), row = try #require(now.settings[.mainFormat])
+        let to = try #require(row.choices.first { $0.0 != row.value && $0.0 != 0 }?.0)
+        let hold = bus.hold(1, 0x27, write: true)
+        let edit = now.edit(row, to: to)
+        try await hold.wait()
+        status.release()
+        await poll.value
+        hold.release()
+        await edit.value
+        print("Review2 stale status, B format=\(bus.units[1].format), requested=\(to), mute=\(bus.units[1].mute)")
+        #expect(bus.units[1].format == to || bus.units[1].mute == 1)
+        #expect(s.controlOnly === a.unit)
+        #expect(s.secondControlOnlySession === b.session)
+        #expect(b.unit.hardwareWriteGate?.allowsWrites == true)
+    }
+
+    @Test(arguments: [0x54, 0x31] as [UInt8])
+    func Review2HeadphoneSurvivesPartnerLoss(holdOp: UInt8) async throws {
+        let bus = PairBus(), s = await bus.start()
+        let b = try page(s, 1), device = bus.units[1]
+        let row = try #require(b.settings[.headphone(1)])
+        try #require(row.value == 0 && b.session.appliedRoutes[225] == 1)
+        let editStart = device.writes.count
+        let hold = bus.hold(1, holdOp, write: true)
+        let edit = b.edit(row, to: 2)
+        try await hold.wait()
+        bus.listed = [1]
+        await s.pollControlOnlyPresence()
+        hold.release()
+        await edit.value
+        await bus.settle(s)
+        bus.time += 20
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try #require(s.controlOnly === b.unit && s.controlOnlySession === b.session)
+        try #require(device.headphones == 0x12)
+        try #require(try page(s, 0).settings[.headphone(1)]?.value == 2)
+        let sent = device.writes.dropFirst(editStart).filter { $0.op == 0x31 }.map(\.bytes)
+        print("Review2 HP hold=\(holdOp) 0x31=\(sent) retry=\(b.session.failedEdits)")
+        #expect(sent.contains([224, 4]))
+        #expect(sent.contains([225, 5]))
+        #expect(b.session.appliedRoutes[225] == 5)
+    }
+
+    @Test func Review2AudioVeto() async throws {
+        let bus = PairBus(), s = await bus.start()
+        let before = bus.units.map { $0.writes.count }
+        // A fresh registry walk already sees audio but gQueue has not
+        // revoked the helper's old top-level token yet (C:6120,6148).
+        bus.listed = [1]
+        bus.audio = true
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        #expect(s.controlOnly == nil)
+        #expect(s.secondControlOnlySession == nil)
+        print("Review2 veto before=\(before), after=\(bus.units.map { $0.writes.count }), extra=\(bus.units[1].writes.dropFirst(before[1]))")
+        #expect(bus.units.map { $0.writes.count } == before)
+    }
+
+    @Test func Review2StaleClearCommand() async throws {
+        let bus = PairBus(), s = await bus.start()
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let host = NSHostingView(rootView: ClearMetersCommand(appState: s))
+        host.frame = NSRect(x: 0, y: 0, width: 600, height: 90)
+        host.layoutSubtreeIfNeeded()
+        let oldClear = try drawn.action("⌘K Clear Meters · Symphony 1")
+        bus.listed = [1]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try #require(s.controlOnly?.token == 202)
+        let count = bus.units[1].writes.count
+        oldClear()
+        try await Task.sleep(for: .milliseconds(60))
+        let foreign = Array(bus.units[1].writes.dropFirst(count))
+        print("Review2 stale clear sent \(foreign)")
+        #expect(foreign.isEmpty)
+    }
+
+    @Test func Review2ClipsBeforeClear() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        let b = try page(s, 1)
+        let hold = bus.hold(1, 0x30)
+        let sample = Task { try await tick(s, 1) }
+        try await hold.wait()
+        let clear = s.clearMeters(on: b.unit, session: b.session)
+        hold.release()
+        try await sample.value
+        await clear?.value
+        #expect(!s.meterIsOver(.unitBInput, 1))
+        #expect(s.meterIsOver(.input, 0))
+    }
+}
+
+
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func Review2AnonymousPhantomSafety() async throws {
+        let bus = PairBus()
+        bus.ports = [0,0]
+        bus.units[1].identity = bus.units[0].identity
+        bus.units[0].phantom = 1
+        bus.units[0].keepPhantomOn = true
+        let s = await bus.start()
+        let first = try page(s, 0), second = try page(s, 1)
+        try #require(first.unit.token == 202 && second.unit.token == 101)
+        let original = bus.units[1].events
+        let mode = try #require(second.settings[.channel(.input, 0, .level)])
+        let mark = bus.units[0].writes.count
+        await second.edit(mode, to: 1).value
+        #expect(Array(bus.units[0].writes.dropFirst(mark)) == [Transfer(0xc6, [0])])
+        #expect(bus.units[0].inputType == 3 && bus.units[0].phantom == 1)
+        #expect(bus.units[1].events == original)
+        bus.units[0].keepPhantomOn = false
+        let retry = try #require(try page(s, 1).settings[.channel(.input, 0, .level)])
+        let start = bus.units[0].events.count
+        await second.edit(retry, to: 1).value
+        let events = Array(bus.units[0].events.dropFirst(start))
+        let off = try #require(events.firstIndex(of: .set(Transfer(0xc6,[0]))))
+        let verify = try #require(events.firstIndex(of: .get(Transfer(0xc6,[1]))))
+        let level = try #require(events.firstIndex { if case .set(let t) = $0 { return t.op == 0x20 }; return false })
+        #expect(off < verify && verify < level)
+        #expect(bus.units[0].inputType == 1 && bus.units[0].phantom == 0 && bus.units[1].events == original)
+    }
+
+    @Test func Review2AmbiguousHistoryAfterLoss() async throws {
+        let bus = PairBus()
+        bus.units[1].identity = bus.units[0].identity
+        let s = await bus.start()
+        let b = try page(s, 1)
+        let bank = try #require(b.settings[.bank(1)])
+        let choice = try #require(bank.choices.first { $0.0 != bank.value }?.0)
+        await b.edit(bank, to: choice).value
+        try #require(b.session.unidentifiedBankEdits[1]?.byte == choice)
+        bus.listed = [1]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try #require(s.controlOnly === b.unit)
+        // The other Symphony with that same ID is now the sole unit.
+        bus.listed = [0]
+        bus.tokens[0] += 300
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try #require(s.controlOnly?.token == 401)
+        let line = try #require(s.controlOnlyDiagnostics?.split(separator: "\n").first { $0.contains("Bank 1 last set") })
+        print("Review2 duplicate ID, unedited A: \(line)")
+        #expect(line.contains("no recorded edit"))
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func reviewQuit() async throws {
+        let bus = PairBus()
+        bus.units[1].mute = 1
+        let state = await bus.start()
+        let b = try page(state, 1)
+        let format = try #require(b.settings[.mainFormat])
+        let target = try #require(format.choices.first { $0.0 != 0 && $0.0 != format.value }?.0)
+        let hold = bus.hold(1, 0x27, write: true)
+        defer { hold.release() }
+        let edit = b.edit(format, to: target)
+        try await hold.wait()
+        try #require(bus.units[1].mute == 0 && b.session.formatWrites != nil)
+        let delegate = MaestroAppDelegate()
+        delegate.appState = state
+        try #require(!state.setupDocumentEdited && !state.usbPlanPublishPendingForQuit)
+        let empty = delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow
+        hold.release()
+        await edit.value
+        print("QUIT terminateNow=\(empty) old=\(format.value) requested=\(target) final=\(bus.units[1].format) mute=\(bus.units[1].mute)")
+        #expect(bus.units[1].format == target || bus.units[1].mute == 1)
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test(arguments: [false, true])
+    func Review2AcceptedWhileSuspended(rescan: Bool) async throws {
+        let bus = PairBus(), s = bus.state()
+        let receipt = ReplyHold()
+        bus.receiptHold = receipt
+        let launch = Task { await s.completeLaunchDiscovery() }
+        try await receipt.wait()
+        try #require(bus.active && s.controlOnlyPair?.requested == false)
+        if rescan { await s.reconnectHardware() }
+        else {
+            s.suspendTwoUnitReplay()
+            bus.tokens = [401, 402]
+            s.wakeTwoUnitReplay()
+            await s.wakeReconnectTask?.value
+        }
+        receipt.release()
+        await launch.value
+        for _ in 0..<20 {
+            bus.time += 2
+            await s.pollControlOnlyPresence()
+            await bus.settle(s)
+        }
+        print("Review2 rescan=\(rescan), status=\(bus.statusCount), requests=\(bus.requests.count), created=\(bus.created)")
+        #expect(s.controlOnlyPair?.requested == true)
+        #expect(s.controlPage(for: .a)?.readyForDisplay == true)
+        #expect(s.controlPage(for: .b)?.readyForDisplay == true)
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    /// A pick made while a poll is out: the old poll leaves the unit alone.
+    @Test func pickDuringPollKeepsTheUnit() async throws {
+        let bus = PairBus()
+        bus.version = 16
+        let s = await bus.start()
+        let unit = try #require(s.controlOnly)
+        try #require(s.controlOnlyPair == nil && s.controlOnlyUnits.count == 2)
+        let status = ReplyHold()
+        bus.statusHold = status
+        let poll = Task { await s.pollControlOnlyPresence() }
+        try await status.wait()
+        let other = try #require(s.controlOnlyUnits.first { $0.registryID != unit.registryID })
+        let next = ReplyHold()
+        bus.statusHold = next // the pick's own poll, if it starts one
+        let pick = s.selectControlOnlyUnit(other)
+        status.release()
+        await poll.value
+        #expect(s.controlOnly === unit)
+        next.release()
+        await pick?.value
+    }
+
+    /// USB Audio on another device: a pick still settles.
+    @Test func pickSettlesWhileAudioIsPresent() async throws {
+        let bus = PairBus()
+        bus.version = 16
+        let s = await bus.start()
+        let unit = try #require(s.controlOnly)
+        let other = try #require(s.controlOnlyUnits.first { $0.registryID != unit.registryID })
+        bus.audio = true
+        await s.selectControlOnlyUnit(other)?.value
+        await s.pollControlOnlyPresence()
+        #expect(s.controlOnlyPending == nil)
+    }
+
+    /// One HD unit stays connected until the helper itself lets it go, as in 1.0.9.
+    @Test func loneUnitStaysWhileAudioIsPresent() async throws {
+        let bus = PairBus()
+        bus.listed = [0]
+        let s = await bus.start()
+        let unit = try #require(s.controlOnly)
+        bus.audio = true
+        await s.pollControlOnlyPresence()
+        #expect(s.controlOnly === unit && unit.hardwareWriteGate?.allowsWrites == true)
+    }
+
+    @Test func clearDrawnForAnotherKindOfDeviceDoesNothing() async throws {
+        let bus = PairBus(), s = await bus.start()
+        let count = bus.units.map { $0.writes.count }
+        s.clearMetersForDrawnControlOnly(unit: nil, session: s.controlOnlySession, drawnAsControlOnly: false)
+        s.clearMetersForDrawnControlOnly(unit: nil, session: s.controlOnlySession, drawnAsControlOnly: true)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(bus.units.map { $0.writes.count } == count)
+    }
+
+    /// The helper restarts: both pages go at once, not one of them.
+    @Test func helperRestartDuringPollDropsBoth() async throws {
+        let bus = PairBus(), s = await bus.start()
+        let status = ReplyHold()
+        bus.statusHold = status
+        let poll = Task { await s.pollControlOnlyPresence() }
+        try await status.wait()
+        let owner = try #require(bus.owner)
+        owner.epoch.withLock { $0 += 1 }
+        status.release()
+        await poll.value
+        #expect(s.controlOnlyPair == nil && s.controlOnly == nil && s.secondControlOnlySession == nil)
+    }
+}

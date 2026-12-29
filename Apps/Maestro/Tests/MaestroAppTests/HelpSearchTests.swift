@@ -28,7 +28,7 @@ struct HelpSearchTests {
             #expect(titles(term).contains(question))
         }
         for text in [help, manual] {
-            for phrase in ["both units and their modes", "picker above every page, part of an older version is still running", "three seconds after a unit connects",
+            for phrase in ["both units and their modes", "picker above every page, it could not open both units yet", "three seconds after a unit connects",
                            "⌘K clear Symphony 1", "We haven’t checked two units together on real hardware yet."] {
                 #expect(text.contains(phrase))
             }
