@@ -37,6 +37,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     var token: UInt64 = 123, version: UInt64 = 8
     let defaults = ScratchUserDefaults(suiteName: "control-only-\(UUID().uuidString)")!
     var identity: UInt64? = 0x1234
+    var listed: [ControlOnlyUnitInfo] = []
+    var selectedRegistry: UInt64?
     var bankSources: [UInt8] = [1, 2]
     var pid: UInt16 = 15
     var writes: [Transfer] = []
@@ -99,7 +101,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
             controlOnlyIdentity: identity, controlOnlyHeadphonesAndInserts: supportsHeadphonesAndInserts,
             controlOnlyMainOutputFormat: supportsFormat, controlOnlyMainOutputClears: supportsClears,
             controlOnlyMonitor: supportsMonitor, controlOnlyMeters: supportsMeters,
-            controlOnlyRefusedRequests: refusalCount, token: token, firmware: "4.5.6", refusals: refusalCount == 0 ? [:] : ["setProperty 0x53": refusalCount])
+            controlOnlyRefusedRequests: refusalCount, token: token, firmware: "4.5.6", refusals: refusalCount == 0 ? [:] : ["setProperty 0x53": refusalCount],
+            controlOnlyUnits: listed, controlOnlyCurrentRegistryID: listed.first(where: { $0.isCurrent })?.registryID)
     }
 
     func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply {
@@ -261,12 +264,36 @@ struct ControlOnlyTests {
                 defer { xpc_connection_send_message(sender, reply) }
                 let command = String(cString: name)
                 if command == "helperVersion" {
-                    xpc_dictionary_set_uint64(reply, "helperVersion", 13)
+                    xpc_dictionary_set_uint64(reply, "helperVersion", fixture.listed.isEmpty ? 13 : 16)
+                    if !fixture.listed.isEmpty {
+                        let units = xpc_array_create(nil, 0)
+                        for item in fixture.listed {
+                            let entry = xpc_dictionary_create(nil, nil, 0)
+                            xpc_dictionary_set_uint64(entry, "registryID", item.registryID)
+                            xpc_dictionary_set_uint64(entry, "productID", UInt64(item.productID))
+                            xpc_dictionary_set_uint64(entry, "locationID", UInt64(item.locationID))
+                            xpc_dictionary_set_string(entry, "mode", item.mode == .standalone ? "standalone" : "proToolsHD")
+                            xpc_dictionary_set_bool(entry, "current", item.isCurrent)
+                            if item.isCurrent { xpc_dictionary_set_uint64(reply, "controlOnlyCurrentRegistryID", item.registryID) }
+                            xpc_array_append_value(units, entry)
+                        }
+                        xpc_dictionary_set_value(reply, "controlOnlyUnits", units)
+                        if let selected = fixture.selectedRegistry {
+                            xpc_dictionary_set_uint64(reply, "controlOnlySelectedRegistryID", selected)
+                        }
+                    }
                     xpc_dictionary_set_uint64(reply, "controlOnlyProductID", UInt64(fixture.pid))
                     xpc_dictionary_set_string(reply, "controlOnlyMode", fixture.pid == 15 ? "proToolsHD" : "standalone")
                     xpc_dictionary_set_uint64(reply, "controlOnlyToken", fixture.token)
                     xpc_dictionary_set_bool(reply, "controlOnlyMonitor", true)
                     xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true)
+                    return
+                }
+                if command == "selectControlOnlyUnit" {
+                    let id = xpc_dictionary_get_uint64(message, "registryID")
+                    let known = fixture.listed.contains { $0.registryID == id }
+                    if known { fixture.selectedRegistry = id }
+                    xpc_dictionary_set_int64(reply, "status", known ? 0 : -1)
                     return
                 }
                 guard xpc_dictionary_get_bool(message, "controlOnly"),
@@ -364,6 +391,7 @@ struct ControlOnlyTests {
             fixture.supportsMonitor = true
             let state = await launch(fixture)
             let unit = try #require(state.controlOnly)
+            #expect(!state.controlOnlyUnitPickerVisible)
             let connectTrace = fixture.events
             func status() -> StatusBarClock {
                 StatusBarClock(state: state, observedRate: 44_100, observedSource: "Internal", observedLock: false)
@@ -940,7 +968,7 @@ struct ControlOnlyTests {
                      "enumerated at port 3", "enumerated 0x0c60 Symphony"] { let found = report.contains(item); #expect(found, "\(item)") }
         #expect(!report.contains("enumerated unrelated") && !report.contains("proxy row 100\n"))
         if connected {
-            for item in ["Pro Tools HD", "0x0F", "Helper version: 15", "token: non-zero", "first connect",
+            for item in ["Pro Tools HD", "0x0F", "Helper version: 16", "token: non-zero", "first connect",
                          "0x51:", "0x28: source", "unit reported at connect:", "last set in Maestro:",
                          "headphone source re-write: 4 of 4", "Control-only meter reads", "attempted=", "completed=",
                          "failed=", "mean=", "max=", "skipped="] { let found = report.contains(item); #expect(found, "\(item)") }
@@ -1040,6 +1068,44 @@ struct ControlOnlyTests {
                           ["--simulate-control-only", "hd", "--simulate-cards", "3,99"]] {
             #expect(throws: (any Error).self) { try ControlOnlySimulation.request(in: arguments) }
         }
+    }
+
+    @Test func twoSimulatedUnitsListInPickerOrderAndKeepIndependentState() async throws {
+        let state = AppState(arguments: ["--simulate-control-only", "hd",
+                                          "--simulate-control-only-second", "standalone",
+                                          "--simulate-cards", "3,4",
+                                          "--simulate-cards-second", "6,3"])
+        await state.completeLaunchDiscovery()
+        let first = try #require(state.controlOnly)
+        let firstCards = state.controlOnlyCards
+        let firstToken = first.token
+        #expect(state.controlOnlyUnits.count == 2)
+        #expect(state.controlOnlyUnits.map(\.locationID) == [0x2000, 0x2001])
+        #expect(state.controlOnlyUnits.map(\.mode) == [.proToolsHD, .standalone])
+        #expect(state.controlOnlyUnitPickerVisible)
+        #expect(!state.controlOnlyUnits.contains { $0.registryID == 0 || $0.productID == 0xff })
+
+        let second = try #require(state.controlOnlyUnits.last)
+        let transport = try #require(first.transport as? SimulatedControlOnlyTransport)
+        let headphone = try #require(ControlOnlyPage(state)?.settings[.headphone(1)])
+        await state.editControlOnly(headphone, to: 2, on: first)
+        #expect(await transport.headphoneRoutes[224] == 4)
+        await state.selectControlOnlyUnit(second)?.value
+        let switched = try #require(state.controlOnly)
+        #expect(switched.token != firstToken)
+        #expect(switched.identifier.mode == .standalone)
+        #expect(state.controlOnlyUnits.first(where: { $0.isCurrent })?.registryID == second.registryID)
+        #expect(state.controlOnlyCards != firstCards)
+        #expect((await transport.headphoneRoutes).isEmpty)
+
+        let firstAgain = try #require(state.controlOnlyUnits.first)
+        await state.selectControlOnlyUnit(firstAgain)?.value
+        #expect(state.controlOnly?.identifier.mode == .proToolsHD)
+        #expect(state.controlOnly?.token != switched.token)
+        #expect(await transport.headphoneRoutes[224] == 4)
+        let currentToken = try #require(state.controlOnly?.token)
+        await state.selectControlOnlyUnit(firstAgain)?.value
+        #expect(state.controlOnly?.token == currentToken)
     }
 
     @Test func simulatedRowsUseFlaggedWritesAndStayOffline() async throws {
@@ -2229,9 +2295,452 @@ struct ControlOnlyTests {
         #expect(state.controlOnlyRows.first { $0.id == row.id }?.displayed == "On")
         await state.pollControlOnlyPresence()
         for field in ["Pro Tools HD", "0x0F", "4.5.6", "1234", "96000 Hz", "Input 1 gain: 37 dB",
-                      "setProperty 0x53: 1"] {
+                      "Hardware ID: 1234", "setProperty 0x53: 1"] {
             #expect(state.diagnosticsText.contains(field), "\(field)")
         }
+        #expect(!state.diagnosticsText.contains("Units:"))
     }
 }
+}
+
+// The scripted helper keeps the registers per device. Each factory call gives
+// the app a new peer that latches its first nonzero token, as Mach does.
+@MainActor private final class HD2Bus {
+    let a = ControlFixture(), b = ControlFixture()
+    var ids: [UInt64] = [2, 1]
+    var current: UInt64? = 1
+    var selected: UInt64?
+    var picks: [UInt64] = []
+    var token: UInt64 = 401
+    var online = true, refuse = false, slow = false
+    var version: UInt64 = 16
+    var rejectedTransfers = 0
+    var holdWrite: (() async -> Void)?
+
+    init() {
+        b.identity = 0x5678
+        b.headphones = 0x10
+        b.hpLevels = [11, 12]
+    }
+
+    func launch() async -> AppState {
+        let state = AppState(defaults: a.defaults)
+        state.launchDiscoveryOperation = { [] }
+        state.launchPCIIsPresent = { false }
+        state.controlOnlyDiscovery = { true }
+        state.controlOnlyNow = { self.a.clock }
+        state.controlOnlyTransport = { HD2Peer(self) }
+        state.launchDiscoveryPending = true
+        await state.completeLaunchDiscovery()
+        return state
+    }
+
+    func attach(_ id: UInt64?) {
+        current = id
+        token += 1
+    }
+
+    var device: ControlFixture? {
+        guard let current else { return nil }
+        return current == 1 ? a : b
+    }
+
+    func status() -> XPCHelperVersionReply? {
+        guard online else { return nil }
+        let list = ids.map { id in
+            let pid = id == 1 ? a.pid : b.pid
+            let location: UInt32 = id == 1 ? 0x1000 : id == 2 ? 0x2000 : 0
+            return ControlOnlyUnitInfo(registryID: id, locationID: location, productID: pid,
+                                       mode: USBMode(productID: pid)!, isCurrent: current == id)
+        }
+        return XPCHelperVersionReply(version: version, followFrontPanel: false,
+            controlOnlyProductID: device?.pid, controlOnlyMode: device.flatMap { USBMode(productID: $0.pid) },
+            controlOnlyIdentity: device?.identity, controlOnlyHeadphonesAndInserts: true,
+            controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
+            controlOnlyMonitor: true, controlOnlyMeters: true, token: current == nil ? 0 : token,
+            firmware: "4.5.6", controlOnlyUnits: version >= 16 ? list : [],
+            controlOnlyCurrentRegistryID: version >= 16 ? current : nil, controlOnlySelectedRegistryID: selected)
+    }
+}
+
+@MainActor private final class HD2Peer: XPCTransport {
+    private let bus: HD2Bus
+    private var token: UInt64 = 0
+    nonisolated let isConnected = true
+    nonisolated init(_ bus: HD2Bus) { self.bus = bus }
+
+    func helperVersionInfo() async -> XPCHelperVersionReply? {
+        let reply = bus.status()
+        if token == 0 { token = reply?.token ?? 0 }
+        return reply
+    }
+
+    func selectControlOnlyUnit(registryID: UInt64) async -> Bool {
+        bus.picks.append(registryID)
+        guard !bus.refuse, bus.ids.contains(registryID) else { return false }
+        bus.selected = registryID
+        if !bus.slow, bus.current != registryID { bus.attach(registryID) }
+        return true
+    }
+
+    private func endpoint() throws -> ControlFixture {
+        guard token != 0, bus.token == token, let device = bus.device else {
+            bus.rejectedTransfers += 1
+            throw DeviceConnectionError.notConnected
+        }
+        return device
+    }
+
+    func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
+        try await endpoint().sendControlOnlyGetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, dataLength: dataLength)
+    }
+
+    func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
+        let write: (UInt8, UInt16, UInt16, Data) throws -> Void = try endpoint().sendControlOnlySetProperty
+        try write(bRequest, wValue, wIndex, data)
+        if bRequest == 0x53 { await bus.holdWrite?() }
+    }
+
+    func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws { throw DeviceConnectionError.notConnected }
+    func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply { throw DeviceConnectionError.notConnected }
+    func getSoftwareMeterLevels() async -> (Float, Float)? { nil }
+    nonisolated func setSwReturnMute(_ muted: Bool) {}
+    nonisolated func setSwReturnLevel(_ dB: Double) {}
+    nonisolated func setSwReturnProcessing(_ enabled: Bool) {}
+    nonisolated func resetAudioOutput() {}
+    nonisolated func sendMixerParam(usbCmd: UInt8, mixer: UInt16, channel: UInt16, value: UInt8) {}
+}
+
+extension StandardDefaultsSuites.ControlOnlyTests {
+    @Test func hd2_17_singleAndLegacyDisconnect() async throws {
+        for version: UInt64 in [15, 16] {
+            let bus = HD2Bus()
+            bus.version = version
+            bus.ids = [1]
+            let state = await bus.launch()
+            #expect(state.isControlOnlyUnit && !state.controlOnlyUnitPickerVisible)
+            #expect(state.controlOnlyUnits.count == (version == 15 ? 0 : 1))
+            state.controlOnlyBusy = true
+            let status = state.statusMessage
+            bus.online = false
+            let found = await state.connectControlOnlyIfPresent()
+            #expect(!found && state.controlOnlyBusy && state.statusMessage == status)
+            bus.online = true
+            bus.attach(nil)
+            await state.pollControlOnlyPresence()
+            #expect(state.connectionMode == .disconnected)
+            #expect(state.controlOnly == nil && state.controlOnlyRows.isEmpty && !state.controlOnlyBusy)
+            #expect(state.statusMessage == "Symphony disconnected")
+        }
+    }
+
+    @Test func hd2_18_locationOrderThroughModeChange() async throws {
+        let bus = HD2Bus()
+        bus.ids = [4, 2, 3, 1]
+        bus.a.pid = 14
+        let state = await bus.launch()
+        #expect(state.controlOnlyUnits.map(\.registryID) == [1, 2, 3, 4])
+        #expect(state.controlOnlyPickerSelection == 1)
+        bus.ids = [3, 1, 4, 2]
+        bus.a.pid = 15
+        bus.attach(1)
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyUnits.map(\.registryID) == [1, 2, 3, 4])
+        #expect(state.controlOnly?.identifier.mode == .proToolsHD)
+        #expect(state.controlOnlySummary?.hasPrefix("Units: Symphony 1: Pro Tools HD (current); Symphony 2: Pro Tools HD") == true)
+
+        // Also exercise the Mach encoder and decoder through a local peer.
+        let fixture = ControlFixture()
+        fixture.listed = [
+            ControlOnlyUnitInfo(registryID: 2, locationID: 20, productID: 14, mode: .standalone),
+            ControlOnlyUnitInfo(registryID: 1, locationID: 10, productID: 15, mode: .proToolsHD, isCurrent: true),
+            ControlOnlyUnitInfo(registryID: 0, locationID: 30, productID: 15, mode: .proToolsHD),
+            ControlOnlyUnitInfo(registryID: 3, locationID: 40, productID: 14, mode: .proToolsHD),
+            ControlOnlyUnitInfo(registryID: 4, locationID: 50, productID: 255, mode: .standalone)
+        ]
+        let (listener, transport) = monitorPeer(fixture)
+        defer { xpc_connection_cancel(listener) }
+        let initial = await transport.helperVersionInfo()
+        #expect(initial?.controlOnlyUnits.map(\.registryID) == [1, 2])
+        #expect(initial?.controlOnlyCurrentRegistryID == 1 && initial?.controlOnlySelectedRegistryID == nil)
+        let accepted = await transport.selectControlOnlyUnit(registryID: 2)
+        let unknown = await transport.selectControlOnlyUnit(registryID: 999)
+        #expect(accepted && !unknown)
+        let reply = await transport.helperVersionInfo()
+        #expect(reply?.controlOnlySelectedRegistryID == 2 && reply?.controlOnlyCurrentRegistryID == 1)
+    }
+
+    @Test func hd2_19_lateEditGestureMenuAndMeter() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let page = try #require(ControlOnlyPage(state))
+        let poll = try #require(state.controlOnlyMeterPoll)
+        let row = try #require(page.settings[.loopSync])
+        state.usbMeterWindowVisible = { true }
+        state.selectedArea = .input
+        bus.a.clock = 4
+        await poll.tick(state, unit: page.unit, area: .input) // discard the first frame
+        let (entered, entry) = AsyncStream<UInt8>.makeStream()
+        let (meters, releaseMeter) = AsyncStream<Void>.makeStream()
+        let (writes, releaseWrite) = AsyncStream<Void>.makeStream()
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(3))
+            entry.finish()
+            releaseMeter.finish()
+            releaseWrite.finish()
+        }
+        defer { deadline.cancel(); releaseMeter.finish(); releaseWrite.finish() }
+        bus.a.beforeMeterReply = { entry.yield(0x30); for await _ in meters { break } }
+        bus.holdWrite = { entry.yield(0x53); for await _ in writes { break } }
+        var signals = entered.makeAsyncIterator()
+        let meter = Task { await poll.tick(state, unit: page.unit, area: .input) }
+        let meterStarted = await signals.next()
+        try #require(meterStarted == 0x30)
+        let edit = page.edit(row, to: 0)
+        let writeStarted = await signals.next()
+        try #require(writeStarted == 0x53)
+        #expect(state.controlOnlyBusy && state.controlOnlyPending == nil)
+        let pick = state.selectControlOnlyUnit(state.controlOnlyUnits[1])
+        #expect(page.unit.hardwareWriteGate?.allowsWrites == false)
+        #expect(state.controlOnlyRows.isEmpty && ControlOnlyPage(state) == nil && !state.canClearControlOnlyMeters)
+        await pick?.value
+        let next = try #require(ControlOnlyPage(state))
+        let before = bus.b.events
+        releaseWrite.finish()
+        releaseMeter.finish()
+        await edit.value
+        await meter.value
+        await page.edit(row, to: 0).value
+        #expect(bus.b.events == before && bus.b.writes.allSatisfy { $0.op == 0x31 })
+        #expect(state.inputMeterLevels.isEmpty && next.settings[.loopSync]?.value == 1)
+        #expect(ControlOnlyPage(state)?.settings[.loopSync]?.value == 1 && !state.controlOnlyBusy)
+
+        // A held gesture and a menu edit are mutually exclusive. Exercise
+        // the gesture on the return trip, including its release readback.
+        let gesture = try #require(ControlOnlyLevelGesture(page: next, selector: .headphone2Level))
+        bus.b.didWriteControl = { if $0.op == 0x23 { entry.yield(0x23) } }
+        gesture.send(19)
+        let gestureStarted = await signals.next()
+        try #require(gestureStarted == 0x23)
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[0])?.value
+        let after = bus.a.events
+        gesture.send(10)
+        await gesture.finish()
+        #expect(bus.a.events == after && state.controlOnlyLevelGesture == nil)
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 38)
+        #expect(bus.rejectedTransfers == 0)
+    }
+
+    @Test func hd2_20_refusedPickRebindsForEditing() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let old = try #require(state.controlOnly)
+        bus.refuse = true
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        let page = try #require(ControlOnlyPage(state))
+        #expect(state.controlOnlyPending == nil && state.statusMessage == "Symphony 1 is open.")
+        #expect(page.unit !== old && page.unit.token == old.token)
+        #expect((page.unit.transport as? HD2Peer) !== (old.transport as? HD2Peer))
+        #expect(old.hardwareWriteGate?.allowsWrites == false && page.unit.hardwareWriteGate?.allowsWrites == true)
+        bus.a.writes = []
+        await page.edit(try #require(page.settings[.loopSync]), to: 0).value
+        #expect(bus.a.writes == [Transfer(0x53, [0])])
+        #expect(bus.b.events.isEmpty)
+    }
+
+    @Test func hd2_21_slowFirstReadKeepsTrying() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let retry = state.controlOnlyRetryAt
+        bus.slow = true
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        // Still the old live token, with the new selection acknowledged.
+        #expect(state.controlOnlyPending != nil && state.controlOnlyPickerSelection == 2)
+        #expect(!state.controlOnlyBusy && state.controlOnlyRetryAt == retry)
+        bus.attach(nil)
+        bus.a.clock = 9
+        await state.pollControlOnlyPresence()
+        #expect(state.statusMessage == "Connecting to Symphony 2…")
+        #expect(state.controlOnlyUnitPickerVisible && state.controlOnlyPending != nil && ControlOnlyPage(state) == nil)
+        #expect(state.controlOnlyRows.isEmpty && state.controlOnlyMeasuredRate == nil)
+        let clock = StatusBarClock(state: state, observedRate: 48000, observedSource: "old", observedLock: true)
+        #expect(clock.source == nil && clock.rate == nil && clock.locked == nil)
+        for time in [10.0, 35.0] {
+            bus.a.clock = time
+            await state.pollControlOnlyPresence()
+            #expect(state.statusMessage == "Symphony 2 is not answering yet. You can pick the other one.")
+            #expect(state.controlOnlyPending != nil && state.controlOnlyUnitPickerVisible)
+        }
+        bus.attach(2)
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 12)
+    }
+
+    @Test func hd2_22_pickOtherWhilePending() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let old = try #require(state.controlOnly)
+        bus.slow = true
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        try #require(state.controlOnlyPending != nil)
+        // A is still open. Picking it again must supersede B and bind a
+        // new peer even though A never lost its original token.
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[0])?.value
+        #expect(bus.picks == [2, 1])
+        #expect(state.controlOnlyPending == nil && state.controlOnlyPickerSelection == 1)
+        #expect(state.controlOnly !== old && state.controlOnly?.token == old.token)
+        #expect(state.controlOnly?.hardwareWriteGate?.allowsWrites == true)
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        bus.attach(nil)
+        await state.pollControlOnlyPresence()
+        bus.slow = false
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[0])?.value
+        #expect(bus.picks == [2, 1, 2, 1] && state.controlOnlyPending == nil)
+        #expect(state.controlOnly?.token == bus.token && state.controlOnlyPickerSelection == 1)
+    }
+
+    @Test func hd2_23_vanishedChoiceNamesOpenUnit() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        bus.slow = true
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        bus.selected = nil
+        bus.ids = [1]
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyPending == nil && !state.controlOnlyUnitPickerVisible)
+        #expect(state.controlOnly?.hardwareWriteGate?.allowsWrites == true)
+        #expect(state.statusMessage == "Symphony 1 is open.")
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 38)
+        bus.ids = [1, 2]
+        await state.pollControlOnlyPresence()
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        bus.selected = 1
+        await state.pollControlOnlyPresence()
+        #expect(state.statusMessage == "Symphony 1 is open." && state.controlOnlyPending == nil)
+
+        bus.slow = false
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+        bus.slow = true
+        await state.selectControlOnlyUnit(state.controlOnlyUnits[0])?.value
+        bus.selected = nil
+        bus.ids = [2]
+        bus.attach(nil)
+        await state.pollControlOnlyPresence()
+        bus.attach(2)
+        await state.pollControlOnlyPresence()
+        #expect(state.statusMessage == "Symphony 2 is open." && state.controlOnlyPending == nil)
+    }
+
+    @Test func hd2_24_helperGoneThenBack() async throws {
+        for helperGone in [true, false] {
+            let bus = HD2Bus()
+            let state = await bus.launch()
+            bus.slow = true
+            await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+            try #require(state.controlOnlyPending != nil)
+            bus.online = !helperGone
+            bus.ids = []
+            bus.attach(nil)
+            await state.pollControlOnlyPresence()
+            #expect(state.connectionMode == .disconnected)
+            #expect(state.controlOnlyPending == nil && state.controlOnly == nil && !state.controlOnlyUnitPickerVisible)
+            bus.online = true
+            bus.ids = [2, 1]
+            bus.attach(2)
+            await state.pollControlOnlyPresence()
+            #expect(state.controlOnlyUnitPickerVisible && state.controlOnly?.token == bus.token)
+            #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 12)
+        }
+    }
+
+    @Test func hd2_25_headphonesFollowOnlyThisUnit() async throws {
+        for unidentified in [false, true] {
+            let bus = HD2Bus()
+            if unidentified { bus.a.identity = nil; bus.b.identity = nil }
+            let state = await bus.launch()
+            let routesB = [Transfer(0x31, [224, 0]), Transfer(0x31, [225, 1]),
+                           Transfer(0x31, [226, 2]), Transfer(0x31, [227, 3])]
+            #expect(bus.a.writes == initialHeadphoneRoutes && bus.b.writes.isEmpty)
+            let page = try #require(ControlOnlyPage(state))
+            await page.edit(try #require(page.settings[.headphone(1)]), to: 1).value
+            #expect(bus.a.headphones == 0x21 && bus.b.headphones == 0x10)
+            bus.a.writes = []
+            await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+            #expect(bus.b.writes == routesB)
+            #expect(bus.b.readOps.contains(0x54) && bus.a.writes.isEmpty)
+            #expect(state.controlOnlyReport?.controlOnlyIdentity == bus.b.identity)
+            await state.selectControlOnlyUnit(state.controlOnlyUnits[0])?.value
+            let routesA = [Transfer(0x31, [224, 2]), Transfer(0x31, [225, 3]),
+                           Transfer(0x31, [226, 4]), Transfer(0x31, [227, 5])]
+            #expect(bus.a.writes == routesA && bus.b.writes == routesB)
+            bus.b.failRead = 0x54
+            bus.b.writes = []
+            await state.selectControlOnlyUnit(state.controlOnlyUnits[1])?.value
+            #expect(bus.b.writes.isEmpty && ControlOnlyPage(state)?.settings[.headphone(1)] == nil)
+        }
+    }
+
+    @Test func hd2_26_diagnosticsExactlyMatchOneUnit() async {
+        let fixture = ControlFixture()
+        fixture.version = 16
+        fixture.cards = [0, 0]
+        fixture.listed = [ControlOnlyUnitInfo(registryID: 1, locationID: 10, productID: 15, mode: .proToolsHD, isCurrent: true)]
+        let state = await launch(fixture)
+        // Captured with this fixture on origin/dev. Only the version changes.
+        let summary = """
+        Mode: Pro Tools HD
+        USB product ID: 0x0F
+        Firmware: 4.5.6
+        Hardware ID: 1234
+        Cards: None / None
+        """
+        let diagnostics = """
+        \(summary)
+        Helper version: 16; token: non-zero
+        0x51: 01 00 01 77 00
+        0x28: source 2, external lock 1, measured 96000 Hz
+        HD headphone source re-write: 0 of 4 destinations confirmed
+        Bank 1 last set in Maestro: no recorded edit
+        Bank 1 unit reported at connect: Analog in 1–8 (raw 1)
+        Bank 2 last set in Maestro: no recorded edit
+        Bank 2 unit reported at connect: Digital out 1–8 (raw 2)
+        Measured rate: 96000 Hz
+        Use Loop Sync: Off
+        Peak hold: 2 seconds
+        Over hold: Infinite
+        Sum to Mono: Off
+        Dim: Off
+        Mute: Off
+        Refused helper requests since launch: 0
+        """
+        #expect(state.controlOnlySummary == summary)
+        #expect(state.controlOnlyDiagnostics == diagnostics)
+    }
+
+    @Test func hd2_26_simulationOperandsTokensAndDefaults() async throws {
+        let base = ["--simulate-control-only", "hd"]
+        let mode = "--simulate-control-only-second", cards = "--simulate-cards-second"
+        for suffix in [[mode], [mode, "usb"], [mode, "hd", mode, "hd"], [mode, "hd", cards],
+                       [mode, "hd", cards, "3,99"], [mode, "hd", cards, "1,3"], [cards], [cards, "6,3"]] {
+            #expect(throws: (any Error).self) { try ControlOnlySimulation.request(in: base + suffix) }
+        }
+        let state = AppState(arguments: base + [mode, "hd", cards, "3,1"])
+        await state.completeLaunchDiscovery()
+        let old = try #require(state.controlOnly)
+        var tokens = [old.token]
+        for index in [1, 0, 1, 0] {
+            await state.selectControlOnlyUnit(state.controlOnlyUnits[index])?.value
+            let page = try #require(ControlOnlyPage(state))
+            tokens.append(page.unit.token)
+            #expect(page.settings[.channel(.input, 0, .gain)]?.value == (index == 1 ? 37 : nil))
+            #expect(page.reading(.headphone2Level) == 25 && state.controlOnlyRetryDelay == 0)
+        }
+        #expect(tokens == [1, 2, 3, 4, 5])
+        let stale = try? await old.read(SymphonyIORequestBuilder.getOptionBoardType(slot: 0))
+        #expect(stale == nil)
+        let missing = try? await state.controlOnly?.transport.sendControlOnlyGetProperty(
+            bRequest: 0x60, wValue: 0x8000, wIndex: 255, dataLength: 1)
+        #expect(missing == nil)
+    }
 }

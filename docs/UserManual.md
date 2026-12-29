@@ -82,6 +82,8 @@ Verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on 
 
 In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. Connect USB and open Maestro: the sidebar says **Pro Tools HD mode**, and the Input, Output and Device Settings pages show what the Symphony reports.
 
+When two Symphonies in Pro Tools HD or Standalone mode are connected by USB, Maestro lists them in location order. A **Symphony 1 / Symphony 2** picker appears above Input, Output and Device Settings. Pick the unit you want to control. The other unit keeps its settings, and its saved headphone sources come back when you pick it again. While Maestro connects, you can pick the other unit. This has not been checked with two real units yet.
+
 | Where | What you set there |
 |---|---|
 | Maestro | Input and output meters, speaker and headphone levels, Mute, Dim, Sum to Mono, reference levels and trim, Soft Limit, Main Output format (speaker or Line), headphone sources, mic preamp settings with an 8MicPre (48 V, polarity, high pass, Group, Insert and its return), meter banks, Peak Hold and Over Hold, optical format, S/PDIF coax assignment, Loop Sync |

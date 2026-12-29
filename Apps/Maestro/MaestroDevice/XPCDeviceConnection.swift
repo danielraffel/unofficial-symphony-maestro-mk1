@@ -25,6 +25,23 @@ public struct XPCPropertyReply: Sendable {
     }
 }
 
+public struct ControlOnlyUnitInfo: Sendable, Equatable, Identifiable {
+    public let registryID: UInt64
+    public let locationID: UInt32
+    public let productID: UInt16
+    public let mode: USBMode
+    public let isCurrent: Bool
+    public var id: UInt64 { registryID }
+    public init(registryID: UInt64, locationID: UInt32, productID: UInt16, mode: USBMode,
+                isCurrent: Bool = false) {
+        self.registryID = registryID
+        self.locationID = locationID
+        self.productID = productID
+        self.mode = mode
+        self.isCurrent = isCurrent
+    }
+}
+
 public struct XPCFollowFrontPanelReply: Sendable, Equatable {
     public let succeeded: Bool
     public let enabled: Bool
@@ -51,12 +68,17 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     public let firmware: String?
     public let refusals: [String: UInt64]
     public let controlOnlyRefusedRequests: UInt64
+    public let controlOnlyUnits: [ControlOnlyUnitInfo]
+    public let controlOnlyCurrentRegistryID: UInt64?
+    public let controlOnlySelectedRegistryID: UInt64?
     public init(version: UInt64, followFrontPanel: Bool?, controlOnlyProductID: UInt16? = nil,
                 controlOnlyMode: USBMode? = nil, controlOnlyIdentity: UInt64? = nil,
                 controlOnlyHeadphonesAndInserts: Bool = false, controlOnlyMainOutputFormat: Bool = false,
                 controlOnlyMainOutputClears: Bool = false, controlOnlyMonitor: Bool = false,
                 controlOnlyMeters: Bool = false, controlOnlyRefusedRequests: UInt64 = 0, token: UInt64 = 0,
-                firmware: String? = nil, refusals: [String: UInt64] = [:]) {
+                firmware: String? = nil, refusals: [String: UInt64] = [:],
+                controlOnlyUnits: [ControlOnlyUnitInfo] = [], controlOnlyCurrentRegistryID: UInt64? = nil,
+                controlOnlySelectedRegistryID: UInt64? = nil) {
         self.version = version
         self.followFrontPanel = followFrontPanel
         self.token = token
@@ -71,6 +93,14 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
         self.controlOnlyMode = controlOnlyMode
         self.controlOnlyIdentity = controlOnlyIdentity
         self.controlOnlyRefusedRequests = controlOnlyRefusedRequests
+        // Picker numbers follow physical ports regardless of mode or PID priority.
+        self.controlOnlyUnits = controlOnlyUnits.sorted { lhs, rhs in
+            if lhs.locationID == rhs.locationID { return lhs.registryID < rhs.registryID }
+            if lhs.locationID == 0 { return false }
+            return rhs.locationID == 0 || lhs.locationID < rhs.locationID
+        }
+        self.controlOnlySelectedRegistryID = controlOnlySelectedRegistryID
+        self.controlOnlyCurrentRegistryID = controlOnlyCurrentRegistryID
     }
 }
 
@@ -159,6 +189,10 @@ public protocol XPCTransport: Sendable {
     /// One compatibility reply containing both the helper epoch's version and
     /// the confirmed front-panel-follow value.
     func helperVersionInfo() async -> XPCHelperVersionReply?
+
+    /// Select one of the helper's listed control-only units by its current
+    /// registry ID. The helper remembers the USB location for re-enumeration.
+    func selectControlOnlyUnit(registryID: UInt64) async -> Bool
 
     func holdUnlockForRestore(_ enabled: Bool) async -> Bool
     func releaseUnlockAfterRestore() async -> Bool?
@@ -331,6 +365,7 @@ public struct USBWriteShadow: Sendable, Equatable {
 }
 
 public extension XPCTransport {
+    func selectControlOnlyUnit(registryID: UInt64) async -> Bool { false }
     func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         throw DeviceConnectionError.notConnected
     }
@@ -646,6 +681,26 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                         return true
                     }
                 }
+                var units = [ControlOnlyUnitInfo]()
+                if let listed = xpc_dictionary_get_value(reply, "controlOnlyUnits"), xpc_get_type(listed) == XPC_TYPE_ARRAY {
+                    for i in 0..<xpc_array_get_count(listed) {
+                        let value = xpc_array_get_value(listed, i)
+                        guard xpc_get_type(value) == XPC_TYPE_DICTIONARY else { continue }
+                        let product = UInt16(exactly: xpc_dictionary_get_uint64(value, "productID")) ?? 0
+                        guard let modeString = xpc_dictionary_get_string(value, "mode"),
+                              let mode = USBMode(productID: product), mode.isControlOnly,
+                              String(cString: modeString) == (mode == .proToolsHD ? "proToolsHD" : "standalone") else { continue }
+                        let registryID = xpc_dictionary_get_uint64(value, "registryID")
+                        guard registryID != 0 else { continue }
+                        units.append(ControlOnlyUnitInfo(
+                            registryID: registryID,
+                            locationID: UInt32(truncatingIfNeeded: xpc_dictionary_get_uint64(value, "locationID")),
+                            productID: product, mode: mode,
+                            isCurrent: xpc_dictionary_get_bool(value, "current")))
+                    }
+                }
+                let currentRegistry = xpc_dictionary_get_uint64(reply, "controlOnlyCurrentRegistryID")
+                let selectedRegistry = xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID")
                 once.resume(XPCHelperVersionReply(version: version,
                                                   followFrontPanel: followValue.map { xpc_bool_get_value($0) },
                                                   controlOnlyProductID: productID,
@@ -658,10 +713,22 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                                                   controlOnlyMeters: xpc_dictionary_get_bool(reply, "controlOnlyMeters"),
                                                   controlOnlyRefusedRequests: xpc_dictionary_get_uint64(reply, "controlOnlyRefusedRequests"),
                                                   token: token, firmware: xpc_dictionary_get_string(reply, "controlOnlyFirmware").map(String.init(cString:)),
-                                                  refusals: refusals))
+                                                  refusals: refusals, controlOnlyUnits: units,
+                                                  controlOnlyCurrentRegistryID: currentRegistry == 0 ? nil : currentRegistry,
+                                                  controlOnlySelectedRegistryID: selectedRegistry == 0 ? nil : selectedRegistry))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }
+    }
+
+    public func selectControlOnlyUnit(registryID: UInt64) async -> Bool {
+        guard registryID != 0 else { return false }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "selectControlOnlyUnit")
+        xpc_dictionary_set_uint64(msg, "registryID", registryID)
+        return await requestReply(msg, timeout: 2, fallback: false) { reply in
+            xpc_dictionary_get_value(reply, "status").map { xpc_get_type($0) == XPC_TYPE_INT64 && xpc_int64_get_value($0) == 0 } ?? false
+        }.value
     }
 
     public func followFrontPanelEnabled() async -> Bool? {

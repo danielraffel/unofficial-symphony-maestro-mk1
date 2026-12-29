@@ -163,7 +163,7 @@ struct ContentView: View {
             .background(RackPalette.page)
             .modifier(DiagnosticsAlerts())
             .toolbar {
-                if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMonitor == true {
+                if !appState.isControlOnlyUnit || (appState.controlOnlyPending == nil && appState.controlOnly?.supportsMonitor == true) {
                     ToolbarItemGroup(placement: .primaryAction) {
                         MonitorToolbarView()
                     }
@@ -553,7 +553,7 @@ struct SidebarView: View {
                                         transportPresent: appState.transportPresent,
                                         cardName: appState.connectionShortName,
                                         isSimulatingCards: appState.cardSimulation != nil,
-                                        connecting: !appState.launchRevealed)
+                                        connecting: !appState.launchRevealed || appState.controlOnlyPending != nil)
                         if let line = appState.controlOnlyStatusLine {
                             Text(line).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -761,6 +761,16 @@ struct DetailView: View {
                     VStack(spacing: 0) {
                         UnitPickerBar()
                         page.id(appState.activeUnit)
+                    }
+                } else if area != .appSettings && (appState.controlOnlyUnitPickerVisible || appState.controlOnlyPending != nil) {
+                    VStack(spacing: 0) {
+                        if appState.controlOnlyUnitPickerVisible { ControlOnlyUnitPickerBar() }
+                        if appState.controlOnlyPending != nil {
+                            ProgressView(appState.statusMessage)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            page.id(appState.controlOnly?.token)
+                        }
                     }
                 } else {
                     page

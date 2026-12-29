@@ -277,8 +277,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    12: deferred replay after unlock and settle. 13: preserves held routes
    and digital format across app restores and reports replay gate failures.
    14: signed HD clients can read the clock source in parameter updates.
+   16: signed clients can list and choose a control-only unit.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 15u
+#define MAESTRO_HELPER_VERSION 16u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -372,6 +373,18 @@ static uint64_t gUSBRegistryID;  /* Enumeration opened by gUSBDev; 0 = unknown. 
    configure, volume, power and timer paths cannot transfer to it. */
 static IOUSBDeviceInterface245 **gControlDev;
 static uint64_t gControlRegistryID, gControlRetryAt, gControlMetadataRetryAt;
+typedef struct {
+    uint64_t registryID;
+    uint32_t locationID;
+    uint16_t productID;
+} ControlOnlyUnit;
+#define CONTROL_ONLY_UNIT_LIMIT 4u
+static ControlOnlyUnit gControlUnits[CONTROL_ONLY_UNIT_LIMIT];
+static unsigned gControlUnitCount;
+/* Peer queues record choices under gControlStatusLock. Only gQueue opens
+   devices. A new enumeration at the chosen USB location inherits the choice. */
+static ControlOnlyUnit gControlChoice;
+static uint64_t gControlChoiceGeneration;
 static unsigned gControlRetrySeconds;
 static uint64_t gHelperStartNs;  /* 0 until main has logged the start line */
 /* Discovery log state for one control-only enumeration (registry entry). */
@@ -3040,6 +3053,15 @@ static int usb_vendor_write_raw(uint8_t bRequest, uint32_t nValue,
     return -1;
 }
 
+/* Legacy IDs collide with other products, including JAM. Use the same
+   names for the picker and for the service we actually open. */
+static CFStringRef control_product_name(uint32_t product)
+{
+    if (product == 0x09) return CFSTR("Symphony I/O : Pro Tools HD");
+    if (product == 0x08) return CFSTR("Symphony I/O : Standalone");
+    return NULL;
+}
+
 /* Match the same Symphony IO service for opening and enumeration checks. */
 static CFMutableDictionaryRef usb_matching_pid(uint16_t product)
 {
@@ -3057,11 +3079,9 @@ static CFMutableDictionaryRef usb_matching_pid(uint16_t product)
                                      &(int){product});
     CFDictionarySetValue(matchDict, CFSTR(kUSBVendorID),  vid);
     CFDictionarySetValue(matchDict, CFSTR(kUSBProductID), pid);
-    // Only the legacy IDs collided (JAM / unused). Apogee matched both
-    // current products by VID/PID alone in SymphonyIOUSB.cpp.
-    if (product == 0x09 || product == 0x08) {
+    const void *name = control_product_name(product);
+    if (name) {
         const void *key = CFSTR("USB Product Name");
-        const void *name = product == 0x09 ? CFSTR("Symphony I/O : Pro Tools HD") : CFSTR("Symphony I/O : Standalone");
         CFDictionaryRef properties = CFDictionaryCreate(NULL, &key, &name, 1,
                                       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         CFDictionarySetValue(matchDict, CFSTR(kIOPropertyMatchKey), properties);
@@ -3333,29 +3353,145 @@ static bool registry_number(io_registry_entry_t entry, CFStringRef key, uint32_t
     return ok;
 }
 
+/* Both the periodic log and live discovery use the same wildcard match.
+   A failed enumeration is not an empty bus. Report each outage once. */
+static bool apogee_iterator(io_iterator_t *iterator)
+{
+    static _Atomic bool failed;
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    if (!match) match = IOServiceMatching(kIOUSBDeviceClassName);
+    if (!match) return false;
+    CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType, &(int){APOGEE_VID});
+    if (!vid) { CFRelease(match); return false; }
+    CFDictionarySetValue(match, CFSTR(kUSBVendorID), vid);
+    CFDictionarySetValue(match, CFSTR(kUSBProductID), CFSTR("*"));
+    CFRelease(vid);
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, iterator);
+    if (!atomic_exchange(&failed, kr != kIOReturnSuccess) && kr != kIOReturnSuccess)
+        LOG_KEEP("Apogee USB registry could not be read: 0x%08X", kr);
+    return kr == kIOReturnSuccess;
+}
+
+static int control_priority(uint32_t pid)
+{
+    switch (pid) {
+        case 0x0f: return 0;
+        case 0x09: return 1;
+        case 0x0e: return 2;
+        case 0x08: return 3;
+        default: return -1;
+    }
+}
+
+static bool control_name_matches(io_object_t entry, uint32_t pid)
+{
+    CFStringRef expected = control_product_name(pid);
+    if (!expected) return true;
+    CFTypeRef name = IORegistryEntryCreateCFProperty(entry, CFSTR("USB Product Name"), NULL, 0);
+    bool matches = name && CFEqual(name, expected);
+    if (name) CFRelease(name);
+    return matches;
+}
+
+/* Listing never opens a service. Keep scanning beyond the cap for USB Audio. */
+static bool discover_control_only_units(ControlOnlyUnit *units, unsigned *unitCount,
+                                       bool *audioPresent)
+{
+    static _Atomic bool limited;
+    bool overflow = false;
+    *unitCount = 0;
+    *audioPresent = false;
+    io_iterator_t iterator = 0;
+    if (!apogee_iterator(&iterator)) return false;
+    io_object_t entry;
+    while (iterator && (entry = IOIteratorNext(iterator))) {
+        uint32_t pid = 0, location = 0;
+        uint64_t registry = 0;
+        bool hasPID = registry_number(entry, CFSTR(kUSBProductID), &pid);
+        bool hasLocation = registry_number(entry, CFSTR("locationID"), &location);
+        bool hasRegistry = IORegistryEntryGetRegistryEntryID(entry, &registry) == kIOReturnSuccess;
+        if (hasPID && pid >= SYMPH_IO_PID && pid <= 0x12) *audioPresent = true;
+        if (hasPID && hasRegistry && registry && control_priority(pid) >= 0 && control_name_matches(entry, pid)) {
+            bool duplicate = false;
+            for (unsigned i = 0; i < *unitCount; ++i) {
+                if (units[i].registryID == registry ||
+                    (hasLocation && location && units[i].locationID == location)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                if (*unitCount == CONTROL_ONLY_UNIT_LIMIT) overflow = true;
+                else units[(*unitCount)++] = (ControlOnlyUnit){ registry, hasLocation ? location : 0, (uint16_t)pid };
+            }
+        }
+        IOObjectRelease(entry);
+    }
+    if (iterator) IOObjectRelease(iterator);
+    if (!atomic_exchange(&limited, overflow) && overflow)
+        LOG_KEEP("Control-only unit list limited to %u entries", CONTROL_ONLY_UNIT_LIMIT);
+    for (unsigned i = 1; i < *unitCount; ++i) {
+        ControlOnlyUnit value = units[i];
+        unsigned j = i;
+        while (j) {
+            const ControlOnlyUnit previous = units[j - 1];
+            const int valueOrder = control_priority(value.productID);
+            const int previousOrder = control_priority(previous.productID);
+            bool before = valueOrder < previousOrder;
+            if (valueOrder == previousOrder) {
+                if (value.locationID && previous.locationID) before = value.locationID < previous.locationID;
+                else if (value.locationID && !previous.locationID) before = true;
+                else if (!value.locationID && !previous.locationID) before = value.registryID < previous.registryID;
+            }
+            if (!before) break;
+            units[j] = previous;
+            --j;
+        }
+        units[j] = value;
+    }
+    return true;
+}
+
+/* Caller holds gControlStatusLock. A missing location can only identify
+   this enumeration, never an unrelated unit with an unknown location. */
+static bool control_choice_matches(ControlOnlyUnit unit)
+{
+    return gControlChoice.locationID ? unit.locationID == gControlChoice.locationID
+                                     : unit.registryID == gControlChoice.registryID;
+}
+
+/* Find the service for a particular registry entry. A direct match is kept as
+   the fast path for the one-unit case and a full iterator handles two units
+   sharing a product ID. */
+static io_service_t control_service_for(const ControlOnlyUnit *unit)
+{
+    if (!unit) return 0;
+    CFMutableDictionaryRef match = usb_matching_pid(unit->productID);
+    io_service_t direct = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
+    if (direct) {
+        if (usb_registry_entry_id(direct) == unit->registryID) return direct;
+        IOObjectRelease(direct);
+    }
+    match = usb_matching_pid(unit->productID);
+    io_iterator_t iterator = 0;
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator) != kIOReturnSuccess) return 0;
+    io_service_t result = 0, entry;
+    while (iterator && (entry = IOIteratorNext(iterator))) {
+        if (usb_registry_entry_id(entry) == unit->registryID) { result = entry; break; }
+        IOObjectRelease(entry);
+    }
+    if (iterator) IOObjectRelease(iterator);
+    return result;
+}
+
 /* One kept line naming every Apogee USB device macOS has enumerated, whatever
    its product. Reads the local IORegistry only: no device is opened and
    nothing is sent. The iterator and each
    entry are released before returning. */
 static void log_apogee_usb_registry(bool onlyWithoutAudioUnit)
 {
-    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
-    if (!match) match = IOServiceMatching(kIOUSBDeviceClassName);
-    if (!match) return;
-    CFNumberRef vid = CFNumberCreate(NULL, kCFNumberIntType, &(int){APOGEE_VID});
-    if (!vid) { CFRelease(match); return; }
-    CFDictionarySetValue(match, CFSTR(kUSBVendorID), vid);
-    /* Vendor-only USB matching needs the product wildcard; without it macOS
-       reports success and matches nothing. */
-    CFDictionarySetValue(match, CFSTR(kUSBProductID), CFSTR("*"));
-    CFRelease(vid);
     io_iterator_t iterator = 0;
-    /* match is consumed by IOServiceGetMatchingServices */
-    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator);
-    if (kr != kIOReturnSuccess) {
-        LOG_KEEP("Apogee USB registry could not be read: 0x%08X", kr);
-        return;
-    }
+    if (!apogee_iterator(&iterator)) return;
     char *line = NULL;
     size_t length = 0;
     FILE *listing = open_memstream(&line, &length);
@@ -3409,29 +3545,31 @@ static void repeat_registry_line_while_absent(void)
    The existing audio path still matches exactly 0x10. */
 static bool reconcile_control_only_usb(bool periodicTick)
 {
-    const uint16_t pids[] = {0x0f, 0x09, 0x0e, 0x08};
     io_service_t svc = 0;
     uint16_t pid = 0;
-    CFMutableDictionaryRef match = usb_device_matching();
-    if (!match) return gControlDev != NULL;
-    io_service_t audio = IOServiceGetMatchingService(kIOMainPortDefault, match);
-    if (audio) IOObjectRelease(audio);
-    else for (size_t i = 0; i < sizeof pids / sizeof *pids; i++) {
-        match = usb_matching_pid(pids[i]);
-        if (match) svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
-        if (svc) { pid = pids[i]; break; }
-    }
-    // These audio modes keep the shipping Core Audio path too. Checking
-    // for them here never opens an EP0 handle for either audio PID.
-    for (uint16_t audioPID = 0x11; svc && audioPID <= 0x12; ++audioPID) {
-        match = usb_matching_pid(audioPID);
-        io_service_t other = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
-        if (other) {
-            IOObjectRelease(other);
-            IOObjectRelease(svc);
-            svc = 0;
-            pid = 0;
+    bool audioPresent = false;
+    ControlOnlyUnit discovered[CONTROL_ONLY_UNIT_LIMIT] = {0};
+    unsigned discoveredCount = 0;
+    if (!discover_control_only_units(discovered, &discoveredCount, &audioPresent))
+        return gControlDev != NULL;
+    ControlOnlyUnit selected = {0};
+    pthread_mutex_lock(&gControlStatusLock);
+    const uint64_t generation = gControlChoiceGeneration;
+    gControlUnitCount = discoveredCount;
+    memcpy(gControlUnits, discovered, sizeof discovered);
+    if (!audioPresent && discoveredCount) {
+        selected = discovered[0];
+        for (unsigned i = 0; i < discoveredCount; ++i) {
+            ControlOnlyUnit unit = discovered[i];
+            if (control_choice_matches(unit)) { selected = unit; break; }
+            if (unit.registryID == gControlRegistryID) selected = unit;
         }
+    }
+    pthread_mutex_unlock(&gControlStatusLock);
+    if (selected.registryID) {
+        svc = control_service_for(&selected);
+        if (!svc) return gControlDev != NULL; // Bus changed mid-pass. Retry next tick.
+        pid = selected.productID;
     }
     uint64_t registry = svc ? usb_registry_entry_id(svc) : 0;
     if (svc && registry && pid == gControlPID && registry == gControlRegistryID) {
@@ -3459,6 +3597,12 @@ static bool reconcile_control_only_usb(bool periodicTick)
     }
     if (gControlPID || pid) {
         pthread_mutex_lock(&gControlStatusLock);
+        if (pid && generation != gControlChoiceGeneration) {
+            pthread_mutex_unlock(&gControlStatusLock);
+            IOObjectRelease(svc);
+            return true;
+        }
+        gControlRegistryID = registry;
         gControlPID = pid;
         gControlToken = gControlIdentity = 0;
         gControlFirmware[0] = 0;
@@ -3466,7 +3610,6 @@ static bool reconcile_control_only_usb(bool periodicTick)
         gControlHPVerified = false;
         gControlLastReplyByte = gControlLastWriteByte = -1;
         memset(gControlCards, 0xff, sizeof gControlCards);
-        gControlRegistryID = registry;
     }
     close_control_device();
     if (!svc) return false;
@@ -5590,7 +5733,7 @@ static bool control_command_allowed(uint8_t op, bool read, uint16_t pid,
     }
 }
 
-static void control_status_reply(xpc_object_t reply)
+static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount)
 {
     pthread_mutex_lock(&gControlStatusLock);
     uint16_t pid = gControlToken ? gControlPID : 0;
@@ -5607,6 +5750,25 @@ static void control_status_reply(xpc_object_t reply)
         if (*gControlFirmware) xpc_dictionary_set_string(reply, "controlOnlyFirmware", gControlFirmware);
     }
     xpc_dictionary_set_bool(reply, "controlOnly", pid != 0);
+    xpc_object_t units = xpc_array_create(NULL, 0);
+    const ControlOnlyUnit *source = listed ? listed : gControlUnits;
+    const unsigned count = listed ? listedCount : gControlUnitCount;
+    for (unsigned i = 0; i < count; ++i) {
+        xpc_object_t unit = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_uint64(unit, "registryID", source[i].registryID);
+        xpc_dictionary_set_uint64(unit, "productID", source[i].productID);
+        xpc_dictionary_set_uint64(unit, "locationID", source[i].locationID);
+        xpc_dictionary_set_bool(unit, "current", pid && source[i].registryID == gControlRegistryID);
+        if (listed && control_choice_matches(source[i]))
+            xpc_dictionary_set_uint64(reply, "controlOnlySelectedRegistryID", source[i].registryID);
+        xpc_dictionary_set_string(unit, "mode", source[i].productID == 0x0f || source[i].productID == 0x09
+                                  ? "proToolsHD" : "standalone");
+        xpc_array_append_value(units, unit);
+        xpc_release(unit);
+    }
+    xpc_dictionary_set_value(reply, "controlOnlyUnits", units);
+    xpc_release(units);
+    if (pid) xpc_dictionary_set_uint64(reply, "controlOnlyCurrentRegistryID", gControlRegistryID);
     xpc_dictionary_set_uint64(reply, "controlOnlyRefusedRequests", gRefusalCount);
     if (gRefusals) {
         xpc_object_t copy = xpc_copy(gRefusals);
@@ -5759,7 +5921,7 @@ static void handle_peer(xpc_connection_t peer) {
         if (!cmd) return;
 
         const bool flagged = xpc_dictionary_get_bool(msg, "controlOnly");
-        if (flagged || (gControlPID && strcmp(cmd, "helperVersion") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
+        if (flagged || (gControlPID && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
                         strcmp(cmd, "requestAudioShmem"))) {
             handle_control_request(peer, msg, flagged);
             return;
@@ -6383,6 +6545,42 @@ static void handle_peer(xpc_connection_t peer) {
                 xpc_release(peer);
             });
 
+        } else if (strcmp(cmd, "selectControlOnlyUnit") == 0) {
+            xpc_object_t reply = xpc_dictionary_create_reply(msg);
+            uint64_t requested = xpc_dictionary_get_uint64(msg, "registryID");
+            ControlOnlyUnit listed[CONTROL_ONLY_UNIT_LIMIT];
+            unsigned count = 0;
+            bool audio = false, accepted = false, current = false;
+            uint64_t generation = 0;
+            /* Never wait behind the 30 s first read for the receipt. */
+            if (requested && signed_maestro_message(msg) &&
+                discover_control_only_units(listed, &count, &audio) && !audio) {
+                for (unsigned i = 0; i < count; ++i) {
+                    if (listed[i].registryID != requested) continue;
+                    pthread_mutex_lock(&gControlStatusLock);
+                    gControlChoice = listed[i];
+                    generation = ++gControlChoiceGeneration;
+                    current = gControlToken && gControlRegistryID == requested;
+                    pthread_mutex_unlock(&gControlStatusLock);
+                    accepted = true;
+                    LOG_KEEP("Control-only unit: chose PID 0x%02X at USB location 0x%08X, %u listed%s",
+                             (unsigned)listed[i].productID, listed[i].locationID, count,
+                             current ? ", already open" : "");
+                    break;
+                }
+            }
+            if (!accepted) LOG("Control-only unit: choice refused, %u listed%s", count, audio ? ", USB Audio unit present" : "");
+            if (reply) {
+                xpc_dictionary_set_int64(reply, "status", accepted ? 0 : -1);
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+            }
+            if (accepted && !current) dispatch_async(gQueue, ^{
+                pthread_mutex_lock(&gControlStatusLock);
+                bool latest = generation == gControlChoiceGeneration;
+                pthread_mutex_unlock(&gControlStatusLock);
+                if (latest) reconcile_control_only_usb(false); // Fresh listing, never the peer's.
+            });
         } else if (strcmp(cmd, "helperVersion") == 0) {
             /* This probe must remain independent of gQueue.  Configure and
                recovery can occupy it for seconds, while the app gives this
@@ -6390,7 +6588,15 @@ static void handle_peer(xpc_connection_t peer) {
                classification was queued above before any command block. */
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             if (reply) {
-                if (signed_maestro_message(msg)) control_status_reply(reply);
+                if (signed_maestro_message(msg)) {
+                    ControlOnlyUnit listed[CONTROL_ONLY_UNIT_LIMIT] = {0};
+                    unsigned listedCount = 0;
+                    bool audioPresent = false;
+                    if (discover_control_only_units(listed, &listedCount, &audioPresent))
+                        control_status_reply(reply, listed, listedCount);
+                    else
+                        control_status_reply(reply, NULL, 0);
+                }
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
                 xpc_dictionary_set_uint64(reply, "monitorOutput", gMonitorOutput);
                 xpc_dictionary_set_bool(reply, "followFrontPanel",
@@ -6908,6 +7114,12 @@ static void log_helper_start(void)
 {
     gHelperStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     gRegistryLineMinute = 0;
+    pthread_mutex_lock(&gControlStatusLock);
+    gControlUnitCount = 0;
+    gControlChoice = (ControlOnlyUnit){0};
+    gControlChoiceGeneration = 0;
+    gControlRegistryID = 0;
+    pthread_mutex_unlock(&gControlStatusLock);
     struct stat st;
     gHelperLogStart = fstat(fileno(stderr), &st) == 0 && S_ISREG(st.st_mode) ? st.st_size : -1;
     time_t now = time(NULL);

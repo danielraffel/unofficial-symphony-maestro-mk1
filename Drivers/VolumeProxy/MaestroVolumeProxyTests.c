@@ -64,6 +64,10 @@ static OSStatus scriptedListError;
 enum { ScriptedOtherDevice = 77 };
 static unsigned helperExits;
 
+static unsigned scriptedApogeeCount;
+static uint64_t scriptedNextRegistry, scriptedVanishedRegistry;
+static struct { uint64_t registry; uint16_t vendor, bcdDevice; CFStringRef name; } scriptedJamDevice;
+
 static unsigned listenerProbeFailures, listenerProbes;
 static IOUSBDeviceInterface245 *scriptedHandle;
 
@@ -167,6 +171,8 @@ static OSStatus test_start_audio(AudioUnit unit)
 static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef match)
 {
     if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IOServiceGetMatchingService(port, match);
+    // Explicit buses exercise the product iterator, including same-PID peers.
+    if (scriptedApogeeCount) { CFRelease(match); return 0; }
     if (scriptedProductID) {
         const void *value = CFDictionaryGetValue(match, CFSTR(kUSBProductID));
         int product = 0;
@@ -177,7 +183,7 @@ static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef matc
         }
         CFDictionaryRef properties = CFDictionaryGetValue(match, CFSTR(kIOPropertyMatchKey));
         CFStringRef required = properties ? CFDictionaryGetValue(properties, CFSTR("USB Product Name")) : NULL;
-        CFStringRef actual = product == 9 ? (scriptedJAM ? CFSTR("JAM") : CFSTR("Symphony I/O : Pro Tools HD"))
+        CFStringRef actual = product == 9 ? (scriptedJAM ? CFSTR("Jam") : CFSTR("Symphony I/O : Pro Tools HD"))
                                           : CFSTR("Symphony I/O : Standalone");
         if (required && !CFEqual(required, actual)) {
             CFRelease(match);
@@ -188,24 +194,35 @@ static io_service_t test_find_usb_service(mach_port_t port, CFDictionaryRef matc
     return scriptedUSBMissing ? 0 : 1;
 }
 
-static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
-{
-    if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IORegistryEntryGetRegistryEntryID(service, id);
-    *id = scriptedRegistryID;
-    return kIOReturnSuccess;
-}
-
 /* The Apogee listing: one iterator and one entry per scripted device. Every
    object handed out must come back through IOObjectRelease. */
 enum { ScriptedIterator = 0x7000, ScriptedEntry = 0x7100, ScriptedEntryLimit = 64 };
-static struct { uint16_t pid; uint32_t location; bool noLocation; } scriptedApogee[ScriptedEntryLimit];
-static unsigned scriptedApogeeCount, scriptedApogeeNext, scriptedApogeeListings;
-static int scriptedIteratorsOpen, scriptedEntriesOpen;
+typedef struct { uint16_t pid; uint32_t location; uint64_t registry; bool noLocation; } ScriptedApogeeEntry;
+static ScriptedApogeeEntry scriptedApogee[ScriptedEntryLimit];
+// Status and selection can enumerate on a different thread from the USB queue.
+static _Thread_local ScriptedApogeeEntry scriptedMatches[ScriptedEntryLimit];
+static _Thread_local unsigned scriptedMatchCount, scriptedApogeeNext;
+static _Atomic unsigned scriptedApogeeListings, scriptedProductListings;
+static _Atomic int scriptedIteratorsOpen, scriptedEntriesOpen;
 static bool scriptedListingFails;
+
+static CFStringRef scripted_product_name(ScriptedApogeeEntry entry)
+{
+    if (scriptedJamDevice.registry && entry.registry == scriptedJamDevice.registry) return scriptedJamDevice.name;
+    if (scriptedJAM && entry.pid == 9) return CFSTR("Jam");
+    return entry.pid == 9 ? CFSTR("Symphony I/O : Pro Tools HD") : CFSTR("Symphony I/O : Standalone");
+}
 
 static bool scripted_entry(io_object_t object)
 {
     return object >= ScriptedEntry && object < ScriptedEntry + ScriptedEntryLimit;
+}
+
+static kern_return_t test_usb_registry_id(io_registry_entry_t service, uint64_t *id)
+{
+    if (!scriptedAudioDevice && !scriptedUSBEnvironment) return IORegistryEntryGetRegistryEntryID(service, id);
+    *id = scripted_entry(service) ? scriptedMatches[service - ScriptedEntry].registry : scriptedRegistryID;
+    return kIOReturnSuccess;
 }
 
 static kern_return_t test_release_usb_service(io_object_t service)
@@ -224,14 +241,36 @@ static kern_return_t test_matching_services(mach_port_t port, CFDictionaryRef ma
        the wildcard "*"; without it the lookup succeeds and finds nothing
        (seen on hardware with 0.9.46: "no Apogee USB device" with a unit attached). */
     const void *product = CFDictionaryGetValue(match, CFSTR(kUSBProductID));
+    int requestedProduct = 0;
+    const bool productSpecific = product && CFGetTypeID(product) == CFNumberGetTypeID() &&
+        CFNumberGetValue((CFNumberRef)product, kCFNumberIntType, &requestedProduct);
     bool apogee = vendor && CFNumberGetValue((CFNumberRef)vendor, kCFNumberIntType, &vid) && vid == 0x0c60 &&
-                  product && CFGetTypeID(product) == CFStringGetTypeID() && CFEqual(product, CFSTR("*"));
-    CFRelease(match);
-    ++scriptedApogeeListings;
-    if (!apogee || scriptedListingFails) return kIOReturnError;
-    /* As macOS does when nothing matches: success, and no iterator. */
+                  (productSpecific || (product && CFGetTypeID(product) == CFStringGetTypeID() && CFEqual(product, CFSTR("*"))));
+    CFDictionaryRef properties = CFDictionaryGetValue(match, CFSTR(kIOPropertyMatchKey));
+    CFStringRef required = properties ? CFDictionaryGetValue(properties, CFSTR("USB Product Name")) : NULL;
+    if (productSpecific) ++scriptedProductListings;
+    else ++scriptedApogeeListings;
     *iterator = 0;
-    if (!scriptedApogeeCount) return kIOReturnSuccess;
+    scriptedMatchCount = 0;
+    // The older fixtures describe a bus with two scalars. Neither their
+    // synthetic devices nor filtered matches ever replace the scripted bus.
+    ScriptedApogeeEntry legacy[] = {
+        {scriptedProductID, 0x1000, scriptedRegistryID, false},
+        {scriptedSecondProductID, 0x2000, scriptedRegistryID + 1, false}
+    };
+    const ScriptedApogeeEntry *bus = scriptedApogeeCount ? scriptedApogee : legacy;
+    unsigned count = scriptedApogeeCount;
+    if (!count && !scriptedUSBMissing && scriptedProductID) count = scriptedSecondProductID ? 2 : 1;
+    for (unsigned i = 0; i < count; ++i) {
+        if (scriptedJamDevice.registry && bus[i].registry == scriptedJamDevice.registry && vid != scriptedJamDevice.vendor) continue;
+        if (productSpecific && (scriptedUSBMissing || bus[i].pid != requestedProduct ||
+            (scriptedVanishedRegistry && bus[i].registry == scriptedVanishedRegistry))) continue;
+        if (required && !CFEqual(required, scripted_product_name(bus[i]))) continue;
+        scriptedMatches[scriptedMatchCount++] = bus[i];
+    }
+    CFRelease(match);
+    if (!apogee || scriptedListingFails) return kIOReturnError;
+    if (!scriptedMatchCount) return kIOReturnSuccess;
     scriptedApogeeNext = 0;
     ++scriptedIteratorsOpen;
     *iterator = ScriptedIterator;
@@ -241,7 +280,7 @@ static kern_return_t test_matching_services(mach_port_t port, CFDictionaryRef ma
 static io_object_t test_iterator_next(io_iterator_t iterator)
 {
     if (iterator != ScriptedIterator) return IOIteratorNext(iterator);
-    if (scriptedApogeeNext >= scriptedApogeeCount) return 0;
+    if (scriptedApogeeNext >= scriptedMatchCount) return 0;
     ++scriptedEntriesOpen;
     return ScriptedEntry + scriptedApogeeNext++;
 }
@@ -258,8 +297,11 @@ static CFTypeRef test_registry_property(io_registry_entry_t entry, CFStringRef k
     if (!scripted_entry(entry)) return IORegistryEntryCreateCFProperty(entry, key, allocator, options);
     unsigned i = entry - ScriptedEntry;
     int value;
-    if (CFEqual(key, CFSTR(kUSBProductID))) value = scriptedApogee[i].pid;
-    else if (CFEqual(key, CFSTR("locationID")) && !scriptedApogee[i].noLocation) value = (int)scriptedApogee[i].location;
+    if (CFEqual(key, CFSTR("USB Product Name"))) return CFRetain(scripted_product_name(scriptedMatches[i]));
+    if (CFEqual(key, CFSTR("bcdDevice")) && scriptedJamDevice.registry && scriptedMatches[i].registry == scriptedJamDevice.registry)
+        value = scriptedJamDevice.bcdDevice;
+    else if (CFEqual(key, CFSTR(kUSBProductID))) value = scriptedMatches[i].pid;
+    else if (CFEqual(key, CFSTR("locationID")) && !scriptedMatches[i].noLocation) value = (int)scriptedMatches[i].location;
     else return NULL;
     return CFNumberCreate(NULL, kCFNumberIntType, &value);
 }
@@ -289,6 +331,7 @@ static kern_return_t test_create_usb_plugin(io_service_t service, CFUUIDRef type
 {
     if (!scriptedAudioDevice && !scriptedUSBEnvironment)
         return IOCreatePlugInInterfaceForService(service, type, interface, plugin, score);
+    test_usb_registry_id(service, &scriptedNextRegistry);
     *plugin = &scriptedPluginHandle;
     return kIOReturnSuccess;
 }
@@ -1223,11 +1266,43 @@ static IOReturn scripted_control(void *self, IOUSBDevRequest *request)
     return next->status;
 }
 
+// Record the service the fixture was actually asked to open. Do not infer
+// the destination of a transfer from the helper's advertised token or PID.
+typedef struct { unsigned opens, closes, transfers; } HD2Counts;
+static HD2Counts hd2Counts[256];
+static unsigned hd2Handle;
+static bool hd2Recording, hd2Trace;
+static char hd2Requests[1024], hd2Events[128];
+static dispatch_semaphore_t hd2Reading, hd2Release;
+static _Atomic bool hd2ReadEnded;
+
+static void hd2_event(char event, unsigned id)
+{
+    size_t n = strlen(hd2Events);
+    snprintf(hd2Events + n, sizeof hd2Events - n, "%c%u ", event, id);
+}
+
 static IOReturn scripted_control_timed(void *self, IOUSBDevRequestTO *request)
 {
     /* Until the patient slot GET has been answered on this handle, nothing
        else may reach the unit. After it, the helper reads identity and
        firmware and only then publishes the token (the order 0.9.45 shipped). */
+    if (hd2Recording) {
+        ++hd2Counts[hd2Handle].transfers;
+        if (hd2Trace) {
+            size_t n = strlen(hd2Requests);
+            snprintf(hd2Requests + n, sizeof hd2Requests - n, "%llu %02x %02x %u %u %u %u %u\n",
+                     scriptedNowNs / NSEC_PER_SEC, request->bmRequestType, request->bRequest,
+                     request->wValue, request->wIndex, request->wLength,
+                     request->noDataTimeout, request->completionTimeout);
+        }
+        if (hd2Reading && hd2Handle == 102 && request->bRequest == 0xa1 && !gControlToken) {
+            dispatch_semaphore_signal(hd2Reading);
+            dispatch_semaphore_wait(hd2Release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            hd2ReadEnded = true;
+            return kIOReturnTimeout;
+        }
+    }
     static void *patientHandle;
     const bool patient = request->bRequest == 0xa1 && request->bmRequestType == 0xc0 &&
                          !request->wIndex && !request->wValue && request->wLength == 1;
@@ -1269,11 +1344,26 @@ static uint64_t scriptedOpenNs;
 static IOReturn scripted_open(void *self)
 {
     (void)self;
+    if (hd2Recording) {
+        assert(scriptedNextRegistry < 256);
+        hd2Handle = (unsigned)scriptedNextRegistry;
+        ++hd2Counts[hd2Handle].opens;
+        hd2_event('+', hd2Handle);
+    }
     ++scriptedOpens;
     if (scriptedNowNs) scriptedNowNs += scriptedOpenNs;
     return scriptedOpenUnavailable ? kIOReturnNotReady : kIOReturnSuccess;
 }
-static IOReturn scripted_close(void *self) { (void)self; ++scriptedCloses; return kIOReturnSuccess; }
+static IOReturn scripted_close(void *self)
+{
+    (void)self;
+    if (hd2Recording) {
+        ++hd2Counts[hd2Handle].closes;
+        hd2_event('-', hd2Handle);
+    }
+    ++scriptedCloses;
+    return kIOReturnSuccess;
+}
 static IOReturn scriptedResetResult = kIOReturnError;
 static unsigned scriptedResets;
 static IOReturn scripted_reset(void *self) { (void)self; ++scriptedResets; return scriptedResetResult; }
@@ -2777,6 +2867,38 @@ static void test_control_only_boot_and_matching(void)
     endpoint = NULL;
 }
 
+static void test_control_only_discovery_shape(void)
+{
+    scriptedUSBEnvironment = true;
+    scriptedUSBMissing = false;
+    scriptedListingFails = false;
+    scriptedRegistryID = 0;
+    scriptedApogeeCount = 9;
+    scriptedApogee[0] = (ScriptedApogeeEntry){0x08, 0x400, 0, false}; // registry ID zero
+    scriptedApogee[1] = (ScriptedApogeeEntry){0x0f, 0x300, 901, false};
+    scriptedApogee[2] = (ScriptedApogeeEntry){0x09, 0x200, 902, false};
+    scriptedApogee[3] = (ScriptedApogeeEntry){0x0e, 0, 903, true};
+    scriptedApogee[4] = (ScriptedApogeeEntry){0x0e, 0x200, 905, false}; // duplicate location
+    scriptedApogee[5] = (ScriptedApogeeEntry){0xd1, 0x500, 906, false}; // unrelated PID
+    scriptedApogee[6] = (ScriptedApogeeEntry){0x09, 0x550, 901, false}; // duplicate registry ID
+    scriptedApogee[7] = (ScriptedApogeeEntry){0x0f, 0x100, 907, false};
+    scriptedApogee[8] = (ScriptedApogeeEntry){0x08, 0x700, 908, false}; // beyond four
+    ControlOnlyUnit units[CONTROL_ONLY_UNIT_LIMIT] = {0};
+    unsigned count = 0;
+    bool audio = false;
+    CHECK(discover_control_only_units(units, &count, &audio) && !audio && count == 4,
+          "discovery drops unknown and duplicate entries and caps the list at four");
+    CHECK(units[0].registryID == 907 && units[1].registryID == 901 &&
+          units[0].productID == 0x0f && units[1].productID == 0x0f &&
+          units[2].productID == 0x09 && units[3].productID == 0x0e &&
+          units[3].locationID == 0,
+          "discovery uses PID priority, keeps a no-location unit, and sorts stably");
+    CHECK(scriptedIteratorsOpen == 0 && scriptedEntriesOpen == 0,
+          "discovery releases every registry object");
+    scriptedApogeeCount = 0;
+    scriptedUSBEnvironment = false;
+}
+
 static FILE *capturedLog;
 static int capturedStderr;
 static void capture_log(void)
@@ -3082,8 +3204,8 @@ static void test_control_discovery_kept_log(void)
     scriptedApogeeCount = 0;
     scriptedApogeeListings = 0;
     first_usb_pass();
-    CHECK(scriptedApogeeListings == 1 && occurrences(keptLog, "no Apogee USB device in the registry\n") == 1,
-          "M4b: an empty registry is said at start");
+    CHECK(scriptedApogeeListings == 2 && occurrences(keptLog, "no Apogee USB device in the registry\n") == 1,
+          "M4b: an empty registry is said at start and fresh reconcile listings are counted separately");
     scriptedApogee[0].pid = 0x0f; scriptedApogee[0].location = 0x02110000; scriptedApogee[0].noLocation = false;
     scriptedApogee[1].pid = 0xd1; scriptedApogee[1].location = 0; scriptedApogee[1].noLocation = true;
     scriptedApogeeCount = 2;
@@ -3196,10 +3318,10 @@ static void test_control_discovery_kept_log(void)
           "M4f: with no unit, the registry line repeats once a minute for ten minutes, then never");
     CHECK(!attachedLines && !audioLines,
           "M4f: not while a control-only unit is attached or a USB Audio unit is on the bus");
-    CHECK(scriptedApogeeListings <= 10 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
-          "at most ten registry listings after start, all released");
+    CHECK(scriptedApogeeListings == 448 + 9 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
+          "448 ticks and nine minute listings (attached at minute three), all released");
     const char *log = captured_log();
-    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 15)") &&
+    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 16)") &&
           strstr(log, "[proxy] no Apogee USB device in the registry") &&
           strstr(log, "[proxy] Control-only PID 0x0F: seen 12 s after helper start") &&
           strstr(log, "[proxy] Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s") &&
@@ -3563,6 +3685,11 @@ static void test_control_only_lifecycle_and_handlers(void)
         CHECK(xpc_dictionary_get_uint64(testVolumeState, "controlOnlyIdentity") == 42 &&
               strcmp(xpc_dictionary_get_string(testVolumeState, "controlOnlyFirmware"), "1.6.72") == 0,
               "helper reports identity and firmware from verified reads");
+        unsigned opensBeforeUnknownPick = scriptedOpens;
+        xpc_object_t unknownPick = test_restore_command("selectControlOnlyUnit");
+        xpc_dictionary_set_uint64(unknownPick, "registryID", UINT64_MAX);
+        CHECK(send_pair_message(unknownPick) != 0 && scriptedOpens == opensBeforeUnknownPick && gControlToken,
+              "an unknown control-only registry ID is refused without changing the attachment");
         unsigned starts = scriptedAudioStarts;
         scriptedAudioDevice = 254; // A stale HAL device must not make this AIM playable.
         reconcile_audio_binding();
@@ -3752,6 +3879,435 @@ static void test_control_only_lifecycle_and_handlers(void)
     scriptedUSBEnvironment = false;
     scriptedAudioDevice = kAudioObjectUnknown;
     useFixtureRequirement = false;
+}
+
+static const ScriptedApogeeEntry hd2A = {0x0f, 0x1000, 101, false};
+static const ScriptedApogeeEntry hd2B = {0x0e, 0x2000, 102, false};
+static RestoreEndpoint hd2Endpoint;
+
+static void hd2_tick(void)
+{
+    dispatch_sync(gQueue, ^{
+        scriptedNowNs += 2 * NSEC_PER_SEC;
+        reconcile_audio_binding();
+    });
+}
+
+static void hd2_bus(unsigned count)
+{
+    scriptedApogee[0] = hd2A;
+    scriptedApogee[1] = hd2B;
+    scriptedApogeeCount = count;
+}
+
+static int hd2_pick(uint64_t id)
+{
+    xpc_object_t request = test_restore_command("selectControlOnlyUnit");
+    xpc_dictionary_set_uint64(request, "registryID", id);
+    return send_pair_message(request);
+}
+
+static xpc_object_t hd2_status(void)
+{
+    send_pair_message(test_restore_command("helperVersion"));
+    return testVolumeState;
+}
+
+static void hd2_drain(void)
+{
+    // A receipt precedes the dispatch. Cross the same serial peer first,
+    // then wait for the switch block on the USB queue.
+    hd2_status();
+    dispatch_sync(gQueue, ^{});
+}
+
+static void hd2_switch(uint64_t id)
+{
+    CHECK(hd2_pick(id) == 0, "known Symphony pick acknowledged");
+    hd2_drain();
+}
+
+static void hd2_one_unit_same_requests(void)
+{
+    hd2Trace = true;
+    scriptedUSBEnvironment = true;
+    scriptedProductID = 0x0f;
+    scriptedRegistryID = 101;
+    scriptedNowNs = 500 * NSEC_PER_SEC;
+    controlFirmwareFixture = true;
+    endpoint = &(RestoreEndpoint){.unit = 42, .cards = {3, 7}};
+    init_usb_hardware();
+    for (int tick = 1; tick <= 5; ++tick) {
+        scriptedNowNs += 2 * NSEC_PER_SEC;
+        scriptedUSBMissing = tick == 3;
+        if (tick == 4) scriptedRegistryID = 103;
+        reconcile_audio_binding();
+    }
+    hd2Trace = false;
+    // origin/dev 2345afde, scripted_control_timed: second, bmRequestType,
+    // bRequest, wValue, wIndex, wLength, noDataTimeout, completionTimeout.
+    static const char expected[] =
+        "500 c0 a1 0 0 1 30000 30000\n"
+        "500 c0 c0 0 0 8 30000 30000\n"
+        "500 c0 a0 0 0 3 30000 30000\n"
+        "500 c0 c0 0 0 8 30000 30000\n"
+        "500 c0 a0 0 0 3 30000 30000\n"
+        "500 c0 c0 0 0 8 30000 30000\n"
+        "500 c0 a0 0 0 3 30000 30000\n"
+        "508 c0 a1 0 0 1 30000 30000\n"
+        "508 c0 c0 0 0 8 30000 30000\n"
+        "508 c0 a0 0 0 3 30000 30000\n"
+        "508 c0 c0 0 0 8 30000 30000\n"
+        "508 c0 a0 0 0 3 30000 30000\n"
+        "508 c0 c0 0 0 8 30000 30000\n"
+        "508 c0 a0 0 0 3 30000 30000\n";
+    CHECK(!strcmp(hd2Requests, expected), "hd2 1: complete one-unit request trace matches origin/dev");
+    CHECK(hd2Counts[101].opens == 1 && hd2Counts[101].closes == 1 && hd2Counts[101].transfers == 7 &&
+          hd2Counts[103].opens == 1 && hd2Counts[103].transfers == 7, "hd2 1: one open per enumeration");
+    endpoint = &hd2Endpoint;
+    scriptedProductID = 0;
+}
+
+static void hd2_second_arrival_does_not_switch(void)
+{
+    hd2_bus(1);
+    scriptedApogee[0] = hd2B;
+    hd2_tick();
+    uint64_t token = gControlToken;
+    hd2_bus(2);
+    hd2_tick();
+    CHECK(token && token == gControlToken && !hd2Counts[102].closes && !hd2Counts[101].opens &&
+          !hd2Counts[101].transfers, "hd2 2: higher-priority arrival leaves the open unit alone");
+}
+
+static void hd2_default_stable_across_ticks(void)
+{
+    hd2_bus(2);
+    scriptedApogee[0] = hd2B;
+    scriptedApogee[1] = hd2A;
+    hd2_tick();
+    uint64_t token = gControlToken;
+    hd2_bus(2);
+    hd2_tick();
+    scriptedApogee[0] = hd2B;
+    scriptedApogee[1] = hd2A;
+    hd2_tick();
+    CHECK(token && token == gControlToken && hd2Counts[101].opens == 1 && !hd2Counts[102].opens,
+          "hd2 3: PID priority and attachment survive reverse enumeration");
+}
+
+static void hd2_pick_and_pick_back(void)
+{
+    hd2_bus(2);
+    scriptedApogee[1].pid = hd2A.pid;
+    hd2_tick();
+    uint64_t a = gControlToken;
+    hd2_switch(102);
+    uint64_t b = gControlToken;
+    hd2_switch(101);
+    CHECK(!strcmp(hd2Events, "+101 -101 +102 -102 +101 ") && hd2Counts[102].transfers == 7 &&
+          hd2Counts[101].transfers == 14, "hd2 4: same-PID switches close the old handle before each open");
+    CHECK(a && b && gControlToken && a != b && b != gControlToken && a != gControlToken,
+          "hd2 4: all three attachments have distinct live tokens");
+}
+
+static void hd2_pick_current_no_reopen(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    uint64_t token = gControlToken;
+    hd2_switch(101);
+    CHECK(xpc_dictionary_get_uint64(hd2_status(), "controlOnlySelectedRegistryID") == 101 &&
+          token == gControlToken && !strcmp(hd2Events, "+101 ") && hd2Counts[101].transfers == 7,
+          "hd2 5: picking current records the preference without opening again");
+}
+
+static void hd2_pick_refused(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    uint64_t token = gControlToken;
+    CHECK(hd2_pick(999) == -1 && hd2_pick(0) == -1, "hd2 6: unknown and zero IDs refused");
+    xpc_object_t unsignedPick = test_restore_command("selectControlOnlyUnit");
+    xpc_dictionary_set_uint64(unsignedPick, "registryID", 102);
+    send_test_event(unsignedPick); // No XPC sender audit token.
+    CHECK(xpc_dictionary_get_int64(testVolumeState, "status") == -1, "hd2 6: unsigned sender refused");
+    useFixtureRequirement = false;
+    CHECK(hd2_pick(102) == -1, "hd2 6: unauthorized sender refused");
+    useFixtureRequirement = true;
+    scriptedApogee[2] = (ScriptedApogeeEntry){0x10, 0x3000, 104, false};
+    scriptedApogeeCount = 3;
+    CHECK(hd2_pick(102) == -1, "hd2 6: USB Audio blocks selection");
+    hd2_drain();
+    CHECK(token == gControlToken && !strcmp(hd2Events, "+101 ") &&
+          !xpc_dictionary_get_value(testVolumeState, "controlOnlySelectedRegistryID"),
+          "hd2 6: refusals change neither attachment nor preference");
+}
+
+static void hd2_chosen_removed_other_opens_then_returns(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    hd2_switch(102);
+    scriptedApogeeCount = 1;
+    hd2_tick();
+    CHECK(gControlToken && hd2Counts[101].opens == 2 && hd2Counts[102].closes == 1 &&
+          !xpc_dictionary_get_value(hd2_status(), "controlOnlySelectedRegistryID"),
+          "hd2 7: absent choice hidden while fallback opens");
+    scriptedApogee[1].registry = 103;
+    scriptedApogeeCount = 2;
+    hd2_tick();
+    CHECK(hd2Counts[103].opens == 1 && hd2Counts[103].transfers == 7 && hd2Counts[101].closes == 2 &&
+          xpc_dictionary_get_uint64(hd2_status(), "controlOnlySelectedRegistryID") == 103,
+          "hd2 7: returning location wins with its new registry ID");
+}
+
+static void hd2_old_token_refused_nothing_sent(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    uint64_t stale = gControlToken;
+    hd2_switch(102);
+    unsigned before = hd2Counts[102].transfers;
+    CHECK(control_property_fixture(0x23, true, true, true, stale, 1) == -1,
+          "hd2 8: stale level read refused");
+    CHECK(control_property_fixture(0x23, false, true, true, stale, 1) == -1,
+          "hd2 8: stale level write refused");
+    CHECK(control_property_fixture(0x30, true, true, true, stale, 64) == -1,
+          "hd2 8: stale meter read refused");
+    CHECK(before == 7 && hd2Counts[102].transfers == before && hd2Counts[101].transfers == 7,
+          "hd2 8: stale read, write and meters send no transfers");
+}
+
+static void hd2_open_failure_then_pick_other(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    scriptedOpenUnavailable = true;
+    hd2_switch(102);
+    CHECK(!gControlToken && hd2Counts[102].opens == 1 && !hd2Counts[102].transfers,
+          "hd2 9: failed open sends nothing");
+    scriptedOpenUnavailable = false;
+    hd2_switch(101);
+    CHECK(gControlToken && hd2Counts[101].opens == 2 && hd2Counts[102].opens == 1,
+          "hd2 9: pick away from failed open without waiting for a tick");
+}
+
+static void hd2_first_read_unanswered_then_pick_other(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    hd2ReadEnded = false;
+    hd2Reading = dispatch_semaphore_create(0);
+    hd2Release = dispatch_semaphore_create(0);
+    CHECK(hd2_pick(102) == 0, "hd2 10: pick the slow unit");
+    CHECK(!dispatch_semaphore_wait(hd2Reading, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)),
+          "hd2 10: the first read started");
+    CHECK(hd2_pick(101) == 0 && !hd2ReadEnded, "hd2 10: second receipt arrives before blocked read ends");
+    dispatch_semaphore_signal(hd2Release);
+    hd2_drain();
+    CHECK(hd2ReadEnded && hd2Counts[102].transfers == 1 && hd2Counts[102].closes == 1 &&
+          hd2Counts[101].opens == 2 && gControlToken, "hd2 10: unanswered unit closes and the other reopens");
+    dispatch_release(hd2Reading);
+    dispatch_release(hd2Release);
+    hd2Reading = hd2Release = NULL;
+}
+
+static void hd2_latest_pick_wins(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    dispatch_suspend(gQueue);
+    unsigned before = scriptedApogeeListings;
+    CHECK(!hd2_pick(102) && !hd2_pick(101), "hd2 11: both picks received while queue occupied");
+    hd2_status();
+    dispatch_resume(gQueue);
+    dispatch_sync(gQueue, ^{});
+    CHECK(!strcmp(hd2Events, "+101 ") && scriptedApogeeListings == before + 3 &&
+          xpc_dictionary_get_uint64(testVolumeState, "controlOnlySelectedRegistryID") == 101,
+          "hd2 11: superseded switch does no work, including no rediscovery");
+    dispatch_suspend(gQueue);
+    CHECK(!hd2_pick(102), "hd2 11: next choice accepted");
+    hd2_status();
+    scriptedApogeeCount = 1;
+    dispatch_resume(gQueue);
+    dispatch_sync(gQueue, ^{});
+    CHECK(!strcmp(hd2Events, "+101 ") && !hd2Counts[102].transfers && scriptedApogeeListings == before + 6,
+          "hd2 11: queued switch takes a fresh listing after removal");
+    hd2_bus(2);
+    scriptedVanishedRegistry = 102;
+    unsigned matches = scriptedProductListings;
+    hd2_tick();
+    CHECK(!strcmp(hd2Events, "+101 ") && gControlToken && scriptedProductListings == matches + 1,
+          "hd2 11: disappearance during matching waits for next tick without trying a fallback");
+    scriptedVanishedRegistry = 0;
+    hd2_tick();
+    CHECK(hd2Counts[102].opens == 1 && gControlToken, "hd2 11: fresh tick finds choice");
+}
+
+static void hd2_audio_unit_arrives_closes_control(void)
+{
+    hd2_bus(1);
+    hd2_tick();
+    scriptedApogee[1] = (ScriptedApogeeEntry){0x10, 0x2000, 102, false};
+    scriptedApogeeCount = 2;
+    hd2_tick();
+    CHECK(hd2Counts[101].closes == 1 && !gControlDev && !gControlToken && !hd2Counts[102].transfers,
+          "hd2 12a: USB Audio arrival closes control without an app question");
+}
+
+static void hd2_audio_leaves_opens_control(void)
+{
+    hd2_bus(2);
+    scriptedApogee[1].pid = 0x12;
+    hd2_tick();
+    CHECK(!hd2Counts[101].opens, "hd2 12b: no control open while audio present");
+    scriptedApogeeCount = 1;
+    hd2_tick();
+    CHECK(gControlToken && hd2Counts[101].opens == 1 && hd2Counts[101].transfers == 7,
+          "hd2 12b: control opens when audio leaves without an app question");
+}
+
+static void hd2_jam_not_listed(void)
+{
+    hd2_bus(2);
+    // Actual Jam descriptor (2026-12-28), then exercise the other legacy collision.
+    scriptedJamDevice.registry = 102;
+    scriptedJamDevice.vendor = 0x0c60;
+    scriptedJamDevice.name = CFSTR("Jam");
+    scriptedJamDevice.bcdDevice = 261;
+    for (int pid = 0x09; pid >= 0x08; --pid) {
+        scriptedApogee[1].pid = (uint16_t)pid;
+        hd2_tick();
+        xpc_object_t list = xpc_dictionary_get_array(hd2_status(), "controlOnlyUnits");
+        CHECK(list && xpc_array_get_count(list) == 1 &&
+              xpc_dictionary_get_uint64(xpc_array_get_value(list, 0), "registryID") == 101,
+              "hd2 13: JAM is absent from the picker for both legacy PIDs");
+        CHECK(hd2_pick(102) == -1 && !hd2Counts[102].opens, "hd2 13: JAM cannot be picked");
+    }
+    scriptedJamDevice.registry = 0;
+}
+
+static void hd2_mode_change_one_unit(void)
+{
+    hd2_bus(1);
+    hd2_tick();
+    uint64_t token = gControlToken;
+    hd2_switch(101);
+    scriptedApogee[0] = (ScriptedApogeeEntry){0x08, hd2A.location, 103, false};
+    hd2_tick();
+    xpc_object_t reply = hd2_status();
+    const char *mode = xpc_dictionary_get_string(reply, "controlOnlyMode");
+    CHECK(mode && !strcmp(mode, "standalone") && gControlToken && token != gControlToken &&
+          !strcmp(hd2Events, "+101 -101 +103 ") && xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID") == 103,
+          "hd2 14: same location changes HD to Standalone with a fresh token");
+}
+
+static void hd2_listing_failure_keeps_unit(void)
+{
+    hd2_bus(1);
+    hd2_tick();
+    uint64_t token = gControlToken;
+    keptLength = 0;
+    for (unsigned episode = 1; episode <= 2; ++episode) {
+        scriptedListingFails = true;
+        hd2_tick();
+        hd2_tick();
+        xpc_object_t list = xpc_dictionary_get_array(hd2_status(), "controlOnlyUnits");
+        CHECK(list && xpc_array_get_count(list) == 1 && token && token == gControlToken &&
+              !strcmp(hd2Events, "+101 "), "hd2 15: enumeration failure keeps open handle, token and list");
+        CHECK(occurrences(keptLog, "registry could not be read") == episode,
+              "hd2 15: registry failure logged once per episode");
+        scriptedListingFails = false;
+        hd2_tick();
+        for (unsigned i = 1; i < 6; ++i)
+            scriptedApogee[i] = (ScriptedApogeeEntry){0x0e, 0x2000 + i, 101 + i, false};
+        scriptedApogeeCount = 6;
+        hd2_tick();
+        hd2_status();
+        hd2_tick();
+        CHECK(occurrences(keptLog, "list limited to 4") == episode, "hd2 15: list limit logged once per episode");
+        scriptedApogeeCount = 1;
+        hd2_tick();
+    }
+}
+
+static void hd2_check_status(uint64_t current, uint64_t selected, const char *message)
+{
+    xpc_object_t reply = hd2_status();
+    xpc_object_t list = xpc_dictionary_get_array(reply, "controlOnlyUnits");
+    bool ok = list && xpc_array_get_count(list) == 2 &&
+        xpc_dictionary_get_uint64(reply, "controlOnlyCurrentRegistryID") == current &&
+        !!xpc_dictionary_get_uint64(reply, "controlOnlyToken") == !!current &&
+        xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID") == selected &&
+        !!xpc_dictionary_get_value(reply, "controlOnlySelectedRegistryID") == !!selected;
+    for (unsigned i = 0; ok && i < 2; ++i) {
+        xpc_object_t unit = xpc_array_get_value(list, i);
+        ok = xpc_dictionary_get_uint64(unit, "registryID") == 101 + i &&
+             xpc_dictionary_get_uint64(unit, "locationID") == scriptedApogee[i].location &&
+             xpc_dictionary_get_uint64(unit, "productID") == scriptedApogee[i].pid &&
+             xpc_dictionary_get_bool(unit, "current") == (current == 101 + i);
+    }
+    CHECK(ok, message);
+}
+
+static void hd2_status_reply(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    hd2_check_status(101, 0, "hd2 16: list and current before a choice");
+    dispatch_suspend(gQueue);
+    CHECK(!hd2_pick(102), "hd2 16: pick accepted");
+    hd2_check_status(101, 102, "hd2 16: new choice visible before old unit closes");
+    scriptedOpenUnavailable = true;
+    dispatch_resume(gQueue);
+    dispatch_sync(gQueue, ^{});
+    hd2_check_status(0, 102, "hd2 16: attempted unit is selected but not current");
+    scriptedOpenUnavailable = false;
+    hd2_tick();
+    hd2_check_status(102, 102, "hd2 16: current and selected after attachment");
+}
+
+static void test_hd2(void)
+{
+    void (*cases[])(void) = {
+        hd2_one_unit_same_requests, hd2_second_arrival_does_not_switch, hd2_default_stable_across_ticks,
+        hd2_pick_and_pick_back, hd2_pick_current_no_reopen, hd2_pick_refused,
+        hd2_chosen_removed_other_opens_then_returns, hd2_old_token_refused_nothing_sent,
+        hd2_open_failure_then_pick_other, hd2_first_read_unanswered_then_pick_other, hd2_latest_pick_wins,
+        hd2_audio_unit_arrives_closes_control, hd2_audio_leaves_opens_control, hd2_jam_not_listed,
+        hd2_mode_change_one_unit, hd2_listing_failure_keeps_unit, hd2_status_reply
+    };
+    scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
+    hd2Recording = true;
+    open_test_peer();
+    open_pair_client();
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        scriptedNowNs = 500 * NSEC_PER_SEC;
+        hd2Events[0] = hd2Requests[0] = 0;
+        memset(hd2Counts, 0, sizeof hd2Counts);
+        hd2Endpoint = (RestoreEndpoint){.unit = 42, .cards = {3, 7}};
+        endpoint = &hd2Endpoint;
+        pthread_mutex_lock(&gControlStatusLock);
+        gControlChoice = (ControlOnlyUnit){0};
+        pthread_mutex_unlock(&gControlStatusLock);
+        cases[i]();
+        scriptedApogeeCount = scriptedProductID = 0;
+        hd2_tick();
+        CHECK(!scriptedEntriesOpen && !scriptedIteratorsOpen, "hd2: every registry object released");
+    }
+    xpc_connection_cancel(pairClient);
+    xpc_connection_cancel(secondAppClient);
+    xpc_connection_cancel(pairListener);
+    xpc_release(pairClient);
+    xpc_release(secondAppClient);
+    xpc_release(pairListener);
+    close_test_peer();
+    hd2Recording = useFixtureRequirement = controlFirmwareFixture = false;
+    pthread_mutex_lock(&gControlStatusLock);
+    gControlChoice = (ControlOnlyUnit){0};
+    pthread_mutex_unlock(&gControlStatusLock);
+    end_control_discovery_test();
 }
 
 /* A Symphony macOS has not configured yet is not opened: the exclusive open
@@ -3991,6 +4547,7 @@ int main(void)
     check_digital_write_held();
     check_reset_output_once();
     test_control_only_boot_and_matching();
+    test_control_only_discovery_shape();
     test_control_only_hold_after_first_answer();
     test_control_open_retry_next_tick();
     test_control_open_failure_logged_once();
@@ -3998,6 +4555,7 @@ int main(void)
     test_log_cap_keeps_current_start();
     test_log_cap_requires_verified_stderr();
     test_control_only_lifecycle_and_handlers();
+    test_hd2();
     test_latency_defaults_scale_with_rate();
     test_power_actions();
     test_startup_volume_window();

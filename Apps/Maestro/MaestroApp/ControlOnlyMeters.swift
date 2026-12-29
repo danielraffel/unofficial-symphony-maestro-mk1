@@ -176,12 +176,12 @@ extension AppState {
     }
 
     var canClearControlOnlyMeters: Bool {
-        controlOnly?.supportsMeters == true && !hardwareWritesSuspended && !controlOnlyBusy && controlOnlyLevelGesture == nil
+        controlOnlyPending == nil && controlOnly?.supportsMeters == true && !hardwareWritesSuspended && !controlOnlyBusy && controlOnlyLevelGesture == nil
     }
 
     @MainActor
     func clearControlOnlyMeters(_ unit: ControlOnlyConnection, wake: Int) async {
-        guard controlOnly === unit, unit.supportsMeters, !controlOnlyBusy, controlOnlyLevelGesture == nil,
+        guard controlOnlyPending == nil, controlOnly === unit, unit.supportsMeters, !controlOnlyBusy, controlOnlyLevelGesture == nil,
               wake == wakeValidationGeneration, !hardwareWritesSuspended else { return }
         controlOnlyBusy = true
         defer {

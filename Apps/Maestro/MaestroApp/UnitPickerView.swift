@@ -27,3 +27,35 @@ struct UnitPickerBar: View {
         .padding(.vertical, 6)
     }
 }
+
+/// Picker for the control-only USB units. It is deliberately separate from
+/// ThunderBridge's Unit A / Unit B state.
+struct ControlOnlyUnitPickerBar: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Picker("Symphony", selection: Binding<UInt64>(
+                get: { appState.controlOnlyPickerSelection },
+                set: { id in
+                    if let unit = appState.controlOnlyUnits.first(where: { $0.registryID == id }) {
+                        appState.selectControlOnlyUnit(unit)
+                    }
+                })) {
+                ForEach(Array(appState.controlOnlyUnits.enumerated()), id: \.1.registryID) { index, unit in
+                    Text("Symphony \(index + 1)").tag(unit.registryID)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            if appState.controlOnlyPending != nil {
+                Text("Connecting…").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .maestroHelp("Choose which Symphony I/O to control. Each unit keeps its settings and headphone sources.")
+    }
+}

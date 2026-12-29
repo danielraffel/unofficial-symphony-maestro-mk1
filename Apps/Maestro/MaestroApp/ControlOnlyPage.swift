@@ -55,7 +55,7 @@ struct ControlOnlyPage {
     let settings: [ControlOnlyKey: ControlOnlySetting]
 
     init?(_ state: AppState) {
-        guard state.isControlOnlyUnit, let unit = state.controlOnly else { return nil }
+        guard state.controlOnlyPending == nil, state.isControlOnlyUnit, let unit = state.controlOnly else { return nil }
         self.state = state
         self.unit = unit
         let rows = Dictionary(uniqueKeysWithValues: state.controlOnlyRows.map { ($0.key, $0) })

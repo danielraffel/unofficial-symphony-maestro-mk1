@@ -202,6 +202,7 @@ extension AppState {
 
     func updateControlOnlyReport(_ report: XPCHelperVersionReply, unit: ControlOnlyConnection) {
         controlOnlyReport = report
+        controlOnlyUnits = report.controlOnlyUnits
         unitAIdentity = report.controlOnlyIdentity
         if report.controlOnlyIdentity != nil {
             for (bank, value) in controlOnlyUnidentifiedBankEdits {
@@ -222,14 +223,14 @@ extension AppState {
 
     @MainActor
     func refreshControlOnlySettings(_ unit: ControlOnlyConnection, recallAtConnect: Bool = true) async {
-        guard device === unit, !hardwareWritesSuspended else { return }
+        guard controlOnlyPending == nil, device === unit, !hardwareWritesSuspended else { return }
         let generation = unitAGeneration
         let wake = wakeValidationGeneration
         controlOnlyBusy = true
         defer { if device === unit, unitAGeneration == generation, wakeValidationGeneration == wake { controlOnlyBusy = false } }
 
         func current() -> Bool {
-            device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+            controlOnlyPending == nil && device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         var missing = false
         var bankBytes: [UInt8]?
@@ -548,7 +549,7 @@ extension AppState {
     private func refreshControlOnlyClock(_ unit: ControlOnlyConnection) async {
         let wake = wakeValidationGeneration
         func current() -> Bool {
-            device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+            controlOnlyPending == nil && device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         guard current() else { return }
         let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
@@ -564,7 +565,7 @@ extension AppState {
     func refreshControlOnlyFrontPanel(_ unit: ControlOnlyConnection) async {
         let wake = wakeValidationGeneration
         func current() -> Bool {
-            device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+            controlOnlyPending == nil && device === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         controlOnlyBusy = true
         defer { if device === unit && wakeValidationGeneration == wake { controlOnlyBusy = false } }
@@ -588,7 +589,7 @@ extension AppState {
 
     @MainActor
     func editControlOnly(_ row: ControlOnlySetting, to value: UInt8, on unit: ControlOnlyConnection) async {
-        guard device === unit, !controlOnlyBusy, controlOnlyLevelGesture == nil, !hardwareWritesSuspended, isControlOnlyUnit,
+        guard controlOnlyPending == nil, device === unit, !controlOnlyBusy, controlOnlyLevelGesture == nil, !hardwareWritesSuspended, isControlOnlyUnit,
               controlOnlyRows.contains(where: { $0.revision == row.revision }),
               let apply = row.edit, !row.unavailable.contains(value), row.choices.contains(where: { $0.0 == value }) else { return }
         if let selector = (ControlOnlyMonitor.levels + ControlOnlyMonitor.switches + [.activeSpeakerSet])
@@ -602,7 +603,7 @@ extension AppState {
         let wake = wakeValidationGeneration
         let generation = unitAGeneration
         func current() -> Bool {
-            device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
+            controlOnlyPending == nil && device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
         }
         var acknowledged = false
         do {
@@ -631,10 +632,10 @@ extension AppState {
 
     @MainActor
     func resetControlOnlyTrims(_ area: NavigationArea, on unit: ControlOnlyConnection) async {
-        guard device === unit, !hardwareWritesSuspended, !controlOnlyBusy, controlOnlyLevelGesture == nil else { return }
+        guard controlOnlyPending == nil, device === unit, !hardwareWritesSuspended, !controlOnlyBusy, controlOnlyLevelGesture == nil else { return }
         let wake = wakeValidationGeneration
         let edit = ControlOnlyEdit(unit: unit, current: {
-            self.device === unit && self.wakeValidationGeneration == wake && !self.hardwareWritesSuspended
+            self.controlOnlyPending == nil && self.device === unit && self.wakeValidationGeneration == wake && !self.hardwareWritesSuspended
         }, didRoute: { _ in })
         let changed = controlOnlyRows.filter {
             if case let .channel(side, _, .trim) = $0.key, side == area {
@@ -663,13 +664,17 @@ extension AppState {
     /// What the Copy buttons give for a control-only unit: what it is, not
     /// the helper and register detail that Diagnostics records.
     var controlOnlySummary: String? {
-        guard isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport else { return nil }
-        return ["Mode: \(unit.identifier.mode.modeDescription)",
-                String(format: "USB product ID: 0x%02X", unit.identifier.productID),
-                "Firmware: \(report.firmware ?? "unavailable")",
-                "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
-                "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
-            .joined(separator: "\n")
+        guard controlOnlyPending == nil, isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport else { return nil }
+        let units = controlOnlyUnits.count >= 2 ? controlOnlyUnits.enumerated().map { index, item in
+            "Symphony \(index + 1): \(item.mode.modeDescription)\(item.isCurrent ? " (current)" : "")"
+        } : []
+        let lines = (units.isEmpty ? [] : ["Units: \(units.joined(separator: "; "))"]) +
+            ["Mode: \(unit.identifier.mode.modeDescription)",
+             String(format: "USB product ID: 0x%02X", unit.identifier.productID),
+             "Firmware: \(report.firmware ?? "unavailable")",
+             "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
+             "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
+        return lines.joined(separator: "\n")
     }
 
     var controlOnlyDiagnostics: String? {

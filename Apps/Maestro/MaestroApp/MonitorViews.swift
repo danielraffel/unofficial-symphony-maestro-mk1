@@ -20,7 +20,7 @@ struct StatusBarClock {
         link = state.transportType == .thunderbolt ? state.thunderboltPortLink : .other
         if let unit = state.controlOnly, state.isControlOnlyUnit {
             rate = state.controlOnlyMeasuredRate.map(Double.init)
-            source = unit.identifier.mode == .proToolsHD ? "Pro Tools" : nil
+            source = state.controlOnlyPending == nil && unit.identifier.mode == .proToolsHD ? "Pro Tools" : nil
             locked = state.controlOnlyClock?.locked
         } else {
             rate = observedRate
