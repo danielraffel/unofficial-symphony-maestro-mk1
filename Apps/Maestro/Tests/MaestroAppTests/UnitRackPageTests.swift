@@ -297,7 +297,8 @@ struct UnitRackPageTests {
         }
         var level: Binding<Double>? {
             controls.lazy.reversed().compactMap { item -> Binding<Double>? in
-                if case .level(let value) = item.control { return value }
+                // Knobs are recorded too, under their own names.
+                if item.help == "level", case .level(let value) = item.control { return value }
                 return nil
             }.first
         }
