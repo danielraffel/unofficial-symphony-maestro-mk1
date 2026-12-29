@@ -765,8 +765,10 @@ struct DetailView: View {
                 } else if area != .appSettings && (appState.controlOnlyUnitPickerVisible || appState.controlOnlyPending != nil) {
                     VStack(spacing: 0) {
                         if appState.controlOnlyUnitPickerVisible { ControlOnlyUnitPickerBar() }
-                        if appState.controlOnlyPending != nil {
-                            ProgressView(appState.statusMessage)
+                        if appState.controlOnlyPending != nil || appState.controlOnlyStartupPickerVisible {
+                            ProgressView(appState.controlOnlyPending != nil
+                                         ? appState.statusMessage
+                                         : "Connecting to a Symphony…")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             page.id(appState.controlOnly?.token)

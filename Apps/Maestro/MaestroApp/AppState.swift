@@ -556,7 +556,32 @@ final class AppState: @unchecked Sendable {
     /// The helper's additive list of control-only units. An older helper leaves
     /// this empty and keeps the original single-unit layout.
     var controlOnlyUnits: [ControlOnlyUnitInfo] = []
-    var controlOnlyUnitPickerVisible: Bool { isControlOnlyUnit && controlOnlyUnits.count >= 2 }
+    /// Two or more units are listed and none has answered yet. Observed, and
+    /// `shown` is stored: a page redraws for a changed value, not for the time.
+    struct WaitingForControlOnlyUnit: Equatable {
+        let since: TimeInterval
+        var selected: UInt64?
+        var shown = false
+    }
+    private(set) var controlOnlyWaiting: WaitingForControlOnlyUnit?
+    @ObservationIgnored private var controlOnlyEndedSelectionNumber: Int?
+    var controlOnlyStartupPickerVisible: Bool {
+        controlOnly == nil && connectionMode == .disconnected
+            && controlOnlyWaiting?.shown == true && controlOnlyUnits.count >= 2
+    }
+
+    /// Nothing is left to wait for. With one unit there never was, and nothing changes.
+    private func endControlOnlyWaiting() {
+        let wasVisible = controlOnlyWaiting?.shown == true || (controlOnly == nil && controlOnlyPending != nil)
+        if controlOnlyWaiting != nil { controlOnlyWaiting = nil }
+        guard controlOnly == nil else { return }
+        if !controlOnlyUnits.isEmpty { controlOnlyUnits = [] }
+        if controlOnlyPending != nil { controlOnlyPending = nil }
+        if wasVisible, connectionMode == .disconnected { statusMessage = "Symphony disconnected" }
+    }
+    var controlOnlyUnitPickerVisible: Bool {
+        (isControlOnlyUnit || controlOnlyStartupPickerVisible) && controlOnlyUnits.count >= 2
+    }
     // Kept across reconnect/wake when the helper reports the same attachment.
     @ObservationIgnored var controlOnlyAttachmentToken: UInt64 = 0
     @ObservationIgnored var controlOnlyConnectBanks: [UInt8]?
@@ -577,7 +602,11 @@ final class AppState: @unchecked Sendable {
     }
     var controlOnlyPending: PendingControlOnlySelection?
     var controlOnlyPickerSelection: UInt64 {
-        controlOnlyPending?.unit.registryID ?? controlOnlyUnits.first(where: { $0.isCurrent })?.registryID ?? 0
+        if let pending = controlOnlyPending {
+            return pending.unit.registryID
+        }
+        if controlOnlyStartupPickerVisible { return controlOnlyWaiting?.selected ?? 0 }
+        return controlOnlyUnits.first(where: { $0.isCurrent })?.registryID ?? 0
     }
     @ObservationIgnored var controlOnlyPanelPollAt: TimeInterval = .infinity
     @ObservationIgnored private var controlOnlyPresenceCheck: Task<Void, Never>?
@@ -611,12 +640,22 @@ final class AppState: @unchecked Sendable {
 
     @MainActor @discardableResult
     func selectControlOnlyUnit(_ unit: ControlOnlyUnitInfo) -> Task<Void, Never>? {
-        guard controlOnlyUnitPickerVisible, let connection = controlOnly,
+        guard controlOnlyUnitPickerVisible,
               let index = controlOnlyUnits.firstIndex(where: { $0.registryID == unit.registryID }),
               unit.registryID != 0, controlOnlyPending != nil || !controlOnlyUnits[index].isCurrent else { return nil }
+        let connection = controlOnly
+        let transport: any XPCTransport
+        if let connection { transport = connection.transport }
+        else if let probe = controlOnlyProbe { transport = probe }
+        else {
+            let probe = controlOnlyTransport()
+            controlOnlyProbe = probe
+            transport = probe
+        }
         let pending = PendingControlOnlySelection(unit: unit, number: index + 1, started: controlOnlyNow())
+        controlOnlyEndedSelectionNumber = nil
         controlOnlyPending = pending
-        connection.hardwareWriteGate?.retire()
+        connection?.hardwareWriteGate?.retire()
         controlOnlyMeterPoll?.stop(self)
         controlOnlyMeterPoll = nil
         controlOnlyLevelGesture = nil
@@ -629,7 +668,7 @@ final class AppState: @unchecked Sendable {
         noteUSBEvent("Symphony choice: picked Symphony \(pending.number) of \(controlOnlyUnits.count)")
         return Task { @MainActor [weak self] in
             guard let self, controlOnlyPending?.id == pending.id else { return }
-            let accepted = await connection.transport.selectControlOnlyUnit(registryID: unit.registryID)
+            let accepted = await transport.selectControlOnlyUnit(registryID: unit.registryID)
             guard controlOnlyPending?.id == pending.id else { return }
             controlOnlyPending?.accepted = accepted
             if !accepted { noteUSBEvent("Symphony choice: helper did not accept Symphony \(pending.number)") }
@@ -3769,6 +3808,7 @@ final class AppState: @unchecked Sendable {
         if let pending, pending.accepted == nil { return true }
         let generation = unitAGeneration
         guard controlOnlyDiscovery() else {
+            endControlOnlyWaiting()
             noteControlPresence(present: false, token: nil)
             return false
         }
@@ -3786,6 +3826,7 @@ final class AppState: @unchecked Sendable {
             noteControlPresence(present: true, token: nil)
             // No reply: the helper may have gone. Probe on a new connection next time.
             if controlOnly == nil { controlOnlyProbe = nil }
+            endControlOnlyWaiting()
             return false
         }
         guard generation == unitAGeneration,
@@ -3797,12 +3838,30 @@ final class AppState: @unchecked Sendable {
         noteControlPresence(present: true, token: info.token)
         guard info.version >= ControlOnlyConnection.minimumHelperVersion else {
             // Keep the probe peer. A helper upgrade can answer the next poll.
+            endControlOnlyWaiting()
             return false
         }
         var fallback: String?
         if let pending {
             let units = info.controlOnlyUnits
-            guard !units.isEmpty || (info.version < 16 && info.token != 0) else { return false }
+            guard !units.isEmpty else {
+                endControlOnlyWaiting()
+                controlOnlyUnits = []
+                controlOnlyPending = nil
+                return false
+            }
+            if info.token == 0 && units.count < 2 {
+                endControlOnlyWaiting()
+                controlOnlyUnits = []
+                let open = units.first
+                let previousIndex = controlOnlyReport?.controlOnlyUnits.firstIndex {
+                    $0.registryID == open?.registryID ||
+                    ($0.locationID != 0 && $0.locationID == open?.locationID)
+                }
+                controlOnlyEndedSelectionNumber = previousIndex.map { $0 + 1 } ?? pending.number
+                controlOnlyPending = nil
+                return false
+            }
             let wanted = units.first { item in
                 pending.unit.locationID != 0 ? item.locationID == pending.unit.locationID :
                     item.registryID == pending.unit.registryID
@@ -3812,6 +3871,7 @@ final class AppState: @unchecked Sendable {
             let stillSelected = wanted != nil && info.controlOnlySelectedRegistryID == wanted?.registryID
             if info.token == 0 || (!openedChoice && stillSelected && pending.accepted == true) {
                 controlOnlyUnits = units
+                if controlOnly == nil { controlOnlyWaiting?.selected = info.controlOnlySelectedRegistryID }
                 if let wanted, wanted.registryID != pending.unit.registryID { controlOnlyPending?.unit = wanted }
                 if controlOnlyNow() - pending.started >= 10 {
                     statusMessage = "Symphony \(pending.number) is not answering yet. You can pick the other one."
@@ -3828,6 +3888,22 @@ final class AppState: @unchecked Sendable {
                 fallback = index.map { "Symphony \($0 + 1) is open." } ?? "The other Symphony is open."
             }
         }
+        if pending == nil, info.token == 0 {
+            let units = info.controlOnlyUnits
+            guard units.count >= 2 else {
+                endControlOnlyWaiting()
+                return false
+            }
+            controlOnlyUnits = units
+            var waiting = controlOnlyWaiting ?? WaitingForControlOnlyUnit(since: controlOnlyNow())
+            waiting.selected = info.controlOnlySelectedRegistryID
+            // An ordinary connection must not flash the picker.
+            waiting.shown = controlOnlyNow() - waiting.since >= 3
+            if waiting != controlOnlyWaiting { controlOnlyWaiting = waiting }
+            if waiting.shown { statusMessage = "Connecting to a Symphony…" }
+            return false
+        }
+        if controlOnlyWaiting != nil { controlOnlyWaiting = nil }
         if pending == nil, let unit = controlOnly, isControlOnlyUnit,
            controlOnlyReport?.token == info.token, controlOnly?.identifier.productID == info.controlOnlyProductID,
            controlOnly?.identifier.mode == info.controlOnlyMode {
@@ -3861,11 +3937,16 @@ final class AppState: @unchecked Sendable {
         stopASPVolumeSync()
         bindControlOnly(connection, report: report)
         if let fallback { statusMessage = fallback }
+        else if let number = controlOnlyEndedSelectionNumber {
+            statusMessage = "Symphony \(number) is open."
+        }
+        controlOnlyEndedSelectionNumber = nil
         if let pending {
             noteUSBEvent("Symphony choice: " + (fallback ?? "connected to Symphony \(pending.number)")
                          + String(format: " after %.1f s", controlOnlyNow() - pending.started))
         }
         await refreshControlOnlySettings(connection)
+        if pending != nil && info.controlOnlyUnits.count < 2 { controlOnlyUnits = [] }
         return device === connection
     }
 
@@ -3941,10 +4022,25 @@ final class AppState: @unchecked Sendable {
         let previous = controlOnly
         if await connectControlOnlyIfPresent() { return }
         if let previous, device === previous, isControlOnlyUnit, !isReconnecting, !Task.isCancelled, !hardwareWritesSuspended {
+            // The old attachment is retired on a zero-token restart, but keep
+            // the fresh two-unit discovery so the picker can appear once the
+            // three-second ordinary-attach delay has elapsed.
+            let startupUnits = controlOnlyPending == nil && controlOnlyUnits.count >= 2
+                ? controlOnlyUnits : []
+            if startupUnits.isEmpty, let pending = controlOnlyPending,
+               controlOnlyUnits.count < 2 {
+                let open = controlOnlyUnits.first
+                let previousIndex = controlOnlyReport?.controlOnlyUnits.firstIndex {
+                    $0.registryID == open?.registryID ||
+                    ($0.locationID != 0 && $0.locationID == open?.locationID)
+                }
+                controlOnlyEndedSelectionNumber = previousIndex.map { $0 + 1 } ?? pending.number
+            }
             previous.hardwareWriteGate?.retire()
             device = nil
             markHardwareDisconnected()
             transportPresent = false
+            if !startupUnits.isEmpty { controlOnlyUnits = startupUnits }
         }
     }
 
@@ -3953,6 +4049,10 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func connectAtLaunch(_ discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]) -> Bool {
         if let pref = Self.preferredDevice(in: discovered) {
+            // A Core Audio unit winning discovery ends a no-token control-only
+            // probe. Do not leave its stale picker or list over USB Audio or
+            // ThunderBridge pages.
+            endControlOnlyWaiting()
             // A control-only poll can finish while Core Audio is still
             // enumerating. Retire its gate before the discovered audio device
             // replaces it, so queued writes cannot reach the old attachment.

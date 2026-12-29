@@ -1,5 +1,7 @@
 import Foundation
 import Testing
+import os
+import Observation
 import XPC
 import SwiftUI
 @testable import MaestroApp
@@ -2313,6 +2315,7 @@ struct ControlOnlyTests {
     var picks: [UInt64] = []
     var token: UInt64 = 401
     var online = true, refuse = false, slow = false
+    var listingFails = false, listingFailureReplies = 0
     var version: UInt64 = 16
     var rejectedTransfers = 0
     var holdWrite: (() async -> Void)?
@@ -2347,6 +2350,7 @@ struct ControlOnlyTests {
 
     func status() -> XPCHelperVersionReply? {
         guard online else { return nil }
+        if listingFails { listingFailureReplies += 1 }
         let list = ids.map { id in
             let pid = id == 1 ? a.pid : b.pid
             let location: UInt32 = id == 1 ? 0x1000 : id == 2 ? 0x2000 : 0
@@ -2412,6 +2416,141 @@ struct ControlOnlyTests {
 }
 
 extension StandardDefaultsSuites.ControlOnlyTests {
+    @Test func hd2_27_startupPickerWaitsThenBindsFromProbe() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        #expect(state.controlOnly == nil && state.controlOnlyUnits.count == 2)
+        #expect(!state.controlOnlyUnitPickerVisible && state.controlOnlyPickerSelection == 0)
+        let initialStatus = state.statusMessage
+        bus.a.clock = 2
+        await state.pollControlOnlyPresence()
+        #expect(!state.controlOnlyUnitPickerVisible && state.statusMessage == initialStatus)
+        // The page must be told: it redraws for an observed change, not for the time.
+        let redraw = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking { _ = state.controlOnlyUnitPickerVisible } onChange: { redraw.withLock { $0 = true } }
+        bus.a.clock = 3
+        #expect(!state.controlOnlyUnitPickerVisible, "the time alone shows nothing")
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyUnitPickerVisible && redraw.withLock { $0 })
+        #expect(state.statusMessage == "Connecting to a Symphony…")
+        #expect(state.controlOnlyPickerSelection == 0 && ControlOnlyPage(state) == nil)
+
+        // This is the actual detail router, so a missing startup branch cannot
+        // pass by checking only the model.
+        let (window, host) = offscreenWindow(DetailView(area: .input).environment(state), width: 1000, height: 600)
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        #expect(DetailView.destination(for: .appSettings, state: state) == .appSettings)
+
+        let second = try #require(state.controlOnlyUnits.last)
+        let picking = state.selectControlOnlyUnit(second)
+        #expect(state.controlOnlyPickerSelection == second.registryID, "a pick is marked at once")
+        await picking?.value
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
+        #expect(state.controlOnlyPickerSelection == second.registryID)
+    }
+
+    @Test func hd2_28_startupOneUnitAndLegacyHelperStayOrigin() async {
+        for (count, version) in [(1, UInt64(16)), (2, UInt64(15))] {
+            let bus = HD2Bus()
+            bus.current = nil
+            bus.ids = Array(1...count).map(UInt64.init)
+            bus.version = version
+            let state = await bus.launch()
+            let initialStatus = state.statusMessage
+            for time in [1.0, 3.0, 5.0] {
+                bus.a.clock = time
+                await state.pollControlOnlyPresence()
+                #expect(state.controlOnly == nil && state.controlOnlyPending == nil)
+                #expect(!state.controlOnlyUnitPickerVisible && state.controlOnlyUnits.isEmpty)
+                #expect(state.statusMessage == initialStatus)
+            }
+            #expect(bus.a.reads == 0 && bus.b.reads == 0)
+            state.statusMessage = "unchanged"
+            bus.online = false
+            await state.pollControlOnlyPresence()
+            #expect(state.statusMessage == "unchanged", "no reply changes nothing with one unit")
+        }
+    }
+
+    @Test func hd2_29_startupEndingStatesClearTransientSelection() async throws {
+        // Fewer than two listed units.
+        let fewer = HD2Bus(); fewer.current = nil
+        let fewerState = await fewer.launch()
+        fewer.ids = [1]
+        fewer.a.clock = 3
+        await fewerState.pollControlOnlyPresence()
+        #expect(fewerState.controlOnlyPending == nil && fewerState.controlOnlyUnits.isEmpty && !fewerState.controlOnlyUnitPickerVisible)
+
+        // Helper gone.
+        let gone = HD2Bus(); gone.current = nil
+        let goneState = await gone.launch()
+        gone.a.clock = 3
+        await goneState.pollControlOnlyPresence()
+        #expect(goneState.controlOnlyUnitPickerVisible)
+        gone.online = false
+        await goneState.pollControlOnlyPresence()
+        #expect(goneState.statusMessage == "Symphony disconnected")
+        #expect(goneState.controlOnlyPending == nil && goneState.controlOnlyUnits.isEmpty && !goneState.controlOnlyUnitPickerVisible)
+
+        // Core Audio winning discovery uses the same clear path for USB Audio
+        // and ThunderBridge. No startup picker may remain above the new unit.
+        let audio = HD2Bus(); audio.current = nil
+        let audioState = await audio.launch()
+        audio.a.clock = 3
+        await audioState.pollControlOnlyPresence()
+        let audioID = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
+                                                        productID: 16, deviceUID: "startup-audio"))
+        audioState.makeUSBConnection = { identifier in
+            XPCDeviceConnection(identifier: identifier, transport: ControlFixture(),
+                                settingsStore: DeviceSettingsStore())
+        }
+        #expect(audioState.connectAtLaunch([.init(audioDeviceID: 814, identifier: audioID,
+                                                  transportType: .usb, name: "Symphony USB Audio")]))
+        #expect(audioState.controlOnlyPending == nil && audioState.controlOnlyUnits.isEmpty && !audioState.controlOnlyUnitPickerVisible)
+
+        // A startup pick that binds clears the transient state as well.
+        let bound = HD2Bus(); bound.current = nil
+        let boundState = await bound.launch()
+        bound.a.clock = 3
+        await boundState.pollControlOnlyPresence()
+        await boundState.selectControlOnlyUnit(try #require(boundState.controlOnlyUnits.last))?.value
+        #expect(boundState.controlOnlyPending == nil && boundState.controlOnly != nil)
+    }
+
+    @Test func hd2_30_boundRestartShowsPickerAndCanPickOther() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        bus.attach(nil)
+        bus.a.clock = 0
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnly == nil && state.controlOnlyUnits.count == 2 && !state.controlOnlyUnitPickerVisible)
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyUnitPickerVisible && state.controlOnlyPickerSelection == 0)
+        await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
+    }
+
+    @Test func hd2_31_acceptedPickSurvivesFailedListing() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        bus.slow = true
+        await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        bus.attach(nil)
+        bus.listingFails = true
+        bus.a.clock = 1
+        await state.pollControlOnlyPresence()
+        #expect(bus.listingFailureReplies > 0 && state.controlOnlyPending != nil)
+        #expect(state.controlOnlyPickerSelection == 2)
+        bus.listingFails = false
+        bus.slow = false
+        bus.attach(2)
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.identifier.productID == bus.b.pid)
+    }
+
     @Test func hd2_17_singleAndLegacyDisconnect() async throws {
         for version: UInt64 in [15, 16] {
             let bus = HD2Bus()

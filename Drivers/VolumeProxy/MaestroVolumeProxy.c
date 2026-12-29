@@ -5759,7 +5759,11 @@ static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *list
         xpc_dictionary_set_uint64(unit, "productID", source[i].productID);
         xpc_dictionary_set_uint64(unit, "locationID", source[i].locationID);
         xpc_dictionary_set_bool(unit, "current", pid && source[i].registryID == gControlRegistryID);
-        if (listed && control_choice_matches(source[i]))
+        /* A failed discovery uses gControlUnits, the last good list. Keep
+           reporting the remembered choice against that list so a pending app
+           switch does not look like a fallback to the old unit. With no choice
+           gControlChoice is zero and this field remains omitted. */
+        if (control_choice_matches(source[i]))
             xpc_dictionary_set_uint64(reply, "controlOnlySelectedRegistryID", source[i].registryID);
         xpc_dictionary_set_string(unit, "mode", source[i].productID == 0x0f || source[i].productID == 0x09
                                   ? "proToolsHD" : "standalone");

@@ -4232,6 +4232,26 @@ static void hd2_listing_failure_keeps_unit(void)
     }
 }
 
+static void hd2_listing_failure_keeps_choice(void)
+{
+    hd2_bus(2);
+    hd2_tick();
+    CHECK(hd2_pick(102) == 0, "hd2 17: choice accepted before listing failure");
+    scriptedListingFails = true;
+    xpc_object_t reply = hd2_status();
+    xpc_object_t list = xpc_dictionary_get_array(reply, "controlOnlyUnits");
+    CHECK(list && xpc_array_get_count(list) == 2 &&
+          xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID") == 102,
+          "hd2 17: failed listing retains the choice from the last good list");
+    pthread_mutex_lock(&gControlStatusLock);
+    gControlChoice = (ControlOnlyUnit){0};
+    pthread_mutex_unlock(&gControlStatusLock);
+    reply = hd2_status();
+    CHECK(!xpc_dictionary_get_value(reply, "controlOnlySelectedRegistryID"),
+          "hd2 17: failed listing without a choice omits the selected field");
+    scriptedListingFails = false;
+}
+
 static void hd2_check_status(uint64_t current, uint64_t selected, const char *message)
 {
     xpc_object_t reply = hd2_status();
@@ -4276,7 +4296,8 @@ static void test_hd2(void)
         hd2_chosen_removed_other_opens_then_returns, hd2_old_token_refused_nothing_sent,
         hd2_open_failure_then_pick_other, hd2_first_read_unanswered_then_pick_other, hd2_latest_pick_wins,
         hd2_audio_unit_arrives_closes_control, hd2_audio_leaves_opens_control, hd2_jam_not_listed,
-        hd2_mode_change_one_unit, hd2_listing_failure_keeps_unit, hd2_status_reply
+        hd2_mode_change_one_unit, hd2_listing_failure_keeps_unit, hd2_listing_failure_keeps_choice,
+        hd2_status_reply
     };
     scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
     hd2Recording = true;
