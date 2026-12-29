@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.10 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+See and control two Symphony I/Os together in Pro Tools HD mode. If you use one Symphony, nothing changes. The ThunderBridge and PCIe driver is the same as in 1.0.8 and 1.0.9 (build 176), so there is nothing to unplug if you already run one of them. Coming from an older version, the update also replaces the driver: afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: two Symphony I/Os connected by USB now share the Input and Output pages.** Each has its own section with its own meters and controls, as two units on a ThunderBridge do. In 1.0.9 you had to switch between them.
+- **Device Settings has a Symphony 1 / Symphony 2 switch** that chooses whose settings you see. The toolbar, the status row and ⌘K belong to Symphony 1. Every control changes one unit only.
+- **If one unit is slow, switched off or unplugged, the other keeps working.**
+- **This was tested with simulated units, not with two real ones.** If you have two Symphony I/Os in Pro Tools HD mode, please tell us how it works. Help explains how to see which unit is which.
+- **Quitting Maestro no longer waits for a Symphony that has stopped answering** while its Identify lights are on.
+
 ## 1.0.9 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
