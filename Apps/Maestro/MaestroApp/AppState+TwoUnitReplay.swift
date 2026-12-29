@@ -503,10 +503,11 @@ extension AppState {
         guard hardwareSleepState == .validating, device === connection else { return false }
         let generation = wakeValidationGeneration
         if let unit = connection as? ControlOnlyConnection {
-            guard let info = await unit.transport.helperVersionInfo(), info.token == controlOnlyReport?.token,
-                  hardwareSleepState == .validating, device === unit, generation == wakeValidationGeneration else { return false }
+            let session = controlOnlySession
+            guard let info = await unit.transport.helperVersionInfo(), info.token == session.report?.token,
+                  hardwareSleepState == .validating, session.connection(in: self) === unit, generation == wakeValidationGeneration else { return false }
             finishWakeValidation(unit)
-            await refreshControlOnlySettings(unit)
+            await refreshControlOnlySettings(unit, session: session)
             return true
         }
         let valid = await WakeReadDeadline.validate(connection, timeout: wakeReadTimeout)

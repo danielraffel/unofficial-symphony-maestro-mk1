@@ -1,0 +1,161 @@
+import Foundation
+import MaestroCore
+import MaestroDevice
+import Observation
+
+/// Lives as long as AppState. The helper may return the same attachment
+/// after reconnect or wake, so only a changed token resets its history.
+@Observable
+final class ControlOnlySession {
+    // Resolve both live. AppState owns the connection and invalidates its
+    // generation even on paths that do not bind a control-only device.
+    func connection(in state: AppState) -> ControlOnlyConnection? {
+        state.device as? ControlOnlyConnection
+    }
+
+    func generation(in state: AppState) -> UUID { state.unitAGeneration }
+
+    func isActive(in state: AppState) -> Bool {
+        connection(in: state) != nil && (state.connectionMode == .hardware || state.controlOnlySimulation != nil)
+    }
+
+    var rows: [ControlOnlySetting] = []
+    var failedEdits: [String: UInt8] = [:]
+    var cards: (IOCardType?, IOCardType?) = (nil, nil)
+    var report: XPCHelperVersionReply?
+    var clock: ControlOnlyClock?
+    var busy = false {
+        didSet { if !busy { wakeKnobs() } }
+    }
+    var levelGesture: ControlOnlyLevelGesture? {
+        didSet { if levelGesture == nil { wakeKnobs() } }
+    }
+    var metersUnavailable = false
+
+    @ObservationIgnored var formatWrites: Task<Void, Error>?
+    @ObservationIgnored var knobOwners: [ControlOnlyKey: UUID] = [:]
+    @ObservationIgnored var knobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored var retryDelay = 0
+    @ObservationIgnored var retryAt: TimeInterval = .infinity
+    @ObservationIgnored var panelPollAt: TimeInterval = .infinity
+
+    // Kept across reconnect/wake when the helper reports the same attachment.
+    @ObservationIgnored var attachmentToken: UInt64 = 0
+    @ObservationIgnored var connectBanks: [UInt8]?
+    @ObservationIgnored var latestBanks: [UInt8]?
+    // A successful edit can precede the helper's first successful hardware ID read.
+    @ObservationIgnored var unidentifiedBankEdits: [Int: (byte: UInt8, date: Date)] = [:]
+    @ObservationIgnored var connectRoutes: [UInt8: Bool] = [:]
+    @ObservationIgnored var appliedRoutes: [UInt8: UInt8] = [:]
+    @ObservationIgnored var meterPoll: ControlOnlyMeterPoll?
+
+    func supersedeKnob(_ key: ControlOnlyKey) {
+        knobOwners.removeValue(forKey: key)
+        knobWaiters.removeValue(forKey: key)?.resume()
+    }
+
+    func wakeKnobs() {
+        let waiters = knobWaiters
+        knobWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume() }
+    }
+}
+
+// Keep AppState's existing interface. Observation follows the reads
+// through these accessors to the session's stored properties.
+extension AppState {
+    var controlOnlyRows: [ControlOnlySetting] {
+        get { controlOnlySession.rows }
+        set { controlOnlySession.rows = newValue }
+        _modify { yield &controlOnlySession.rows }
+    }
+    var controlOnlyFailedEdits: [String: UInt8] {
+        get { controlOnlySession.failedEdits }
+        set { controlOnlySession.failedEdits = newValue }
+        _modify { yield &controlOnlySession.failedEdits }
+    }
+    var controlOnlyCards: (IOCardType?, IOCardType?) {
+        get { controlOnlySession.cards }
+        set { controlOnlySession.cards = newValue }
+        _modify { yield &controlOnlySession.cards }
+    }
+    var controlOnlyReport: XPCHelperVersionReply? {
+        get { controlOnlySession.report }
+        set { controlOnlySession.report = newValue }
+    }
+    var controlOnlyClock: ControlOnlyClock? {
+        get { controlOnlySession.clock }
+        set { controlOnlySession.clock = newValue }
+    }
+    var controlOnlyBusy: Bool {
+        get { controlOnlySession.busy }
+        set { controlOnlySession.busy = newValue }
+    }
+    var controlOnlyLevelGesture: ControlOnlyLevelGesture? {
+        get { controlOnlySession.levelGesture }
+        set { controlOnlySession.levelGesture = newValue }
+    }
+    var controlOnlyMetersUnavailable: Bool {
+        get { controlOnlySession.metersUnavailable }
+        set { controlOnlySession.metersUnavailable = newValue }
+    }
+    var controlOnlyFormatWrites: Task<Void, Error>? {
+        get { controlOnlySession.formatWrites }
+        set { controlOnlySession.formatWrites = newValue }
+    }
+    var controlOnlyKnobOwners: [ControlOnlyKey: UUID] {
+        get { controlOnlySession.knobOwners }
+        set { controlOnlySession.knobOwners = newValue }
+        _modify { yield &controlOnlySession.knobOwners }
+    }
+    var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] {
+        get { controlOnlySession.knobWaiters }
+        set { controlOnlySession.knobWaiters = newValue }
+        _modify { yield &controlOnlySession.knobWaiters }
+    }
+    var controlOnlyRetryDelay: Int {
+        get { controlOnlySession.retryDelay }
+        set { controlOnlySession.retryDelay = newValue }
+    }
+    var controlOnlyRetryAt: TimeInterval {
+        get { controlOnlySession.retryAt }
+        set { controlOnlySession.retryAt = newValue }
+    }
+    var controlOnlyPanelPollAt: TimeInterval {
+        get { controlOnlySession.panelPollAt }
+        set { controlOnlySession.panelPollAt = newValue }
+    }
+    var controlOnlyAttachmentToken: UInt64 {
+        get { controlOnlySession.attachmentToken }
+        set { controlOnlySession.attachmentToken = newValue }
+    }
+    var controlOnlyConnectBanks: [UInt8]? {
+        get { controlOnlySession.connectBanks }
+        set { controlOnlySession.connectBanks = newValue }
+        _modify { yield &controlOnlySession.connectBanks }
+    }
+    var controlOnlyLatestBanks: [UInt8]? {
+        get { controlOnlySession.latestBanks }
+        set { controlOnlySession.latestBanks = newValue }
+        _modify { yield &controlOnlySession.latestBanks }
+    }
+    var controlOnlyUnidentifiedBankEdits: [Int: (byte: UInt8, date: Date)] {
+        get { controlOnlySession.unidentifiedBankEdits }
+        set { controlOnlySession.unidentifiedBankEdits = newValue }
+        _modify { yield &controlOnlySession.unidentifiedBankEdits }
+    }
+    var controlOnlyConnectRoutes: [UInt8: Bool] {
+        get { controlOnlySession.connectRoutes }
+        set { controlOnlySession.connectRoutes = newValue }
+        _modify { yield &controlOnlySession.connectRoutes }
+    }
+    var controlOnlyAppliedRoutes: [UInt8: UInt8] {
+        get { controlOnlySession.appliedRoutes }
+        set { controlOnlySession.appliedRoutes = newValue }
+        _modify { yield &controlOnlySession.appliedRoutes }
+    }
+    var controlOnlyMeterPoll: ControlOnlyMeterPoll? {
+        get { controlOnlySession.meterPoll }
+        set { controlOnlySession.meterPoll = newValue }
+    }
+}

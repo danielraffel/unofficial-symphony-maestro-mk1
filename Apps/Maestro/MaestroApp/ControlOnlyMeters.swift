@@ -95,19 +95,24 @@ final class ControlOnlyMeterPoll {
 
     @MainActor
     func tick(_ state: AppState, unit: ControlOnlyConnection, area: NavigationArea) async {
+        await tick(state, session: state.controlOnlySession, unit: unit, area: area)
+    }
+
+    @MainActor
+    func tick(_ state: AppState, session: ControlOnlySession, unit: ControlOnlyConnection, area: NavigationArea) async {
         func visible() -> Bool {
-            state.controlOnly === unit && state.controlOnlyMeterPoll === self && unit.supportsMeters && unit.isConnected
+            session.connection(in: state) === unit && session.meterPoll === self && unit.supportsMeters && unit.isConnected
                 && !state.hardwareWritesSuspended && !Task.isCancelled
                 && state.selectedArea == area && (area == .input || area == .output) && state.usbMeterWindowVisible()
         }
         guard visible() else {
-            if state.controlOnlyMeterPoll === self { stop(state, area: area == .input || area == .output ? area : nil) }
+            if session.meterPoll === self { stop(state, area: area == .input || area == .output ? area : nil) }
             return
         }
         if let line = statistics.tick("Control-only", now: state.controlOnlyNow()) { state.noteMeterEvent(line) }
         guard !inFlight else { statistics.skipped += 1; return }
-        guard !state.controlOnlyBusy, state.controlOnlyLevelGesture == nil, state.controlOnlyNow() >= nextRead,
-              let first = state.controlOnlyCards.0, let second = state.controlOnlyCards.1 else { return }
+        guard !session.busy, session.levelGesture == nil, state.controlOnlyNow() >= nextRead,
+              let first = session.cards.0, let second = session.cards.1 else { return }
         let input = area == .input
         let wanted: SymphonyIOMeterGroup = input ? .input : .output
         if wanted != group {
@@ -132,7 +137,7 @@ final class ControlOnlyMeterPoll {
             print("[Maestro] Control-only meter read failed (\(failures)/3)")
             if failures == 3 {
                 stop(state)
-                state.controlOnlyMetersUnavailable = true
+                session.metersUnavailable = true
                 // Back off: 10 s, 30 s, then a minute between attempts.
                 failedBursts += 1
                 nextRead = state.controlOnlyNow() + (failedBursts == 1 ? 10 : failedBursts == 2 ? 30 : 60)
@@ -142,20 +147,20 @@ final class ControlOnlyMeterPoll {
         failures = 0
         failedBursts = 0
         if discardFirst { discardFirst = false; return }
-        state.controlOnlyMetersUnavailable = false
+        session.metersUnavailable = false
         let layout = CardLayout(slot1: first, slot2: second)
         let count = input ? layout.analogInputStripCount : layout.analogOutputStripCount
         let analog = state.tdmMeterReadings(from: data, count: count, isInput: input, layout: layout)
         let digital = TDMMeterPayload.digitalReadings(data, layout: layout, isInput: input)
         if input {
-            state.inputMeterLevels = state.smoothMeterLevels(\.inputMeterLevels, raw: analog.map(\.level))
-            state.digitalInputMeterLevels = state.smoothMeterLevels(\.digitalInputMeterLevels, raw: digital.map(\.level))
+            state.inputMeterLevels = state.smoothMeterLevels(\.inputMeterLevels, raw: analog.map(\.level), session: session)
+            state.digitalInputMeterLevels = state.smoothMeterLevels(\.digitalInputMeterLevels, raw: digital.map(\.level), session: session)
         } else {
-            state.outputMeterLevels = state.smoothMeterLevels(\.outputMeterLevels, raw: analog.map(\.level))
-            state.digitalOutputMeterLevels = state.smoothMeterLevels(\.digitalOutputMeterLevels, raw: digital.map(\.level))
+            state.outputMeterLevels = state.smoothMeterLevels(\.outputMeterLevels, raw: analog.map(\.level), session: session)
+            state.digitalOutputMeterLevels = state.smoothMeterLevels(\.digitalOutputMeterLevels, raw: digital.map(\.level), session: session)
         }
         state.updateMeterHolds(over: [input ? .input : .output: AppState.overChannels(analog),
-                                      input ? .digitalInput : .digitalOutput: AppState.overChannels(digital)])
+                                      input ? .digitalInput : .digitalOutput: AppState.overChannels(digital)], session: session)
     }
 }
 
@@ -176,22 +181,27 @@ extension AppState {
     }
 
     var canClearControlOnlyMeters: Bool {
-        controlOnlyPending == nil && controlOnly?.supportsMeters == true && !hardwareWritesSuspended && !controlOnlyBusy && controlOnlyLevelGesture == nil
+        canClearControlOnlyMeters(in: controlOnlySession)
+    }
+
+    func canClearControlOnlyMeters(in session: ControlOnlySession) -> Bool {
+        controlOnlyPending == nil && session.connection(in: self)?.supportsMeters == true
+            && !hardwareWritesSuspended && !session.busy && session.levelGesture == nil
     }
 
     @MainActor
-    func clearControlOnlyMeters(_ unit: ControlOnlyConnection, wake: Int) async {
-        guard controlOnlyPending == nil, controlOnly === unit, unit.supportsMeters, !controlOnlyBusy, controlOnlyLevelGesture == nil,
+    func clearControlOnlyMeters(_ unit: ControlOnlyConnection, session: ControlOnlySession, wake: Int) async {
+        guard controlOnlyPending == nil, session.connection(in: self) === unit, unit.supportsMeters, !session.busy, session.levelGesture == nil,
               wake == wakeValidationGeneration, !hardwareWritesSuspended else { return }
-        controlOnlyBusy = true
+        session.busy = true
         defer {
-            if controlOnly === unit && wake == wakeValidationGeneration { controlOnlyBusy = false }
+            if session.connection(in: self) === unit && wake == wakeValidationGeneration { session.busy = false }
         }
         // Both original selectors (globalPeaksClear, globalOversClear) write
         // the same register and byte. Neither selector is a USB index.
         let clear = USBControlRequest(direction: .write, request: SymphonyIOCommand.clearMeters.rawValue, data: Data([1]))
         for _ in 0..<2 {
-            guard device === unit, unit.supportsMeters, !hardwareWritesSuspended,
+            guard session.connection(in: self) === unit, unit.supportsMeters, !hardwareWritesSuspended,
                   wake == wakeValidationGeneration else { return }
             do { try await unit.userWrite(clear) }
             catch { print("[Maestro] Clear Meters failed: \(error)"); return }

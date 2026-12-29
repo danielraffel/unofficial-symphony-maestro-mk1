@@ -391,7 +391,7 @@ final class AppState: @unchecked Sendable {
         unitAIdentityTask?.cancel()
         unitAIdentityTask = nil
         unitAGeneration = UUID()
-        wakeControlOnlyKnobs()
+        controlOnlySession.wakeKnobs()
         usbIdentityRestoreGeneration = nil
         // A loss seen on the connection that is going away is not this new
         // connection's: its discovery restores the unit once.
@@ -538,8 +538,9 @@ final class AppState: @unchecked Sendable {
     var statusMessage: String = "Initializing..."
     /// USB control-only Symphony modes have no Core Audio device. The helper's
     /// status reply identifies the attachment for signed property requests.
-    var controlOnly: ControlOnlyConnection? { device as? ControlOnlyConnection }
-    var isControlOnlyUnit: Bool { controlOnly != nil && (connectionMode == .hardware || controlOnlySimulation != nil) }
+    let controlOnlySession = ControlOnlySession()
+    var controlOnly: ControlOnlyConnection? { controlOnlySession.connection(in: self) }
+    var isControlOnlyUnit: Bool { controlOnlySession.isActive(in: self) }
     let controlOnlySimulation: ControlOnlySimulation?
     var controlOnlyStatusLine: String? {
         guard isControlOnlyUnit, controlOnlyPending == nil else { return nil }
@@ -551,9 +552,6 @@ final class AppState: @unchecked Sendable {
             ? "Pro Tools controls clock, sample rate and routing."
             : "Set clock and sample rate on the front panel. Headphone sources follow the routing stored in the unit."
     }
-    var controlOnlyRows: [ControlOnlySetting] = []
-    var controlOnlyFailedEdits: [String: UInt8] = [:]
-    var controlOnlyCards: (IOCardType?, IOCardType?) = (nil, nil)
     /// The helper's additive list of control-only units. An older helper leaves
     /// this empty and keeps the original single-unit layout.
     var controlOnlyUnits: [ControlOnlyUnitInfo] = []
@@ -602,16 +600,6 @@ final class AppState: @unchecked Sendable {
     var controlOnlyUnitPickerVisible: Bool {
         (isControlOnlyUnit || controlOnlyStartupPickerVisible) && controlOnlyUnits.count >= 2
     }
-    // Kept across reconnect/wake when the helper reports the same attachment.
-    @ObservationIgnored var controlOnlyAttachmentToken: UInt64 = 0
-    @ObservationIgnored var controlOnlyConnectBanks: [UInt8]?
-    @ObservationIgnored var controlOnlyLatestBanks: [UInt8]?
-    // A successful edit can precede the helper's first successful hardware ID read.
-    @ObservationIgnored var controlOnlyUnidentifiedBankEdits: [Int: (byte: UInt8, date: Date)] = [:]
-    @ObservationIgnored var controlOnlyConnectRoutes: [UInt8: Bool] = [:]
-    @ObservationIgnored var controlOnlyAppliedRoutes: [UInt8: UInt8] = [:]
-    @ObservationIgnored var controlOnlyRetryDelay = 0
-    @ObservationIgnored var controlOnlyRetryAt: TimeInterval = .infinity
     struct PendingControlOnlySelection {
         let id = UUID()
         var unit: ControlOnlyUnitInfo
@@ -623,7 +611,6 @@ final class AppState: @unchecked Sendable {
         var receipt: ControlOnlySelectionResult?
     }
     var controlOnlyPending: PendingControlOnlySelection?
-    @ObservationIgnored var controlOnlyFormatWrites: Task<Void, Error>?
     var controlOnlyPickerSelection: UInt64 {
         if let pending = controlOnlyPending {
             return pending.unit.registryID
@@ -631,7 +618,6 @@ final class AppState: @unchecked Sendable {
         if controlOnlyStartupPickerVisible { return controlOnlyWaiting?.selected ?? 0 }
         return controlOnlyUnits.first(where: { $0.isCurrent })?.registryID ?? 0
     }
-    @ObservationIgnored var controlOnlyPanelPollAt: TimeInterval = .infinity
     @ObservationIgnored private var controlOnlyPresenceCheck: Task<Void, Never>?
     /// One probe connection reused until it binds to a unit, so a unit that
     /// has not answered yet does not cost a new helper connection per poll.
@@ -647,19 +633,6 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var unitMeterReplyArrived = false
     /// The card's own meter frames, so a new one is shown when it is written.
     @ObservationIgnored var cardMeterFrames = CardMeterFrames()
-    @ObservationIgnored var controlOnlyKnobOwners: [ControlOnlyKey: UUID] = [:]
-    @ObservationIgnored var controlOnlyKnobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]
-
-    func supersedeControlOnlyKnob(_ key: ControlOnlyKey) {
-        controlOnlyKnobOwners.removeValue(forKey: key)
-        controlOnlyKnobWaiters.removeValue(forKey: key)?.resume()
-    }
-
-    func wakeControlOnlyKnobs() {
-        let waiters = controlOnlyKnobWaiters
-        controlOnlyKnobWaiters.removeAll()
-        for waiter in waiters.values { waiter.resume() }
-    }
 
     @MainActor @discardableResult
     func selectControlOnlyUnit(_ unit: ControlOnlyUnitInfo) -> Task<Void, Never>? {
@@ -676,7 +649,7 @@ final class AppState: @unchecked Sendable {
 
         // Only the output format writes need the old gate. Show the pick
         // immediately and let the last write wake the latest selection.
-        if let writes = controlOnlyFormatWrites {
+        if let writes = controlOnlySession.formatWrites {
             return Task { @MainActor [weak self] in
                 _ = await writes.result
                 guard let self, controlOnlyPending?.id == pending.id else { return }
@@ -689,9 +662,9 @@ final class AppState: @unchecked Sendable {
     /// Decide before either the picker or the edit resumes. If the target
     /// vanished, the original edit does its normal readback exactly once.
     @MainActor
-    func finishControlOnlyFormatWrites(on unit: ControlOnlyConnection) {
-        guard device === unit else { return }
-        controlOnlyFormatWrites = nil
+    func finishControlOnlyFormatWrites(on unit: ControlOnlyConnection, session: ControlOnlySession) {
+        guard session.connection(in: self) === unit else { return }
+        session.formatWrites = nil
         guard let pending = controlOnlyPending,
               !controlOnlyUnits.contains(where: { $0.registryID == pending.unit.registryID }) else { return }
         controlOnlyPending = nil
@@ -730,16 +703,6 @@ final class AppState: @unchecked Sendable {
         }
     }
 
-    var controlOnlyBusy = false {
-        didSet { if !controlOnlyBusy { wakeControlOnlyKnobs() } }
-    }
-    var controlOnlyReport: XPCHelperVersionReply?
-    var controlOnlyMetersUnavailable = false
-    @ObservationIgnored var controlOnlyMeterPoll: ControlOnlyMeterPoll?
-    var controlOnlyLevelGesture: ControlOnlyLevelGesture? {
-        didSet { if controlOnlyLevelGesture == nil { wakeControlOnlyKnobs() } }
-    }
-    var controlOnlyClock: ControlOnlyClock?
     var controlOnlyMeasuredRate: Int? { controlOnlyClock?.measuredRate }
     @ObservationIgnored private var controlOnlyMonitor: Task<Void, Never>?
     @ObservationIgnored var makeUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
@@ -3479,7 +3442,7 @@ final class AppState: @unchecked Sendable {
             guard let unit = ControlOnlyConnection(info: report, transport: transport) else {
                 preconditionFailure("Invalid simulated attachment")
             }
-            bindControlOnly(unit, report: report)
+            bindControlOnly(unit, report: report, session: controlOnlySession)
             launchDiscoveryPending = true
             return
         }
@@ -3872,20 +3835,21 @@ final class AppState: @unchecked Sendable {
     /// app/helper compatibility boundary.
     @MainActor
     func connectControlOnlyIfPresent() async -> Bool {
+        let session = controlOnlySession
         let pending = controlOnlyPending
-        if pending == nil, controlOnlySimulation != nil { return isControlOnlyUnit }
+        if pending == nil, controlOnlySimulation != nil { return session.isActive(in: self) }
         if let pending, pending.receipt == nil {
             // While the format writes still own the gate, a poll may update
             // the list for the queued pick. It cannot settle an unsent pick.
-            if controlOnlyFormatWrites != nil, let unit = controlOnly,
+            if session.formatWrites != nil, let unit = session.connection(in: self),
                let info = await unit.transport.helperVersionInfo(),
-               controlOnlyFormatWrites != nil, controlOnlyPending?.id == pending.id,
-               device === unit, !info.controlOnlyListingFailed {
+               session.formatWrites != nil, controlOnlyPending?.id == pending.id,
+               session.connection(in: self) === unit, !info.controlOnlyListingFailed {
                 controlOnlyUnits = info.controlOnlyUnits
             }
             return true
         }
-        let generation = unitAGeneration
+        let generation = session.generation(in: self)
         guard controlOnlyDiscovery() else {
             noteControlPresence(present: false, token: nil)
             return missedControlOnlyProbe()
@@ -3906,7 +3870,7 @@ final class AppState: @unchecked Sendable {
             if controlOnly == nil { controlOnlyProbe = nil }
             return missedControlOnlyProbe()
         }
-        guard generation == unitAGeneration,
+        guard generation == session.generation(in: self),
               device === previous, admitConnectionWork(), !Task.isCancelled else {
             // The transport binds to the first token it sees; do not reuse it for a later unit.
             if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
@@ -3997,14 +3961,14 @@ final class AppState: @unchecked Sendable {
             return false
         }
         if controlOnlyWaiting != nil { controlOnlyWaiting = nil }
-        if pending == nil, let unit = controlOnly, isControlOnlyUnit,
-           controlOnlyReport?.token == info.token, controlOnly?.identifier.productID == info.controlOnlyProductID,
-           controlOnly?.identifier.mode == info.controlOnlyMode {
-            updateControlOnlyReport(info, unit: unit)
-            if !controlOnlyBusy, controlOnlyLevelGesture == nil {
-                if controlOnlyNow() >= controlOnlyRetryAt { await refreshControlOnlySettings(unit) }
-                else if controlOnlyNow() >= controlOnlyPanelPollAt, usbMeterWindowVisible() {
-                    await refreshControlOnlyFrontPanel(unit)
+        if pending == nil, let unit = session.connection(in: self), session.isActive(in: self),
+           session.report?.token == info.token, session.connection(in: self)?.identifier.productID == info.controlOnlyProductID,
+           session.connection(in: self)?.identifier.mode == info.controlOnlyMode {
+            updateControlOnlyReport(info, unit: unit, session: session)
+            if !session.busy, session.levelGesture == nil {
+                if controlOnlyNow() >= session.retryAt { await refreshControlOnlySettings(unit, session: session) }
+                else if controlOnlyNow() >= session.panelPollAt, usbMeterWindowVisible() {
+                    await refreshControlOnlyFrontPanel(unit, session: session)
                 }
             }
             return true
@@ -4015,7 +3979,7 @@ final class AppState: @unchecked Sendable {
         let fresh = reuseProbe ? transport : controlOnlyTransport()
         let report = reuseProbe ? info : await fresh.helperVersionInfo()
         guard pending?.id == controlOnlyPending?.id else { return true }
-        guard let report, report.token == info.token, generation == unitAGeneration, device === previous,
+        guard let report, report.token == info.token, generation == session.generation(in: self), device === previous,
               admitConnectionWork(), !Task.isCancelled,
               let connection = ControlOnlyConnection(info: report, transport: fresh) else {
             if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
@@ -4028,7 +3992,7 @@ final class AppState: @unchecked Sendable {
         device?.hardwareWriteGate?.retire()
         stopMeterPolling()
         stopASPVolumeSync()
-        bindControlOnly(connection, report: report)
+        bindControlOnly(connection, report: report, session: session)
         if let fallback { statusMessage = fallback }
         else if let locations = controlOnlyEndedSelectionLocations {
             let open = report.controlOnlyCurrentRegistryID.flatMap { id in
@@ -4045,41 +4009,41 @@ final class AppState: @unchecked Sendable {
             noteUSBEvent("Symphony choice: " + (fallback ?? "connected to Symphony \(pending.number)")
                          + String(format: " after %.1f s", controlOnlyNow() - pending.started))
         }
-        await refreshControlOnlySettings(connection)
+        await refreshControlOnlySettings(connection, session: session)
         if pending != nil && info.controlOnlyUnits.count < 2 { controlOnlyUnits = [] }
-        return device === connection
+        return session.connection(in: self) === connection
     }
 
-    private func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply) {
+    private func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply, session: ControlOnlySession) {
         if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
         noteControlPresence(present: true, token: report.token)
         device = connection
-        controlOnlyRows = []
-        controlOnlyBusy = false
-        controlOnlyClock = nil
-        controlOnlyCards = (nil, nil)
-        controlOnlyRetryDelay = 0
-        controlOnlyRetryAt = .infinity
+        session.rows = []
+        session.busy = false
+        session.clock = nil
+        session.cards = (nil, nil)
+        session.retryDelay = 0
+        session.retryAt = .infinity
         controlOnlyPending = nil
         deviceInfoSnapshot = nil
         activeAudioDeviceID = nil
-        controlOnlyMetersUnavailable = false
-        controlOnlyMeterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
+        session.metersUnavailable = false
+        session.meterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
         inputMeterLevels = []
         outputMeterLevels = []
         digitalInputMeterLevels = []
         digitalOutputMeterLevels = []
         clearDisplayedMeterHolds()
-        if controlOnlyAttachmentToken != report.token {
-            controlOnlyAttachmentToken = report.token
-            controlOnlyConnectBanks = nil
-            controlOnlyLatestBanks = nil
-            controlOnlyUnidentifiedBankEdits.removeAll()
-            controlOnlyConnectRoutes.removeAll()
-            controlOnlyAppliedRoutes.removeAll()
-            controlOnlyFailedEdits.removeAll()
+        if session.attachmentToken != report.token {
+            session.attachmentToken = report.token
+            session.connectBanks = nil
+            session.latestBanks = nil
+            session.unidentifiedBankEdits.removeAll()
+            session.connectRoutes.removeAll()
+            session.appliedRoutes.removeAll()
+            session.failedEdits.removeAll()
         }
-        updateControlOnlyReport(report, unit: connection)
+        updateControlOnlyReport(report, unit: connection, session: session)
         transportType = .usb
         transportPresent = true
         connectionMode = controlOnlySimulation == nil ? .hardware : .simulated
@@ -4090,12 +4054,12 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func startControlOnlyMonitoring() {
         guard controlOnlyMonitor == nil, cardSimulation == nil else { return }
-        controlOnlyMonitor = Task { @MainActor [weak self] in
+        controlOnlyMonitor = Task { @MainActor [weak self, session = controlOnlySession] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.pollControlOnlyPresence()
-                let remaining = self.controlOnlyRetryAt - self.controlOnlyNow()
-                let delay = self.isControlOnlyUnit && remaining > 0 ? min(2, remaining) : 2
+                let remaining = session.retryAt - self.controlOnlyNow()
+                let delay = session.isActive(in: self) && remaining > 0 ? min(2, remaining) : 2
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
@@ -6276,10 +6240,14 @@ final class AppState: @unchecked Sendable {
     }
 
     func smoothMeterLevels(_ bank: KeyPath<AppState, [Double]>, raw: [Double]) -> [Double] {
+        smoothMeterLevels(bank, raw: raw, session: controlOnlySession)
+    }
+
+    func smoothMeterLevels(_ bank: KeyPath<AppState, [Double]>, raw: [Double], session: ControlOnlySession) -> [Double] {
         let now = controlOnlyNow()
         let previousTime = meterUpdatedAt.updateValue(now, forKey: bank) ?? now
         let previous = self[keyPath: bank]
-        if isControlOnlyUnit && previous.count != raw.count { return raw }
+        if session.isActive(in: self) && previous.count != raw.count { return raw }
         return MeterFall.levels(previous: previous, raw: raw, elapsed: now - previousTime)
     }
 

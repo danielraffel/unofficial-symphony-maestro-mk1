@@ -822,11 +822,12 @@ extension AppState {
     /// og_source/maestrolink/Software/SymphonyController.cpp:316-331.
     @MainActor
     func clearMeters() {
-        if let unit = controlOnly {
-            guard canClearControlOnlyMeters else { return }
+        let session = controlOnlySession
+        if let unit = session.connection(in: self) {
+            guard canClearControlOnlyMeters(in: session) else { return }
             let wake = wakeValidationGeneration
             clearDisplayedMeterHolds()
-            Task { await clearControlOnlyMeters(unit, wake: wake) }
+            Task { await clearControlOnlyMeters(unit, session: session, wake: wake) }
             return
         }
         clearDisplayedMeterHolds()

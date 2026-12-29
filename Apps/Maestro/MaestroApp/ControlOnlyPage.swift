@@ -50,17 +50,24 @@ enum ControlOnlyKey: Hashable {
 @MainActor
 struct ControlOnlyPage {
     let state: AppState
+    let session: ControlOnlySession
     let unit: ControlOnlyConnection
     let layout: CardLayout?
     let settings: [ControlOnlyKey: ControlOnlySetting]
 
     init?(_ state: AppState) {
-        guard state.controlOnlyPending == nil, state.isControlOnlyUnit, let unit = state.controlOnly else { return nil }
+        self.init(state, session: state.controlOnlySession)
+    }
+
+    init?(_ state: AppState, session: ControlOnlySession) {
+        guard state.controlOnlyPending == nil, session.isActive(in: state),
+              let unit = session.connection(in: state) else { return nil }
+        self.session = session
         self.state = state
         self.unit = unit
-        let rows = Dictionary(uniqueKeysWithValues: state.controlOnlyRows.map { ($0.key, $0) })
+        let rows = Dictionary(uniqueKeysWithValues: session.rows.map { ($0.key, $0) })
         settings = rows
-        if let first = state.controlOnlyCards.0, let second = state.controlOnlyCards.1 {
+        if let first = session.cards.0, let second = session.cards.1 {
             let coax = (0..<2).map { slot in
                 UInt32(rows[.coax(.input, slot)]?.value ?? 0)
             }
@@ -72,7 +79,7 @@ struct ControlOnlyPage {
 
     @discardableResult
     func edit(_ row: ControlOnlySetting, to value: UInt8) -> Task<Void, Never> {
-        Task { await state.editControlOnly(row, to: value, on: unit) }
+        Task { await state.editControlOnly(row, to: value, on: unit, session: session) }
     }
 
     var monitorRows: [ControlOnlySetting] {
@@ -115,7 +122,7 @@ struct ControlOnlyStrip: Identifiable {
         return row.displayed
     }
 
-    var showsSignalMeter: Bool { page.unit.supportsMeters && !page.state.controlOnlyMetersUnavailable }
+    var showsSignalMeter: Bool { page.unit.supportsMeters && !page.session.metersUnavailable }
 
     var trimStep: Double { InputChannelLogic.trimRange(for: level)?.step ?? 0.1 }
     var trim: Double { Double(Int8(bitPattern: self[.trim]?.value ?? 0)) * trimStep }
@@ -168,7 +175,7 @@ struct ControlOnlyRack: View {
                 .alert("Reset All \(area.rawValue) Trims?", isPresented: $confirmReset) {
                     Button("Cancel", role: .cancel) {}
                     Button("Reset All Trims", role: .destructive) {
-                        Task { await page.state.resetControlOnlyTrims(area, on: page.unit) }
+                        Task { await page.state.resetControlOnlyTrims(area, on: page.unit, session: page.session) }
                     }
                 }
             }
@@ -198,16 +205,16 @@ struct ControlOnlyRack: View {
             windowVisible = page.state.usbMeterWindowVisible()
         }
         .task(id: windowVisible && !page.state.hardwareWritesSuspended ? area : nil) {
-            guard windowVisible, !page.state.hardwareWritesSuspended, let poll = page.state.controlOnlyMeterPoll else { return }
+            guard windowVisible, !page.state.hardwareWritesSuspended, let poll = page.session.meterPoll else { return }
             defer {
-                if page.state.controlOnlyMeterPoll === poll {
+                if page.session.meterPoll === poll {
                     poll.stop(page.state, area: area)
                 }
             }
             let clock = ContinuousClock()
-            while !Task.isCancelled, page.state.controlOnly === page.unit {
+            while !Task.isCancelled, page.session.connection(in: page.state) === page.unit {
                 let next = clock.now + ControlOnlyMeterPoll.interval
-                await poll.tick(page.state, unit: page.unit, area: area)
+                await poll.tick(page.state, session: page.session, unit: page.unit, area: area)
                 let now = clock.now
                 if now > next {
                     // The page awaited the read. Count nominal ticks that elapsed during it.
@@ -218,8 +225,8 @@ struct ControlOnlyRack: View {
             }
         }
         .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
-            ForEach(page.state.controlOnlyRows.filter { $0.area == area && page.state.controlOnlyFailedEdits[$0.id] != nil }) { row in
-                if let target = page.state.controlOnlyFailedEdits[row.id], !row.unavailable.contains(target),
+            ForEach(page.session.rows.filter { $0.area == area && page.session.failedEdits[$0.id] != nil }) { row in
+                if let target = page.session.failedEdits[row.id], !row.unavailable.contains(target),
                    let choice = row.choices.first(where: { $0.0 == target }) {
                     Button("Retry \(row.id) (\(choice.1))") { page.edit(row, to: target) }
                 }
@@ -276,7 +283,7 @@ struct ControlOnlyRack: View {
                     if index > 0 || coax.isEmpty { RackDivider() }
                     ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
                         .rackCardRounding(leading: index == 0 && !coax.isEmpty)
-                        .opacity(page.state.controlOnlyMetersUnavailable ? 0 : 1)
+                        .opacity(page.session.metersUnavailable ? 0 : 1)
                 }
             }
         }

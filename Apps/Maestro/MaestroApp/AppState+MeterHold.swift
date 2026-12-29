@@ -9,12 +9,12 @@ enum DisplayMeterBank: Hashable {
 }
 
 extension AppState {
-    private func meterDisplaySettings(for device: (any DeviceConnection)?) -> MeterDisplaySettings {
+    private func meterDisplaySettings(for device: (any DeviceConnection)?, session: ControlOnlySession) -> MeterDisplaySettings {
         let peak: UInt32
         let over: UInt32
         if device is ControlOnlyConnection {
-            peak = UInt32(controlOnlyRows.first { $0.key == .peakHold }?.value ?? 0)
-            over = UInt32(controlOnlyRows.first { $0.key == .overHold }?.value ?? 0)
+            peak = UInt32(session.rows.first { $0.key == .peakHold }?.value ?? 0)
+            over = UInt32(session.rows.first { $0.key == .overHold }?.value ?? 0)
         } else if let connection = device as? XPCDeviceConnection {
             (peak, over) = connection.cachedMeterHoldModes()
         } else {
@@ -27,9 +27,13 @@ extension AppState {
     }
 
     func updateMeterHolds(over: [DisplayMeterBank: Set<Int>]) {
+        updateMeterHolds(over: over, session: controlOnlySession)
+    }
+
+    func updateMeterHolds(over: [DisplayMeterBank: Set<Int>], session: ControlOnlySession) {
         let now = ProcessInfo.processInfo.systemUptime
-        let settingsA = meterDisplaySettings(for: device)
-        let settingsB = meterDisplaySettings(for: unitBDevice)
+        let settingsA = meterDisplaySettings(for: device, session: session)
+        let settingsB = meterDisplaySettings(for: unitBDevice, session: session)
 
         func advance(_ bank: DisplayMeterBank, _ levels: [Double], _ settings: MeterDisplaySettings) -> [Double] {
             var holds = meterHolds.removeValue(forKey: bank) ?? []

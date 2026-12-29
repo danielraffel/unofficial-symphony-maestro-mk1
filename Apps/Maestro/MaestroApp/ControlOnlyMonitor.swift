@@ -73,7 +73,7 @@ extension ControlOnlyPage {
     }
 
     func monitorLevel(_ selector: AudioPropertySelector) -> Double {
-        if let gesture = state.controlOnlyLevelGesture, gesture.unit === unit,
+        if let gesture = session.levelGesture, gesture.unit === unit,
            gesture.row.key == ControlOnlyMonitor.key(selector) {
             return -Double(gesture.lastValue)
         }
@@ -109,13 +109,13 @@ final class ControlOnlyKnobEdit {
 
         var current: Bool {
             let state = page.state
-            return state.device === page.unit && state.unitAGeneration == generation &&
+            return page.session.connection(in: state) === page.unit && page.session.generation(in: state) == generation &&
                 state.wakeValidationGeneration == wake && !state.hardwareWritesSuspended &&
-                state.controlOnlyKnobOwners[row.key] == id
+                page.session.knobOwners[row.key] == id
         }
 
         func gesture(for byte: UInt8) -> ControlOnlyLevelGesture? {
-            guard current, let livePage = ControlOnlyPage(page.state), let live = livePage.settings[row.key],
+            guard current, let livePage = ControlOnlyPage(page.state, session: page.session), let live = livePage.settings[row.key],
                   live.trimReadback?.value == row.trimReadback?.value,
                   live.frontPanelRead?.request == row.frontPanelRead?.request,
                   live.choices.contains(where: { $0.0 == byte }), !live.unavailable.contains(byte)
@@ -139,7 +139,7 @@ final class ControlOnlyKnobEdit {
     func binding(_ field: ControlOnlyChannelField, strip: ControlOnlyStrip) -> Binding<Double> {
         let row = strip[field]
         return Binding(get: {
-            let gesture = strip.page.state.controlOnlyLevelGesture
+            let gesture = strip.page.session.levelGesture
             let byte = self.draftValue(row?.key, page: strip.page) ?? (gesture?.row.revision == row?.revision ? gesture?.lastValue : row?.value)
             return field == .gain ? Double(byte ?? 0) : Double(Int8(bitPattern: byte ?? 0)) * strip.trimStep
         }, set: { value in
@@ -180,10 +180,10 @@ final class ControlOnlyKnobEdit {
     }
 
     private func begin(_ row: ControlOnlySetting?, page: ControlOnlyPage) {
-        guard target == nil, let row, page.state.device === page.unit, !page.state.hardwareWritesSuspended else { return }
-        let next = Target(page: page, row: row, generation: page.state.unitAGeneration, wake: page.state.wakeValidationGeneration)
-        page.state.controlOnlyKnobOwners[row.key] = next.id
-        page.state.controlOnlyKnobWaiters.removeValue(forKey: row.key)?.resume()
+        guard target == nil, let row, page.session.connection(in: page.state) === page.unit, !page.state.hardwareWritesSuspended else { return }
+        let next = Target(page: page, row: row, generation: page.session.generation(in: page.state), wake: page.state.wakeValidationGeneration)
+        page.session.knobOwners[row.key] = next.id
+        page.session.knobWaiters.removeValue(forKey: row.key)?.resume()
         target = next
         drag = ControlOnlyLevelGesture(page: page, row: row)
     }
@@ -202,9 +202,9 @@ final class ControlOnlyKnobEdit {
         released = (target, value)
         return Task {
             defer { if released?.target.id == target.id { released = nil } }
-            let state = target.page.state
-            while target.current && (state.controlOnlyBusy || state.controlOnlyLevelGesture != nil) {
-                await withCheckedContinuation { state.controlOnlyKnobWaiters[target.row.key] = $0 }
+            let session = target.page.session
+            while target.current && (session.busy || session.levelGesture != nil) {
+                await withCheckedContinuation { session.knobWaiters[target.row.key] = $0 }
             }
             guard let final = target.gesture(for: value) else { return }
             final.send(value)
@@ -221,6 +221,7 @@ final class ControlOnlyLevelGesture {
     let unit: ControlOnlyConnection
     let row: ControlOnlySetting
     private let state: AppState
+    private let session: ControlOnlySession
     private let generation: UUID
     private let wake: Int
     private let owner: UUID?
@@ -244,22 +245,23 @@ final class ControlOnlyLevelGesture {
         case .channel(_, _, .gain), .channel(_, _, .trim): break
         default: return nil
         }
-        guard page.state.controlOnlyLevelGesture == nil, !page.state.controlOnlyBusy,
-              let currentRow = page.state.controlOnlyRows.first(where: { $0.revision == row.revision }),
-              page.state.device === page.unit, !page.state.hardwareWritesSuspended else { return nil }
+        guard page.session.levelGesture == nil, !page.session.busy,
+              let currentRow = page.session.rows.first(where: { $0.revision == row.revision }),
+              page.session.connection(in: page.state) === page.unit, !page.state.hardwareWritesSuspended else { return nil }
         unit = page.unit
         state = page.state
-        generation = state.unitAGeneration
+        session = page.session
+        generation = session.generation(in: state)
         wake = state.wakeValidationGeneration
-        owner = state.controlOnlyKnobOwners[row.key]
+        owner = session.knobOwners[row.key]
         self.row = currentRow
         lastValue = currentRow.value
-        state.controlOnlyLevelGesture = self
+        session.levelGesture = self
     }
 
     private var current: Bool {
-        state.device === unit && state.unitAGeneration == generation && !state.hardwareWritesSuspended && state.wakeValidationGeneration == wake
-            && state.controlOnlyLevelGesture === self && state.controlOnlyKnobOwners[row.key] == owner
+        session.connection(in: state) === unit && session.generation(in: state) == generation && !state.hardwareWritesSuspended && state.wakeValidationGeneration == wake
+            && session.levelGesture === self && session.knobOwners[row.key] == owner
     }
 
     func send(_ value: UInt8) {
@@ -270,7 +272,7 @@ final class ControlOnlyLevelGesture {
         guard tail == nil else { return }
         tail = Task {
             defer { tail = nil }
-            let edit = ControlOnlyEdit(unit: unit, current: { self.current }, didRoute: { _ in })
+            let edit = ControlOnlyEdit(session: session, unit: unit, current: { self.current }, didRoute: { _ in })
             do {
                 guard current, !failed else { return }
                 if !validated {
@@ -289,15 +291,15 @@ final class ControlOnlyLevelGesture {
         guard !finishing else { return }
         finishing = true
         await tail?.value
-        defer { if state.controlOnlyLevelGesture === self { state.controlOnlyLevelGesture = nil } }
+        defer { if session.levelGesture === self { session.levelGesture = nil } }
         guard current, let request = row.trimReadback ?? row.frontPanelRead else { return }
         let bytes = try? await unit.read(request)
         let value = row.trimReadback == nil ? bytes?.first : (bytes?.first == 1 ? bytes?.last : nil)
-        guard current, let i = state.controlOnlyRows.firstIndex(where: { $0.revision == row.revision }) else { return }
-        if let value, row.choices.contains(where: { $0.0 == value }) { state.controlOnlyRows[i].value = value }
+        guard current, let i = session.rows.firstIndex(where: { $0.revision == row.revision }) else { return }
+        if let value, row.choices.contains(where: { $0.0 == value }) { session.rows[i].value = value }
         else {
-            state.controlOnlyRows.remove(at: i)
-            state.controlOnlyRetryAt = min(state.controlOnlyRetryAt, state.controlOnlyNow() + 2)
+            session.rows.remove(at: i)
+            session.retryAt = min(session.retryAt, state.controlOnlyNow() + 2)
         }
     }
 }
