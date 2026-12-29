@@ -4,7 +4,9 @@ import MaestroDevice
 
 struct ControlOnlySimulation {
     static let argument = "--simulate-control-only"
+    static let pairArgument = "--simulate-control-only-pair"
     static var isRequested: Bool { CommandLine.arguments.contains(argument) }
+    let pairEnabled: Bool
     let mode: USBMode
     let cards: CardConfiguration
 
@@ -14,7 +16,7 @@ struct ControlOnlySimulation {
         let secondMode = "--simulate-control-only-second"
         let secondCards = "--simulate-cards-second"
         guard arguments.contains(argument) else {
-            if arguments.contains(secondMode) || arguments.contains(secondCards) { throw invalidArguments }
+            if arguments.contains(secondMode) || arguments.contains(secondCards) || arguments.contains(pairArgument) { throw invalidArguments }
             return nil
         }
         func operand(_ option: String) throws -> String {
@@ -40,17 +42,19 @@ struct ControlOnlySimulation {
         }
         if arguments.contains(secondCards) && !arguments.contains(secondMode) { throw invalidArguments }
         let second = arguments.contains(secondMode) ? try (mode(secondMode), cards(secondCards, fallback: "6,3")) : nil
-        return try Self(mode: mode(argument), cards: cards("--simulate-cards", fallback: "3,4"), second: second)
+        let pairEnabled = arguments.contains(pairArgument)
+        if pairEnabled && second == nil { throw invalidArguments }
+        return try Self(pairEnabled: pairEnabled, mode: mode(argument), cards: cards("--simulate-cards", fallback: "3,4"), second: second)
     }
 
     private static var invalidArguments: DeviceConnectionError {
-        .transportError("Expected --simulate-control-only hd|standalone [--simulate-cards 3,4] [--simulate-control-only-second hd|standalone [--simulate-cards-second 6,3]].")
+        .transportError("Expected --simulate-control-only hd|standalone [--simulate-cards 3,4] [--simulate-control-only-second hd|standalone [--simulate-cards-second 6,3] [--simulate-control-only-pair]].")
     }
 }
 
 /// Each simulated peer binds once, just like a Mach peer. All peers see the
 /// same helper and its current attachment, even after their own token expires.
-actor SimulatedControlOnlyTransport: XPCTransport {
+actor SimulatedControlOnlyTransport: ControlOnlyPairDiscovery {
     private let helper: SimulatedControlOnlyHelper
     private var token: UInt64
     let isConnected = true
@@ -62,10 +66,23 @@ actor SimulatedControlOnlyTransport: XPCTransport {
         token = initialReport.token
     }
 
-    private init(helper: SimulatedControlOnlyHelper) {
+    private init(helper: SimulatedControlOnlyHelper, token: UInt64 = 0) {
         self.helper = helper
         initialReport = helper.initialReport
-        token = 0
+        self.token = token
+    }
+
+    func requestSessions(for info: XPCHelperVersionReply, epoch: UInt64) async -> ControlOnlySelectionResult {
+        guard epoch == helperEpoch, let set = info.eligiblePair else { return .refused }
+        return await helper.requestPair(set)
+    }
+
+    @MainActor
+    func connection(for row: ControlOnlyUnitInfo, in info: XPCHelperVersionReply, epoch: UInt64) -> ControlOnlyConnection? {
+        guard epoch == helperEpoch, info.controlOnlyPairActive, info.controlOnlyUnits.contains(row),
+              let details = row.session, details.state == .ready else { return nil }
+        let peer = SimulatedControlOnlyTransport(helper: helper, token: details.sessionToken)
+        return ControlOnlyConnection(info: info.sessionReport(row, details), transport: peer)
     }
 
     nonisolated func newPeer() -> SimulatedControlOnlyTransport {
@@ -82,8 +99,8 @@ actor SimulatedControlOnlyTransport: XPCTransport {
         await helper.select(registryID)
     }
 
-    var lastWrite: USBControlRequest? { get async { await helper.lastWrite } }
-    var headphoneRoutes: [UInt8: UInt8] { get async { await helper.headphoneRoutes } }
+    var lastWrite: USBControlRequest? { get async { await helper.lastWrite(token) } }
+    var headphoneRoutes: [UInt8: UInt8] { get async { await helper.headphoneRoutes(token) } }
 
     func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
         try await helper.read(token, bRequest, wValue, wIndex, dataLength)
@@ -113,48 +130,73 @@ private actor SimulatedControlOnlyHelper {
     init(_ simulation: ControlOnlySimulation) {
         var devices = [SimulatedRegisters(mode: simulation.mode, pair: simulation.cards)]
         if let second = simulation.second {
-            devices.append(SimulatedRegisters(mode: second.mode, pair: second.cards))
+            devices.append(SimulatedRegisters(mode: second.mode, pair: second.cards, alternate: simulation.pairEnabled))
         }
         units = devices
-        initialReport = Self.status(devices, index: 0, token: 1, selected: nil)
+        initialReport = Self.status(devices, index: 0, token: 1, selected: nil, pair: simulation.pairEnabled)
         report = initialReport
     }
 
     private static func status(_ devices: [SimulatedRegisters], index: Int, token: UInt64,
-                               selected: UInt64?) -> XPCHelperVersionReply {
+                               selected: UInt64?, pair: Bool = false, active: Bool = false) -> XPCHelperVersionReply {
         let list = devices.enumerated().map { i, device in
             ControlOnlyUnitInfo(registryID: UInt64(0x1001 + i), locationID: UInt32(0x2000 + i),
-                                productID: device.mode.productID, mode: device.mode, isCurrent: i == index)
+                                productID: device.mode.productID, mode: device.mode, isCurrent: i == index,
+                                session: pair ? .init(state: .ready, attachment: UInt64(i + 1),
+                                    sessionToken: UInt64(i + 1), identity: 0x1234 + UInt64(i), firmware: "4.5.6") : nil)
         }
         let unit = list[index]
-        return XPCHelperVersionReply(version: 16, followFrontPanel: false,
+        return XPCHelperVersionReply(version: pair ? 17 : 16, followFrontPanel: false,
             controlOnlyProductID: unit.productID, controlOnlyMode: unit.mode,
             controlOnlyIdentity: 0x1234 + UInt64(index), controlOnlyHeadphonesAndInserts: true,
             controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
             controlOnlyMonitor: true, controlOnlyMeters: true, token: token, firmware: "4.5.6",
             controlOnlyUnits: list, controlOnlyCurrentRegistryID: unit.registryID,
-            controlOnlySelectedRegistryID: selected)
+            controlOnlySelectedRegistryID: selected, controlOnlyPairSupported: pair, controlOnlyPairActive: active)
+    }
+
+    func requestPair(_ set: [UInt64: UInt16]) -> ControlOnlySelectionResult {
+        guard report.eligiblePair == set else { return .refused }
+        report = Self.status(units, index: 0, token: 1, selected: nil, pair: true, active: true)
+        return .accepted
     }
 
     func select(_ registryID: UInt64) -> Bool {
-        guard let index = report.controlOnlyUnits.firstIndex(where: { $0.registryID == registryID }) else { return false }
+        guard !report.controlOnlyPairSupported, let index = report.controlOnlyUnits.firstIndex(where: { $0.registryID == registryID }) else { return false }
         let token = current == index ? report.token : report.token + 1
         current = index
         report = Self.status(units, index: index, token: token, selected: registryID)
         return true
     }
 
-    var lastWrite: USBControlRequest? { units[current].lastWrite }
-    var headphoneRoutes: [UInt8: UInt8] { units[current].headphoneRoutes }
+    private func endpoint(_ token: UInt64) throws -> Int {
+        if report.controlOnlyPairActive, let i = report.controlOnlyUnits.firstIndex(where: { $0.session?.sessionToken == token }) {
+            return i
+        }
+        guard token == report.token else { throw DeviceConnectionError.notConnected }
+        return current
+    }
+
+    // The v16 picker fixtures inspect the helper's current unit even
+    // through a retired peer. Pair fixtures inspect the peer's own unit.
+    func lastWrite(_ token: UInt64) -> USBControlRequest? {
+        guard report.controlOnlyPairActive else { return units[current].lastWrite }
+        return try? units[endpoint(token)].lastWrite
+    }
+
+    func headphoneRoutes(_ token: UInt64) -> [UInt8: UInt8] {
+        guard report.controlOnlyPairActive else { return units[current].headphoneRoutes }
+        return (try? units[endpoint(token)].headphoneRoutes) ?? [:]
+    }
 
     func read(_ token: UInt64, _ op: UInt8, _ value: UInt16, _ index: UInt16, _ length: UInt16) throws -> XPCPropertyReply {
-        guard token == report.token else { throw DeviceConnectionError.notConnected }
-        return try units[current].read(bRequest: op, wValue: value, wIndex: index, dataLength: length)
+        let i = try endpoint(token)
+        return try units[i].read(bRequest: op, wValue: value, wIndex: index, dataLength: length)
     }
 
     func write(_ token: UInt64, _ op: UInt8, _ value: UInt16, _ index: UInt16, _ data: Data) throws {
-        guard token == report.token else { throw DeviceConnectionError.notConnected }
-        try units[current].write(bRequest: op, wValue: value, wIndex: index, data: data)
+        let i = try endpoint(token)
+        try units[i].write(bRequest: op, wValue: value, wIndex: index, data: data)
     }
 }
 
@@ -180,17 +222,24 @@ private struct SimulatedRegisters {
     private(set) var lastWrite: USBControlRequest?
     private(set) var headphoneRoutes: [UInt8: UInt8] = [:]
 
-    init(mode: USBMode, pair: CardConfiguration) {
+    init(mode: USBMode, pair: CardConfiguration, alternate: Bool = false) {
         self.mode = mode
         let layout = CardLayout(slot1: pair.slot1, slot2: pair.slot2)
         let inputBank = SymphonyIOMonitorDefaults.meterSourceBank1(hasAnalogInputs: pair.analogInputChannels > 0)
         let outputBank = SymphonyIOMonitorDefaults.meterSourceBank2(hasAnalogOutputs: pair.analogOutputChannels > 0)
         preferences = [inputBank.rawValue, outputBank.rawValue, 2, 1]
+        if alternate {
+            meterFrame = 29
+            preferences = [outputBank.rawValue, inputBank.rawValue, 0, 2]
+        }
         cards = [pair.slot1.rawValue, pair.slot2.rawValue]
-        if mode == .proToolsHD {
-            settings[Register(.proToolsStarSync)] = 1
-            let source = UInt8(layout.headphoneSources.first?.id ?? 0)
-            settings[Register(.headphoneAssignments)] = source | (source << 4)
+        if mode == .proToolsHD { settings[Register(.proToolsStarSync)] = 1 }
+        if mode == .proToolsHD || alternate {
+            let sources = layout.headphoneSources
+            let source = UInt8((alternate ? sources.last : sources.first)?.id ?? 0)
+            let packed = source | (source << 4)
+            if mode == .proToolsHD { settings[Register(.headphoneAssignments)] = packed }
+            else { types[Register(.headphoneAssignments)] = packed } // Stored routing, read only.
         }
         settings[Register(.speakerOutputMode)] = SymphonyIOMonitorDefaults.speakerMode(analogOutputChannels: pair.analogOutputChannels).rawValue
         settings[Register(.speakerOutputVolume)] = SymphonyIOMonitorDefaults.levelAttenuationDB

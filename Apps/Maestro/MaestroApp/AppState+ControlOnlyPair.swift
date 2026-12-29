@@ -8,6 +8,9 @@ final class ControlOnlyPair {
     let epoch: UInt64
     let listed: [UInt64: UInt16]
     var requested = false
+    var firstListedAt: TimeInterval?
+    var version: UInt64 = 0
+    var refusals: UInt64 = 0
     var missed = false
 
     init(_ discovery: any ControlOnlyPairDiscovery, listed: [UInt64: UInt16]) {
@@ -39,12 +42,13 @@ extension AppState {
 
     // Also called by the device observer when audio takes over directly.
     func endControlOnlyPair() {
-        controlOnlyPair = nil
         for session in controlSessions {
+            retirePairMeters(session, moving: false)
             session.connection(in: self)?.hardwareWriteGate?.retire()
             session.assignSecondary(nil)
             session.invalidateEdits()
         }
+        controlOnlyPair = nil
         secondControlOnlySession = nil
         controlOnlyUnits = []
         selectedUnit = .a
@@ -81,6 +85,7 @@ extension AppState {
     @MainActor
     func reconcileControlOnlyPair(_ info: XPCHelperVersionReply, set: [UInt64: UInt16],
                                   discovery: any ControlOnlyPairDiscovery) async -> Bool {
+        guard unitBDevice == nil, !(device is ThunderboltDeviceConnection) else { return false }
         var status = info
         // The helper forgets the request when its own listing changes, even
         // between two polls here, and a request can be lost. Asking again for a
@@ -146,6 +151,11 @@ extension AppState {
     @MainActor
     private func placeControlOnlySessions(_ info: XPCHelperVersionReply, pair: ControlOnlyPair?) {
         typealias Binding = (session: ControlOnlySession, unit: ControlOnlyConnection, report: XPCHelperVersionReply)
+        if let pair {
+            if pair.firstListedAt == nil { pair.firstListedAt = controlOnlyNow() }
+            pair.version = info.version
+            pair.refusals = info.controlOnlyRefusedRequests
+        }
         let rows = info.controlOnlyUnits // already sorted by location, then registry ID
         func binding(_ row: ControlOnlyUnitInfo) -> Binding? {
             guard let details = row.session, details.state == .ready else { return nil }
@@ -157,38 +167,37 @@ extension AppState {
                       let new = pair.discovery.connection(for: row, in: info, epoch: pair.epoch) else { return nil }
                 unit = new
             }
-            let report = pair == nil ? info : XPCHelperVersionReply(
-                version: info.version, followFrontPanel: info.followFrontPanel,
-                controlOnlyProductID: row.productID, controlOnlyMode: row.mode,
-                controlOnlyIdentity: details.identity, controlOnlyHeadphonesAndInserts: details.headphonesAndInserts,
-                controlOnlyMainOutputFormat: details.mainOutputFormat, controlOnlyMainOutputClears: details.mainOutputClears,
-                controlOnlyMonitor: details.monitor, controlOnlyMeters: details.meters,
-                controlOnlyRefusedRequests: details.refusedRequests, token: details.sessionToken,
-                firmware: details.firmware, refusals: info.refusals, controlOnlyUnits: rows,
-                controlOnlyCurrentRegistryID: row.registryID,
-                controlOnlySelectedRegistryID: info.controlOnlySelectedRegistryID,
-                controlOnlyPairSupported: true, controlOnlyPairActive: info.controlOnlyPairActive)
+            let report = pair == nil ? info : info.sessionReport(row, details)
             return (existing ?? ControlOnlySession(), unit, report)
         }
 
+        if pair != nil {
+            for (index, row) in rows.enumerated() {
+                let old = controlOnlyUnits.indices.contains(index) ? controlOnlyUnits[index] : nil
+                if old?.registryID != row.registryID || old?.session?.sessionToken != row.session?.sessionToken
+                    || old?.session?.state != row.session?.state {
+                    let prefix = controlMeterPrefix(index == 0 ? .a : .b)
+                    noteUSBEvent(prefix + "\(row.mode.modeDescription) · \(row.session?.state.rawValue ?? "listed") · attachment \(row.session?.attachment ?? 0)")
+                }
+            }
+        }
         let first = binding(rows[0])
         let second = rows.count == 2 ? binding(rows[1]) : nil
         let primaryChanged = controlOnly !== first?.unit
         for session in controlSessions {
             let stays = session === controlOnlySession ? session === first?.session : session === second?.session
             if stays { continue }
-            if session !== first?.session && session !== second?.session {
-                session.connection(in: self)?.hardwareWriteGate?.retire()
-            }
-            session.meterPoll?.stop(self)
-            session.meterPoll = nil
+            let moving = session === first?.session || session === second?.session
+            if !moving { session.connection(in: self)?.hardwareWriteGate?.retire() }
+            retirePairMeters(session, moving: moving)
             session.assignSecondary(nil)
             session.invalidateEdits()
         }
 
         placingControlOnlySessions = true
         defer { placingControlOnlySessions = false }
-        if secondControlOnlySession !== second?.session {
+        let secondaryChanged = secondControlOnlySession !== second?.session
+        if secondaryChanged {
             secondControlOnlySession = second?.session
             if let session = second?.session {
                 session.secondaryGeneration = UUID()
@@ -204,6 +213,9 @@ extension AppState {
             session.assignSecondary(second?.unit)
             session.attachmentToken = second?.unit.token ?? 0
         }
+        if secondaryChanged, let second {
+            bindPairMeters(second.session, unit: second.unit, slot: .b)
+        }
         if primaryChanged { controlOnlySession = first?.session ?? ControlOnlySession() }
         // Symphony 2 can come or go while Symphony 1 is away, so the connection
         // state cannot depend on Symphony 1 changing.
@@ -211,6 +223,7 @@ extension AppState {
             if let first {
                 stopMeterPolling()
                 stopASPVolumeSync()
+                bindPairMeters(first.session, unit: first.unit, slot: .a)
                 bindControlOnly(first.unit, report: first.report, session: first.session)
                 first.session.retryAt = 0
             } else if second != nil {
@@ -246,6 +259,9 @@ extension AppState {
 
         for target in [first, second].compactMap({ $0 }) {
             let session = target.session
+            if let start = pair?.firstListedAt, session.firstReadyDelay == nil {
+                session.firstReadyDelay = max(0, controlOnlyNow() - start)
+            }
             session.requiresValidation = true
             target.unit.hardwareWriteGate?.openAfterValidation()
             if session.report != target.report {
@@ -253,7 +269,10 @@ extension AppState {
             }
             scheduleControlOnlyRefresh(session, on: target.unit)
         }
-        if first != nil || second != nil { isHardwareInitialized = true }
+        if first != nil || second != nil {
+            if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
+            isHardwareInitialized = true
+        }
     }
 
     @MainActor
@@ -272,5 +291,21 @@ extension AppState {
             if settings { await refreshControlOnlySettings(unit, session: session) }
             else { await refreshControlOnlyFrontPanel(unit, session: session) }
         }
+    }
+}
+
+extension XPCHelperVersionReply {
+    func sessionReport(_ row: ControlOnlyUnitInfo, _ details: ControlOnlyUnitInfo.Session) -> XPCHelperVersionReply {
+        XPCHelperVersionReply(
+            version: self.version, followFrontPanel: self.followFrontPanel,
+            controlOnlyProductID: row.productID, controlOnlyMode: row.mode,
+            controlOnlyIdentity: details.identity, controlOnlyHeadphonesAndInserts: details.headphonesAndInserts,
+            controlOnlyMainOutputFormat: details.mainOutputFormat, controlOnlyMainOutputClears: details.mainOutputClears,
+            controlOnlyMonitor: details.monitor, controlOnlyMeters: details.meters,
+            controlOnlyRefusedRequests: details.refusedRequests, token: details.sessionToken,
+            firmware: details.firmware, refusals: self.refusals, controlOnlyUnits: controlOnlyUnits,
+            controlOnlyCurrentRegistryID: row.registryID,
+            controlOnlySelectedRegistryID: self.controlOnlySelectedRegistryID,
+            controlOnlyPairSupported: true, controlOnlyPairActive: self.controlOnlyPairActive)
     }
 }

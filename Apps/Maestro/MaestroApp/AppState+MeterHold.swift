@@ -8,7 +8,45 @@ enum DisplayMeterBank: Hashable {
     case unitBInput, unitBOutput, unitBDigitalInput, unitBDigitalOutput
 }
 
+/// Only USB pairs address these display banks independently. The card
+/// still advances all of its banks together, including both mixers.
+struct ControlMeterBank {
+    let id: DisplayMeterBank
+    let levels, peaks: ReferenceWritableKeyPath<AppState, [Double]>
+
+    static func banks(_ slot: DeviceUnit, input: Bool) -> [Self] {
+        switch (slot, input) {
+        case (.a, true):
+            [Self(id: .input, levels: \.inputMeterLevels, peaks: \.inputPeakHold),
+             Self(id: .digitalInput, levels: \.digitalInputMeterLevels, peaks: \.digitalInputPeakHold)]
+        case (.a, false):
+            [Self(id: .output, levels: \.outputMeterLevels, peaks: \.outputPeakHold),
+             Self(id: .digitalOutput, levels: \.digitalOutputMeterLevels, peaks: \.digitalOutputPeakHold)]
+        case (.b, true):
+            [Self(id: .unitBInput, levels: \.unitBInputMeterLevels, peaks: \.unitBInputPeakHold),
+             Self(id: .unitBDigitalInput, levels: \.unitBDigitalInputMeterLevels, peaks: \.unitBDigitalInputPeakHold)]
+        case (.b, false):
+            [Self(id: .unitBOutput, levels: \.unitBOutputMeterLevels, peaks: \.unitBOutputPeakHold),
+             Self(id: .unitBDigitalOutput, levels: \.unitBDigitalOutputMeterLevels, peaks: \.unitBDigitalOutputPeakHold)]
+        }
+    }
+}
+
 extension AppState {
+    func clearControlDisplay(_ slot: DeviceUnit, blankLevels: Bool) {
+        for input in [true, false] {
+            for bank in ControlMeterBank.banks(slot, input: input) {
+                meterHolds[bank.id] = nil
+                meterOvers[bank.id] = nil
+                self[keyPath: bank.peaks] = Array(repeating: -60, count: self[keyPath: bank.peaks].count)
+                if blankLevels {
+                    meterUpdatedAt[bank.levels] = nil
+                    self[keyPath: bank.levels] = []
+                }
+            }
+        }
+    }
+
     private func meterDisplaySettings(for device: (any DeviceConnection)?, session: ControlOnlySession) -> MeterDisplaySettings {
         let peak: UInt32
         let over: UInt32
@@ -31,9 +69,7 @@ extension AppState {
     }
 
     func updateMeterHolds(over: [DisplayMeterBank: Set<Int>], session: ControlOnlySession) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let settingsA = meterDisplaySettings(for: device, session: session)
-        let settingsB = meterDisplaySettings(for: unitBDevice, session: session)
+        let now = controlOnlyPair == nil ? ProcessInfo.processInfo.systemUptime : controlOnlyNow()
 
         func advance(_ bank: DisplayMeterBank, _ levels: [Double], _ settings: MeterDisplaySettings) -> [Double] {
             var holds = meterHolds.removeValue(forKey: bank) ?? []
@@ -50,6 +86,20 @@ extension AppState {
             return holds.map(\.peak)
         }
 
+        if controlOnlyPair != nil {
+            guard let unit = session.connection(in: self) else { return }
+            let slot: DeviceUnit = session === controlOnlySession ? .a : .b
+            let settings = meterDisplaySettings(for: unit, session: session)
+            for input in [true, false] {
+                for bank in ControlMeterBank.banks(slot, input: input) where over[bank.id] != nil {
+                    self[keyPath: bank.peaks] = advance(bank.id, self[keyPath: bank.levels], settings)
+                }
+            }
+            return
+        }
+
+        let settingsA = meterDisplaySettings(for: device, session: session)
+        let settingsB = meterDisplaySettings(for: unitBDevice, session: session)
         inputPeakHold = advance(.input, inputMeterLevels, settingsA)
         outputPeakHold = advance(.output, outputMeterLevels, settingsA)
         digitalInputPeakHold = advance(.digitalInput, digitalInputMeterLevels, settingsA)

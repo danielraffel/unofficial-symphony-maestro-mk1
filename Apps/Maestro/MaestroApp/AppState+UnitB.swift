@@ -824,12 +824,10 @@ extension AppState {
     func clearMeters() {
         let session = controlOnlySession
         if let unit = session.connection(in: self) {
-            guard canClearControlOnlyMeters(in: session) else { return }
-            let wake = wakeValidationGeneration
-            clearDisplayedMeterHolds()
-            Task { await clearControlOnlyMeters(unit, session: session, wake: wake) }
+            clearMeters(on: unit, session: session)
             return
         }
+        guard controlOnlyPair == nil else { return } // Symphony 1 is waiting.
         clearDisplayedMeterHolds()
         let devices = [device, unitBDevice].compactMap { $0 }
         Task {

@@ -307,6 +307,10 @@ extension AppState {
     }
 
     func noteControlPresence(present: Bool, token: UInt64?) {
+        if controlOnlyPair != nil {
+            noteUSBEvent("System · Control-only listing unavailable")
+            return
+        }
         let result = "registry " + (present ? "present" : "absent") + ", helper token "
             + (token.map { $0 == 0 ? "zero" : "non-zero" } ?? "not read")
         guard result != lastControlPresence else { return }
@@ -316,7 +320,8 @@ extension AppState {
 
     var usbLaunchDiagnostics: String {
         let delay = firstControlConnect.map { String(format: "%.3f s after app launch", $0) } ?? "none"
-        return (["Control-only first connect: " + delay] + usbDiagnosticEvents + usbMeterEvents + MixerPreferences.launchLog).joined(separator: "\n")
+        let label = controlOnlyPair == nil ? "Control-only first connect: " : "System · Control-only first connect: "
+        return ([label + delay] + usbDiagnosticEvents + usbMeterEvents + MixerPreferences.launchLog).joined(separator: "\n")
     }
 
     /// Hardware then software, in the shape someone can paste into a bug report:

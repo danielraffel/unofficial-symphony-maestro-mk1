@@ -488,7 +488,12 @@ final class AppState: @unchecked Sendable {
     }
     /// Currently selected navigation area.
     var selectedArea: NavigationArea = .launchDefault {
-        didSet { if oldValue != selectedArea { controlOnlyMeterPoll?.stop(self) } }
+        didSet {
+            if oldValue != selectedArea {
+                controlOnlyMeterPoll?.stop(self)
+                secondControlOnlySession?.meterPoll?.stop(self)
+            }
+        }
     }
     /// Which mix the Mixer tab was last showing (0 = Mix 1, 1 = Mix 2), so
     /// leaving the tab and coming back does not silently return to Mix 1 and
@@ -731,6 +736,7 @@ final class AppState: @unchecked Sendable {
     }
 
     var controlOnlyMeasuredRate: Int? { controlOnlyClock?.measuredRate }
+    var drivesSecondaryMeters: Bool { controlOnlyMonitor != nil || controlOnlySimulation != nil }
     @ObservationIgnored private var controlOnlyMonitor: Task<Void, Never>?
     @ObservationIgnored var makeUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
     @ObservationIgnored var controlOnlyNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -2384,6 +2390,7 @@ final class AppState: @unchecked Sendable {
                 controlOnlyClock = nil
                 controlOnlyLevelGesture = nil
                 controlOnlyMeterPoll?.stop(self)
+                secondControlOnlySession?.meterPoll?.stop(self)
             }
             if hardwareSleepState == .validating && oldValue != .validating { suppressMacVolumeOverlay() }
         }
@@ -3471,6 +3478,12 @@ final class AppState: @unchecked Sendable {
             let transport = SimulatedControlOnlyTransport(simulation)
             controlOnlyTransport = { transport.newPeer() }
             controlOnlyDiscovery = { true }
+            if simulation.pairEnabled {
+                controlOnlyPairEnabled = true
+                installSleepWakeObservers()
+                launchDiscoveryPending = true
+                return
+            }
             let report = transport.initialReport
             guard let unit = ControlOnlyConnection(info: report, transport: transport) else {
                 preconditionFailure("Invalid simulated attachment")
@@ -3809,7 +3822,8 @@ final class AppState: @unchecked Sendable {
         beginLaunchReveal()
         launchDiscoveryPending = false
         if controlOnlySimulation != nil {
-            if let unit = controlOnly { await refreshControlOnlySettings(unit) }
+            if controlOnlyPairEnabled { _ = await connectControlOnlyIfPresent() }
+            else if let unit = controlOnly { await refreshControlOnlySettings(unit) }
             return
         }
         USBPlanRow.retryDiscards(on: (device as? XPCDeviceConnection) ?? lastUSBPlanConnection)
@@ -3880,7 +3894,7 @@ final class AppState: @unchecked Sendable {
         let epoch = controlOnlyDiscoveryEpoch
         let session = controlOnlySession
         let pending = controlOnlyPending
-        if pending == nil, controlOnlySimulation != nil { return session.isActive(in: self) }
+        if pending == nil, controlOnlySimulation != nil, !controlOnlyPairEnabled { return session.isActive(in: self) }
         if let pending, pending.receipt == nil {
             // While the format writes still own the gate, a poll may update
             // the list for the queued pick. It cannot settle an unsent pick.
@@ -3936,7 +3950,9 @@ final class AppState: @unchecked Sendable {
                     ? controlOnlyTransport() as? any ControlOnlyPairDiscovery : discovery
                 guard let owner else { return false }
                 if await reconcileControlOnlyPair(info, set: set, discovery: owner) { return true }
-                // Refused. The sessions may have changed since this call began.
+                // Retry only after an actual refusal. A card owning the
+                // display must not send us back through pair discovery.
+                guard controlOnlyPairRefusedSet == set, controlOnlyNow() < controlOnlyPairRetryAt else { return false }
                 return await connectControlOnlyIfPresent()
             }
             if controlOnlyPair != nil {
@@ -4087,7 +4103,7 @@ final class AppState: @unchecked Sendable {
 
     func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply, session: ControlOnlySession) {
         if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
-        noteControlPresence(present: true, token: report.token)
+        if controlOnlyPair == nil { noteControlPresence(present: true, token: report.token) }
         device = connection
         session.rows = []
         session.busy = false
@@ -4098,13 +4114,15 @@ final class AppState: @unchecked Sendable {
         controlOnlyPending = nil
         deviceInfoSnapshot = nil
         activeAudioDeviceID = nil
-        session.metersUnavailable = false
-        session.meterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
-        inputMeterLevels = []
-        outputMeterLevels = []
-        digitalInputMeterLevels = []
-        digitalOutputMeterLevels = []
-        clearDisplayedMeterHolds()
+        if controlOnlyPair == nil {
+            session.metersUnavailable = false
+            session.meterPoll = connection.supportsMeters ? ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) : nil
+            inputMeterLevels = []
+            outputMeterLevels = []
+            digitalInputMeterLevels = []
+            digitalOutputMeterLevels = []
+            clearDisplayedMeterHolds()
+        }
         if session.attachmentToken != report.token {
             session.attachmentToken = report.token
             session.connectBanks = nil
@@ -5254,7 +5272,12 @@ final class AppState: @unchecked Sendable {
         // The restore agent connects only through `RestoreAgent`.
         guard !headlessRestore else { return }
         if controlOnlySimulation != nil {
-            if let unit = controlOnly, !controlOnlyBusy { await refreshControlOnlySettings(unit) }
+            if controlOnlyPairEnabled {
+                guard admitConnectionWork() else { return }
+                controlOnlyDiscoveryEpoch &+= 1
+                invalidateControlOnlySessions()
+                _ = await connectControlOnlyIfPresent()
+            } else if let unit = controlOnly, !controlOnlyBusy { await refreshControlOnlySettings(unit) }
             return
         }
         if hardwareSleepState == .validating, connectionMode == .disconnected, controlOnlyPair == nil {
@@ -6351,7 +6374,8 @@ final class AppState: @unchecked Sendable {
     /// Stop meter polling.
     @MainActor
     func stopMeterPolling() {
-        meterUpdatedAt.removeAll()
+        // A rebind can stop the old audio poll while USB Symphony 2 is live.
+        if controlOnlyPair == nil { meterUpdatedAt.removeAll() }
         usbMeterStatistics = MeterReadStatistics()
         thunderboltMeterStatistics = MeterReadStatistics()
         unitInputMeterPending = false
@@ -6363,7 +6387,7 @@ final class AppState: @unchecked Sendable {
         meterPollingTask = nil
         usbHealthTask?.cancel()
         usbHealthTask = nil
-        clearDisplayedMeterHolds()
+        if controlOnlyPair == nil { clearDisplayedMeterHolds() }
     }
 
     // MARK: - USB health (0.9.26)

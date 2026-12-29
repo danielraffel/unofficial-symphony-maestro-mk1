@@ -21,6 +21,10 @@ struct MeterReadStatistics {
         self.defaultSource = defaultSource
     }
 
+    var summary: String {
+        "attempted=\(attempted) completed=\(completed) failed=\(failed) skipped=\(skipped)"
+    }
+
     mutating func begin(group: String? = nil) {
         attempted += 1
         if let group { groups.insert(group) }
@@ -61,7 +65,7 @@ struct MeterReadStatistics {
     }
 }
 
-/// One poller per attachment. The rack owns the lifetime of its polling task.
+/// The rack drives Symphony 1. A secondary session owns its own task.
 final class ControlOnlyMeterPoll {
     static let interval: Duration = .milliseconds(50)
     private var nextRead: TimeInterval
@@ -70,10 +74,28 @@ final class ControlOnlyMeterPoll {
     private var failures = 0
     private var failedBursts = 0
     private var statistics = MeterReadStatistics(defaultSource: .unit)
-    private var inFlight = false
+    var summary: String { statistics.summary }
     private var generation = 0
 
-    init(attachedAt: TimeInterval) { nextRead = attachedAt + 3 }
+    // Slot changes replace the page's poll, but the old read may still
+    // be outstanding. Unrelated attachments never share this latch.
+    private final class Read { var pending = false }
+    private let read: Read
+
+    init(attachedAt: TimeInterval) {
+        nextRead = attachedAt + 3
+        read = Read()
+    }
+
+    // A new owner for the page task, with the same attachment's retry deadline.
+    init(moving poll: ControlOnlyMeterPoll) {
+        read = poll.read
+        nextRead = poll.nextRead
+        failedBursts = poll.failedBursts
+        failures = poll.failures
+    }
+
+    func invalidatePendingSample() { generation += 1 }
 
     func missedDeadlines(_ count: Int) { statistics.skipped += count }
 
@@ -81,11 +103,18 @@ final class ControlOnlyMeterPoll {
 
     func stop(_ state: AppState, area: NavigationArea? = nil) {
         guard let group, area == nil || area == (group == .input ? .input : .output) else { return }
-        print("[Maestro] Control-only meters stopped")
+        let secondary = state.secondControlOnlySession?.meterPoll === self
+        guard state.controlOnlyMeterPoll === self || (secondary && state.controlOnlyPair != nil) else { return }
+        let slot: DeviceUnit = secondary ? .b : .a
+        print("[Maestro] " + state.controlMeterPrefix(slot) + "Control-only meters stopped")
         self.group = nil
         generation += 1
         discardFirst = true
         failures = 0
+        if state.controlOnlyPair != nil {
+            state.clearControlDisplay(slot, blankLevels: true)
+            return
+        }
         state.inputMeterLevels = []
         state.digitalInputMeterLevels = []
         state.outputMeterLevels = []
@@ -100,17 +129,23 @@ final class ControlOnlyMeterPoll {
 
     @MainActor
     func tick(_ state: AppState, session: ControlOnlySession, unit: ControlOnlyConnection, area: NavigationArea) async {
+        let slot: DeviceUnit = session === state.controlOnlySession ? .a : .b
+        guard slot == .a || (state.controlOnlyPair != nil && state.secondControlOnlySession === session
+                             && state.unitBDevice == nil) else { return }
+        let prefix = state.controlMeterPrefix(slot)
         func visible() -> Bool {
             session.connection(in: state) === unit && session.meterPoll === self && unit.supportsMeters && unit.isConnected
                 && !state.hardwareWritesSuspended && !Task.isCancelled
                 && state.selectedArea == area && (area == .input || area == .output) && state.usbMeterWindowVisible()
         }
         guard visible() else {
-            if session.meterPoll === self { stop(state, area: area == .input || area == .output ? area : nil) }
+            if session.meterPoll === self && session.connection(in: state) === unit {
+                stop(state, area: area == .input || area == .output ? area : nil)
+            }
             return
         }
-        if let line = statistics.tick("Control-only", now: state.controlOnlyNow()) { state.noteMeterEvent(line) }
-        guard !inFlight else { statistics.skipped += 1; return }
+        if let line = statistics.tick("Control-only", now: state.controlOnlyNow()) { state.noteMeterEvent(prefix + line) }
+        guard !read.pending else { statistics.skipped += 1; return }
         guard !session.busy, session.levelGesture == nil, state.controlOnlyNow() >= nextRead,
               let first = session.cards.0, let second = session.cards.1 else { return }
         let input = area == .input
@@ -118,11 +153,12 @@ final class ControlOnlyMeterPoll {
         if wanted != group {
             stop(state)
             group = wanted
-            print("[Maestro] Control-only meters started (\(area.rawValue))")
+            print("[Maestro] \(prefix)Control-only meters started (\(area.rawValue))")
         }
-        inFlight = true
-        defer { inFlight = false }
+        read.pending = true
+        defer { read.pending = false }
         let epoch = generation
+        let binding = session.generation(in: state)
         let wake = state.wakeValidationGeneration
         let start = state.controlOnlyNow()
         statistics.begin()
@@ -131,10 +167,11 @@ final class ControlOnlyMeterPoll {
         let valid = data.map { !TDMMeterPayload.isSetupPacketEcho($0, group: wanted.rawValue, requestLength: 64) } ?? false
         statistics.finish(success: valid, elapsed: duration)
         if valid { statistics.recordSource(.unit) }
-        guard visible(), epoch == generation, wake == state.wakeValidationGeneration else { return }
+        guard visible(), epoch == generation, wake == state.wakeValidationGeneration,
+              !session.requiresValidation || binding == session.generation(in: state) else { return }
         guard let data, valid else {
             failures += 1
-            print("[Maestro] Control-only meter read failed (\(failures)/3)")
+            print("[Maestro] \(prefix)Control-only meter read failed (\(failures)/3)")
             if failures == 3 {
                 stop(state)
                 session.metersUnavailable = true
@@ -152,6 +189,15 @@ final class ControlOnlyMeterPoll {
         let count = input ? layout.analogInputStripCount : layout.analogOutputStripCount
         let analog = state.tdmMeterReadings(from: data, count: count, isInput: input, layout: layout)
         let digital = TDMMeterPayload.digitalReadings(data, layout: layout, isInput: input)
+        if state.controlOnlyPair != nil {
+            var over: [DisplayMeterBank: Set<Int>] = [:]
+            for (bank, readings) in zip(ControlMeterBank.banks(slot, input: input), [analog, digital]) {
+                state[keyPath: bank.levels] = state.smoothMeterLevels(bank.levels, raw: readings.map(\.level), session: session)
+                over[bank.id] = AppState.overChannels(readings)
+            }
+            state.updateMeterHolds(over: over, session: session)
+            return
+        }
         if input {
             state.inputMeterLevels = state.smoothMeterLevels(\.inputMeterLevels, raw: analog.map(\.level), session: session)
             state.digitalInputMeterLevels = state.smoothMeterLevels(\.digitalInputMeterLevels, raw: digital.map(\.level), session: session)
@@ -165,6 +211,64 @@ final class ControlOnlyMeterPoll {
 }
 
 extension AppState {
+    func controlMeterPrefix(_ slot: DeviceUnit) -> String {
+        controlOnlyPair == nil ? "" : "Symphony \(slot.rawValue + 1) · "
+    }
+
+    func controlPrefix(_ session: ControlOnlySession) -> String {
+        controlMeterPrefix(session === controlOnlySession ? .a : .b)
+    }
+
+    func retirePairMeters(_ session: ControlOnlySession, moving: Bool) {
+        let slot: DeviceUnit = session === controlOnlySession ? .a : .b
+        session.secondaryMeterTask?.cancel()
+        session.secondaryMeterTask = nil
+        let replacement = moving ? session.meterPoll.map { ControlOnlyMeterPoll(moving: $0) } : nil
+        session.meterPoll?.stop(self)
+        session.meterPoll = replacement
+        clearControlDisplay(slot, blankLevels: true)
+        if slot == .b {
+            // The card smooths into pre-sized digital arrays on its next bind.
+            let silent = Array(repeating: -60.0, count: CardLayout.digitalMeterSlots)
+            unitBDigitalInputMeterLevels = silent
+            unitBDigitalOutputMeterLevels = silent
+            unitBDigitalInputPeakHold = silent
+            unitBDigitalOutputPeakHold = silent
+        }
+        if !moving { session.metersUnavailable = false }
+    }
+
+    @MainActor
+    func bindPairMeters(_ session: ControlOnlySession, unit: ControlOnlyConnection, slot: DeviceUnit) {
+        clearControlDisplay(slot, blankLevels: true)
+        guard unit.supportsMeters else { return }
+        if session.meterPoll == nil { session.meterPoll = ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) }
+        // The rack already drives A. B must run even if A hasn't answered.
+        guard slot == .b, drivesSecondaryMeters else { return }
+        startSecondaryMeters(session, unit: unit)
+    }
+
+    @MainActor
+    func startSecondaryMeters(_ session: ControlOnlySession, unit: ControlOnlyConnection) {
+        guard session.secondaryMeterTask == nil, let poll = session.meterPoll else { return }
+        session.secondaryMeterTask = Task { @MainActor [weak self, weak session] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                let next = clock.now + ControlOnlyMeterPoll.interval
+                do {
+                    guard let self, let session, self.secondControlOnlySession === session,
+                          session.meterPoll === poll, session.secondaryConnection === unit else { return }
+                    await poll.tick(self, session: session, unit: unit, area: self.selectedArea)
+                }
+                let now = clock.now
+                if now > next {
+                    poll.missedDeadlines(1 + Int(next.duration(to: now) / ControlOnlyMeterPoll.interval))
+                }
+                try? await clock.sleep(until: next)
+            }
+        }
+    }
+
     @MainActor
     func readUSBMeter(_ connection: XPCDeviceConnection, scope: PropertyScope) async throws -> PropertyValue {
         let start = controlOnlyNow()
@@ -189,22 +293,49 @@ extension AppState {
             && !hardwareWritesSuspended && !session.busy && session.levelGesture == nil
     }
 
-    @MainActor
-    func clearControlOnlyMeters(_ unit: ControlOnlyConnection, session: ControlOnlySession, wake: Int) async {
-        guard controlOnlyPending == nil, session.connection(in: self) === unit, unit.supportsMeters, !session.busy, session.levelGesture == nil,
-              wake == wakeValidationGeneration, !hardwareWritesSuspended else { return }
-        session.busy = true
-        defer {
-            if session.connection(in: self) === unit && wake == wakeValidationGeneration { session.busy = false }
+    /// Capture the attachment before queuing either write. A stale strip
+    /// cannot clear a replacement, even when the same slot is filled again.
+    @MainActor @discardableResult
+    func clearMeters(on unit: ControlOnlyConnection, session: ControlOnlySession) -> Task<Void, Never>? {
+        guard canClearControlOnlyMeters(in: session), session.connection(in: self) === unit else { return nil }
+        let wake = wakeValidationGeneration
+        let generation = session.generation(in: self)
+        let prefix = controlPrefix(session)
+        if controlOnlyPair != nil {
+            guard session === controlOnlySession || session === secondControlOnlySession else { return nil }
+            session.meterPoll?.invalidatePendingSample()
+            clearControlDisplay(session === controlOnlySession ? .a : .b, blankLevels: false)
+        } else {
+            guard session === controlOnlySession else { return nil }
+            clearDisplayedMeterHolds()
         }
+        return Task {
+            await clearControlOnlyMeters(unit, session: session, wake: wake, generation: generation, prefix: prefix)
+        }
+    }
+
+    @MainActor
+    private func clearControlOnlyMeters(_ unit: ControlOnlyConnection, session: ControlOnlySession,
+                                        wake: Int, generation: UUID, prefix: String) async {
+        func current() -> Bool {
+            (!session.requiresValidation || session.generation(in: self) == generation)
+                && session.connection(in: self) === unit && wake == wakeValidationGeneration
+        }
+        guard current(), canClearControlOnlyMeters(in: session) else { return }
+        session.busy = true
+        defer { if current() { session.busy = false } }
         // Both original selectors (globalPeaksClear, globalOversClear) write
         // the same register and byte. Neither selector is a USB index.
         let clear = USBControlRequest(direction: .write, request: SymphonyIOCommand.clearMeters.rawValue, data: Data([1]))
         for _ in 0..<2 {
-            guard session.connection(in: self) === unit, unit.supportsMeters, !hardwareWritesSuspended,
-                  wake == wakeValidationGeneration else { return }
+            guard current(), unit.supportsMeters, !hardwareWritesSuspended else { return }
             do { try await unit.userWrite(clear) }
-            catch { print("[Maestro] Clear Meters failed: \(error)"); return }
+            catch {
+                if prefix.isEmpty { print("[Maestro] Clear Meters failed: \(error)") }
+                else { noteUSBEvent(prefix + "Clear Meters failed") }
+                return
+            }
         }
+        if !prefix.isEmpty { noteUSBEvent(prefix + "Clear Meters acknowledged") }
     }
 }

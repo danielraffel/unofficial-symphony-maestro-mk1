@@ -49,6 +49,7 @@ private enum Acting { @TaskLocal static var unit: Int? }
     var ports: [UInt32] = [10, 20]
     var tokens: [UInt64] = [101, 202]
     var ready = [true, true]
+    var meters = [true, true]
     var listed = [1, 0]
     var selected: UInt64?
     var version: UInt64 = 17
@@ -57,6 +58,7 @@ private enum Acting { @TaskLocal static var unit: Int? }
     var dropRequest = false
     var requests = [[UInt64: UInt16]]()
     var created = [UInt64]()
+    var holdBytes: [[UInt8]] = [[2, 1], [2, 2]]
     var statusCount = 0, rejected = 0, picks = 0
     var holds = [Int: (op: UInt8, write: Bool, hold: ReplyHold)]()
     var receiptHold: ReplyHold?
@@ -68,6 +70,7 @@ private enum Acting { @TaskLocal static var unit: Int? }
         units[1].identity = 0x5678
         units[1].hpLevels = [11, 12]
         units[1].headphones = 0x10
+        units[1].meterBytes = Data((0..<32).flatMap { i -> [UInt8] in [UInt8(i), i == 1 || i == 8 ? 0xa0 : 0x20] })
         units[1].gain = 51
         units[1].bankSources = [2, 1]
     }
@@ -117,15 +120,15 @@ private enum Acting { @TaskLocal static var unit: Int? }
             return ControlOnlyUnitInfo(registryID: ids[i], locationID: ports[i], productID: pid,
                 mode: USBMode(productID: pid)!, isCurrent: current == i,
                 session: version >= 17 ? .init(state: ready[i] ? .ready : .opening,
-                    attachment: tokens[i] + 1, sessionToken: ready[i] ? tokens[i] : 0,
-                    identity: ready[i] ? units[i].identity : nil, firmware: ready[i] ? "4.5.6" : nil) : nil)
+                    attachment: UInt64(i + 1), sessionToken: ready[i] ? tokens[i] : 0,
+                    refusedRequests: units[i].refusalCount, identity: ready[i] ? units[i].identity : nil, firmware: ready[i] ? "4.5.6" : nil, meters: meters[i]) : nil)
         }
         return XPCHelperVersionReply(version: version, followFrontPanel: false,
             controlOnlyProductID: current.map { units[$0].pid },
             controlOnlyMode: current.flatMap { USBMode(productID: units[$0].pid) },
             controlOnlyIdentity: current.flatMap { units[$0].identity },
             controlOnlyHeadphonesAndInserts: true, controlOnlyMainOutputFormat: true,
-            controlOnlyMainOutputClears: true, controlOnlyMonitor: true, controlOnlyMeters: true,
+            controlOnlyMainOutputClears: true, controlOnlyMonitor: true, controlOnlyMeters: current.map { meters[$0] } ?? false,
             token: current.map { tokens[$0] } ?? 0, controlOnlyUnits: rows,
             controlOnlyCurrentRegistryID: current.map { ids[$0] }, controlOnlySelectedRegistryID: selected,
             controlOnlyListingFailed: failed, controlOnlyPairSupported: version >= 17,
@@ -183,6 +186,9 @@ private enum Acting { @TaskLocal static var unit: Int? }
         let reply = try bus.units[i].read(op, value: wValue, index: wIndex, length: dataLength)
         for _ in 0..<bus.delay() { await Task.yield() }
         await bus.pause(i, op, write: false)
+        if op == 0xde {
+            return XPCPropertyReply(status: 0, data: Data(reply.data.prefix(2)) + Data(bus.holdBytes[i]))
+        }
         return reply
     }
 
@@ -576,7 +582,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         let rows = page.session.rows
         guard !rows.isEmpty else { return ("nothing", {}) }
         let row = rows[d.roll(rows.count)], value = row.choices[d.roll(row.choices.count)].0
-        switch d.roll(10) {
+        switch d.roll(13) {
         case 0..<5: return ("edit \(row.id)=\(value)", { await page.edit(row, to: value).value })
         case 5, 6:
             let levels = rows.filter {
@@ -602,6 +608,12 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         case 8:
             let area: NavigationArea = d.roll(2) == 0 ? .input : .output
             return ("reset trims", { await page.state.resetControlOnlyTrims(area, on: page.unit, session: page.session) })
+        case 10, 11:
+            let poll = page.session.meterPoll
+            let area = page.state.selectedArea
+            return ("meter", { await poll?.tick(page.state, session: page.session, unit: page.unit, area: area) })
+        case 12:
+            return ("clear", { await page.state.clearMeters(on: page.unit, session: page.session)?.value })
         default: return ("read", { await page.state.refreshControlOnlySettings(page.unit, session: page.session) })
         }
     }
@@ -610,13 +622,16 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
 
     /// Used together, each Symphony gets exactly the writes it gets when it is used alone.
     @Test(arguments: 1...12) func togetherMatchesAlone(seed: UInt64) async throws {
-        func run(_ only: Int?) async throws -> [([Transfer], [String])] {
+        func run(_ only: Int?) async throws -> [([Transfer], [String], [ControlEvent])] {
             let bus = PairBus(), noise = Dice(seed + 900)
             bus.delay = { noise.roll(4) }
             if let only { bus.listed = [only] }
             let state = await bus.start(), dice = [Dice(seed), Dice(seed + 500)]
             let mine = only.map { [$0] } ?? [0, 1]
+            state.selectedArea = .input
+            bus.time = 3
             for _ in 0..<40 {
+                bus.time += 0.1
                 let tasks = try mine.map { i in
                     let page = try page(state, only == nil ? i : 0)
                     #expect(page.unit.token == bus.tokens[i])
@@ -626,11 +641,14 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
                 for t in tasks { await t.value }
             }
             #expect(bus.crossed.isEmpty && bus.rejected == 0)
-            return try mine.map { i in (bus.units[i].writes, values(try page(state, only == nil ? i : 0).session)) }
+            return try mine.map { i in
+                (bus.units[i].writes, values(try page(state, only == nil ? i : 0).session), meterReads(bus.units[i]))
+            }
         }
         let both = try await run(nil), alone = [try await run(0)[0], try await run(1)[0]]
         for i in 0..<2 {
             #expect(both[i].0.count > 10)
+            #expect(both[i].2 == alone[i].2)
             #expect(both[i].0 == alone[i].0, "Symphony \(i + 1) was written differently")
             #expect(both[i].1 == alone[i].1, "Symphony \(i + 1) shows something else")
         }
@@ -640,6 +658,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
     /// of edits. Nothing may reach the other unit, and the pages must recover.
     @Test(arguments: 1...60) func comingAndGoing(seed: UInt64) async throws {
         let bus = PairBus(), d = Dice(seed), state = await bus.start()
+        state.selectedArea = .input
         bus.delay = { d.roll(6) }
         state.wakeRetryInterval = .milliseconds(1)
         var running: [Task<Void, Never>] = [], log: [String] = [], next: UInt64 = 1000, old: [ControlOnlyPage] = []
@@ -659,6 +678,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
             case 8: bus.missing = d.roll(3) == 0; log.append("missing \(bus.missing)")
             case 9: bus.receipt = [.accepted, .accepted, .noReply, .refused][d.roll(4)]; bus.dropRequest = bus.receipt == .noReply && d.roll(2) == 0; log.append("receipt \(bus.receipt)")
             case 10: forget(); log.append("forgotten")
+            case 12: state.selectedArea = state.selectedArea == .input ? .output : .input
             case 11: state.selectedUnit = d.roll(2) == 0 ? .a : .b
             default: break
             }
@@ -704,5 +724,504 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
                     "\(row.id) to \(to), format \(live.reading(.speakerOutputMode).map { "\($0)" } ?? "none"), analog \(live.layout?.analogOutputStripCount ?? -1), \(live.unit.identifier.mode), busy \(session.busy), reconnecting \(state.isReconnecting), \(state.hardwareSleepState)")
             #expect(bus.units[i].writes.count > writes[i] && bus.units[1 - i].writes.count == writes[1 - i], story)
         }
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    private func meterReads(_ unit: ControlFixture) -> [ControlEvent] {
+        unit.events.filter { if case .get(let transfer) = $0 { return transfer.op == 0x30 }; return false }
+    }
+
+    private func tick(_ state: AppState, _ index: Int) async throws {
+        let p = try page(state, index)
+        let poll = try #require(p.session.meterPoll)
+        await poll.tick(state, session: p.session, unit: p.unit, area: state.selectedArea)
+    }
+
+    private func light(_ state: AppState, _ bus: PairBus) async throws {
+        state.selectedArea = .input
+        bus.time += 3
+        for _ in 0..<2 {
+            for i in 0...1 { try await tick(state, i) }
+            bus.time += 0.1
+        }
+        #expect(state.meterIsOver(.input, 0) && state.meterIsOver(.unitBInput, 1))
+    }
+
+    @Test func levelsHoldsAndClear() async throws {
+        let bus = PairBus()
+        bus.holdBytes[0] = [0, 0]
+        let s = await bus.start()
+        s.selectedArea = .input
+        bus.time = 2.99
+        for i in 0...1 {
+            try await tick(s, i)
+            #expect(meterReads(bus.units[i]).isEmpty)
+        }
+        bus.time = 3
+        for i in 0...1 { try await tick(s, i) }
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        bus.time += 0.1
+        for i in 0...1 { try await tick(s, i) }
+        #expect(s.unitBDevice == nil && !s.unitBOnCard)
+        #expect(s.inputMeterLevels.first == MeterReading.unit(word: 0x9001).level)
+        #expect(s.unitBInputMeterLevels.first == MeterReading.unit(word: 0x2000).level)
+        #expect(s.unitBDigitalInputMeterLevels.first == MeterReading.unit(word: 0xa008).level)
+        #expect(s.meterIsOver(.input, 0) && !s.meterIsOver(.input, 1))
+        #expect(s.meterIsOver(.unitBInput, 1) && !s.meterIsOver(.unitBInput, 0))
+        #expect(s.meterIsOver(.unitBDigitalInput, 0))
+        #expect(s.inputPeakHold.first == -60 && s.unitBInputPeakHold == s.unitBInputMeterLevels)
+        let peak = s.unitBInputPeakHold
+        let a = bus.units[0], b = bus.units[1]
+        a.meterBytes = Data(count: 64)
+        b.meterBytes = Data(count: 64)
+        bus.time += 3
+        try await tick(s, 0)
+        #expect(!s.meterIsOver(.input, 0) && s.meterIsOver(.unitBInput, 1))
+        try await tick(s, 1)
+        #expect(s.unitBInputPeakHold == peak && s.unitBInputMeterLevels != peak)
+        #expect(s.meterIsOver(.unitBInput, 1))
+        a.writes = []; b.writes = []
+        s.selectedUnit = .b
+        s.clearMeters()
+        for _ in 0..<200 where a.writes.count < 2 || s.controlOnlyBusy { await Task.yield() }
+        let clears = [Transfer(0x13, [1]), Transfer(0x13, [1])]
+        #expect(a.writes == clears && b.writes.isEmpty)
+        #expect(s.unitBInputPeakHold == peak && s.meterIsOver(.unitBInput, 1))
+        let p = try page(s, 1)
+        await s.clearMeters(on: p.unit, session: p.session)?.value
+        #expect(b.writes == clears && a.writes == clears)
+        #expect(!s.meterIsOver(.unitBInput, 1) && !s.meterIsOver(.unitBDigitalInput, 0))
+        #expect(s.unitBInputPeakHold.allSatisfy { $0 == -60 })
+        s.selectedArea = .output
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        b.meterBytes = Data(repeating: 0x99, count: 64)
+        bus.time += 0.1
+        try await tick(s, 1)
+        #expect(s.unitBOutputMeterLevels.isEmpty)
+        bus.time += 0.1
+        try await tick(s, 1)
+        #expect(s.unitBOutputMeterLevels.first == MeterReading.unit(word: 0x9999).level)
+        #expect(s.unitBDigitalOutputPeakHold == s.unitBDigitalOutputMeterLevels)
+        #expect(s.meterIsOver(.unitBOutput, 0) && s.meterIsOver(.unitBDigitalOutput, 0))
+        #expect(s.outputMeterLevels.isEmpty && meterReads(b).last == .get(Transfer(0x30, 0, 1, [64])))
+    }
+
+    private struct Display: Equatable {
+        let levels, digital, peaks, digitalPeaks: [Double]
+        let overs, digitalOvers: Set<Int>
+        let reads: [ControlEvent]
+        let backoff: Double
+        let unavailable: Bool
+    }
+
+    @Test(arguments: [0, 1]) func partnerMatchesAlone(held: Int) async throws {
+        let other = 1 - held
+        let bus = PairBus(), solo = PairBus()
+        // Use infinite holds for the comparison. The singleton's hold clock
+        // is real uptime while the pair can advance through minutes of retries.
+        bus.holdBytes[other] = [2, 2]
+        solo.holdBytes[other] = [2, 2]
+        solo.listed = [other]
+        let s = await bus.start(), one = await solo.start()
+        s.selectedArea = .input; one.selectedArea = .input
+        func display(_ state: AppState, _ index: Int, _ fixture: PairBus) throws -> Display {
+            let session = try page(state, index).session
+            let poll = try #require(session.meterPoll)
+            return Display(levels: index == 0 ? state.inputMeterLevels : state.unitBInputMeterLevels,
+                digital: index == 0 ? state.digitalInputMeterLevels : state.unitBDigitalInputMeterLevels,
+                peaks: index == 0 ? state.inputPeakHold : state.unitBInputPeakHold,
+                digitalPeaks: index == 0 ? state.digitalInputPeakHold : state.unitBDigitalInputPeakHold,
+                overs: state.meterOvers[index == 0 ? .input : .unitBInput] ?? [],
+                digitalOvers: state.meterOvers[index == 0 ? .digitalInput : .unitBDigitalInput] ?? [],
+                reads: meterReads(fixture.units[other]), backoff: poll.secondsUntilEligible(now: fixture.time),
+                unavailable: session.metersUnavailable)
+        }
+        func compare() async throws {
+            bus.time += 0.1; solo.time = bus.time
+            try await tick(s, other); try await tick(one, 0)
+            let together = try display(s, other, bus), alone = try display(one, 0, solo)
+            #expect(together == alone)
+        }
+        bus.time = 3
+        for _ in 0..<2 { try await compare(); try await tick(s, held) }
+        let wait = bus.hold(held, 0x30)
+        defer { wait.release() }
+        let blocked = Task { try await tick(s, held) }
+        try await wait.wait()
+        try await tick(s, held)
+        #expect(meterReads(bus.units[held]).count == 3)
+        for _ in 0..<4 { try await compare() }
+        let stalled = try page(s, held)
+        await s.clearMeters(on: stalled.unit, session: stalled.session)?.value
+        wait.release(); try await blocked.value
+        #expect(!s.meterIsOver(held == 0 ? .input : .unitBInput, held))
+        bus.units[held].failRead = 0x30
+        let failed = try #require(stalled.session.meterPoll)
+        for delay in [10.0, 30.0, 60.0] {
+            for _ in 0..<3 { try await compare(); try await tick(s, held) }
+            #expect(stalled.session.metersUnavailable)
+            #expect(abs(failed.secondsUntilEligible(now: bus.time) - delay) < 0.001)
+            let count = meterReads(bus.units[held]).count
+            bus.time += delay - 0.5
+            try await compare(); try await tick(s, held)
+            #expect(meterReads(bus.units[held]).count == count)
+            bus.time += 0.5
+        }
+        let before = try display(s, other, bus)
+        bus.ready[held] = false
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        #expect(try display(s, other, bus) == before)
+        if held == 0 { s.clearMeters() }
+        #expect(try display(s, other, bus) == before)
+        bus.units[other].meterBytes = Data(count: 64)
+        solo.units[other].meterBytes = Data(count: 64)
+        try await compare()
+        bus.tokens[held] += 500; bus.ready[held] = true
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        try await compare()
+        #expect(try page(s, held).session.metersUnavailable == false)
+        bus.units[other].failRead = 0x30; solo.units[other].failRead = 0x30
+        for _ in 0..<4 { try await compare() }
+    }
+
+    @Test func remapSleepAndVisibility() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        let hold = bus.hold(1, 0x30)
+        defer { hold.release() }
+        let blocked = Task { try await tick(s, 1) }
+        try await hold.wait()
+        bus.ports.swapAt(0, 1)
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        #expect(s.meterHolds.isEmpty && s.meterOvers.isEmpty && s.meterUpdatedAt.isEmpty)
+        try await tick(s, 0)
+        #expect(meterReads(bus.units[1]).count == 3)
+        hold.release(); try await blocked.value
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        for _ in 0..<2 {
+            for i in 0...1 { try await tick(s, i) }
+            bus.time += 0.1
+        }
+        #expect(s.meterIsOver(.input, 1) && s.meterIsOver(.unitBInput, 0))
+        let writes = bus.hold(0, 0x13, write: true)
+        defer { writes.release() }
+        let b = try page(s, 1)
+        let clear = s.clearMeters(on: b.unit, session: b.session)
+        try await writes.wait()
+        bus.ports.swapAt(0, 1)
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        writes.release(); await clear?.value
+        #expect(bus.units[0].writes.filter { $0.op == 0x13 }.count == 1)
+        try await light(s, bus)
+        s.suspendTwoUnitReplay()
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty && s.meterOvers.isEmpty)
+        let reads = bus.units.map(meterReads)
+        for i in 0...1 { try await tick(s, i) }
+        #expect(bus.units.map(meterReads) == reads)
+        s.wakeTwoUnitReplay(); await s.wakeReconnectTask?.value; await bus.settle(s)
+        try await light(s, bus)
+        s.usbMeterWindowVisible = { false }
+        let snapshot = bus.units.map(meterReads)
+        for i in 0...1 { try await tick(s, i) }
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty && s.meterOvers.isEmpty)
+        s.usbMeterWindowVisible = { true }
+        s.selectedArea = .deviceSettings
+        for i in 0...1 { try await tick(s, i) }
+        #expect(bus.units.map(meterReads) == snapshot)
+        try await light(s, bus)
+        bus.listed = [1]
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        #expect(s.controlOnly?.token == 202 && s.controlOnlyPair == nil)
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty && s.meterOvers.isEmpty)
+        bus.listed = [1, 0]; bus.tokens[0] += 300
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        try await light(s, bus)
+        s.clearControlOnlyDiscoveryState()
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty && s.meterOvers.isEmpty)
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func diagnosticsKeepCapturedNumbers() async throws {
+        let bus = PairBus()
+        bus.ready[0] = false
+        bus.ids = [88112233, 88112244]
+        bus.tokens = [77992233, 77992244]
+        bus.units[1].refusalCount = 19
+        let s = await bus.start()
+        let waiting = try #require(s.controlOnlyDiagnostics)
+        #expect(waiting.contains("Symphony 1 · Mode: Pro Tools HD · opening"))
+        #expect(waiting.contains("Symphony 1 · Waiting") && waiting.contains("Symphony 2 · Cards:"))
+        #expect(waiting.contains("Symphony 2 · Refused helper requests: 19"))
+        bus.time = 30; bus.ready[0] = true
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        try await light(s, bus)
+        bus.time += 11
+        for i in 0...1 { try await tick(s, i) }
+        let report = try #require(s.controlOnlyDiagnostics)
+        #expect(report.contains("Symphony 1 · First ready: 30.000 s"))
+        for slot in ["Symphony 1 · ", "Symphony 2 · "] {
+            for field in ["Cards:", "0x51:", "0x28:", "Bank 1 unit reported", "HD headphone source re-write:",
+                          "Control-only meter reads:", "First ready:", "Refused helper requests:"] {
+                #expect(report.contains(slot + field))
+            }
+            #expect(s.usbMeterEvents.contains { $0.contains(slot + "Control-only meter reads") && $0.contains("completed=2") })
+        }
+        let captured = s.usbLaunchDiagnostics
+        let b = try page(s, 1)
+        let row = try #require(b.settings[.loopSync])
+        let hold = bus.hold(1, 0x53, write: true)
+        defer { hold.release() }
+        let action = b.edit(row, to: 0)
+        try await hold.wait()
+        bus.ports.swapAt(0, 1)
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        hold.release(); await action.value
+        let swapped = try #require(s.controlOnlyDiagnostics)
+        #expect(swapped.contains("Symphony 1 · Refused helper requests: 19"))
+        #expect(swapped.contains("Symphony 1 · Bank 1 unit reported at connect: Digital out"))
+        #expect(s.usbLaunchDiagnostics.contains("Symphony 2 · Use Loop Sync edit"))
+        for line in captured.split(separator: "\n") where line.contains("Symphony") {
+            #expect(s.usbLaunchDiagnostics.contains(line))
+        }
+        for line in swapped.split(separator: "\n") {
+            #expect(line.hasPrefix("System · ") || line.hasPrefix("Symphony 1 · ") || line.hasPrefix("Symphony 2 · "))
+        }
+        let all = waiting + report + swapped + s.usbLaunchDiagnostics + (s.controlOnlySummary ?? "")
+        for secret in ["88112233", "88112244", "77992233", "77992244", "1234", "5678",
+                       "Hardware ID", "token", "registryID", "serial"] {
+            #expect(!all.localizedCaseInsensitiveContains(secret))
+        }
+        #expect(s.controlOnlySummary?.contains("meter reads") == false)
+        bus.missing = true
+        await s.pollControlOnlyPresence()
+        #expect(s.controlOnlyDiagnostics?.contains("listing: cached") == true)
+    }
+
+    @Test func singletonReportAndAmbiguousBanks() async throws {
+        let bus = PairBus()
+        bus.listed = [0]
+        let s = await bus.start()
+        let legacy = PairBus()
+        legacy.listed = [0]
+        let comparison = legacy.state(enabled: false)
+        await comparison.completeLaunchDiscovery()
+        let report = try #require(s.controlOnlyDiagnostics)
+        #expect(report.contains("Hardware ID: 1234"))
+        #expect(report == comparison.controlOnlyDiagnostics)
+        bus.units[1].identity = bus.units[0].identity
+        bus.listed = [1, 0]
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        let b = try page(s, 1), row = try #require(b.settings[.bank(1)])
+        let to = try #require(row.choices.first { $0.0 != row.value }?.0)
+        await b.edit(row, to: to).value
+        #expect(b.session.unidentifiedBankEdits[1]?.byte == to)
+        #expect(s.controlOnlySession.unidentifiedBankEdits.isEmpty)
+        #expect(s.controlOnlyDiagnostics?.contains("Symphony 1 · Bank 1 last set in Maestro: no recorded edit") == true)
+    }
+
+    @Test func cardBanksRejectUSB() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        let old = try page(s, 1), poll = try #require(old.session.meterPoll)
+        let primary = SimulatedDevice.symphonyIO32ch()
+        s.device = primary
+        s.connectionMode = .simulated
+        s.transportType = .thunderbolt
+        s.applySecondUnitSimulation(SecondUnitInfo(slot1: .analogADDA16, slot2: .analogADDA16), identifier: primary.identifier)
+        try #require(s.unitBOnCard && s.controlOnlyPair == nil && s.secondControlOnlySession == nil)
+        s.inputMeterLevels = [-14]
+        s.unitBInputMeterLevels = [-6]
+        s.unitBDigitalOutputMeterLevels = [-5]
+        s.mixerMeterLevels = [-3]
+        s.updateMeterHolds(over: [.input: [0], .unitBInput: [0], .unitBDigitalOutput: [0], .mixer: [0]])
+        for bank: DisplayMeterBank in [.input, .unitBInput, .unitBDigitalOutput, .mixer] {
+            #expect(s.meterIsOver(bank, 0))
+        }
+        let holds = s.meterHolds, overs = s.meterOvers
+        let reads = meterReads(bus.units[1])
+        await poll.tick(s, session: old.session, unit: old.unit, area: .input)
+        poll.stop(s)
+        #expect(s.clearMeters(on: old.unit, session: old.session) == nil)
+        let status = bus.status(), set = try #require(status.eligiblePair)
+        let result = await s.reconcileControlOnlyPair(status, set: set, discovery: PairPeer(bus))
+        #expect(!result && s.unitBOnCard && s.controlOnlyPair == nil)
+        #expect(await s.connectControlOnlyIfPresent() == false)
+        #expect(s.meterHolds == holds && s.meterOvers == overs && s.unitBInputMeterLevels == [-6])
+        #expect(meterReads(bus.units[1]) == reads)
+        s.clearDisplayedMeterHolds()
+        #expect(s.meterHolds.isEmpty && s.meterOvers.isEmpty)
+        #expect(s.inputPeakHold == [-60] && s.unitBInputPeakHold == [-60])
+    }
+
+    @Test func simulatedPairRescanAndWake() async throws {
+        let args = ["--simulate-control-only", "hd", "--simulate-control-only-second", "standalone"]
+        let legacy = AppState(arguments: args)
+        await legacy.completeLaunchDiscovery()
+        #expect(!legacy.controlOnlyPairEnabled && legacy.controlOnlyReport?.version == 16 && legacy.secondControlOnlySession == nil)
+        #expect(throws: (any Error).self) { try ControlOnlySimulation.request(in: ["--simulate-control-only-pair"]) }
+        let bus = PairBus()
+        let s = AppState(arguments: args + ["--simulate-control-only-pair"], defaults: bus.units[0].defaults)
+        s.controlOnlyNow = { bus.time }
+        s.usbMeterWindowVisible = { true }
+        s.launchDiscoveryOperation = { Issue.record("Simulation used audio discovery"); return [] }
+        await s.completeLaunchDiscovery(); await bus.settle(s)
+        let a = try page(s, 0), b = try page(s, 1)
+        #expect(s.connectionMode == .simulated && s.controlOnlyPairEnabled && s.unitBDevice == nil)
+        #expect(s.controlOnlyReport?.version == 17 && s.controlOnlyReport?.controlOnlyPairActive == true)
+        #expect(a.session.cards != b.session.cards && a.session.connectBanks != b.session.connectBanks)
+        #expect(a.unit.identifier.mode == .proToolsHD && b.unit.identifier.mode == .standalone)
+        #expect(a.session.appliedRoutes.count == 4 && b.session.appliedRoutes.isEmpty)
+        #expect(s.controlOnlyDiagnostics?.contains("Symphony 2 · Headphone routes: stored in unit") == true)
+        #expect(b.settings[.headphone(1)] == nil && b.settings[.loopSync] == nil)
+        let first = try #require(a.unit.transport as? SimulatedControlOnlyTransport)
+        let second = try #require(b.unit.transport as? SimulatedControlOnlyTransport)
+        #expect(await first.headphoneRoutes.count == 4)
+        #expect(await second.headphoneRoutes.isEmpty)
+        let sources = SymphonyIORequestBuilder.getHeadphoneAssignments()
+        let hdSources = try await a.unit.read(sources)
+        let storedSources = try await b.unit.read(sources)
+        #expect(hdSources != storedSources)
+        s.selectedArea = .input
+        bus.time = 4
+        for _ in 0..<2 { try await tick(s, 0) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while s.unitBInputMeterLevels.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!s.unitBInputMeterLevels.isEmpty && s.unitBInputMeterLevels.first != s.inputMeterLevels.first)
+        await s.clearMeters(on: b.unit, session: b.session)?.value
+        #expect(await second.lastWrite?.request == 0x13)
+        #expect(await first.lastWrite?.request == 0x31)
+        await s.reconnectHardware(); await bus.settle(s)
+        #expect(s.controlOnly === a.unit && s.secondControlOnlySession?.secondaryConnection === b.unit)
+        s.suspendTwoUnitReplay()
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        s.wakeTwoUnitReplay(); await s.wakeReconnectTask?.value; await bus.settle(s)
+        #expect(!s.hardwareWritesSuspended && s.connectionMode == .simulated && s.lastLaunchDiscovered == nil)
+        #expect(!a.session.rows.isEmpty && !b.session.rows.isEmpty && s.unitBDevice == nil)
+        s.clearControlOnlyDiscoveryState()
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test(arguments: [0, 1]) func delayedSettingsAndSilentMeters(index: Int) async throws {
+        let bus = PairBus(), other = 1 - index
+        let stalled = bus.hold(index, 0xa1)
+        defer { stalled.release() }
+        let s = bus.state()
+        await s.completeLaunchDiscovery()
+        try await stalled.wait()
+        await s.controlOnlySession(for: other == 0 ? .a : .b)?.refreshTask?.value
+        let live = try page(s, other)
+        s.selectedArea = .input
+        bus.time = 30
+        let row = try #require(live.settings[.loopSync])
+        await live.edit(row, to: 0).value
+        #expect(bus.units[other].star == 0 && bus.units[index].star == 1)
+        stalled.release()
+        await bus.settle(s)
+        let quiet = try page(s, index)
+        bus.units[index].meterBytes = Data(count: 64)
+        for _ in 0..<2 { try await tick(s, index); bus.time += 0.1 }
+        let levels = index == 0 ? s.inputMeterLevels : s.unitBInputMeterLevels
+        #expect(!levels.isEmpty && levels.allSatisfy { $0 == -60 } && !quiet.session.metersUnavailable)
+        quiet.session.retryAt = 0
+        quiet.session.retryDelay = 0
+        let retries = quiet.session.retryCount
+        bus.units[index].failRead = 0xa1
+        for _ in 0..<4 {
+            bus.time += 16
+            await s.pollControlOnlyPresence(); await bus.settle(s)
+            try await tick(s, other)
+            #expect(quiet.session.retryDelay > 0 && !live.session.busy)
+        }
+        #expect(quiet.session.retryDelay == 15 && quiet.session.retryCount >= 4)
+        #expect(!meterReads(bus.units[other]).isEmpty)
+        #expect(quiet.session.retryCount == retries + 4)
+        #expect(s.controlOnlyDiagnostics?.contains("retry delay: 15 s") == true)
+    }
+
+    @Test func slotBackoffAndNoCardFallback() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        #expect(s.meterHolds[.unitBOutput] == nil && s.meterHolds[.output] == nil)
+        let old = try page(s, 1)
+        bus.units[1].failRead = 0x30
+        for _ in 0..<3 { try await tick(s, 1); bus.time += 0.1 }
+        let count = meterReads(bus.units[1]).count
+        #expect(old.session.metersUnavailable)
+        bus.ports.swapAt(0, 1)
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        #expect(s.controlOnlyMetersUnavailable)
+        try await tick(s, 0)
+        #expect(meterReads(bus.units[1]).count == count)
+        bus.units[1].failRead = nil
+        bus.time += 10
+        for _ in 0..<2 { try await tick(s, 0); bus.time += 0.1 }
+        #expect(!s.controlOnlyMetersUnavailable && s.meterIsOver(.input, 1))
+        bus.ready[1] = false
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        for _ in 0..<2 { try await tick(s, 1); bus.time += 0.1 }
+        #expect(s.controlOnly == nil && s.meterIsOver(.unitBInput, 0))
+        let before = s.unitBInputPeakHold, timestamps = s.meterUpdatedAt
+        s.clearMeters()
+        #expect(s.meterIsOver(.unitBInput, 0) && s.unitBInputPeakHold == before)
+        bus.ready[1] = true; bus.tokens[1] += 500
+        await s.pollControlOnlyPresence(); await bus.settle(s)
+        #expect(s.meterUpdatedAt[\.unitBInputMeterLevels] == timestamps[\.unitBInputMeterLevels])
+        #expect(s.meterIsOver(.unitBInput, 0) && s.unitBInputPeakHold == before)
+        #expect(s.clearMeters(on: old.unit, session: old.session) == nil)
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test func rescanDropsOldSample() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        let before = s.unitBInputMeterLevels
+        let hold = bus.hold(1, 0x30)
+        defer { hold.release() }
+        bus.units[1].meterBytes = Data(repeating: 0x3f, count: 64)
+        let read = Task { try await tick(s, 1) }
+        try await hold.wait()
+        await s.reconnectHardware(); await bus.settle(s)
+        hold.release(); try await read.value
+        #expect(s.unitBInputMeterLevels == before)
+        try await tick(s, 1)
+        #expect(s.unitBInputMeterLevels != before)
+    }
+}
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test(arguments: [0, 1]) func metersUnsupportedOnOneUnit(index: Int) async throws {
+        let bus = PairBus()
+        bus.meters[index] = false
+        let s = await bus.start()
+        let p = try page(s, index)
+        #expect(p.session.meterPoll == nil)
+        #expect(s.clearMeters(on: p.unit, session: p.session) == nil)
+        s.selectedArea = .input
+        bus.time = 4
+        for _ in 0..<2 { try await tick(s, 1 - index) }
+        #expect(meterReads(bus.units[index]).isEmpty && meterReads(bus.units[1 - index]).count == 2)
+        #expect(s.meterIsOver(index == 0 ? .unitBInput : .input, 1 - index))
+    }
+
+    @Test func unassignedPeerCannotBorrowASlot() async throws {
+        let bus = PairBus(), s = await bus.start()
+        try await light(s, bus)
+        let p = try page(s, 1)
+        let stale = ControlOnlySession()
+        stale.assignSecondary(p.unit)
+        stale.cards = p.session.cards
+        let poll = ControlOnlyMeterPoll(attachedAt: 0)
+        stale.meterPoll = poll
+        let before = bus.units[1].events
+        await poll.tick(s, session: stale, unit: p.unit, area: .input)
+        await s.clearMeters(on: p.unit, session: stale)?.value
+        #expect(bus.units[1].events == before && s.meterIsOver(.unitBInput, 1))
+        #expect(s.clearMeters(on: p.unit, session: s.controlOnlySession) == nil)
+        #expect(s.meterIsOver(.input, 0))
     }
 }

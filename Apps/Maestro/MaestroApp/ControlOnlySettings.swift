@@ -91,6 +91,7 @@ struct ControlOnlyEdit {
         try Task.checkCancellation()
         guard current() else { throw DeviceConnectionError.notConnected }
         let paired = state.controlOnlyPair != nil
+        let prefix = state.controlPrefix(session)
         let writes = Task { @MainActor [enabled] in
             defer { state.finishControlOnlyFormatWrites(on: unit, session: session) }
             var unmuting = false
@@ -109,7 +110,7 @@ struct ControlOnlyEdit {
                         try await write(SymphonyIOPropertyMapper.buildWriteRequest(
                             for: ControlOnlySpeakerSwitch.mute.address, value: .bool(true)))
                     } catch {
-                        state.noteUSBEvent("Symphony choice: could not confirm mute after a failed format change")
+                        state.noteUSBEvent(prefix + "Symphony choice: could not confirm mute after a failed format change")
                     }
                 }
                 throw error
@@ -225,6 +226,10 @@ extension AppState {
     private func meterSourceKey(bank: Int, unit: ControlOnlyConnection, session: ControlOnlySession) -> String? {
         guard let report = session.report, report.token == unit.token,
               let identity = report.controlOnlyIdentity, identity != 0 else { return nil }
+        // A shared identity in the same mode cannot identify whose history this is.
+        if controlOnlyPair != nil, controlOnlyUnits.contains(where: {
+            $0.registryID != unit.registryID && $0.mode == unit.identifier.mode && $0.session?.identity == identity
+        }) { return nil }
         let mode = unit.identifier.mode == .proToolsHD ? "proToolsHD" : "standalone"
         let scope = controlOnlySimulation == nil ? "" : "sim."
         return "controlOnlyMeterSource.v1.\(scope)\(String(identity, radix: 16)).\(mode).\(bank)"
@@ -524,7 +529,7 @@ extension AppState {
         if session.connectBanks == nil {
             session.connectBanks = bankBytes ?? []
             let bytes = bankBytes?.map { String(format: "%02X", $0) }.joined(separator: " ") ?? "not read"
-            noteUSBEvent("Control-only connect 0xDE bank bytes: " + bytes)
+            noteUSBEvent(controlPrefix(session) + "Control-only connect 0xDE bank bytes: " + bytes)
         }
         if !meterBanks.isEmpty {
             let choices: Choices = SymphonyIOFrontPanelMeterSource.allCases.compactMap { source in
@@ -567,6 +572,7 @@ extension AppState {
         }
         guard current() else { return }
         if missing || rows.isEmpty {
+            if controlOnlyPair != nil { session.retryCount += 1 }
             session.retryDelay = min(15, max(2, 2 * session.retryDelay))
             session.retryAt = controlOnlyNow() + Double(session.retryDelay)
         } else {
@@ -661,6 +667,7 @@ extension AppState {
                 && (session.generation(in: self) == generation || (session.requiresValidation && finishing))
                 && wakeValidationGeneration == wake && !hardwareWritesSuspended
         }
+        let prefix = controlPrefix(session)
         var acknowledged = false
         do {
             let edit = ControlOnlyEdit(session: session, unit: unit, current: current) { route in
@@ -678,11 +685,15 @@ extension AppState {
             // crosspoint failed. Leave the user a way to finish the operation.
             if current(), row.retryOnFailure { session.failedEdits[row.id] = value }
         }
+        if !prefix.isEmpty {
+            session.editCount += 1
+            noteUSBEvent(prefix + "\(row.id) edit \(acknowledged ? "acknowledged" : "unconfirmed")")
+        }
         guard current() else { return }
         await refreshControlOnlySettings(unit, session: session, recallAtConnect: false)
         if current(), case let .bank(bank) = row.key {
             let readback = session.latestBanks?[bank - 1]
-            noteUSBEvent("Meter bank \(bank) edit: wrote \(value) (\(acknowledged ? "acknowledged" : "unconfirmed")), read-back \(readback.map(String.init) ?? "not read")")
+            noteUSBEvent(prefix + "Meter bank \(bank) edit: wrote \(value) (\(acknowledged ? "acknowledged" : "unconfirmed")), read-back \(readback.map(String.init) ?? "not read")")
         }
     }
 
@@ -732,6 +743,7 @@ extension AppState {
     /// What the Copy buttons give for a control-only unit: what it is, not
     /// the helper and register detail that Diagnostics records.
     var controlOnlySummary: String? {
+        if let pair = controlOnlyPair { return pairReport(pair, detailed: false) }
         if controlOnlyUnits.count >= 2,
            controlOnlyPending != nil || controlOnlyWaiting?.shown == true {
             let selected = controlOnlyPending?.unit.registryID ?? controlOnlyWaiting?.selected
@@ -760,6 +772,7 @@ extension AppState {
     }
 
     var controlOnlyDiagnostics: String? {
+        if let pair = controlOnlyPair { return pairReport(pair, detailed: true) }
         if controlOnlyUnits.count >= 2,
            (controlOnlyPending != nil || controlOnlyWaiting?.shown == true),
            let summary = controlOnlySummary {
@@ -769,34 +782,73 @@ extension AppState {
               let summary = controlOnlySummary else { return nil }
         var lines = [summary]
         lines.append("Helper version: \(report.version); token: \(report.token == 0 ? "zero" : "non-zero")")
-        let bytes = controlOnlyClock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
+        lines += controlDetails(unit, session: controlOnlySession)
+        lines.append("Refused helper requests since launch: \(report.controlOnlyRefusedRequests)")
+        lines += report.refusals.keys.sorted().map { "\($0): \(report.refusals[$0] ?? 0)" }
+        return lines.joined(separator: "\n")
+    }
+
+    private func controlDetails(_ unit: ControlOnlyConnection, session: ControlOnlySession) -> [String] {
+        var lines: [String] = []
+        let bytes = session.clock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
         lines.append("0x51: \(bytes ?? "not read")")
         if unit.identifier.mode == .proToolsHD {
-            let packet = controlOnlyClock?.updates.map { "source \($0.clockSource), external lock \($0.externalClockLocked ? 1 : 0), measured \($0.measuredSampleRate) Hz" }
+            let packet = session.clock?.updates.map { "source \($0.clockSource), external lock \($0.externalClockLocked ? 1 : 0), measured \($0.measuredSampleRate) Hz" }
             lines.append("0x28: \(packet ?? "not read")")
             if unit.supportsHeadphonesAndInserts {
-                let confirmed = controlOnlyConnectRoutes.values.filter { $0 }.count
+                let confirmed = session.connectRoutes.values.filter { $0 }.count
                 lines.append("HD headphone source re-write: \(confirmed) of 4 destinations confirmed")
-                for destination in controlOnlyConnectRoutes.keys.sorted() where controlOnlyConnectRoutes[destination] == false {
+                for destination in session.connectRoutes.keys.sorted() where session.connectRoutes[destination] == false {
                     lines.append("HD headphone source re-write: failed destination \(destination)")
                 }
             } else { lines.append("HD headphone source re-write: helper does not support it") }
         }
         func describe(_ byte: UInt8) -> String { "\(Self.bankLabel(byte)) (raw \(byte))" }
         for bank in 1...2 {
-            let key = meterSourceKey(bank: bank, unit: unit, session: controlOnlySession)
-            let pending = controlOnlyUnidentifiedBankEdits[bank]
+            let key = meterSourceKey(bank: bank, unit: unit, session: session)
+            let pending = session.unidentifiedBankEdits[bank]
             let byte = pending?.byte ?? key.flatMap { stateDefaults.object(forKey: $0) as? Int }.flatMap(UInt8.init(exactly:))
             let date = pending?.date ?? key.flatMap { stateDefaults.object(forKey: $0 + ".date") as? Date }
             let saved = byte.map { describe($0) + " at " + (date?.formatted() ?? "unknown time") }
             lines.append("Bank \(bank) last set in Maestro: \(saved ?? "no recorded edit")")
-            let reported = controlOnlyConnectBanks.flatMap { $0.indices.contains(bank - 1) ? $0[bank - 1] : nil }
+            let reported = session.connectBanks.flatMap { $0.indices.contains(bank - 1) ? $0[bank - 1] : nil }
             lines.append("Bank \(bank) unit reported at connect: \(reported.map(describe) ?? "not read")")
         }
-        if let hz = controlOnlyMeasuredRate { lines.append("Measured rate: \(hz) Hz") }
-        lines += controlOnlyRows.map { "\($0.id): \($0.displayed)" }
-        lines.append("Refused helper requests since launch: \(report.controlOnlyRefusedRequests)")
-        lines += report.refusals.keys.sorted().map { "\($0): \(report.refusals[$0] ?? 0)" }
+        if let hz = session.clock?.measuredRate { lines.append("Measured rate: \(hz) Hz") }
+        lines += session.rows.map { "\($0.id): \($0.displayed)" }
+        return lines
+    }
+
+    private func pairReport(_ pair: ControlOnlyPair, detailed: Bool) -> String {
+        var lines: [String] = []
+        if detailed {
+            lines.append("System · Helper version: \(pair.version), listing: \(pair.missed ? "cached" : "current"), total refusals: \(pair.refusals)")
+        }
+        for (index, row) in controlOnlyUnits.prefix(2).enumerated() {
+            let slot: DeviceUnit = index == 0 ? .a : .b
+            let prefix = controlMeterPrefix(slot)
+            let state = row.session?.state.rawValue ?? "listed"
+            let selected = selectedUnit == slot ? " (selected)" : ""
+            lines.append(prefix + "Mode: \(row.mode.modeDescription) · \(state)\(selected)")
+            guard detailed else { continue }
+            lines.append(prefix + String(format: "USB product ID: 0x%02X", row.productID)
+                         + " · attachment \(row.session?.attachment ?? 0)")
+            lines.append(prefix + "Firmware: \(row.session?.firmware ?? "unavailable")")
+            lines.append(prefix + "Refused helper requests: \(row.session?.refusedRequests ?? 0)")
+            guard let session = controlOnlySession(for: slot), let unit = session.connection(in: self),
+                  unit.token == row.session?.sessionToken else {
+                lines.append(prefix + "Waiting for a response. Cards, clock, banks, headphone routes and meters unavailable.")
+                continue
+            }
+            let cards = session.cards
+            lines.append(prefix + "Cards: \(cards.0?.productName ?? "unavailable") / \(cards.1?.productName ?? "unavailable")")
+            let delay = session.firstReadyDelay.map { String(format: "%.3f s", $0) } ?? "unavailable"
+            lines.append(prefix + "First ready: \(delay), retries: \(session.retryCount), retry delay: \(session.retryDelay) s, edits: \(session.editCount)")
+            lines += controlDetails(unit, session: session).map { prefix + $0 }
+            if unit.identifier.mode == .standalone { lines.append(prefix + "Headphone routes: stored in unit") }
+            let stats = session.meterPoll?.summary ?? "unsupported"
+            lines.append(prefix + "Control-only meter reads: \(stats), unavailable=\(session.metersUnavailable)")
+        }
         return lines.joined(separator: "\n")
     }
 }
