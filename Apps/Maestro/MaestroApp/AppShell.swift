@@ -163,7 +163,7 @@ struct ContentView: View {
             .background(RackPalette.page)
             .modifier(DiagnosticsAlerts())
             .toolbar {
-                if !appState.isControlOnlyUnit || (appState.controlOnlyPending == nil && appState.controlOnly?.supportsMonitor == true) {
+                if appState.showsMonitorToolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
                         MonitorToolbarView()
                     }
@@ -539,7 +539,7 @@ struct SidebarView: View {
             // Device info header — non-selectable
             Section {
                 VStack(alignment: .leading, spacing: 4) {
-                    if appState.device != nil {
+                    if appState.device != nil || appState.controlOnlyPair != nil {
                         HStack {
                             Image(systemName: "hifispeaker")
                                 .foregroundStyle(.secondary)
@@ -553,7 +553,8 @@ struct SidebarView: View {
                                         transportPresent: appState.transportPresent,
                                         cardName: appState.connectionShortName,
                                         isSimulatingCards: appState.cardSimulation != nil,
-                                        connecting: !appState.launchRevealed || appState.controlOnlyPending != nil)
+                                        connecting: !appState.launchRevealed || appState.controlOnlyPending != nil
+                                            || (appState.controlOnlyPair != nil && appState.connectionMode == .disconnected))
                         if let line = appState.controlOnlyStatusLine {
                             Text(line).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -757,7 +758,14 @@ struct DetailView: View {
         VStack(spacing: 0) {
             if let suspendedNote { HardwareSuspendedBar(note: suspendedNote) }
             Group {
-                if isPerUnit && appState.unitPickerVisible {
+                if appState.controlOnlyPair != nil {
+                    VStack(spacing: 0) {
+                        if Self.destination(for: area, state: appState) == .deviceSettings {
+                            ControlOnlyUnitPickerBar()
+                        }
+                        page
+                    }
+                } else if isPerUnit && appState.unitPickerVisible {
                     VStack(spacing: 0) {
                         UnitPickerBar()
                         page.id(appState.activeUnit)
@@ -843,7 +851,7 @@ enum SidebarFocus {
                   let window = event.window, window === mainWindow, window.attachedSheet == nil,
                   !(window.firstResponder is NSText), !(window.firstResponder is NSTextField)
             else { return event }
-            let pages = NavigationArea.allCases
+            let pages = appState.controlOnlyPair == nil ? NavigationArea.allCases : NavigationArea.visible(forControlOnly: true)
             guard let i = pages.firstIndex(of: appState.selectedArea) else { return event }
             let next = i + (event.keyCode == 125 ? 1 : -1)
             guard pages.indices.contains(next) else { return nil }

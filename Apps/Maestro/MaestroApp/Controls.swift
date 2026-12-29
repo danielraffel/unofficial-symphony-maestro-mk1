@@ -23,6 +23,11 @@ struct AnalogStripHeightKey: PreferenceKey {
 @MainActor enum DrawnControls {
     enum Control { case menu([(String, () -> Void)]), toggle(() -> Void), level(Binding<Double>) }
     static var record: ((_ help: String, Control) -> Void)?
+    static var readout: ((TrimStripID, LevelReadoutEntry<Int>) -> Void)?
+    static var frame: ((String, CGRect) -> Void)?
+    static var settings: ((ControlOnlyPage) -> Void)?
+    static var waiting: ((DeviceUnit, String) -> Void)?
+    static var tab: ((@escaping (Bool) -> Void) -> Void)?
 }
 #endif
 
@@ -498,6 +503,9 @@ struct RotaryKnobView: View {
     static let arcCap: CGLineCap = .butt
 
     var body: some View {
+        #if DEBUG
+        let _ = DrawnControls.record?("Knob " + label, .level($value))
+        #endif
         VStack(alignment: leadingLabel ? .leading : .center, spacing: 2) {
             if !(omitsEmptyLabel && label.isEmpty) {
             Text(label)
@@ -1266,6 +1274,9 @@ private struct MeterOverLight: View {
 
     var body: some View {
         let lit = isOver()
+        #if DEBUG
+        let _ = DrawnControls.record?("Over", .toggle(onClear))
+        #endif
         Button(action: onClear) {
             RoundedRectangle(cornerRadius: 1)
                 .fill(lit ? MeterColors.lit(0) : MeterColors.unlit(0, zones: showZoneColoring))
@@ -1435,7 +1446,13 @@ struct EditableLevelReadout<ID: Hashable>: View {
     }
 
     private var field: some View {
-        TextField("", text: $editText)
+        let move = { (forward: Bool) in
+            finishEditing(commit: true, movingTo: entry.neighbour(entry.id, forward))
+        }
+        #if DEBUG
+        let _ = DrawnControls.tab?(move)
+        #endif
+        return TextField("", text: $editText)
             .plainValueEntry()
             .font(ReadoutType.value)
             .multilineTextAlignment(.center)
@@ -1446,7 +1463,7 @@ struct EditableLevelReadout<ID: Hashable>: View {
             // Tab arrives as "\t"; Shift-Tab as the back-tab character.
             .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")]) { press in
                 let forward = press.key == .tab && !press.modifiers.contains(.shift)
-                finishEditing(commit: true, movingTo: entry.neighbour(entry.id, forward))
+                move(forward)
                 return .handled
             }
             .onAppear {

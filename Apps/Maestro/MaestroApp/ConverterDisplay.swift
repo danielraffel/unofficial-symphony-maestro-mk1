@@ -95,6 +95,9 @@ extension AppState {
     /// order: Symphony I/Os and the converters behind one, or converters alone.
     /// Empty with fewer than two, where there is nothing to choose between.
     func foldableUnits(input: Bool) -> [FoldableUnit] {
+        if controlOnlyPair != nil {
+            return [DeviceUnit.a, .b].map { FoldableUnit(id: Self.foldID($0), title: $0.symphonyTitle) }
+        }
         guard !isControlOnlyUnit else { return [] }
         let all: [FoldableUnit]
         if let system = unitCardLayout.converterLayout {
@@ -118,7 +121,7 @@ extension AppState {
 
     /// Whether the units on the page are one above the other, and the switch.
     func unitsAreStacked(input: Bool) -> Bool {
-        showsUnitRack(input: input) ? converterDisplay.unitsAreStacked(symphonies: shownSymphonyUnits.count)
+        showsUnitRack(input: input) ? converterDisplay.unitsAreStacked(symphonies: controlOnlyPair == nil ? shownSymphonyUnits.count : 2)
             : converterDisplay.isStacked
     }
     func stackUnits(_ stacked: Bool, input: Bool) {

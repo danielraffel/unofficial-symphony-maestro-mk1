@@ -56,6 +56,8 @@ struct ControlOnlyUnitPickerBar: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .maestroHelp("Choose which Symphony I/O to control. Each unit keeps its settings and headphone sources.")
+        .maestroHelp(appState.controlOnlyPair != nil
+            ? "Choose a Symphony for Device Settings. The toolbar controls Symphony 1."
+            : "Choose which Symphony I/O to control. Each unit keeps its settings and headphone sources.")
     }
 }

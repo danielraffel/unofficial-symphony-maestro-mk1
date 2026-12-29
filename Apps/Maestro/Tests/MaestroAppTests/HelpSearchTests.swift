@@ -18,6 +18,28 @@ struct HelpSearchTests {
         #expect(titles("after a Mac restart").contains("Symphony is powered on and connected, but Maestro can't see it."))
     }
 
+    @Test func bothUSBUnitsInHelpAndManual() throws {
+        let question = "What does Maestro control in Pro Tools HD mode?"
+        let help = all.flatMap(\.items).flatMap(\.blocks).map(\.markdown).joined(separator: "\n")
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let manual = try String(contentsOf: root.appendingPathComponent("docs/UserManual.md"), encoding: .utf8)
+        for term in ["Symphony 1", "Symphony 2", "Stacked", "Side by Side", "Reset Trims", "⌘K", "DigiLink", "Standalone", "Rescan"] {
+            #expect(titles(term).contains(question))
+        }
+        for text in [help, manual] {
+            for phrase in ["both units and their modes", "picker above every page, part of an older version is still running", "three seconds after a unit connects",
+                           "⌘K clear Symphony 1", "We haven’t checked two units together on real hardware yet."] {
+                #expect(text.contains(phrase))
+            }
+            for old in ["picker appears above Input", "three seconds after you switch", "choose which one to control with"] {
+                #expect(!text.contains(old))
+            }
+        }
+        #expect(manual.contains("Verified with one Symphony I/O"))
+        #expect(manual.contains("saved headphone sources from that unit"))
+    }
+
     @Test("An empty or blank query keeps every section and question")
     func emptyQuery() {
         for query in ["", "   ", "\n\t"] {

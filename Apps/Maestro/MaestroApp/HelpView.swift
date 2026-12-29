@@ -71,7 +71,8 @@ struct HelpView: View {
             hasTrims: !appState.isControlOnlyUnit && !appState.converterRoutingSurface,
             foldsUnits: pages.contains { !appState.foldableUnits(input: $0).isEmpty },
             unitNoun: pages.contains { appState.showsUnitRack(input: $0) } ? "unit" : "converter",
-            hasMeters: !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true)
+            hasMeters: !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true,
+            usbPair: appState.controlOnlyPair != nil)
     }
 
     /// Drives the uninstall Copy button's checkmark. Same confirmation the About box gives.
@@ -353,6 +354,7 @@ struct HelpShortcuts {
     /// "converter" when there are only converters.
     var unitNoun = "converter"
     var hasMeters = true
+    var usbPair = false
 
     var blocks: [HelpBlock] {
         var list: [HelpBlock] = [
@@ -370,7 +372,7 @@ struct HelpShortcuts {
             list.append(.bullet("⌥⌘0", "folds or unfolds all of them."))
             list.append(.bullet("⌥⌘L", "switches the \(unitNoun)s between Side by Side and Stacked."))
         }
-        if hasMeters { list.append(.bullet("⌘K", "clears the meters' peaks and Over lights.")) }
+        if hasMeters { list.append(.bullet("⌘K", usbPair ? "clears peaks and Over lights on Symphony 1." : "clears the meters' peaks and Over lights.")) }
         list.append(.bullet("⌘R", "looks for the Symphony again (Rescan)."))
         if !isControlOnly { list.append(.bullet("⌘S and ⌘O", "save your setup and open a preset.")) }
         list.append(.bullet("⌘,", "opens App Settings."))
@@ -736,11 +738,15 @@ extension HelpSection {
                 .bullet("Standalone", "for use as a standalone converter, with parameter control over USB."),
             ]),
             HelpItem(title: "What does Maestro control in Pro Tools HD mode?", blocks: [
-                .text("Maestro was tested on an HD Native system. Audio travels over DigiLink to the Avid card. Pro Tools sets the clock, sample rate and routing. Connect USB to adjust calibration on the Input and Output channel strips. With a Mic Pre in slot 2, use Input to choose an insert and switch its return on or off."),
+                .text("Maestro was tested on an HD Native system with one Symphony I/O. Audio travels over DigiLink to the Avid card. Pro Tools sets the clock, sample rate and routing. Connect USB to adjust calibration on the Input and Output channel strips. With a Mic Pre in slot 2, use Input to choose an insert and switch its return on or off."),
                 .text("On Output, choose the source for each headphone. To use outputs 1–2 at line level, turn your external monitor controller down first, then choose Line under Main Output. Changing the Main Output format turns off Mute, Dim and Sum to Mono, as Apogee’s software did. In HD and Standalone modes, use the toolbar, Output page or front panel to adjust speaker and headphone levels and mutes. The status row shows the measured sample rate and has Clear Meters. Output also has Dim and Sum to Mono. The Input and Output meters show signal and overs."),
                 .text("Device Settings has front-panel metering, optical format and the HD Loop Sync switch. In HD and Standalone modes the Symphony stores the meter bank sources itself. You can disconnect USB after setting up the unit. In Standalone mode the front panel sets clock and sample rate, and the unit keeps its routing, including headphone sources."),
-                .text("If two Symphony I/Os are connected by USB in Pro Tools HD or Standalone mode, a **Symphony 1 / Symphony 2** picker appears above Input, Output and Device Settings. Pick the unit you want to control: every change goes to that unit only, and the other keeps its settings. The meters are blank for about three seconds after you switch. If a unit does not answer, you can pick the other one. This has not been checked with two real units yet."),
-                .text("The picker does not choose which unit plays. In Pro Tools HD mode the audio of both units goes through the Avid card, not USB. The numbers follow the USB connections, so moving a cable can swap them. To see which unit you picked, change its front-panel metering in Device Settings and look at which front panel changes."),
+                .text("Connect each Symphony I/O by USB. Both can be in Pro Tools HD mode, both in Standalone, or one in each. **Input** and **Output** show both units and their modes. In HD mode, each unit carries audio over DigiLink to the Avid card."),
+                .text("Choose **Stacked** for a row per unit or **Side by Side** for one long row. Click a triangle to fold a unit down to small meters. Each section controls only the unit in its title. **Show Trims** reveals both sets of trims. For **Reset Trims**, choose a unit by name."),
+                .text("The toolbar adjusts speaker and headphone levels and mutes on **Symphony 1**. The status row shows its clock and rate. **Clear Meters** and ⌘K clear Symphony 1. Click an Over light in either section to clear that unit’s meters. Use **Output** for Symphony 2’s speakers and headphones."),
+                .text("In **Device Settings**, choose **Symphony 1** or **Symphony 2**. This doesn’t change which unit plays. Moving USB cables can swap the numbers. To find Symphony 1, select it, change a front-panel meter bank, see which display changes and restore the old setting."),
+                .text("Meters can stay blank for about three seconds after a unit connects. Switching in Device Settings doesn’t restart that delay. If one unit takes longer, use the other. Check power, mode and USB on the missing unit, then choose **Rescan** (⌘R). If you disconnect one unit, the other stays on screen."),
+                .text("If Maestro shows a **Symphony 1 / Symphony 2** picker above every page, part of an older version is still running. You can control one unit at a time with it. To see both, restart the Mac or install Maestro again. We haven’t checked two units together on real hardware yet."),
                 .text("There are no Routing or Mixer pages, presets or volume keys in this mode, and the Mac has no Symphony audio device: Pro Tools owns the audio, and each I/O module appears there as an Avid HD I/O. Maestro shows the settings the Symphony itself reports. Switch the mode back to USB or Symphony on the front panel and Maestro returns to its normal pages."),
                 .text("When you change Pro Tools' Playback Engine (for example from the Mac's speakers to HD Native), Pro Tools asks to be quit and reopened. That is Pro Tools' own behaviour, not Maestro's; Maestro's pages stay as they are while Pro Tools switches."),
                 .text("Outputs 1–2 are quieter than the others until you choose Line, because by default they are a volume-controlled speaker output. A Symphony I/O cannot be connected to a Symphony 64 card and a Pro Tools HD card at the same time. Which Avid cards, Pro Tools versions and cables work is described in Apogee's articles:"),
@@ -761,7 +767,7 @@ extension HelpSection {
             // driver's Source menu names.
             HelpItem(title: "Can I connect more than one Symphony I/O?",
                      blocks: (PortSelection.helpText + SecondUnitHelp.lines).map { .text($0) } + [
-                         .text("**Pro Tools HD and Standalone modes.** Connect both units by USB and choose which one to control with the **Symphony 1 / Symphony 2** picker. See **What does Maestro control in Pro Tools HD mode?** under Audio Interface Modes."),
+                         .text("**Pro Tools HD and Standalone modes.** Connect both units by USB. Input and Output show both. Choose a unit in Device Settings. See **What does Maestro control in Pro Tools HD mode?** under Audio Interface Modes."),
                      ]),
             HelpItem(title: "Does Maestro work with AD-16X, DA-16X or Rosetta converters?", blocks: [
                 .text("Yes. These older Apogee converters connect to a ThunderBridge or Symphony 64 card with the same PC-32 cable. Maestro supports them as Apogee's software did."),

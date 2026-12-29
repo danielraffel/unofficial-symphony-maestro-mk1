@@ -14,6 +14,7 @@ extension AppState {
     /// The page shows them together (`UnitRackPage`) when there are two or
     /// more; one Symphony I/O, or converters alone, keep their own page.
     func rackSections(input: Bool) -> [RackSection] {
+        if controlOnlyPair != nil { return [.symphony(.a), .symphony(.b)] }
         guard !isControlOnlyUnit, !converterRoutingSurface else { return [] }
         let symphonies = shownSymphonyUnits.map(RackSection.symphony)
         guard let section = port2ConverterSection else { return symphonies }
@@ -128,6 +129,7 @@ struct UnitRackPage: View {
     let input: Bool
 
     @State private var stripHeight: CGFloat = 0
+    @State private var showUSBTrims = false
     @State private var reset: RackReset?
     @State private var errors: [DeviceUnit: String] = [:]
     @State private var loads = SerialLoads()
@@ -149,9 +151,13 @@ struct UnitRackPage: View {
 
     var body: some View {
         let sections = appState.rackSections(input: input)
-        let units = appState.shownSymphonyUnits
+        let units = appState.controlOnlyPair == nil ? appState.shownSymphonyUnits : [.a, .b]
         VStack(spacing: 0) {
-            toolbar(units)
+            if appState.controlOnlyPair != nil {
+                ControlOnlyRackToolbar(state: appState, area: area, showTrims: $showUSBTrims)
+            } else {
+                toolbar(units)
+            }
             ViewportReader {
                 ScrollViewReader { scrollProxy in
                     scroller(sections, units, scrollProxy)
@@ -252,7 +258,18 @@ struct UnitRackPage: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
         return ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
-            rack { rows(sections, units, isStacked, scrollProxy) }
+            rack {
+                if appState.controlOnlyPair != nil {
+                    let ids = appState.foldableUnits(input: input).map(\.id)
+                    ForEach(units, id: \.self) { slot in
+                        ControlOnlyRackSection(state: appState, slot: slot, area: area, showTrims: showUSBTrims,
+                                               ids: ids, stacked: isStacked, stripHeight: stripHeight,
+                                               scrollTo: { scrollProxy.scrollTo($0) })
+                    }
+                } else {
+                    rows(sections, units, isStacked, scrollProxy)
+                }
+            }
                 .fixedSize(horizontal: false, vertical: true)
                 .channelRack(isStacked: isStacked)
                 .frame(maxHeight: .infinity, alignment: .top)

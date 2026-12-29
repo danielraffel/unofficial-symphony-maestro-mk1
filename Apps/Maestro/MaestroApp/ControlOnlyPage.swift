@@ -52,6 +52,25 @@ struct ControlOnlyPage {
     let state: AppState
     let session: ControlOnlySession
     let unit: ControlOnlyConnection
+    let slot: DeviceUnit
+    private let generation: UUID
+
+    var isCurrent: Bool {
+        session.connection(in: state) === unit && generation == session.generation(in: state)
+    }
+
+    var clearAction: () -> Void {
+        {
+            guard isCurrent else { return }
+            state.clearMeters(on: unit, session: session)
+        }
+    }
+
+    func resetTrims(_ area: NavigationArea) async {
+        guard isCurrent else { return }
+        await state.resetControlOnlyTrims(area, on: unit, session: session)
+    }
+
     let layout: CardLayout?
     let settings: [ControlOnlyKey: ControlOnlySetting]
 
@@ -62,6 +81,8 @@ struct ControlOnlyPage {
     init?(_ state: AppState, session: ControlOnlySession) {
         guard state.controlOnlyPending == nil, session.isActive(in: state),
               let unit = session.connection(in: state) else { return nil }
+        slot = session === state.controlOnlySession ? .a : .b
+        generation = session.generation(in: state)
         self.session = session
         self.state = state
         self.unit = unit
@@ -156,7 +177,6 @@ struct ControlOnlyRack: View {
     /// Measured height of an analog strip, so the digital meters match it as on the normal pages.
     @State private var analogStripHeight: CGFloat = 0
     @State private var confirmReset = false
-    @State private var windowVisible = false
     @State private var editing: Int?
     @FocusState private var focus: Int?
 
@@ -185,7 +205,8 @@ struct ControlOnlyRack: View {
                         // As Input/Output: strips and dividers are as tall as the
                         // strips' content; the rack fills the page so the scroll
                         // bar sits flush at the bottom.
-                        rack(strips, height: StripRackSizing.height(in: viewport.size.height))
+                        ControlOnlyColumns(page: page, area: area, strips: strips, showTrims: showTrims,
+                                           analogStripHeight: analogStripHeight, editing: $editing, focus: $focus)
                             .fixedSize(horizontal: false, vertical: true)
                             .channelRack()
                             .frame(maxHeight: .infinity, alignment: .top)
@@ -195,78 +216,75 @@ struct ControlOnlyRack: View {
                             .padding(.vertical, 8)
                     }
                     .defaultScrollAnchor(.topLeading, for: .alignment)
-                    .onChange(of: editing) { _, id in if let id { proxy.scrollTo(id) } }
+                    .onChange(of: editing) { _, id in if let id { proxy.scrollTo(TrimStripID(strip: id, unit: page.slot)) } }
                 }
             }
         }
-        .onAppear { windowVisible = page.state.usbMeterWindowVisible() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)
-            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification))) { _ in
-            windowVisible = page.state.usbMeterWindowVisible()
-        }
-        .task(id: windowVisible && !page.state.hardwareWritesSuspended ? area : nil) {
-            guard windowVisible, !page.state.hardwareWritesSuspended, let poll = page.session.meterPoll else { return }
-            defer {
-                if page.session.meterPoll === poll {
-                    poll.stop(page.state, area: area)
-                }
-            }
-            let clock = ContinuousClock()
-            while !Task.isCancelled, page.session.connection(in: page.state) === page.unit {
-                let next = clock.now + ControlOnlyMeterPoll.interval
-                await poll.tick(page.state, session: page.session, unit: page.unit, area: area)
-                let now = clock.now
-                if now > next {
-                    // The page awaited the read. Count nominal ticks that elapsed during it.
-                    poll.missedDeadlines(1 + Int(next.duration(to: now) / ControlOnlyMeterPoll.interval))
-                }
-                let retry = min(10, poll.secondsUntilEligible(now: page.state.controlOnlyNow()))
-                try? await clock.sleep(until: max(next, clock.now + .seconds(retry)))
-            }
-        }
+        .modifier(ControlOnlyPolling(page: page, area: area))
         .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
-            ForEach(page.session.rows.filter { $0.area == area && page.session.failedEdits[$0.id] != nil }) { row in
-                if let target = page.session.failedEdits[row.id], !row.unavailable.contains(target),
-                   let choice = row.choices.first(where: { $0.0 == target }) {
-                    Button("Retry \(row.id) (\(choice.1))") { page.edit(row, to: target) }
-                }
-            }
+            ControlOnlyRetries(page: page, area: area)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(page.state.hardwareWritesSuspended)
     }
+}
 
-    private func rack(_ strips: [ControlOnlyStrip], height: CGFloat) -> some View {
+/// Each section supplies its own editor and focus. Only the scroll reader
+/// is shared, so its IDs include the unit as well as the channel number.
+struct ControlOnlyColumns: View {
+    let page: ControlOnlyPage
+    let area: NavigationArea
+    let strips: [ControlOnlyStrip]
+    let showTrims: Bool
+    let analogStripHeight: CGFloat
+    @Binding var editing: Int?
+    let focus: FocusState<Int?>.Binding
+
+    var body: some View {
         let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
         let monitorShown = area == .output
             && (page.unit.supportsMonitor || page.monitorRows.contains { $0.edit != nil })
         return HStack(alignment: .top, spacing: 0) {
             AnalogChannelStrips(indices: strips, sectionFollows: monitorShown || !coax.isEmpty,
                                 before: { _ in EmptyView() }) { strip in
-                let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: $focus) { current, forward in
+                let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: focus) { current, forward in
                     LevelEntry.neighbour(of: current, in: strips.map(\.id), forward: forward) { index in
                         page.settings[.channel(area, index, .gain)] != nil ||
                         (showTrims && page.settings[.channel(area, index, .trim)] != nil)
                     }
                 }
+                let id = TrimStripID(strip: strip.id, unit: page.slot)
+                #if DEBUG
+                let _ = DrawnControls.readout?(id, entry)
+                #endif
                 if area == .input {
                     InputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry)
                         .background(GeometryReader { geo in
                             Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
                         })
-                        .id(strip.id)
+                        .id(id)
+                        #if DEBUG
+                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                            DrawnControls.frame?("\(id.unit.rawValue).\(id.strip)", $0)
+                        }
+                        #endif
                 } else {
                     OutputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry)
                         .background(GeometryReader { geo in
                             Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
                         })
-                        .id(strip.id)
+                        .id(id)
+                        #if DEBUG
+                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                            DrawnControls.frame?("\(id.unit.rawValue).\(id.strip)", $0)
+                        }
+                        #endif
                 }
             }
             if area == .output {
                 if page.unit.supportsMonitor {
                     // As the Output page: no divider after the last strip.
-                    AudioOutputControlsView(appState: page.state, monitorFor: page)
+                    AudioOutputControlsView(appState: page.state, unit: page.slot, monitorFor: page)
                 } else { monitorColumn }
             }
             if !coax.isEmpty {
@@ -281,7 +299,7 @@ struct ControlOnlyRack: View {
                 ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
                     // As the Output page: none before the first digital pair.
                     if index > 0 || coax.isEmpty { RackDivider() }
-                    ControlOnlyDigitalMeter(state: page.state, pair: pair, input: area == .input, height: analogStripHeight)
+                    ControlOnlyDigitalMeter(page: page, pair: pair, input: area == .input, height: analogStripHeight)
                         .rackCardRounding(leading: index == 0 && !coax.isEmpty)
                         .opacity(page.session.metersUnavailable ? 0 : 1)
                 }
@@ -327,27 +345,93 @@ struct ControlOnlyRack: View {
     }
 }
 
-private struct ControlOnlyDigitalMeter: View {
+struct ControlOnlyRetries: View {
+    let page: ControlOnlyPage
+    let area: NavigationArea
+
+    var body: some View {
+        ForEach(page.session.rows.filter { $0.area == area && page.session.failedEdits[$0.id] != nil }) { row in
+            if let target = page.session.failedEdits[row.id], !row.unavailable.contains(target),
+               let choice = row.choices.first(where: { $0.0 == target }) {
+                let retry = { _ = page.edit(row, to: target) }
+                #if DEBUG
+                let _ = DrawnControls.record?("Retry " + row.id, .toggle(retry))
+                #endif
+                Button("Retry \(row.id) (\(choice.1))", action: retry)
+            }
+        }
+    }
+}
+
+struct ControlOnlyPolling: ViewModifier {
+    let page: ControlOnlyPage
+    let area: NavigationArea
+    @State private var windowVisible = false
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { windowVisible = page.state.usbMeterWindowVisible() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification))) { _ in
+                windowVisible = page.state.usbMeterWindowVisible()
+            }
+            .task(id: windowVisible && !page.state.hardwareWritesSuspended ? area : nil) {
+                guard windowVisible, !page.state.hardwareWritesSuspended, let poll = page.session.meterPoll else { return }
+                defer {
+                    if page.session.meterPoll === poll {
+                        poll.stop(page.state, area: area)
+                    }
+                }
+                let clock = ContinuousClock()
+                while !Task.isCancelled, page.session.connection(in: page.state) === page.unit {
+                    let next = clock.now + ControlOnlyMeterPoll.interval
+                    await poll.tick(page.state, session: page.session, unit: page.unit, area: area)
+                    let now = clock.now
+                    if now > next {
+                        // The page awaited the read. Count nominal ticks that elapsed during it.
+                        poll.missedDeadlines(1 + Int(next.duration(to: now) / ControlOnlyMeterPoll.interval))
+                    }
+                    let retry = min(10, poll.secondsUntilEligible(now: page.state.controlOnlyNow()))
+                    try? await clock.sleep(until: max(next, clock.now + .seconds(retry)))
+                }
+            }
+    }
+}
+
+@MainActor
+struct ControlOnlyMeter {
     let state: AppState
+    let bank: ControlMeterBank
+    let index: Int?
+
+    func reading(_ offset: Int = 0) -> LevelReading {
+        {
+            let levels = state[keyPath: bank.levels]
+            let peaks = state[keyPath: bank.peaks]
+            guard let i = index.map({ $0 + offset }) else { return (-60, -60) }
+            return (levels.indices.contains(i) ? levels[i] : -60, peaks.indices.contains(i) ? peaks[i] : -60)
+        }
+    }
+
+    func over(_ offset: Int = 0) -> Bool { state.meterIsOver(bank.id, index, offset: offset) }
+}
+
+struct ControlOnlyDigitalMeter: View {
+    let page: ControlOnlyPage
     let pair: CardLayout.DigitalPair
     let input: Bool
     let height: CGFloat
 
+    var meter: ControlOnlyMeter {
+        ControlOnlyMeter(state: page.state, bank: ControlMeterBank.banks(page.slot, input: input)[1], index: pair.meterIndex)
+    }
+
     var body: some View {
-        let bank: DisplayMeterBank = input ? .digitalInput : .digitalOutput
-        func reading(_ offset: Int) -> LevelReading {
-            { [state, pair, input] in
-                let levels = input ? state.digitalInputMeterLevels : state.digitalOutputMeterLevels
-                let peaks = input ? state.digitalInputPeakHold : state.digitalOutputPeakHold
-                guard let i = pair.meterIndex.map({ $0 + offset }) else { return (-60, -60) }
-                return (levels.indices.contains(i) ? levels[i] : -60, peaks.indices.contains(i) ? peaks[i] : -60)
-            }
-        }
-        return ADATStereoPairView(label: pair.label, left: reading(0), right: reading(1), matchHeight: height,
-                                  alignInputMeter: input, alignOutputMeter: !input,
-                                  showZoneColoring: state.showMeterZoneColoring,
-                                  leftOver: { state.meterIsOver(bank, pair.meterIndex) },
-                                  rightOver: { state.meterIsOver(bank, pair.meterIndex, offset: 1) },
-                                  onClear: state.clearMeters)
+        let meter = self.meter
+        ADATStereoPairView(label: pair.label, left: meter.reading(), right: meter.reading(1), matchHeight: height,
+                           alignInputMeter: input, alignOutputMeter: !input,
+                           showZoneColoring: page.state.showMeterZoneColoring,
+                           leftOver: { meter.over() }, rightOver: { meter.over(1) },
+                           onClear: page.clearAction)
     }
 }

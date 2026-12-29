@@ -80,13 +80,21 @@ This changes only what the two pages show. Audio, routing and channel numbers st
 
 ## Pro Tools HD and Standalone modes
 
-Verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
+Verified with one Symphony I/O, an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on the Symphony's front panel (push and hold the right encoder, choose the mode, push again; the Symphony restarts). See Apogee's [Audio Interface Mode (AIM)](https://knowledge.apogeedigital.com/symphony-i/o-audio-interface-mode-aim).
 
-In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. Connect USB and open Maestro: the sidebar says **Pro Tools HD mode**, and the Input, Output and Device Settings pages show what the Symphony reports.
+In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. With one Symphony, Maestro shows its mode and controls.
 
-If two Symphony I/Os are connected by USB in Pro Tools HD or Standalone mode, a **Symphony 1 / Symphony 2** picker appears above Input, Output and Device Settings. Pick the unit you want to control: every change goes to that unit only, and the other keeps its settings. The meters are blank for about three seconds after you switch. If a unit does not answer, you can pick the other one. This has not been checked with two real units yet.
+Connect each Symphony I/O by USB. Both can be in Pro Tools HD mode, both in Standalone, or one in each. **Input** and **Output** show both units and their modes. In HD mode, each unit carries audio over DigiLink to the Avid card.
 
-The picker does not choose which unit plays. In Pro Tools HD mode the audio of both units goes through the Avid card, not USB. The numbers follow the USB connections, so moving a cable can swap them. To see which unit you picked, change its front-panel metering in Device Settings and look at which front panel changes.
+Choose **Stacked** for a row per unit or **Side by Side** for one long row. Click a triangle to fold a unit down to small meters. Each section controls only the unit in its title. **Show Trims** reveals both sets of trims. For **Reset Trims**, choose a unit by name.
+
+The toolbar adjusts speaker and headphone levels and mutes on **Symphony 1**. The status row shows its clock and rate. **Clear Meters** and ⌘K clear Symphony 1. Click an Over light in either section to clear that unit’s meters. Use **Output** for Symphony 2’s speakers and headphones.
+
+In **Device Settings**, choose **Symphony 1** or **Symphony 2**. This doesn’t change which unit plays. Moving USB cables can swap the numbers. To identify Symphony 1, select it, change a front-panel meter bank, see which display changes and restore the old setting.
+
+Meters can stay blank for about three seconds after a unit connects. Switching in Device Settings doesn’t restart that delay. If one unit takes longer, use the other. Check power, mode and USB on the missing unit, then choose **Rescan** (⌘R). If you disconnect one unit, the other stays on screen.
+
+If Maestro shows a **Symphony 1 / Symphony 2** picker above every page, part of an older version is still running. You can control one unit at a time with it. To see both, restart the Mac or install Maestro again. We haven’t checked two units together on real hardware yet.
 
 | Where | What you set there |
 |---|---|
@@ -97,8 +105,8 @@ The picker does not choose which unit plays. In Pro Tools HD mode the audio of b
 Things to know:
 
 - There are no Routing or Mixer pages, presets or volume keys in this mode, and the Mac has no Symphony audio device: Pro Tools owns the audio.
-- Maestro shows the Symphony's own settings and does not replay settings saved on the Mac. One exception: the headphone sources, which the Symphony forgets when it restarts (Apogee's software put them back too). The Symphony stores the front-panel meter bank sources itself in these modes, a few seconds after you change them, so leave it switched on for a moment after a change.
-- The status row shows the sample rate the Symphony measures and **Pro Tools** as the clock. It follows within about ten seconds when you open a session at another rate. **Ready** means the clock is internal or the external source is locked.
+- Maestro reads the settings on each Symphony. In Pro Tools HD mode it reads the saved headphone sources from that unit and reconnects those outputs to its headphones. Leave the Symphony on for a few seconds after changing a front-panel meter bank so it can save the change.
+- In Pro Tools HD mode, the status row shows the sample rate the Symphony measures and **Pro Tools** as the clock. It follows within about ten seconds when you open a session at another rate. **Ready** means the clock is internal or the external source is locked.
 - If Maestro says **Disconnected** with the Symphony in this mode and USB connected, unplug and reconnect the USB cable, or switch the Symphony off and on.
 - Changing Pro Tools' **Playback Engine** (for example from the Mac's speakers to HD Native) makes Pro Tools ask to be quit and reopened. That is Pro Tools' own behaviour; Maestro's pages stay as they are while it switches.
 - Changing the **Main Output** format turns off Mute, Dim and Sum to Mono, as in Apogee's software. Outputs 1-2 are a volume-controlled speaker output by default (about 20 dB down); choose **Line** to make them fixed line level, for example with an external monitor controller. Turn that controller down first.

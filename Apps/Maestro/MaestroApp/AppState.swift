@@ -555,14 +555,15 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var controlOnlyPreference: ControlOnlyUnitInfo?
     var controlOnly: ControlOnlyConnection? { controlOnlySession.connection(in: self) }
     var isControlOnlyUnit: Bool {
-        controlOnlySession.isActive(in: self) || controlOnlyPair != nil && controlSessionsContainActivePair
-    }
-    private var controlSessionsContainActivePair: Bool {
-        secondControlOnlySession?.isActive(in: self) == true
+        // A listed pair owns the pages even while both units are opening.
+        controlOnlyPair != nil || controlOnlySession.isActive(in: self)
     }
     let controlOnlySimulation: ControlOnlySimulation?
     var controlOnlyStatusLine: String? {
         guard isControlOnlyUnit, controlOnlyPending == nil else { return nil }
+        if controlOnlyPair != nil {
+            return controlOnlyUnits.map { $0.mode.modeDescription }.joined(separator: " · ")
+        }
         if let unit = controlOnly { return unit.identifier.mode == .proToolsHD ? "Pro Tools HD mode" : "Standalone mode" }
         return "Waiting for Symphony 1…"
     }
@@ -736,7 +737,6 @@ final class AppState: @unchecked Sendable {
     }
 
     var controlOnlyMeasuredRate: Int? { controlOnlyClock?.measuredRate }
-    var drivesSecondaryMeters: Bool { controlOnlyMonitor != nil || controlOnlySimulation != nil }
     @ObservationIgnored private var controlOnlyMonitor: Task<Void, Never>?
     @ObservationIgnored var makeUSBConnection: ((USBDeviceIdentifier) -> XPCDeviceConnection)?
     @ObservationIgnored var controlOnlyNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -969,6 +969,7 @@ final class AppState: @unchecked Sendable {
         // the message changes at once, as every status message does.
         if !launchRevealed, connectionMode == .hardware { return "Looking for your Symphony…" }
         if let hardwareSuspendedNote { return hardwareSuspendedNote }
+        if controlOnlyPair != nil, controlOnly == nil { return "Waiting for Symphony 1…" }
         if connectionMode == .hardware, restoreNoteShown, let restoreStatusNote { return restoreStatusNote }
         if endpointDisconnected {
             if portStatusMessage != nil,
@@ -3492,6 +3493,9 @@ final class AppState: @unchecked Sendable {
             launchDiscoveryPending = true
             return
         }
+        // The helper must also advertise pair support. Simulations above
+        // keep their explicit v16 picker and v17 pair modes.
+        controlOnlyPairEnabled = true
         // Pair migration runs only after selecting the physical mixer scope.
         // Load cached board types so routing labels are correct before USB reads complete.
         // Card simulation (debug only). Lets us run the app as hardware we do not

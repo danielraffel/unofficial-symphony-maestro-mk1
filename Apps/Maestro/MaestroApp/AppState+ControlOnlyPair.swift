@@ -9,6 +9,8 @@ final class ControlOnlyPair {
     let listed: [UInt64: UInt16]
     var requested = false
     var firstListedAt: TimeInterval?
+    // The deadline belongs to this wait, even across page and layout changes.
+    var waitingSince: [DeviceUnit: TimeInterval] = [:]
     var version: UInt64 = 0
     var refusals: UInt64 = 0
     var missed = false
@@ -183,6 +185,13 @@ extension AppState {
         }
         let first = binding(rows[0])
         let second = rows.count == 2 ? binding(rows[1]) : nil
+        if let pair {
+            for (slot, binding) in [(DeviceUnit.a, first), (.b, second)] {
+                if pair.waitingSince[slot] == nil || binding?.unit !== controlOnlySession(for: slot)?.connection(in: self) {
+                    pair.waitingSince[slot] = controlOnlyNow()
+                }
+            }
+        }
         let primaryChanged = controlOnly !== first?.unit
         for session in controlSessions {
             let stays = session === controlOnlySession ? session === first?.session : session === second?.session

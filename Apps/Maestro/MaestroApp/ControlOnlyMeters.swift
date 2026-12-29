@@ -65,7 +65,7 @@ struct MeterReadStatistics {
     }
 }
 
-/// The rack drives Symphony 1. A secondary session owns its own task.
+/// The visible page owns one task for each attachment, including folded sections.
 final class ControlOnlyMeterPoll {
     static let interval: Duration = .milliseconds(50)
     private var nextRead: TimeInterval
@@ -221,8 +221,6 @@ extension AppState {
 
     func retirePairMeters(_ session: ControlOnlySession, moving: Bool) {
         let slot: DeviceUnit = session === controlOnlySession ? .a : .b
-        session.secondaryMeterTask?.cancel()
-        session.secondaryMeterTask = nil
         let replacement = moving ? session.meterPoll.map { ControlOnlyMeterPoll(moving: $0) } : nil
         session.meterPoll?.stop(self)
         session.meterPoll = replacement
@@ -243,30 +241,6 @@ extension AppState {
         clearControlDisplay(slot, blankLevels: true)
         guard unit.supportsMeters else { return }
         if session.meterPoll == nil { session.meterPoll = ControlOnlyMeterPoll(attachedAt: controlOnlyNow()) }
-        // The rack already drives A. B must run even if A hasn't answered.
-        guard slot == .b, drivesSecondaryMeters else { return }
-        startSecondaryMeters(session, unit: unit)
-    }
-
-    @MainActor
-    func startSecondaryMeters(_ session: ControlOnlySession, unit: ControlOnlyConnection) {
-        guard session.secondaryMeterTask == nil, let poll = session.meterPoll else { return }
-        session.secondaryMeterTask = Task { @MainActor [weak self, weak session] in
-            let clock = ContinuousClock()
-            while !Task.isCancelled {
-                let next = clock.now + ControlOnlyMeterPoll.interval
-                do {
-                    guard let self, let session, self.secondControlOnlySession === session,
-                          session.meterPoll === poll, session.secondaryConnection === unit else { return }
-                    await poll.tick(self, session: session, unit: unit, area: self.selectedArea)
-                }
-                let now = clock.now
-                if now > next {
-                    poll.missedDeadlines(1 + Int(next.duration(to: now) / ControlOnlyMeterPoll.interval))
-                }
-                try? await clock.sleep(until: next)
-            }
-        }
     }
 
     @MainActor

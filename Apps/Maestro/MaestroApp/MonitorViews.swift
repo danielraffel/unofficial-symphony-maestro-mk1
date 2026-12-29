@@ -7,6 +7,24 @@ import MaestroCore
 import MaestroDevice
 
 
+extension AppState {
+    var showsMonitorToolbar: Bool {
+        controlOnlyPair != nil || !isControlOnlyUnit || (controlOnlyPending == nil && controlOnly?.supportsMonitor == true)
+    }
+
+    var showsClearMetersCommand: Bool {
+        controlOnlyPair != nil || !isControlOnlyUnit || controlOnly?.supportsMeters == true
+    }
+
+    func primaryLabel(_ text: String) -> String {
+        controlOnlyPair == nil ? text : "Symphony 1 · \(text)"
+    }
+
+    var clearMetersTitle: String {
+        controlOnlyPair == nil ? "Clear Meters" : "Clear Meters · Symphony 1"
+    }
+}
+
 // MARK: - Status Bar
 
 struct StatusBarClock {
@@ -22,6 +40,10 @@ struct StatusBarClock {
             rate = state.controlOnlyMeasuredRate.map(Double.init)
             source = state.controlOnlyPending == nil && unit.identifier.mode == .proToolsHD ? "Pro Tools" : nil
             locked = state.controlOnlyClock?.locked
+        } else if state.controlOnlyPair != nil {
+            rate = nil
+            source = nil
+            locked = nil
         } else {
             rate = observedRate
             source = observedSource == "—" ? observedSource : state.reportedClockSourceName(sampleRate: rate) ?? observedSource
@@ -65,6 +87,9 @@ struct StatusBarView: View {
             // (their space kept) until the launch has settled, then shown
             // with the rest of the window in one fade.
             HStack(spacing: 16) {
+            if appState.controlOnlyPair != nil {
+                Text("Symphony 1").font(.caption)
+            }
             // Clock lock indicator
             HStack(spacing: 4) {
                 Image(systemName: shownClockLocked ? "lock.fill" : "lock.open")
@@ -75,7 +100,7 @@ struct StatusBarView: View {
                     .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
-            .maestroHelp(clockHelp(locked: clock.locked))
+            .maestroHelp(appState.primaryLabel(clockHelp(locked: clock.locked)))
 
             Divider().frame(height: 14)
 
@@ -91,7 +116,7 @@ struct StatusBarView: View {
                 rateLabel(clock.rateText)
             }
             .contentShape(Rectangle())
-            .maestroHelp(appState.isControlOnlyUnit ? "Sample rate measured by the Symphony I/O." : "Sample Rate. Change it in Device Settings > Clock.")
+            .maestroHelp(appState.controlOnlyPair != nil ? "Sample rate measured by Symphony 1." : appState.isControlOnlyUnit ? "Sample rate measured by the Symphony I/O." : "Sample Rate. Change it in Device Settings > Clock.")
 
             if let source = clock.source {
                 Divider().frame(height: 14)
@@ -105,7 +130,7 @@ struct StatusBarView: View {
                         .font(.system(size: 11))
                 }
                 .contentShape(Rectangle())
-                .maestroHelp(appState.isControlOnlyUnit ? "Pro Tools sets the clock source." : "Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
+                .maestroHelp(appState.controlOnlyPair != nil ? "Pro Tools sets Symphony 1’s clock source." : appState.isControlOnlyUnit ? "Pro Tools sets the clock source." : "Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
             }
             }
             .opacity(appState.launchRevealed ? 1 : 0)
@@ -160,7 +185,8 @@ struct StatusBarView: View {
                         }
                     }
                 } else {
-                    if appState.connectionMode == .hardware, appState.launchRevealed {
+                    if appState.connectionMode == .hardware, appState.launchRevealed,
+                       appState.controlOnlyPair == nil || appState.controlOnly != nil {
                         Image(systemName: "cable.connector")
                             .font(.system(size: 11))
                             .foregroundStyle(.green)
@@ -182,13 +208,13 @@ struct StatusBarView: View {
             Button {
                 appState.clearMeters()
             } label: {
-                Text("Clear Meters")
+                Text(appState.clearMetersTitle)
                     .font(.system(size: 11))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(appState.isControlOnlyUnit && !appState.canClearControlOnlyMeters)
-            .maestroHelp("Clear all peak hold and over indicators (Cmd+K)")
+            .maestroHelp(appState.primaryLabel("Clear all peak hold and over indicators (Cmd+K)"))
 
         }
         .padding(.leading, 12)
@@ -261,7 +287,7 @@ struct StatusBarView: View {
     }
 
     private func clockHelp(locked: Bool?) -> String {
-        guard appState.routingHardwareAvailable else { return "Clock Status: no hardware is connected." }
+        guard appState.controlOnlyPair != nil || appState.routingHardwareAvailable else { return "Clock Status: no hardware is connected." }
         guard let locked else { return "Clock status is unavailable." }
         if locked { return "Clock Status: the Symphony I/O is locked to its clock source." }
         if appState.isControlOnlyUnit { return "The Symphony I/O reports a clock mismatch." }
@@ -374,6 +400,9 @@ struct MonitorToolbarView: View {
     @ViewBuilder private var toolbarContent: some View {
         if let page = ControlOnlyPage(appState) {
             HStack(spacing: 12) {
+                if appState.controlOnlyPair != nil {
+                    Text("Symphony 1").font(.caption)
+                }
                 ForEach(page.toolbarOutputs, id: \.self) { output in
                     if output != page.toolbarOutputs.first { Divider().frame(height: 20) }
                     controlOnlyOutput(output, page: page)
@@ -383,6 +412,16 @@ struct MonitorToolbarView: View {
             .padding(.vertical, 2)
             .disabled(appState.hardwareWritesSuspended)
             .onDisappear { controlKnobs.end() }
+        } else if appState.controlOnlyPair != nil {
+            HStack {
+                Text("Symphony 1").font(.caption)
+                ForEach(0..<3, id: \.self) { index in
+                    muteButton(icon: index == 0 ? "speaker.wave.2.fill" : "headphones", muted: false) {}
+                    toolbarKnob(value: .constant(-64), muted: false)
+                }
+            }
+            .disabled(true)
+            .maestroHelp("Waiting for Symphony 1.")
         } else {
             audioToolbar
         }
@@ -393,16 +432,20 @@ struct MonitorToolbarView: View {
         if let level = output.levelSelector, let mute = output.muteSelector {
             let muted = page.monitorMuted(mute, level: level)
             let speaker = output == .speakers
-            let label = speaker ? "Speaker" : output.label(speakerMode: 0)
+            let label = appState.primaryLabel(speaker ? "Speaker" : output.label(speakerMode: 0))
+            let toggle = { _ = page.toggleToolbarMute(output) }
+            let binding = controlKnobs.binding(level, page: page)
+            #if DEBUG
+            let _ = DrawnControls.record?("Toolbar mute " + label, .toggle(toggle))
+            let _ = DrawnControls.record?("Toolbar level " + label, .level(binding))
+            #endif
             HStack(spacing: 4) {
                 muteButton(icon: speaker ? (muted ? "speaker.slash.fill" : "speaker.wave.2.fill") : (muted ? "headphones.slash" : "headphones"),
-                           muted: muted) {
-                    page.toggleToolbarMute(output)
-                }
+                           muted: muted, action: toggle)
                 .maestroHelp("\(label): " + (muted ? "Unmute" : "Mute"))
                 .modifier(MonitorReadingAvailability(unknown: page.reading(mute) == nil))
 
-                toolbarKnob(value: controlKnobs.binding(level, page: page), muted: muted,
+                toolbarKnob(value: binding, muted: muted,
                             onDragStateChange: { dragging in
                                 if dragging { controlKnobs.begin(level, page: page) }
                                 else { controlKnobs.end() }

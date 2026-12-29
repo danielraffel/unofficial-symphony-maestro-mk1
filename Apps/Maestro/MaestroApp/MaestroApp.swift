@@ -188,13 +188,8 @@ struct MaestroApp: App {
 
                     Divider()
                 }
-                if !appState.isControlOnlyUnit || appState.controlOnly?.supportsMeters == true {
-                    Button("Clear Meters") {
-                        appState.clearMeters()
-                    }
-                    .keyboardShortcut("k", modifiers: [.command])
-                    .disabled(appState.isControlOnlyUnit ? !appState.canClearControlOnlyMeters : appState.hardwareWritesSuspended)
-                    .maestroHelp("Clear all peak hold and over indicators (Cmd+K).")
+                if appState.showsClearMetersCommand {
+                    ClearMetersCommand(appState: appState)
                 }
                 // On the Mixer page only; the page does it, as a click on
                 // Mix 1/Mix 2 does.
@@ -421,4 +416,21 @@ struct MaestroApp: App {
 enum MaestroWindow {
     /// The Mixer's height: its strips fit with no empty space below.
     static let firstHeight: CGFloat = 552
+}
+
+/// ⌘K. With two USB Symphonys it clears Symphony 1, as the toolbar does.
+struct ClearMetersCommand: View {
+    let appState: AppState
+
+    var body: some View {
+        let disabled = appState.isControlOnlyUnit ? !appState.canClearControlOnlyMeters : appState.hardwareWritesSuspended
+        let clear = { appState.clearMeters() }
+        #if DEBUG
+        let _ = DrawnControls.record?("⌘K " + appState.clearMetersTitle, .toggle(clear))
+        #endif
+        Button(appState.clearMetersTitle, action: clear)
+            .keyboardShortcut("k", modifiers: [.command])
+            .disabled(disabled)
+            .maestroHelp(appState.primaryLabel("Clear all peak hold and over indicators (Cmd+K)."))
+    }
 }

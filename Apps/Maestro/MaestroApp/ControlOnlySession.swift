@@ -76,7 +76,6 @@ final class ControlOnlySession {
     @ObservationIgnored var connectRoutes: [UInt8: Bool] = [:]
     @ObservationIgnored var appliedRoutes: [UInt8: UInt8] = [:]
     @ObservationIgnored var meterPoll: ControlOnlyMeterPoll?
-    @ObservationIgnored var secondaryMeterTask: Task<Void, Never>?
     @ObservationIgnored var firstReadyDelay: TimeInterval?
     @ObservationIgnored var retryCount = 0
     @ObservationIgnored var editCount = 0

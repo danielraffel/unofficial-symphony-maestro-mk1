@@ -42,7 +42,9 @@ struct OutputControlsView: View {
     let appState: AppState
 
     var body: some View {
-        if let page = ControlOnlyPage(appState) {
+        if appState.controlOnlyPair != nil {
+            UnitRackPage(appState: appState, input: false)
+        } else if let page = ControlOnlyPage(appState) {
             ControlOnlyRack(page: page, area: .output)
                 .id(page.unit.token)
                 .navigationTitle("Output")
@@ -1440,7 +1442,7 @@ struct AudioOutputControlsView: View {
         let enabled = index < SpeakerOutputLogic.speakerSetCount(mode: speakerConfig)
         let isOn = SpeakerOutputLogic.speakerSetIsOn(
             index: index, mask: speakerSetMask, mode: speakerConfig)
-        Button {
+        let press = {
             let extending = NSEvent.modifierFlags.contains(.command)
                 || (NSApp.currentEvent?.modifierFlags.contains(.command) ?? false)
             let next = SpeakerOutputLogic.speakerSetMask(
@@ -1449,7 +1451,11 @@ struct AudioOutputControlsView: View {
             if let page = controlPage { page.editMonitor(.activeSpeakerSet, value: UInt8(next)); return }
             speakerSetMask = next
             Task { await writeMonitorProperty(.activeSpeakerSet, value: .uint32(next)) }
-        } label: {
+        }
+        #if DEBUG
+        let _ = DrawnControls.record?("Speaker Select \(index)", .toggle(press))
+        #endif
+        Button(action: press) {
             Text("\(index + 1)")
                 .font(.system(size: 9, weight: .medium))
                 .frame(width: 14, height: 18)
@@ -2193,7 +2199,7 @@ struct OutputChannelStripView: View {
                         rangeDB: 48,
                         showZoneColoring: showZoneColoring,
                         isOver: { appState?.scope(unit).outputIsOver(meterIndex) == true },
-                        onClear: appState.map { state in { state.clearMeters() } }
+                        onClear: controlStrip?.page.clearAction ?? appState.map { state in { state.clearMeters() } }
                     )
                     .maestroHelp("D/A Meter — the level of this output BEFORE D/A conversion, "
                           + "-48 to 0 dBfs. It does not show the analog output level.")
@@ -2251,7 +2257,7 @@ struct OutputChannelStripView: View {
 extension OutputChannelStripView {
     static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil) -> Self {
         Self(channel: .constant(strip.output), label: "Line \(strip.id + 1)",
-             appState: strip.page.state, meterIndex: strip.id,
+             appState: strip.page.state, unit: strip.page.slot, meterIndex: strip.id,
              showTrims: showTrims && strip[.trim] != nil,
              onAnalogRefChange: strip.action(.level, encode: UInt8.init),
              onDigitalRefChange: strip.action(.digital, encode: UInt8.init),

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import Foundation
 import Observation
 import Testing
@@ -70,14 +72,19 @@ private enum Acting { @TaskLocal static var unit: Int? }
         units[1].identity = 0x5678
         units[1].hpLevels = [11, 12]
         units[1].headphones = 0x10
-        units[1].meterBytes = Data((0..<32).flatMap { i -> [UInt8] in [UInt8(i), i == 1 || i == 8 ? 0xa0 : 0x20] })
+        var data = Data()
+        for i in 0..<32 {
+            data.append(UInt8(i))
+            data.append(i == 1 || i == 8 ? 0xa0 : 0x20)
+        }
+        units[1].meterBytes = data
         units[1].gain = 51
         units[1].bankSources = [2, 1]
     }
 
-    func state(enabled: Bool = true) -> AppState {
+    func state(enabled: Bool? = nil) -> AppState {
         let state = AppState(defaults: units[0].defaults)
-        state.controlOnlyPairEnabled = enabled
+        if let enabled { state.controlOnlyPairEnabled = enabled }
         state.launchDiscoveryOperation = { [] }
         state.launchPCIIsPresent = { false }
         state.controlOnlyDiscovery = { true }
@@ -502,7 +509,9 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         let bus = PairBus()
         let state = await bus.start()
         for i in 0..<2 { bus.ready[i] = false; bus.tokens[i] += 300; await state.pollControlOnlyPresence() }
-        #expect(state.connectionMode == .disconnected && !state.isControlOnlyUnit)
+        // Both are still listed. Keep the waiting panels, never the audio pages.
+        #expect(state.connectionMode == .disconnected && state.isControlOnlyUnit)
+        #expect(state.controlOnly == nil && state.secondControlOnlySession == nil)
         bus.ready[1] = true
         await state.pollControlOnlyPresence()
         #expect(state.connectionMode == .hardware && state.controlOnly == nil && state.secondControlOnlySession != nil)
@@ -1086,10 +1095,10 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         #expect(hdSources != storedSources)
         s.selectedArea = .input
         bus.time = 4
-        for _ in 0..<2 { try await tick(s, 0) }
-        let deadline = ContinuousClock.now + .seconds(2)
-        while s.unitBInputMeterLevels.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(!s.unitBInputMeterLevels.isEmpty && s.unitBInputMeterLevels.first != s.inputMeterLevels.first)
+        let window = mount(s)
+        defer { window.close() }
+        try await waitForView(window) { !s.inputMeterLevels.isEmpty && !s.unitBInputMeterLevels.isEmpty }
+        #expect(s.unitBInputMeterLevels.first != s.inputMeterLevels.first)
         await s.clearMeters(on: b.unit, session: b.session)?.value
         #expect(await second.lastWrite?.request == 0x13)
         #expect(await first.lastWrite?.request == 0x31)
@@ -1200,6 +1209,11 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         let s = await bus.start()
         let p = try page(s, index)
         #expect(p.session.meterPoll == nil)
+        let section = ControlOnlyRackSection(state: s, slot: p.slot, area: .input, showTrims: false,
+                                             ids: s.foldableUnits(input: true).map(\.id), stacked: true,
+                                             stripHeight: 0, scrollTo: { _ in })
+        let fold = try #require(section.fold(p))
+        #expect(fold.levels.isEmpty && !fold.isOver())
         #expect(s.clearMeters(on: p.unit, session: p.session) == nil)
         s.selectedArea = .input
         bus.time = 4
@@ -1225,3 +1239,672 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         #expect(s.meterIsOver(.input, 0))
     }
 }
+
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    private struct Pages: View {
+        let state: AppState
+
+        var body: some View {
+            VStack(spacing: 0) {
+                MonitorToolbarView()
+                StatusBarView()
+                DetailView(area: state.selectedArea)
+            }
+            .background(RackPalette.page)
+            .environment(state)
+        }
+    }
+
+    private func mount(_ state: AppState, width: CGFloat = 1520, height: CGFloat = 960) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Pages(state: state))
+        window.contentView?.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    private func waitForView(_ window: NSWindow, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        repeat {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        } while !ready() && ContinuousClock.now < deadline
+        try #require(ready())
+    }
+
+    private func save(_ window: NSWindow, _ name: String) throws {
+        guard let folder = ProcessInfo.processInfo.environment["MAESTRO_PAIR_SHOTS"] else { return }
+        let host = try #require(window.contentView)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.effectiveAppearance.performAsCurrentDrawingAppearance {
+            host.cacheDisplay(in: host.bounds, to: rep)
+        }
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"), options: .atomic)
+    }
+
+    private func preserveLayout() -> () -> Void {
+        let defaults = UserDefaults.standard
+        let keys = [ConverterDisplay.unitsStackedKey, ConverterDisplay.key]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        return { for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) } }
+    }
+
+    private func picker(_ view: NSView?) -> NSSegmentedControl? {
+        guard let view else { return nil }
+        if let segments = view as? NSSegmentedControl, segments.segmentCount == 2,
+           segments.label(forSegment: 0) == "Symphony 1" { return segments }
+        return view.subviews.lazy.compactMap { picker($0) }.first
+    }
+
+    @Test(arguments: [0, 1]) func foldedLaunchPollsIndependently(held: Int) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus(), s = bus.state()
+        s.selectedArea = .input
+        s.startControlOnlyMonitoring()
+        await s.completeLaunchDiscovery()
+        await bus.settle(s)
+        let ids = s.foldableUnits(input: true).map(\.id)
+        #expect(ids.count == 2)
+        s.converterDisplay.setAll(ids, folded: true)
+        let stop = bus.hold(held, 0x30)
+        defer { stop.release() }
+        bus.time = 4
+        let window = mount(s)
+        defer { window.close() }
+        try await stop.wait()
+        try await waitForView(window) { self.meterReads(bus.units[1 - held]).count >= 3 }
+        #expect(meterReads(bus.units[held]).count == 1)
+        stop.release()
+        try await waitForView(window) { !s.inputMeterLevels.isEmpty && !s.unitBInputMeterLevels.isEmpty }
+        s.selectedArea = .output
+        try await waitForView(window) { !s.outputMeterLevels.isEmpty && !s.unitBOutputMeterLevels.isEmpty }
+        #expect(s.inputMeterLevels.isEmpty && s.unitBInputMeterLevels.isEmpty)
+        s.clearControlOnlyDiscoveryState()
+    }
+
+    @Test func renderPairLayouts() async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        for (first, second, stacked, folds) in [("hd", "standalone", true, 0), ("standalone", "hd", false, 0),
+                                               ("hd", "hd", true, 1), ("standalone", "standalone", false, 2)] {
+            let bus = PairBus()
+            let s = AppState(arguments: ["--simulate-control-only", first, "--simulate-control-only-second", second,
+                                         "--simulate-control-only-pair", "--simulate-cards", "3,1", "--simulate-cards-second", "6,3"],
+                             defaults: bus.units[0].defaults)
+            s.controlOnlyNow = { bus.time }
+            s.usbMeterWindowVisible = { true }
+            await s.completeLaunchDiscovery()
+            await bus.settle(s)
+            let ids = s.foldableUnits(input: true).map(\.id)
+            #expect(s.foldableUnits(input: false).map(\.title) == ["Symphony 1", "Symphony 2"])
+            #expect(s.rackSections(input: true) == [.symphony(.a), .symphony(.b)])
+            s.converterDisplay.setAll(ids, folded: false)
+            s.converterDisplay.setAll(Array(ids.prefix(folds)), folded: true)
+            s.stackUnits(stacked, input: true)
+            #expect(s.unitsAreStacked(input: false) == stacked)
+            #expect(ConverterDisplay().unitsAreStacked(symphonies: 2) == stacked)
+            bus.time = 4
+            for area in [NavigationArea.input, .output] {
+                s.selectedArea = area
+                let a = try page(s, 0), b = try page(s, 1)
+                #expect(a.strips(for: area).count == 8 && b.strips(for: area).count == 24)
+                #if DEBUG
+                var frames: [String: CGRect] = [:]
+                DrawnControls.frame = { frames[$0] = $1 }
+                defer { DrawnControls.frame = nil }
+                #endif
+                let window = mount(s, width: folds == 0 ? (stacked ? 4100 : 5900) : (folds == 1 ? 4100 : 1400),
+                                   height: stacked ? 1000 : 600)
+                defer { window.close() }
+                try await waitForView(window) {
+                    area == .input ? !s.inputMeterLevels.isEmpty && !s.unitBInputMeterLevels.isEmpty
+                        : !s.outputMeterLevels.isEmpty && !s.unitBOutputMeterLevels.isEmpty
+                }
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(picker(window.contentView) == nil)
+                #if DEBUG
+                let strips = frames.filter { !$0.key.hasPrefix("panel") }
+                #expect(strips.keys.filter { $0.hasPrefix("0.") }.count == (folds == 0 ? 8 : 0))
+                #expect(strips.keys.filter { $0.hasPrefix("1.") }.count == (folds < 2 ? 24 : 0))
+                for (slot, mode) in [first, second].enumerated() {
+                    let title = "panel Symphony \(slot + 1) " + (mode == "hd" ? "Pro Tools HD" : "Standalone")
+                    #expect(frames[title] != nil)
+                }
+                for (id, frame) in frames {
+                    #expect(frame.width > 0 && frame.height > 0)
+                    #expect(!frames.contains { $0.key != id && $0.value.intersects(frame.insetBy(dx: 1, dy: 1)) },
+                            "Overlap at \(id) \(frame)")
+                }
+                #endif
+                try save(window, "\(area.rawValue)-\(first)-\(second)-\(stacked ? "stacked" : "side")-\(folds)")
+            }
+        }
+    }
+
+    @Test func renderWaitingAndSettings() async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus()
+        bus.units[1].pid = ApogeeUSB.SymphonyIO.pidStandalone
+        bus.ready = [false, true]
+        bus.units[1].clockBytes = [1, 0, 0, 0xbb, 0x80]
+        let s = await bus.start()
+        #expect(s.controlOnlyPairEnabled && s.showsMonitorToolbar && s.showsClearMetersCommand)
+        #expect(s.controlOnlyStatusLine == "Pro Tools HD · Standalone")
+        #expect(s.endpointStatusMessage == "Waiting for Symphony 1…")
+        #expect(s.controlOnlyPair?.waitingSince[.a] == 0)
+        #expect(ControlOnlyWaitingView.message(elapsed: 9.99) == "Connecting…")
+        #expect(ControlOnlyWaitingView.message(elapsed: 10) == "Not answering. Check its power, mode and USB cable, then choose Rescan (⌘R).")
+        s.selectedArea = .input
+        s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
+        s.stackUnits(true, input: true)
+        let waiting = mount(s)
+        defer { waiting.close() }
+        try await waitForView(waiting) { true }
+        try save(waiting, "connecting")
+        bus.time = 11
+        await s.pollControlOnlyPresence()
+        let slow = mount(s)
+        defer { slow.close() }
+        try await waitForView(slow) { !s.unitBInputMeterLevels.isEmpty }
+        try save(slow, "not-answering")
+        let clock = StatusBarClock(state: s, observedRate: 96000, observedSource: "Internal", observedLock: true)
+        #expect(clock.rate == nil && clock.locked == nil && clock.source == nil)
+        #expect(!s.canClearControlOnlyMeters && ControlOnlyPage(s) == nil)
+        #expect(s.clearMetersTitle.contains("Symphony 1") && s.primaryLabel("Speaker").contains("Symphony 1"))
+        #expect(DetailView.destination(for: .mixer, state: s) == .deviceSettings)
+        bus.ready[1] = false
+        await s.pollControlOnlyPresence()
+        #expect(s.showsUnitRack(input: true) && s.showsUnitRack(input: false))
+        #expect(s.controlOnly == nil && s.secondControlOnlySession == nil)
+        #expect(DetailView.destination(for: .outputRouting, state: s) == .deviceSettings)
+        bus.ready = [true, true]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        s.selectedArea = .deviceSettings
+        #if DEBUG
+        var displayed: ControlOnlyPage?
+        DrawnControls.settings = { displayed = $0 }
+        defer { DrawnControls.settings = nil }
+        #endif
+        let settings = mount(s)
+        defer { settings.close() }
+        try await waitForView(settings) { picker(settings.contentView) != nil }
+        let selection = try #require(picker(settings.contentView))
+        let before = bus.units.map(\.events)
+        for index in [1, 0] {
+            selection.selectedSegment = index
+            selection.sendAction(selection.action, to: selection.target)
+            try await waitForView(settings) { s.selectedUnit.rawValue == index }
+            #expect(s.controlOnlySettingsSession === s.controlOnlySession(for: s.selectedUnit))
+            #expect(s.controlOnlySettingsCaption.contains(index == 0 ? "Pro Tools" : "front panel"))
+            #expect(s.controlOnly?.token == 101)
+            #if DEBUG
+            #expect(displayed?.session === s.controlOnlySettingsSession)
+            #expect(displayed?.slot.rawValue == index)
+            #expect((displayed?.settings[.loopSync] != nil) == (index == 0))
+            #endif
+            #expect(s.controlOnlySettingsSession?.clock?.measuredRate == (index == 0 ? 96000 : 48000))
+            #expect(s.controlOnlySettingsSession?.report?.controlOnlyIdentity == bus.units[index].identity)
+            #expect(s.controlOnlyMeasuredRate == 96000)
+            try save(settings, "settings-\(index + 1)")
+        }
+        #expect(bus.units.map(\.events) == before && bus.picks == 0)
+    }
+}
+
+#if DEBUG
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @MainActor private final class Drawn {
+        var controls: [(String, DrawnControls.Control)] = []
+        var entries: [TrimStripID: LevelReadoutEntry<Int>] = [:]
+
+        init() {
+            DrawnControls.record = { self.controls.append(($0, $1)) }
+            DrawnControls.readout = { self.entries[$0] = $1 }
+        }
+
+        func stop() {
+            DrawnControls.record = nil
+            DrawnControls.readout = nil
+        }
+
+        func action(_ name: String, choice: String? = nil, level: Double = -0.4) throws -> () -> Void {
+            let control = try #require(controls.last { $0.0.hasPrefix(name) }, "Missing \(name)").1
+            switch control {
+            case .menu(let options):
+                let item = choice.map { value in options.first { $0.0 == value } } ?? options.last
+                return try #require(item, "\(name) choices \(options.map(\.0))").1
+            case .toggle(let toggle): return toggle
+            case .level(let binding): return { binding.wrappedValue = level }
+            }
+        }
+    }
+
+    /// Fold the other section, keeping it connected and polled. Exercise the
+    /// menu actions and bindings furnished by the actual visible controls.
+    @Test(arguments: [0, 1], [NavigationArea.input, .output])
+    func drawnEdits(index: Int, area: NavigationArea) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus()
+        for unit in bus.units { unit.format = 9 }
+        let s = await bus.start()
+        s.selectedUnit = index == 0 ? .b : .a
+        s.selectedArea = area
+        let ids = s.foldableUnits(input: area == .input).map(\.id)
+        s.converterDisplay.setAll(ids, folded: false)
+        s.converterDisplay.showOnly(ids[index], page: ids)
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let window = mount(s, width: 2300)
+        defer { window.close() }
+        let target = bus.units[index], other = bus.units[1 - index]
+        let baseline = other.events
+        try await waitForView(window) { drawn.controls.contains { $0.0 == "Show Trims" } }
+        try drawn.action("Show Trims")()
+        try await waitForView(window) { drawn.controls.contains { $0.0 == "level" } }
+        func use(_ name: String, _ op: UInt8, choice: String? = nil, level: Double = -0.4) async throws {
+            // A completed edit may have replaced the rows. Give SwiftUI the
+            // next layout pass before taking another menu's callbacks.
+            try await waitForView(window) { true }
+            let mark = target.writes.count
+            let action = try drawn.action(name, choice: choice, level: level)
+            Acting.$unit.withValue(index) { action() }
+            try await waitForView(window) {
+                let session = s.controlOnlySession(for: index == 0 ? .a : .b)
+                return target.writes.count > mark && session?.busy == false && session?.levelGesture == nil
+            }
+            #expect(target.writes.dropFirst(mark).contains { $0.op == op }, "\(name) wrote \(target.writes.dropFirst(mark))")
+            #expect(other.events == baseline && bus.crossed.isEmpty, "\(name) reached the other unit")
+        }
+        try await use("level", 0x20)
+        try await use("Reset Trims", 0x20, choice: "Symphony \(index + 1)")
+        #expect((area == .input ? target.inputTrims[2] : target.outputTrims[0]) == 0)
+        try await use("Over", 0x13)
+        try await use("Module 1 coax", area == .input ? 0x35 : 0x36)
+        try await use("Digital Ref", 0x21, choice: "-12 dBfs")
+        if area == .input {
+            try await use("Knob Gain", 0xc4, level: 59)
+            try await use("Polarity", 0xc5)
+            try await use("Phantom", 0xc6)
+            try await use("High Pass", 0xca)
+            try await use("Group", 0xc7)
+            try await use("Insert In", 0xc9)
+            try await use("Insert Select", 0xc8)
+            try await use("Soft Limit", 0x22)
+            try await use("Analog Level", 0x20, choice: "-10 dBV")
+        } else {
+            try await use("Analog Ref Level", 0x20, choice: "-10 dBV")
+            for name in ["Headphone 1", "Headphone 2", "speaker"] {
+                let speaker = name == "speaker"
+                try await use("Knob " + (speaker ? "Speaker" : name), speaker ? 0x26 : 0x23, level: -15)
+                try await use("Mute — silences " + (speaker ? "the speaker" : name), speaker ? 0x27 : 0x24)
+                try await use("Dim — lowers the " + name, 0xe7)
+                try await use("Sum to Mono — combines the left and right channels of the " + name, 0xe8)
+                if !speaker { try await use(name + " Routing", 0x54) }
+            }
+            try await use("Speaker Select 0", 0xe9)
+            try await use("Analog Out Format", 0x25, choice: "Line")
+            let line = try page(s, index)
+            #expect(!line.speakerControlsEnabled)
+            target.failWrite = 0x54
+            try await use("Headphone 1 Routing", 0x54, choice: "Line 1-2")
+            target.failWrite = nil
+            try await use("Retry Headphone 1", 0x54)
+        }
+    }
+
+    @Test func toolbarAndCommandStayOnOne() async throws {
+        let bus = PairBus(), s = await bus.start()
+        s.selectedUnit = .b
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let host = NSHostingView(rootView: VStack {
+            MonitorToolbarView()
+            ClearMetersCommand(appState: s)
+        }.environment(s))
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 150)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        let second = bus.units[1].events
+        for label in ["Speaker", "Headphone 1", "Headphone 2"] {
+            for action in ["level", "mute"] {
+                let mark = bus.units[0].writes.count
+                host.layoutSubtreeIfNeeded()
+                let title = "Toolbar \(action) Symphony 1 · \(label)"
+                try drawn.action(title, level: -17)()
+                try await waitForView(window) { bus.units[0].writes.count > mark && !s.controlOnlyBusy }
+                #expect(bus.units[1].events == second)
+            }
+        }
+        let clear = try drawn.action("⌘K Clear Meters · Symphony 1")
+        clear()
+        try await waitForView(window) { bus.units[0].writes.suffix(2).map(\.op) == [0x13, 0x13] }
+        bus.ready[0] = false
+        await s.pollControlOnlyPresence()
+        clear()
+        try await waitForView(window) { !s.canClearControlOnlyMeters }
+        // A render during the presence query can still belong to the old
+        // attachment. Collect a fresh tree after the new status was applied.
+        window.contentView = nil
+        drawn.controls = []
+        window.contentView = NSHostingView(rootView: MonitorToolbarView().environment(s))
+        try await waitForView(window) { drawn.controls.contains { $0.0 == "Knob " } }
+        let placeholders = drawn.controls.compactMap { item -> Binding<Double>? in
+            if item.0 == "Knob ", case .level(let binding) = item.1 { return binding }
+            return nil
+        }
+        #expect(placeholders.count >= 3)
+        for knob in placeholders.suffix(3) {
+            knob.wrappedValue = -17
+            #expect(knob.wrappedValue == -64)
+        }
+        #expect(!drawn.controls.contains { $0.0.hasPrefix("Toolbar mute") })
+        #expect(bus.units[1].events == second)
+    }
+
+    @Test(arguments: [0, 1]) func focusAndStaleActions(index: Int) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus(), s = await bus.start()
+        s.selectedArea = .input
+        let slot: DeviceUnit = index == 0 ? .a : .b
+        let ids = s.foldableUnits(input: true).map(\.id)
+        s.converterDisplay.setAll(ids, folded: false)
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let window = mount(s)
+        defer { window.close() }
+        try await waitForView(window) { drawn.entries.count == 16 }
+        let entry = try #require(drawn.entries[TrimStripID(strip: 0, unit: slot)])
+        let other = try #require(drawn.entries[TrimStripID(strip: 0, unit: slot == .a ? .b : .a)])
+        var tab: ((Bool) -> Void)?
+        DrawnControls.tab = { tab = $0 }
+        defer { DrawnControls.tab = nil }
+        entry.editing.wrappedValue = entry.id
+        try await waitForView(window) { entry.focus.wrappedValue == 0 && tab != nil }
+        for forward in [true, false, true] {
+            let move = try #require(tab)
+            tab = nil
+            move(forward)
+            let expected = forward ? 1 : 0
+            try await waitForView(window) {
+                entry.editing.wrappedValue == expected && entry.focus.wrappedValue == expected && tab != nil
+            }
+            #expect(other.focus.wrappedValue == nil && other.editing.wrappedValue == nil)
+        }
+        let live = try page(s, index)
+        bus.ready[1 - index] = false
+        await s.pollControlOnlyPresence()
+        try await waitForView(window) { entry.editing.wrappedValue == 1 }
+        #expect(other.editing.wrappedValue == nil && live.isCurrent && entry.focus.wrappedValue == 1)
+        bus.tokens[1 - index] += 300
+        bus.ready[1 - index] = true
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try await waitForView(window) { entry.editing.wrappedValue == 1 }
+        let current = try page(s, index)
+        #expect(current.session === live.session && entry.focus.wrappedValue == 1)
+        let stillEditing = try #require(drawn.entries[TrimStripID(strip: 1, unit: slot)])
+        #expect(stillEditing.focus.wrappedValue == 1 && stillEditing.editing.wrappedValue == 1)
+        let stale = try #require(live.strips(for: .input).first)
+        let menu: ((Bool) -> Void)? = stale.action(.phase) { $0 ? 1 : 0 }
+        let gain = ControlOnlyKnobEdit().binding(.gain, strip: stale)
+        bus.ports.swapAt(0, 1)
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        #expect(!live.isCurrent)
+        let before = bus.units.map(\.events)
+        menu?(true)
+        gain.wrappedValue = 49
+        live.clearAction()
+        await live.resetTrims(.input)
+        try await waitForView(window) { true }
+        #expect(bus.units.map(\.events) == before)
+    }
+}
+#endif
+
+#if DEBUG
+extension StandardDefaultsSuites.ControlOnlyPairTests {
+    @Test(arguments: [NavigationArea.input, .output]) func pairBanksAndFoldClear(area: NavigationArea) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus(), s = await bus.start()
+        s.selectedArea = area
+        let input = area == .input
+        let ids = s.foldableUnits(input: input).map(\.id)
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        for slot in DeviceUnit.allCases {
+            let i = slot.rawValue
+            let p = try page(s, i)
+            #expect(p.slot == slot)
+            let other = bus.units[1 - i].writes
+            let section = ControlOnlyRackSection(state: s, slot: slot, area: area, showTrims: false,
+                                                  ids: ids, stacked: true, stripHeight: 0, scrollTo: { _ in })
+            s.converterDisplay.setAll(ids, folded: false)
+            s.converterDisplay.showOnly(ids[i], page: ids)
+            drawn.controls = []
+            let window = mount(s, width: 2400)
+            defer { window.close() }
+            try await waitForView(window) { drawn.controls.filter { $0.0 == "Over" }.count >= 16 }
+            let entry = try #require(drawn.entries[TrimStripID(strip: 0, unit: slot)])
+            let strip = try #require(p.strips(for: area).first)
+            if input {
+                #expect(InputChannelStripView.controlOnly(strip, showTrims: false, entry: entry).unit == slot)
+            } else {
+                #expect(OutputChannelStripView.controlOnly(strip, showTrims: false, entry: entry).unit == slot)
+            }
+            let banks = ControlMeterBank.banks(slot, input: input)
+            for bank in banks { s[keyPath: bank.levels] = Array(repeating: -60, count: 32) }
+            s[keyPath: banks[0].levels][0] = -13
+            let layout = try #require(p.layout)
+            let pair = try #require((input ? layout.digitalInputPairs : layout.digitalOutputPairs).first)
+            let digital = try #require(pair.meterIndex)
+            s[keyPath: banks[1].levels][digital] = -17
+            s[keyPath: banks[1].levels][digital + 1] = -19
+            let view = ControlOnlyDigitalMeter(page: p, pair: pair, input: input, height: 300)
+            #expect(view.meter.reading()().level == -17)
+            #expect(view.meter.reading(1)().level == -19)
+            let fold = try #require(section.fold(p))
+            #expect(fold.levels.count == 16)
+            #expect(fold.levels[0]().level == -13 && fold.levels[8]().level == -17)
+            let lights = drawn.controls.compactMap { item -> (() -> Void)? in
+                if item.0 == "Over", case .toggle(let action) = item.1 { return action }
+                return nil
+            }
+            // SwiftUI may render a strip more than once. The last callback
+            // need not be digital, so exercise every drawn light.
+            try #require(lights.count >= 16)
+            let foldedClear = try #require(fold.onClear)
+            for clear in lights + [foldedClear] {
+                let mark = bus.units[i].writes.count
+                s.meterOvers[banks[1].id] = [digital + 1]
+                #expect(fold.isOver() && view.meter.over(1) && !view.meter.over())
+                clear()
+                try await waitForView(window) { bus.units[i].writes.count == mark + 2 }
+                #expect(!fold.isOver() && !view.meter.over(1))
+                #expect(bus.units[i].writes.suffix(2).map(\.op) == [0x13, 0x13])
+                #expect(bus.units[1 - i].writes == other)
+            }
+            for bank in banks { s[keyPath: bank.levels] = [] }
+        }
+    }
+
+    @Test func waitingDeadlineWithoutAnotherPoll() async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus()
+        bus.ready = [false, false]
+        let s = await bus.start()
+        s.selectedArea = .input
+        bus.time = 9.8
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        var messages: [DeviceUnit: [String]] = [:]
+        DrawnControls.waiting = { messages[$0, default: []].append($1) }
+        defer { DrawnControls.waiting = nil }
+        let window = mount(s)
+        defer { window.close() }
+        try await waitForView(window) {
+            DeviceUnit.allCases.allSatisfy { messages[$0]?.last?.hasPrefix("Not answering.") == true }
+        }
+        for slot in DeviceUnit.allCases { #expect(messages[slot]?.first == "Connecting…") }
+        #expect(!drawn.controls.contains { $0.0 == "Show Trims" || $0.0 == "Reset Trims" })
+        #expect(bus.units.allSatisfy { $0.events.isEmpty })
+    }
+
+    @Test func v16KeepsPerPagePicker() async throws {
+        let bus = PairBus()
+        bus.version = 16
+        let s = await bus.start()
+        #expect(s.controlOnlyPairEnabled && s.controlOnlyPair == nil && bus.requests.isEmpty)
+        #expect(s.controlOnlyUnitPickerVisible && s.controlOnly != nil)
+        for area in [NavigationArea.input, .output, .deviceSettings] {
+            s.selectedArea = area
+            let window = mount(s)
+            defer { window.close() }
+            try await waitForView(window) { picker(window.contentView) != nil }
+            #expect(s.primaryLabel("Speaker") == "Speaker" && s.clearMetersTitle == "Clear Meters")
+            #expect(!s.showsUnitRack(input: area == .input))
+        }
+    }
+
+    @Test(arguments: [0, 1]) func waitingForFirstRead(index: Int) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus(), s = bus.state()
+        let stop = bus.hold(index, 0xa1)
+        defer { stop.release() }
+        await s.completeLaunchDiscovery()
+        try await stop.wait()
+        let slot: DeviceUnit = index == 0 ? .a : .b
+        let other: DeviceUnit = index == 0 ? .b : .a
+        await s.controlOnlySession(for: other)?.refreshTask?.value
+        var messages: [DeviceUnit: String] = [:]
+        var displayed: DeviceUnit?
+        DrawnControls.waiting = { messages[$0] = $1 }
+        DrawnControls.settings = { displayed = $0.slot }
+        defer { DrawnControls.waiting = nil; DrawnControls.settings = nil }
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        s.selectedArea = .input
+        s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
+        let window = mount(s)
+        defer { window.close() }
+        try await waitForView(window) { drawn.entries.count == 8 && messages[slot] == "Connecting…" }
+        #expect(drawn.entries.keys.allSatisfy { $0.unit == other })
+        bus.time = 30
+        s.selectedArea = .output
+        try await waitForView(window) { messages[slot]?.hasPrefix("Not answering.") == true }
+        messages = [:]
+        s.selectControlOnlyUnit(s.controlOnlyUnits[index])
+        s.selectedArea = .deviceSettings
+        try await waitForView(window) { messages[slot]?.hasPrefix("Not answering.") == true }
+        #expect(displayed == nil && picker(window.contentView) != nil)
+        stop.release()
+        await bus.settle(s)
+        try await waitForView(window) { displayed == slot }
+        bus.ready[index] = false
+        await s.pollControlOnlyPresence()
+        #expect(s.controlOnlyPair?.waitingSince[slot] == 30)
+        try await waitForView(window) { messages[slot] == "Connecting…" }
+    }
+
+    @Test func rememberedPairScroll() async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let defaults = UserDefaults.standard, key = "rememberControlTabScrollPositions"
+        let old = defaults.object(forKey: key)
+        defer { defaults.set(old, forKey: key) }
+        defaults.set(true, forKey: key)
+        let bus = PairBus(), s = await bus.start()
+        s.selectedArea = .input
+        s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
+        s.stackUnits(false, input: true)
+        s.setControlTabScrollOffset(230, for: .input)
+        func scroll(_ view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scroll).first
+        }
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let window = mount(s, width: 880)
+        defer { window.close() }
+        let rack = try #require(scroll(window.contentView!))
+        try await waitForView(window) { abs(rack.contentView.bounds.minX - 230) <= 1 }
+        let b = try #require(drawn.entries[TrimStripID(strip: 0, unit: .b)])
+        b.editing.wrappedValue = 0
+        try await waitForView(window) { rack.contentView.bounds.minX > 450 }
+        let offset = rack.contentView.bounds.minX
+        try await waitForView(window) { abs(s.controlTabScrollOffset(for: .input) - offset) <= 1 }
+        #expect(s.controlTabScrollOffset(for: .output) == 0)
+        s.selectedArea = .deviceSettings
+        try await waitForView(window) { picker(window.contentView) != nil }
+        s.selectedArea = .input
+        try await waitForView(window) {
+            guard let back = scroll(window.contentView!) else { return false }
+            return abs(back.contentView.bounds.minX - offset) <= 1
+        }
+    }
+
+    @Test func pairTransitions() async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus(), s = bus.state()
+        bus.ready = [false, false]
+        await s.completeLaunchDiscovery()
+        #expect(s.controlOnlyPair != nil && s.isControlOnlyUnit)
+        #expect(s.endpointStatusMessage == "Waiting for Symphony 1…")
+        s.selectedArea = .output
+        let ids = s.foldableUnits(input: false).map(\.id)
+        s.converterDisplay.setAll(ids, folded: false)
+        s.stackUnits(false, input: false)
+        let drawn = Drawn()
+        defer { drawn.stop() }
+        let window = mount(s, width: 950)
+        defer { window.close() }
+        try await waitForView(window) { s.showsUnitRack(input: false) }
+        #expect(picker(window.contentView) == nil && drawn.entries.isEmpty)
+        bus.ready = [true, true]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try await waitForView(window) { drawn.entries.count == 16 }
+        let a = try page(s, 0), b = try page(s, 1)
+        s.selectControlOnlyUnit(s.controlOnlyUnits[1])
+        let reset = try drawn.action("Reset Trims", choice: "Symphony 2")
+        let old = try drawn.action("Headphone 1 Routing")
+        let before = bus.units.map(\.writes)
+        bus.listed = [0]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try await waitForView(window) { !s.showsUnitRack(input: false) }
+        #expect(s.controlOnly === a.unit && s.selectedUnit == .a && !b.isCurrent)
+        #expect(s.primaryLabel("Speaker") == "Speaker" && s.clearMetersTitle == "Clear Meters")
+        bus.tokens[1] += 300
+        bus.listed = [1, 0]
+        await s.pollControlOnlyPresence()
+        await bus.settle(s)
+        try await waitForView(window) { s.showsUnitRack(input: false) }
+        #expect(s.controlOnly === a.unit && s.selectedUnit == .b)
+        #expect(s.controlOnlySettingsSession?.secondaryConnection?.token == bus.tokens[1])
+        let after = bus.units.map(\.writes)
+        #expect(before[0] == after[0])
+        reset()
+        old()
+        try await waitForView(window) { true }
+        #expect(bus.units.map(\.writes) == after)
+        #expect(s.selectedArea == .output && picker(window.contentView) == nil)
+        await s.reconnectHardware()
+        await bus.settle(s)
+        #expect(s.controlOnly === a.unit && s.controlOnlySettingsSession?.secondaryConnection?.token == bus.tokens[1])
+    }
+}
+#endif

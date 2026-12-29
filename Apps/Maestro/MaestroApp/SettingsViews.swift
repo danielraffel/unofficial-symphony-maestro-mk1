@@ -377,11 +377,17 @@ struct DeviceSettingsView: View {
     private var isProToolsMode: Bool { deviceMode == 3 }
 
     var body: some View {
-        if let session = appState.controlOnlySettingsSession, let page = ControlOnlyPage(appState, session: session) {
+        if let session = appState.controlOnlySettingsSession, let page = ControlOnlyPage(appState, session: session),
+           appState.controlOnlyPair == nil || page.readyForDisplay {
+            #if DEBUG
+            let _ = DrawnControls.settings?(page)
+            #endif
             settingsForm(page)
                 .disabled(appState.hardwareWritesSuspended)
                 .allowsHitTesting(!page.session.busy)   // no grey flash on every edit
-        } else if appState.controlOnlyPair == nil {
+        } else if appState.controlOnlyPair != nil {
+            ControlOnlyWaitingView(state: appState, slot: appState.selectedUnit)
+        } else {
             audioSettings
         }
     }

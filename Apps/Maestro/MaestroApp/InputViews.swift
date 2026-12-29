@@ -54,7 +54,9 @@ struct InputControlsView: View {
     let appState: AppState
 
     var body: some View {
-        if let page = ControlOnlyPage(appState) {
+        if appState.controlOnlyPair != nil {
+            UnitRackPage(appState: appState, input: true)
+        } else if let page = ControlOnlyPage(appState) {
             ControlOnlyRack(page: page, area: .input)
                 .id(page.unit.token)
                 .navigationTitle("Input")
@@ -1524,6 +1526,9 @@ struct DisablablePillMenu: View {
     @State private var isHovered = false
 
     var body: some View {
+        #if DEBUG
+        let _ = DrawnControls.record?(toolTip, .menu(options.filter(\.1).map { ($0.0, $0.2) }))
+        #endif
         Button {
             showNativeMenu()
         } label: {
@@ -1909,7 +1914,7 @@ struct InputChannelStripView: View {
                         rangeDB: 48,
                         showZoneColoring: showZoneColoring,
                         isOver: { appState?.scope(unit).inputIsOver(meterIndex) == true },
-                        onClear: appState.map { state in { state.clearMeters() } }
+                        onClear: controlStrip?.page.clearAction ?? appState.map { state in { state.clearMeters() } }
                     )
                 } else {
                     LEDMeterView.emptyScaledLane(height: 200, width: ChannelStripStandard.meterBarWidth)
@@ -2041,11 +2046,15 @@ struct InputChannelStripView: View {
                     rowCaption("Insert")
                     Spacer(minLength: 0)
                     if channel.insert != InputChannelLogic.insertNone && (controlStrip == nil || onInsertReturnChange != nil) {
-                        Button {
+                        let press = {
                             let next = !channel.insertReturn
                             channel.insertReturn = next
                             onInsertReturnChange?(next)
-                        } label: {
+                        }
+                        #if DEBUG
+                        let _ = DrawnControls.record?("Insert In", .toggle(press))
+                        #endif
+                        Button(action: press) {
                             Text("In")
                                 .font(.system(size: 7, weight: .bold))
                                 .foregroundStyle(channel.insertReturn ? .blue : .secondary)
@@ -2086,11 +2095,15 @@ struct InputChannelStripView: View {
         if hasMicPreControls {
             HStack(spacing: 3) {
                 if onPhaseChange != nil {
-                    Button {
+                    let press = {
                         let next = !channel.phase
                         channel.phase = next
                         onPhaseChange?(next)
-                    } label: {
+                    }
+                    #if DEBUG
+                    let _ = DrawnControls.record?("Polarity", .toggle(press))
+                    #endif
+                    Button(action: press) {
                         // The phase symbol, as on the original's button and in the
                         // user guide's "Ø | 48 | high pass" row.
                         Text("Ø")
@@ -2106,13 +2119,17 @@ struct InputChannelStripView: View {
                 }
 
                 if onPhantomChange != nil {
-                    Button {
+                    let press = {
                         guard phantomEnabled else { return }
                         // From what the button shows: a click on a DAW-lit 48V turns it off.
                         let next = !phantomShownOn
                         channel.phantom = next
                         onPhantomChange?(next)
-                    } label: {
+                    }
+                    #if DEBUG
+                    let _ = DrawnControls.record?("Phantom", .toggle(press))
+                    #endif
+                    Button(action: press) {
                         Text("48V")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundStyle(phantomShownOn ? .yellow : .secondary)
@@ -2129,11 +2146,15 @@ struct InputChannelStripView: View {
                 }
 
                 if onHPFChange != nil {
-                    Button {
+                    let press = {
                         let next = !channel.hpf
                         channel.hpf = next
                         onHPFChange?(next)
-                    } label: {
+                    }
+                    #if DEBUG
+                    let _ = DrawnControls.record?("High Pass", .toggle(press))
+                    #endif
+                    Button(action: press) {
                         Text("80Hz")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundStyle(channel.hpf ? .green : .secondary)
@@ -2169,7 +2190,7 @@ extension InputChannelStripView {
         let label = layout?.coaxNameForAnalogInputStrip(strip.id)
             ?? InputChannelLogic.channelLabel(number: strip.id + 1, level: strip.level)
         return Self(channel: .constant(strip.input), label: label,
-                    appState: strip.page.state, meterIndex: strip.id,
+                    appState: strip.page.state, unit: strip.page.slot, meterIndex: strip.id,
                     showTrims: showTrims && strip[.trim] != nil,
                     onPhantomChange: strip.action(.phantom, encode: { $0 ? 1 : 0 }),
                     onPhaseChange: strip.action(.phase, encode: { $0 ? 1 : 0 }),

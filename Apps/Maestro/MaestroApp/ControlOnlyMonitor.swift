@@ -180,7 +180,7 @@ final class ControlOnlyKnobEdit {
     }
 
     private func begin(_ row: ControlOnlySetting?, page: ControlOnlyPage) {
-        guard target == nil, let row, page.session.connection(in: page.state) === page.unit, !page.state.hardwareWritesSuspended else { return }
+        guard target == nil, let row, page.isCurrent, !page.state.hardwareWritesSuspended else { return }
         let next = Target(page: page, row: row, generation: page.session.generation(in: page.state), wake: page.state.wakeValidationGeneration)
         page.session.knobOwners[row.key] = next.id
         page.session.knobWaiters.removeValue(forKey: row.key)?.resume()
