@@ -1169,6 +1169,15 @@ struct ControlOnlyTests {
         return (window, host)
     }
 
+    private func controlOnlyPicker(in view: NSView) -> NSSegmentedControl? {
+        if let control = view as? NSSegmentedControl,
+           control.segmentCount == 2,
+           control.label(forSegment: 0)?.contains("Symphony") == true {
+            return control
+        }
+        return view.subviews.lazy.compactMap { controlOnlyPicker(in: $0) }.first
+    }
+
     private func overflowingRack(in view: NSView) -> NSScrollView? {
         if let scroll = view as? NSScrollView, scroll.hasHorizontalScroller,
            let document = scroll.documentView, document.bounds.width > scroll.contentSize.width + 1 {
@@ -2305,6 +2314,31 @@ struct ControlOnlyTests {
 }
 }
 
+// Wait for an actual request and hold its reply until the test releases it.
+@MainActor private final class HD2Hold {
+    private let entered = AsyncStream<Void>.makeStream()
+    private let release = AsyncStream<Void>.makeStream()
+
+    func pause() async {
+        entered.continuation.yield()
+        for await _ in release.stream { break }
+    }
+
+    func waitForEntry() async throws {
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(3))
+            entered.continuation.finish()
+            resume()
+        }
+        defer { deadline.cancel() }
+        var iterator = entered.stream.makeAsyncIterator()
+        let signal = await iterator.next()
+        try #require(signal != nil, "The expected transfer never reached the hold")
+    }
+
+    func resume() { release.continuation.finish() }
+}
+
 // The scripted helper keeps the registers per device. Each factory call gives
 // the app a new peer that latches its first nonzero token, as Mach does.
 @MainActor private final class HD2Bus {
@@ -2314,11 +2348,23 @@ struct ControlOnlyTests {
     var selected: UInt64?
     var picks: [UInt64] = []
     var token: UInt64 = 401
-    var online = true, refuse = false, slow = false
+    // A dead peer is different from one unanswered status request.
+    nonisolated let connected = OSAllocatedUnfairLock(initialState: true)
+    var online: Bool {
+        get { connected.withLock { $0 } }
+        set { connected.withLock { $0 = newValue } }
+    }
+    var refuse = false, slow = false
     var listingFails = false, listingFailureReplies = 0
     var version: UInt64 = 16
     var rejectedTransfers = 0
     var holdWrite: (() async -> Void)?
+    var noReply = false
+    var heldRead: (UInt8, HD2Hold)?
+    var heldWrite: (UInt8, HD2Hold)?
+    var heldReceipt: HD2Hold?
+    var missStatus = false
+    var statusCount = 0
 
     init() {
         b.identity = 0x5678
@@ -2349,7 +2395,8 @@ struct ControlOnlyTests {
     }
 
     func status() -> XPCHelperVersionReply? {
-        guard online else { return nil }
+        statusCount += 1
+        guard online, !missStatus else { return nil }
         if listingFails { listingFailureReplies += 1 }
         let list = ids.map { id in
             let pid = id == 1 ? a.pid : b.pid
@@ -2363,14 +2410,15 @@ struct ControlOnlyTests {
             controlOnlyMainOutputFormat: true, controlOnlyMainOutputClears: true,
             controlOnlyMonitor: true, controlOnlyMeters: true, token: current == nil ? 0 : token,
             firmware: "4.5.6", controlOnlyUnits: version >= 16 ? list : [],
-            controlOnlyCurrentRegistryID: version >= 16 ? current : nil, controlOnlySelectedRegistryID: selected)
+            controlOnlyCurrentRegistryID: version >= 16 ? current : nil, controlOnlySelectedRegistryID: selected,
+            controlOnlyListingFailed: listingFails)
     }
 }
 
 @MainActor private final class HD2Peer: XPCTransport {
     private let bus: HD2Bus
     private var token: UInt64 = 0
-    nonisolated let isConnected = true
+    nonisolated var isConnected: Bool { bus.connected.withLock { $0 } }
     nonisolated init(_ bus: HD2Bus) { self.bus = bus }
 
     func helperVersionInfo() async -> XPCHelperVersionReply? {
@@ -2387,6 +2435,15 @@ struct ControlOnlyTests {
         return true
     }
 
+    func selectControlOnlyUnitResult(registryID: UInt64) async -> ControlOnlySelectionResult {
+        await bus.heldReceipt?.pause()
+        if bus.noReply {
+            bus.picks.append(registryID)
+            return .noReply
+        }
+        return await selectControlOnlyUnit(registryID: registryID) ? .accepted : .refused
+    }
+
     private func endpoint() throws -> ControlFixture {
         guard token != 0, bus.token == token, let device = bus.device else {
             bus.rejectedTransfers += 1
@@ -2396,12 +2453,15 @@ struct ControlOnlyTests {
     }
 
     func sendControlOnlyGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
-        try await endpoint().sendControlOnlyGetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, dataLength: dataLength)
+        let reply = try await endpoint().sendControlOnlyGetProperty(bRequest: bRequest, wValue: wValue, wIndex: wIndex, dataLength: dataLength)
+        if let (op, hold) = bus.heldRead, bRequest == op { await hold.pause() }
+        return reply
     }
 
     func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         let write: (UInt8, UInt16, UInt16, Data) throws -> Void = try endpoint().sendControlOnlySetProperty
         try write(bRequest, wValue, wIndex, data)
+        if let (op, hold) = bus.heldWrite, bRequest == op { await hold.pause() }
         if bRequest == 0x53 { await bus.holdWrite?() }
     }
 
@@ -2433,6 +2493,8 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         #expect(!state.controlOnlyUnitPickerVisible, "the time alone shows nothing")
         await state.pollControlOnlyPresence()
         #expect(state.controlOnlyUnitPickerVisible && redraw.withLock { $0 })
+        // Progress text is checked on the model only. The offscreen view
+        // checks the rendered picker and dispatches the second segment.
         #expect(state.statusMessage == "Connecting to a Symphony…")
         #expect(state.controlOnlyPickerSelection == 0 && ControlOnlyPage(state) == nil)
 
@@ -2442,11 +2504,16 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         defer { window.close() }
         host.layoutSubtreeIfNeeded()
         #expect(DetailView.destination(for: .appSettings, state: state) == .appSettings)
+        let picker = try #require(controlOnlyPicker(in: host))
+        #expect(picker.isEnabled && picker.isEnabled(forSegment: 0) && picker.isEnabled(forSegment: 1))
+        #expect(picker.label(forSegment: 0) == "Symphony 1")
+        #expect(picker.label(forSegment: 1) == "Symphony 2")
 
         let second = try #require(state.controlOnlyUnits.last)
-        let picking = state.selectControlOnlyUnit(second)
+        picker.selectedSegment = 1
+        picker.sendAction(picker.action, to: picker.target)
         #expect(state.controlOnlyPickerSelection == second.registryID, "a pick is marked at once")
-        await picking?.value
+        for _ in 0..<20 { await Task.yield() }
         #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
         #expect(state.controlOnlyPickerSelection == second.registryID)
     }
@@ -2478,8 +2545,11 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         // Fewer than two listed units.
         let fewer = HD2Bus(); fewer.current = nil
         let fewerState = await fewer.launch()
-        fewer.ids = [1]
         fewer.a.clock = 3
+        await fewerState.pollControlOnlyPresence()
+        fewer.slow = true
+        await fewerState.selectControlOnlyUnit(try #require(fewerState.controlOnlyUnits.last))?.value
+        fewer.ids = [1]
         await fewerState.pollControlOnlyPresence()
         #expect(fewerState.controlOnlyPending == nil && fewerState.controlOnlyUnits.isEmpty && !fewerState.controlOnlyUnitPickerVisible)
 
@@ -2489,6 +2559,8 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         gone.a.clock = 3
         await goneState.pollControlOnlyPresence()
         #expect(goneState.controlOnlyUnitPickerVisible)
+        gone.slow = true
+        await goneState.selectControlOnlyUnit(try #require(goneState.controlOnlyUnits.last))?.value
         gone.online = false
         await goneState.pollControlOnlyPresence()
         #expect(goneState.statusMessage == "Symphony disconnected")
@@ -2500,6 +2572,8 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         let audioState = await audio.launch()
         audio.a.clock = 3
         await audioState.pollControlOnlyPresence()
+        audio.slow = true
+        await audioState.selectControlOnlyUnit(try #require(audioState.controlOnlyUnits.last))?.value
         let audioID = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
                                                         productID: 16, deviceUID: "startup-audio"))
         audioState.makeUSBConnection = { identifier in
@@ -2509,6 +2583,24 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         #expect(audioState.connectAtLaunch([.init(audioDeviceID: 814, identifier: audioID,
                                                   transportType: .usb, name: "Symphony USB Audio")]))
         #expect(audioState.controlOnlyPending == nil && audioState.controlOnlyUnits.isEmpty && !audioState.controlOnlyUnitPickerVisible)
+
+        // Device-list reconnect is another Core Audio ownership route. It must
+        // clear a live pending pick before the reconnect callback runs.
+        let listedAudio = HD2Bus(); listedAudio.current = nil
+        let listedState = await listedAudio.launch()
+        listedAudio.a.clock = 3
+        await listedState.pollControlOnlyPresence()
+        listedAudio.slow = true
+        await listedState.selectControlOnlyUnit(try #require(listedState.controlOnlyUnits.last))?.value
+        let listedID = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
+                                                         productID: 16, deviceUID: "device-list-audio-29"))
+        listedState.outputDevices.discover = {
+            [.init(audioDeviceID: 915, identifier: listedID, transportType: .usb, name: "USB Audio")]
+        }
+        listedState.outputDevices.reconnect = { _ in }
+        listedState.handleHardwareDeviceListChanged()
+        #expect(listedState.controlOnlyPending == nil && listedState.controlOnlyUnits.isEmpty &&
+                !listedState.controlOnlyUnitPickerVisible)
 
         // A startup pick that binds clears the transient state as well.
         let bound = HD2Bus(); bound.current = nil
@@ -2531,24 +2623,417 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         #expect(state.controlOnlyUnitPickerVisible && state.controlOnlyPickerSelection == 0)
         await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
         #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
+
+        // Rescan retires the old control-only object. Discovery must rebuild a
+        // usable picker even though the old object was still present at entry.
+        let rescanBus = HD2Bus()
+        let rescanState = await rescanBus.launch()
+        rescanBus.a.clock = 3
+        await rescanState.pollControlOnlyPresence()
+        rescanState.reconnectOperation = {}
+        await rescanState.reconnectHardware()
+        rescanState.markHardwareDisconnected()
+        rescanBus.current = nil
+        rescanBus.a.clock = 10
+        await rescanState.pollControlOnlyPresence()
+        rescanBus.a.clock = 13
+        await rescanState.pollControlOnlyPresence()
+        #expect(rescanState.controlOnlyUnitPickerVisible)
+        await rescanState.selectControlOnlyUnit(try #require(rescanState.controlOnlyUnits.last))?.value
+        #expect(rescanState.controlOnlyPending == nil && rescanState.controlOnly?.identifier.productID == rescanBus.b.pid)
+
+        // A wake validation timeout takes the same reconnect path. The picker
+        // must return and remain selectable after the timeout has completed.
+        let wakeBus = HD2Bus()
+        let wakeState = await wakeBus.launch()
+        wakeState.wakeRetryLimit = 0
+        wakeState.reconnectOperation = {}
+        wakeState.hardwareSleepState = .sleeping
+        wakeState.wakeTwoUnitReplay()
+        try await Task.sleep(for: .milliseconds(10))
+        await wakeState.wakeReconnectTask?.value
+        wakeBus.current = nil
+        wakeBus.a.clock = 10
+        await wakeState.pollControlOnlyPresence()
+        wakeBus.a.clock = 13
+        await wakeState.pollControlOnlyPresence()
+        #expect(wakeState.controlOnlyUnitPickerVisible)
+        await wakeState.selectControlOnlyUnit(try #require(wakeState.controlOnlyUnits.last))?.value
+        #expect(wakeState.controlOnlyPending == nil && wakeState.controlOnly?.identifier.productID == wakeBus.b.pid)
     }
 
     @Test func hd2_31_acceptedPickSurvivesFailedListing() async throws {
         let bus = HD2Bus()
         let state = await bus.launch()
+        let old = try #require(state.controlOnly)
         bus.slow = true
         await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
-        bus.attach(nil)
+        #expect(state.controlOnly === old && old.hardwareWriteGate?.allowsWrites == false)
+        // The failed reply can predate B's arrival. A is still open, but
+        // this snapshot has neither B nor the helper's selection marker.
         bus.listingFails = true
+        bus.ids = [1]
+        bus.selected = nil
         bus.a.clock = 1
         await state.pollControlOnlyPresence()
         #expect(bus.listingFailureReplies > 0 && state.controlOnlyPending != nil)
+        #expect(state.controlOnly === old && old.hardwareWriteGate?.allowsWrites == false)
         #expect(state.controlOnlyPickerSelection == 2)
         bus.listingFails = false
+        bus.ids = [1, 2]
+        bus.selected = 2
         bus.slow = false
         bus.attach(2)
         await state.pollControlOnlyPresence()
         #expect(state.controlOnlyPending == nil && state.controlOnly?.identifier.productID == bus.b.pid)
+    }
+
+    @Test func hd2_33_startupFallbackNamesOnlyTheActuallyOpenUnit() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        let second = try #require(state.controlOnlyUnits.last)
+        bus.slow = true
+        await state.selectControlOnlyUnit(second)?.value
+        bus.ids = [1]
+        bus.selected = nil
+        bus.attach(nil)
+        await state.pollControlOnlyPresence()
+        bus.slow = false
+        bus.attach(1)
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyPending == nil)
+        #expect(state.statusMessage == "Symphony 1 is open.")
+    }
+
+    @Test func hd2_34_pickWaitsForHeldFormatUnmute() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let page = try #require(ControlOnlyPage(state))
+        let format = try #require(page.settings[.mainFormat])
+        bus.a.writes = []
+        bus.a.mute = 1
+        bus.a.attenuation = 20
+        bus.a.format = 2
+        let hold = HD2Hold()
+        defer { hold.resume() }
+        bus.heldWrite = (0x27, hold)
+        let edit = page.edit(format, to: 6)
+        try await hold.waitForEntry()
+        let pick = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))
+        #expect(bus.a.mute == 0 && bus.a.format == 2 && bus.picks.isEmpty)
+        #expect(page.unit.hardwareWriteGate?.allowsWrites == true)
+        #expect(state.controlOnlyPickerSelection == 2 && state.statusMessage == "Connecting to Symphony 2…")
+        #expect(ControlOnlyPage(state) == nil)
+        hold.resume()
+        await edit.value
+        await pick?.value
+        #expect(bus.a.writes == [Transfer(0x27, [0]), Transfer(0x25, [6])])
+        #expect(bus.a.format == 6 && bus.picks == [2])
+        #expect(state.controlOnly?.token == bus.token && state.controlOnlyPickerSelection == 2)
+        #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == 12)
+    }
+
+    @Test func hd2_35_refusedStartupPickRestoresPickerWithReason() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        bus.refuse = true
+        await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        #expect(state.controlOnly == nil && state.controlOnlyUnitPickerVisible)
+        #expect(state.statusMessage.contains("did not work"))
+    }
+
+    @Test func hd2_36_diagnosticsKeepsTwoUnitListWhileWaitingOrPending() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyDiagnostics == "Units: Symphony 1: Pro Tools HD; Symphony 2: Pro Tools HD\nSelected: none")
+        bus.slow = true
+        await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        try #require(state.controlOnlyPending != nil)
+        #expect(state.controlOnlyDiagnostics == "Units: Symphony 1: Pro Tools HD; Symphony 2: Pro Tools HD (selected)\nSelected: Symphony 2")
+
+        let bound = HD2Bus()
+        let live = await bound.launch()
+        bound.slow = true
+        await live.selectControlOnlyUnit(try #require(live.controlOnlyUnits.last))?.value
+        try #require(live.controlOnlyPending != nil)
+        #expect(live.controlOnlyDiagnostics == "Units: Symphony 1: Pro Tools HD (current); Symphony 2: Pro Tools HD (selected)\nSelected: Symphony 2")
+    }
+
+    @Test func hd2_37_reconnectAndDeviceListClearEveryPickerState() async throws {
+        let bus = HD2Bus(); bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        bus.slow = true
+        await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        try #require(state.controlOnlyPending != nil)
+        state.reconnectOperation = { #expect(state.controlOnlyPending == nil && state.controlOnlyUnits.isEmpty) }
+        await state.reconnectHardware()
+        #expect(state.controlOnlyPending == nil && state.controlOnlyUnits.isEmpty)
+
+        let listed = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 16,
+                                                       deviceUID: "device-list-audio"))
+        let second = HD2Bus(); second.current = nil
+        let listState = await second.launch()
+        second.a.clock = 3
+        await listState.pollControlOnlyPresence()
+        second.slow = true
+        await listState.selectControlOnlyUnit(try #require(listState.controlOnlyUnits.last))?.value
+        listState.outputDevices.discover = {
+            [.init(audioDeviceID: 901, identifier: listed, transportType: .usb, name: "USB Audio")]
+        }
+        listState.outputDevices.reconnect = { _ in }
+        listState.handleHardwareDeviceListChanged()
+        #expect(listState.controlOnlyPending == nil && listState.controlOnlyUnits.isEmpty)
+
+        let wakeBus = HD2Bus()
+        let wakeState = await wakeBus.launch()
+        wakeState.wakeRetryLimit = 0
+        wakeState.reconnectOperation = {}
+        wakeState.hardwareSleepState = .sleeping
+        wakeState.wakeTwoUnitReplay()
+        try await Task.sleep(for: .milliseconds(10))
+        await wakeState.wakeReconnectTask?.value
+        wakeBus.current = nil
+        wakeBus.a.clock = 10
+        await wakeState.pollControlOnlyPresence()
+        wakeBus.a.clock = 13
+        await wakeState.pollControlOnlyPresence()
+        #expect(wakeState.controlOnlyUnitPickerVisible)
+    }
+
+    @Test(arguments: [false, true], [0, 1, 2])
+    func hd2_38_missingReceiptUsesFreshStatus(bound: Bool, opened: Int) async throws {
+        let bus = HD2Bus()
+        if !bound { bus.current = nil }
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        let old = state.controlOnly
+        let hold = HD2Hold()
+        defer { hold.resume() }
+        bus.noReply = true
+        bus.heldReceipt = hold
+        let pick = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))
+        try await hold.waitForEntry()
+        let before = bus.statusCount
+        await state.pollControlOnlyPresence()
+        #expect(bus.statusCount == before && state.controlOnlyPending != nil)
+        bus.listingFails = true
+        hold.resume()
+        await pick?.value
+        #expect(bus.listingFailureReplies == 1 && state.controlOnlyPending != nil)
+        bus.listingFails = false
+        if opened == 2 {
+            // A live old token or a zero token can precede the requested open.
+            bus.selected = 2
+            await state.pollControlOnlyPresence()
+            #expect(state.controlOnlyPending != nil && ControlOnlyPage(state) == nil)
+        }
+        bus.attach(opened == 0 ? nil : UInt64(opened))
+        await state.pollControlOnlyPresence()
+        #expect(bus.picks == [2] && state.controlOnlyPending == nil)
+        if let old { #expect(old.hardwareWriteGate?.allowsWrites == false) }
+        if opened == 0 {
+            #expect(state.controlOnly == nil && state.controlOnlyUnitPickerVisible && state.controlOnlyPickerSelection == 0)
+            #expect(state.statusMessage == "That Symphony choice did not work. Pick a Symphony to connect.")
+            await state.pollControlOnlyPresence()
+            #expect(state.statusMessage == "That Symphony choice did not work. Pick a Symphony to connect.")
+            bus.noReply = false
+            await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.first))?.value
+            #expect(state.controlOnlyPickerSelection == 1 && state.controlOnly?.token == bus.token)
+        } else {
+            #expect(state.controlOnly?.token == bus.token && state.controlOnlyPickerSelection == UInt64(opened))
+            #expect(state.controlOnly?.hardwareWriteGate?.allowsWrites == true)
+            #expect(ControlOnlyPage(state)?.reading(.headphone2Level) == (opened == 1 ? 38 : 12))
+            #expect(state.statusMessage == (opened == 1 ? "Symphony 1 is open." : "Connected via USB"))
+        }
+    }
+
+    @Test(arguments: ["settings", "panel", "format", "readback"])
+    func hd2_39_pickDoesNotWaitForReads(operation: String) async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let page = try #require(ControlOnlyPage(state))
+        let format = try #require(page.settings[.mainFormat])
+        let hold = HD2Hold()
+        defer { hold.resume() }
+        bus.heldRead = (operation == "panel" ? 0x51 : operation == "format" ? 0x25 : 0xa1, hold)
+        let read = Task {
+            switch operation {
+            case "settings": await state.refreshControlOnlySettings(page.unit)
+            case "panel": await state.refreshControlOnlyFrontPanel(page.unit)
+            default: await state.editControlOnly(format, to: 6, on: page.unit)
+            }
+        }
+        try await hold.waitForEntry()
+        bus.heldRead = nil
+        let pick = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))
+        #expect(page.unit.hardwareWriteGate?.allowsWrites == false)
+        #expect(state.controlOnlyPickerSelection == 2 && state.controlOnlyRows.isEmpty)
+        #expect(state.statusMessage == "Connecting to Symphony 2…")
+        hold.resume()
+        await read.value
+        await pick?.value
+        #expect(bus.picks == [2] && ControlOnlyPage(state)?.reading(.headphone2Level) == 12)
+        #expect(bus.a.format == (operation == "readback" ? 6 : 2))
+        #expect(bus.b.format == 2)
+    }
+
+    @Test(arguments: ["failure", "cancel", "superseded", "removed"])
+    func hd2_40_formatReleasesLatestListedPick(outcome: String) async throws {
+        let bus = HD2Bus()
+        bus.a.mute = 1
+        let state = await bus.launch()
+        let page = try #require(ControlOnlyPage(state))
+        let format = try #require(page.settings[.mainFormat])
+        let hold = HD2Hold()
+        defer { hold.resume() }
+        bus.heldWrite = (outcome == "failure" || outcome == "cancel" ? 0x27 : 0x25, hold)
+        if outcome == "failure" { bus.a.failWrite = 0x25 }
+        let edit = page.edit(format, to: 6)
+        try await hold.waitForEntry()
+        let first = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))
+        var latest: Task<Void, Never>?
+        if outcome == "superseded" {
+            latest = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.first))
+            #expect(state.controlOnlyPickerSelection == 1 && state.statusMessage == "Connecting to Symphony 1…")
+        } else {
+            #expect(state.controlOnlyPickerSelection == 2 && state.statusMessage == "Connecting to Symphony 2…")
+        }
+        #expect(bus.picks.isEmpty && page.unit.hardwareWriteGate?.allowsWrites == true)
+        if outcome == "removed" {
+            bus.ids = [1]
+            await state.pollControlOnlyPresence()
+        }
+        if outcome == "cancel" { edit.cancel() }
+        hold.resume()
+        await edit.value
+        await first?.value
+        await latest?.value
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.hardwareWriteGate?.allowsWrites == true)
+        #expect(bus.a.format == (outcome == "failure" ? 2 : 6) && bus.b.format == 2)
+        if outcome == "failure" {
+            #expect(bus.a.mute == 1, "Do not leave the old format unmuted after a failed change")
+            #expect(bus.a.writes.suffix(3).elementsEqual([Transfer(0x27, [0]), Transfer(0x25, [6]), Transfer(0x27, [1])]))
+        }
+        if outcome == "removed" {
+            #expect(bus.picks.isEmpty && state.controlOnly === page.unit && !state.controlOnlyUnitPickerVisible)
+            #expect(state.statusMessage == "Connected via USB" && ControlOnlyPage(state)?.settings[.mainFormat]?.value == 6)
+        } else {
+            let target: UInt64 = outcome == "superseded" ? 1 : 2
+            #expect(bus.picks == [target] && state.controlOnlyPickerSelection == target)
+        }
+    }
+
+    @Test func hd2_41_reconnectKeepsReplacementDuringDisconnect() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let original = try #require(state.controlOnly)
+        let info = try #require(bus.status())
+        let replacement = try #require(ControlOnlyConnection(info: info, transport: HD2Peer(bus)))
+        state.reconnectOperation = { Issue.record("The retired reconnect continued on the replacement") }
+        await state.reconnectHardware { existing in
+            #expect(existing === original)
+            await existing.disconnect()
+            state.device = replacement
+        }
+        #expect(original.hardwareWriteGate?.allowsWrites == false)
+        #expect(state.device === replacement && replacement.hardwareWriteGate?.allowsWrites == true)
+    }
+
+    @Test func hd2_45_reconnectContinuesWhenTheUnitDetachesDuringDisconnect() async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        var continued = false
+        state.reconnectOperation = { continued = true }
+        await state.reconnectHardware { existing in
+            await existing.disconnect()
+            state.device = nil
+        }
+        #expect(continued, "Rescan still looks for hardware when the old unit has already gone")
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func hd2_42_boundPickerSurvivesMiss(pending: Bool, discoveryOff: Bool) async throws {
+        let bus = HD2Bus()
+        let state = await bus.launch()
+        let unit = try #require(state.controlOnly)
+        if pending {
+            bus.slow = true
+            await state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))?.value
+        }
+        let units = state.controlOnlyUnits
+        let status = state.statusMessage
+        let pick = state.controlOnlyPending?.id
+        bus.missStatus = !discoveryOff
+        state.controlOnlyDiscovery = { !discoveryOff }
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnly === unit && state.controlOnlyUnitPickerVisible && state.controlOnlyUnits == units)
+        #expect(state.controlOnlyPending?.id == pick && state.statusMessage == status)
+        #expect(state.controlOnlyPickerSelection == (pending ? 2 : 1))
+        bus.missStatus = false
+        state.controlOnlyDiscovery = { true }
+        if pending { bus.attach(2) }
+        await state.pollControlOnlyPresence()
+        #expect(state.controlOnlyPending == nil && state.controlOnly?.token == bus.token)
+        #expect(state.controlOnlyPickerSelection == (pending ? 2 : 1))
+    }
+
+    @Test func hd2_43_discoveryCleanupIsQuietAndEndsProgress() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        try #require(state.controlOnlyStartupPickerVisible)
+        state.clearControlOnlyDiscoveryState()
+        #expect(!state.controlOnlyStartupPickerVisible && state.statusMessage == "Symphony disconnected")
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = state.controlOnlyWaiting
+            _ = state.controlOnlyPending
+            _ = state.controlOnlyUnits
+            _ = state.statusMessage
+        } onChange: { changed.withLock { $0 = true } }
+        state.clearControlOnlyDiscoveryState()
+        #expect(!changed.withLock { $0 })
+    }
+
+    @Test func hd2_44_lateReceiptCannotCoverReplacement() async throws {
+        let bus = HD2Bus()
+        bus.current = nil
+        let state = await bus.launch()
+        bus.a.clock = 3
+        await state.pollControlOnlyPresence()
+        let hold = HD2Hold()
+        defer { hold.resume() }
+        bus.heldReceipt = hold
+        let pick = state.selectControlOnlyUnit(try #require(state.controlOnlyUnits.last))
+        try await hold.waitForEntry()
+        let id = try #require(USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID,
+                                                  productID: 16, deviceUID: "late-receipt"))
+        state.makeUSBConnection = { identifier in
+            XPCDeviceConnection(identifier: identifier, transport: ControlFixture(), settingsStore: DeviceSettingsStore())
+        }
+        try #require(state.connectAtLaunch([.init(audioDeviceID: 916, identifier: id,
+                                                 transportType: .usb, name: "Symphony USB Audio")]))
+        let replacement = try #require(state.device)
+        let status = state.statusMessage
+        let probes = bus.statusCount
+        hold.resume()
+        await pick?.value
+        #expect(state.device === replacement && state.statusMessage == status)
+        #expect(state.controlOnlyUnits.isEmpty && state.controlOnlyPending == nil && bus.statusCount == probes)
     }
 
     @Test func hd2_17_singleAndLegacyDisconnect() async throws {

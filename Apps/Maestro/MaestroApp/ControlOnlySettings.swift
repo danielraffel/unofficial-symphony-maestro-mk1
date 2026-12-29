@@ -59,7 +59,7 @@ struct ControlOnlyEdit {
         try await unit.userWrite(request)
     }
 
-    func changeMainFormat(to selected: UInt8, validModes: [UInt8]) async throws {
+    func changeMainFormat(to selected: UInt8, validModes: [UInt8], state: AppState) async throws {
         let query = SymphonyIORequestBuilder.getSpeakerMode()
         guard let mode = try await unit.read(query).first, validModes.contains(mode) else {
             throw DeviceConnectionError.transportError("Main Output format could not be confirmed.")
@@ -68,8 +68,8 @@ struct ControlOnlyEdit {
 
         // SymphonyIO.cpp:5733-5790,6111-6118. Only a user format change
         // clears these switches. A failed read leaves that switch alone.
+        var enabled: [ControlOnlySpeakerSwitch] = []
         if unit.supportsMainOutputClears {
-            var enabled: [ControlOnlySpeakerSwitch] = []
             for control in ControlOnlySpeakerSwitch.allCases {
                 guard current() else { throw DeviceConnectionError.notConnected }
                 let request = try SymphonyIOPropertyMapper.buildReadRequest(for: control.address)
@@ -82,12 +82,39 @@ struct ControlOnlyEdit {
                 }
                 enabled.append(control)
             }
-            for control in enabled {
-                try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: control.address, value: .bool(false)))
+        }
+
+        // An ordinary read or readback never owns the gate. Once the clears
+        // begin, finish the sequence on this attachment even if the calling
+        // view goes away. A failed transfer still releases any queued pick.
+        try Task.checkCancellation()
+        guard current() else { throw DeviceConnectionError.notConnected }
+        let writes = Task { @MainActor [enabled] in
+            defer { state.finishControlOnlyFormatWrites(on: unit) }
+            var unmuting = false
+            do {
+                for control in enabled {
+                    if control == .mute { unmuting = true }
+                    try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: control.address, value: .bool(false)))
+                }
+                let format = PropertyAddress(selector: .speakerOutputMode)
+                try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: format, value: .uint32(UInt32(selected))))
+            } catch {
+                // The user is leaving a previously muted unit. Its last
+                // write may have landed even if the reply never arrived.
+                if unmuting, state.controlOnlyPending != nil, current() {
+                    do {
+                        try await write(SymphonyIOPropertyMapper.buildWriteRequest(
+                            for: ControlOnlySpeakerSwitch.mute.address, value: .bool(true)))
+                    } catch {
+                        state.noteUSBEvent("Symphony choice: could not confirm mute after a failed format change")
+                    }
+                }
+                throw error
             }
         }
-        let format = PropertyAddress(selector: .speakerOutputMode)
-        try await write(SymphonyIOPropertyMapper.buildWriteRequest(for: format, value: .uint32(UInt32(selected))))
+        state.controlOnlyFormatWrites = writes
+        try await writes.value
     }
 
     func setHeadphone(_ hp: SymphonyIOHeadphoneRouting.Headphone, pair: UInt8) async throws {
@@ -311,8 +338,9 @@ extension AppState {
                 let modes = SpeakerOutputLogic.availableModes(analogOutputChannels: layout.analogOutputStripCount,
                                                              module1IsTwoBySix: layout.slot1 == .twoBySix)
                 let choices = modes.map { (UInt8($0), SpeakerOutputLogic.name($0)) }
-                appendEdit(.output, .mainFormat, choices, mode, retryOnFailure: false) { selected, edit in
-                    try await edit.changeMainFormat(to: selected, validModes: choices.map { $0.0 })
+                appendEdit(.output, .mainFormat, choices, mode, retryOnFailure: false) { [weak self] selected, edit in
+                    guard let self else { throw DeviceConnectionError.notConnected }
+                    try await edit.changeMainFormat(to: selected, validModes: choices.map { $0.0 }, state: self)
                 }
             }
             if unit.supportsMainOutputClears && !unit.supportsMonitor {
@@ -603,7 +631,8 @@ extension AppState {
         let wake = wakeValidationGeneration
         let generation = unitAGeneration
         func current() -> Bool {
-            controlOnlyPending == nil && device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
+            (controlOnlyPending == nil || (row.key == .mainFormat && controlOnlyFormatWrites != nil))
+                && device === unit && unitAGeneration == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
         }
         var acknowledged = false
         do {
@@ -664,6 +693,20 @@ extension AppState {
     /// What the Copy buttons give for a control-only unit: what it is, not
     /// the helper and register detail that Diagnostics records.
     var controlOnlySummary: String? {
+        if controlOnlyUnits.count >= 2,
+           controlOnlyPending != nil || controlOnlyWaiting?.shown == true {
+            let selected = controlOnlyPending?.unit.registryID ?? controlOnlyWaiting?.selected
+            let list = controlOnlyUnits.enumerated().map { index, item in
+                let markers = [item.isCurrent ? "current" : nil,
+                               selected == item.registryID ? "selected" : nil].compactMap { $0 }
+                let suffix = markers.isEmpty ? "" : " (\(markers.joined(separator: ", ")))"
+                return "Symphony \(index + 1): \(item.mode.modeDescription)\(suffix)"
+            }.joined(separator: "; ")
+            let selectedName = selected.flatMap { id in
+                controlOnlyUnits.firstIndex { $0.registryID == id }.map { "Symphony \($0 + 1)" }
+            } ?? "none"
+            return "Units: \(list)\nSelected: \(selectedName)"
+        }
         guard controlOnlyPending == nil, isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport else { return nil }
         let units = controlOnlyUnits.count >= 2 ? controlOnlyUnits.enumerated().map { index, item in
             "Symphony \(index + 1): \(item.mode.modeDescription)\(item.isCurrent ? " (current)" : "")"
@@ -678,6 +721,11 @@ extension AppState {
     }
 
     var controlOnlyDiagnostics: String? {
+        if controlOnlyUnits.count >= 2,
+           (controlOnlyPending != nil || controlOnlyWaiting?.shown == true),
+           let summary = controlOnlySummary {
+            return summary
+        }
         guard isControlOnlyUnit, let unit = controlOnly, let report = controlOnlyReport,
               let summary = controlOnlySummary else { return nil }
         var lines = [summary]

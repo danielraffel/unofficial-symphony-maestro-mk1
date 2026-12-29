@@ -59,6 +59,8 @@ The optical format, the S/PDIF settings, the prefix letter and your routing choi
 
 ## Two units (64 channels)
 
+This section is about ThunderBridge. For two units in Pro Tools HD or Standalone mode, see [Pro Tools HD and Standalone modes](#pro-tools-hd-and-standalone-modes).
+
 This is a test build; two units have not been tried on hardware yet. Connect the first Symphony I/O to ThunderBridge port 1 and the second unit to port 2.
 
 Audio MIDI Setup shows a **Source** menu for the ThunderBridge, on the Input and Output tabs, with two entries: **Symphony I/O: ThunderBridge** (32 channels, the default) and **Symphony I/O: ThunderBridge 64** (64 channels; 33-64 are the unit on port 2). The macOS Sound menu in the menu bar shows the selected entry's name in place of the device name, which is why the default entry reads like the device name. Apogee's software called these "Port 1: 32ch" and "Port 1-2: 64ch".
@@ -82,7 +84,9 @@ Verified with an HD Native card and Pro Tools Ultimate 2023.12. Set the mode on 
 
 In **Pro Tools HD** mode the audio goes over the PC-32 (DigiLink) cable to an Avid HDX, HD Native or HD Core/Accel/Process card, and each I/O module appears in Pro Tools as an Avid HD I/O. USB carries control only. Connect USB and open Maestro: the sidebar says **Pro Tools HD mode**, and the Input, Output and Device Settings pages show what the Symphony reports.
 
-When two Symphonies in Pro Tools HD or Standalone mode are connected by USB, Maestro lists them in location order. A **Symphony 1 / Symphony 2** picker appears above Input, Output and Device Settings. Pick the unit you want to control. The other unit keeps its settings, and its saved headphone sources come back when you pick it again. While Maestro connects, you can pick the other unit. This has not been checked with two real units yet.
+If two Symphony I/Os are connected by USB in Pro Tools HD or Standalone mode, a **Symphony 1 / Symphony 2** picker appears above Input, Output and Device Settings. Pick the unit you want to control: every change goes to that unit only, and the other keeps its settings. The meters are blank for about three seconds after you switch. If a unit does not answer, you can pick the other one. This has not been checked with two real units yet.
+
+The picker does not choose which unit plays. In Pro Tools HD mode the audio of both units goes through the Avid card, not USB. The numbers follow the USB connections, so moving a cable can swap them. To see which unit you picked, change its front-panel metering in Device Settings and look at which front panel changes.
 
 | Where | What you set there |
 |---|---|

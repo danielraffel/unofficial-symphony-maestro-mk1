@@ -71,6 +71,10 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     public let controlOnlyUnits: [ControlOnlyUnitInfo]
     public let controlOnlyCurrentRegistryID: UInt64?
     public let controlOnlySelectedRegistryID: UInt64?
+    /// The helper could not enumerate the registry for this reply. The unit
+    /// list is therefore a cached snapshot and cannot confirm a pending pick.
+    /// Older helpers omit this field and decode as `false`.
+    public let controlOnlyListingFailed: Bool
     public init(version: UInt64, followFrontPanel: Bool?, controlOnlyProductID: UInt16? = nil,
                 controlOnlyMode: USBMode? = nil, controlOnlyIdentity: UInt64? = nil,
                 controlOnlyHeadphonesAndInserts: Bool = false, controlOnlyMainOutputFormat: Bool = false,
@@ -78,7 +82,7 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
                 controlOnlyMeters: Bool = false, controlOnlyRefusedRequests: UInt64 = 0, token: UInt64 = 0,
                 firmware: String? = nil, refusals: [String: UInt64] = [:],
                 controlOnlyUnits: [ControlOnlyUnitInfo] = [], controlOnlyCurrentRegistryID: UInt64? = nil,
-                controlOnlySelectedRegistryID: UInt64? = nil) {
+                controlOnlySelectedRegistryID: UInt64? = nil, controlOnlyListingFailed: Bool = false) {
         self.version = version
         self.followFrontPanel = followFrontPanel
         self.token = token
@@ -101,7 +105,14 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
         }
         self.controlOnlySelectedRegistryID = controlOnlySelectedRegistryID
         self.controlOnlyCurrentRegistryID = controlOnlyCurrentRegistryID
+        self.controlOnlyListingFailed = controlOnlyListingFailed
     }
+}
+
+public enum ControlOnlySelectionResult: Sendable, Equatable {
+    case accepted
+    case refused
+    case noReply
 }
 
 // MARK: - XPC Transport Protocol
@@ -193,6 +204,7 @@ public protocol XPCTransport: Sendable {
     /// Select one of the helper's listed control-only units by its current
     /// registry ID. The helper remembers the USB location for re-enumeration.
     func selectControlOnlyUnit(registryID: UInt64) async -> Bool
+    func selectControlOnlyUnitResult(registryID: UInt64) async -> ControlOnlySelectionResult
 
     func holdUnlockForRestore(_ enabled: Bool) async -> Bool
     func releaseUnlockAfterRestore() async -> Bool?
@@ -366,6 +378,9 @@ public struct USBWriteShadow: Sendable, Equatable {
 
 public extension XPCTransport {
     func selectControlOnlyUnit(registryID: UInt64) async -> Bool { false }
+    func selectControlOnlyUnitResult(registryID: UInt64) async -> ControlOnlySelectionResult {
+        await selectControlOnlyUnit(registryID: registryID) ? .accepted : .refused
+    }
     func sendControlOnlySetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data) async throws {
         throw DeviceConnectionError.notConnected
     }
@@ -715,19 +730,27 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                                                   token: token, firmware: xpc_dictionary_get_string(reply, "controlOnlyFirmware").map(String.init(cString:)),
                                                   refusals: refusals, controlOnlyUnits: units,
                                                   controlOnlyCurrentRegistryID: currentRegistry == 0 ? nil : currentRegistry,
-                                                  controlOnlySelectedRegistryID: selectedRegistry == 0 ? nil : selectedRegistry))
+                                                  controlOnlySelectedRegistryID: selectedRegistry == 0 ? nil : selectedRegistry,
+                                                  controlOnlyListingFailed: xpc_dictionary_get_bool(reply, "controlOnlyListingFailed")))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }
     }
 
     public func selectControlOnlyUnit(registryID: UInt64) async -> Bool {
-        guard registryID != 0 else { return false }
+        await selectControlOnlyUnitResult(registryID: registryID) == .accepted
+    }
+
+    public func selectControlOnlyUnitResult(registryID: UInt64) async -> ControlOnlySelectionResult {
+        guard registryID != 0 else { return .refused }
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "selectControlOnlyUnit")
         xpc_dictionary_set_uint64(msg, "registryID", registryID)
-        return await requestReply(msg, timeout: 2, fallback: false) { reply in
-            xpc_dictionary_get_value(reply, "status").map { xpc_get_type($0) == XPC_TYPE_INT64 && xpc_int64_get_value($0) == 0 } ?? false
+        return await requestReply(msg, timeout: 2, fallback: ControlOnlySelectionResult.noReply) { reply in
+            xpc_dictionary_get_value(reply, "status").map {
+                xpc_get_type($0) == XPC_TYPE_INT64 && xpc_int64_get_value($0) == 0
+                    ? .accepted : .refused
+            } ?? .refused
         }.value
     }
 

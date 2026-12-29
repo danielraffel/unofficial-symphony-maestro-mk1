@@ -6596,10 +6596,12 @@ static void handle_peer(xpc_connection_t peer) {
                     ControlOnlyUnit listed[CONTROL_ONLY_UNIT_LIMIT] = {0};
                     unsigned listedCount = 0;
                     bool audioPresent = false;
-                    if (discover_control_only_units(listed, &listedCount, &audioPresent))
+                    const bool listedOK = discover_control_only_units(listed, &listedCount, &audioPresent);
+                    if (listedOK)
                         control_status_reply(reply, listed, listedCount);
                     else
                         control_status_reply(reply, NULL, 0);
+                    xpc_dictionary_set_bool(reply, "controlOnlyListingFailed", !listedOK);
                 }
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
                 xpc_dictionary_set_uint64(reply, "monitorOutput", gMonitorOutput);

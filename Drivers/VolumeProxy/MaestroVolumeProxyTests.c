@@ -4234,21 +4234,40 @@ static void hd2_listing_failure_keeps_unit(void)
 
 static void hd2_listing_failure_keeps_choice(void)
 {
-    hd2_bus(2);
+    // A was the last successfully enumerated unit. B arrives after that tick,
+    // then the choice is accepted while the reconcile queue is held. The next
+    // helperVersion reply must expose the stale one-unit snapshot explicitly
+    // instead of authorizing the app to bind it as a fresh result.
+    hd2_bus(1);
     hd2_tick();
-    CHECK(hd2_pick(102) == 0, "hd2 17: choice accepted before listing failure");
+    scriptedApogee[1] = hd2B;
+    scriptedApogeeCount = 2;
+    dispatch_suspend(gQueue);
+    CHECK(hd2_pick(102) == 0, "hd2 17: choice accepted while the new unit is queued");
     scriptedListingFails = true;
     xpc_object_t reply = hd2_status();
     xpc_object_t list = xpc_dictionary_get_array(reply, "controlOnlyUnits");
-    CHECK(list && xpc_array_get_count(list) == 2 &&
+    CHECK(list && xpc_array_get_count(list) == 1 &&
+          xpc_dictionary_get_uint64(reply, "controlOnlyCurrentRegistryID") == 101 &&
+          !xpc_dictionary_get_value(reply, "controlOnlySelectedRegistryID") &&
+          xpc_dictionary_get_bool(reply, "controlOnlyListingFailed"),
+          "hd2 17: failed listing marks the stale snapshot and omits the absent choice");
+    dispatch_resume(gQueue);
+    hd2_drain();
+    scriptedListingFails = false;
+    hd2_tick();
+    reply = hd2_status();
+    CHECK(xpc_dictionary_get_uint64(reply, "controlOnlyCurrentRegistryID") == 102 &&
           xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID") == 102,
-          "hd2 17: failed listing retains the choice from the last good list");
+          "hd2 17: fresh listing opens the accepted unit after the stale reply");
     pthread_mutex_lock(&gControlStatusLock);
     gControlChoice = (ControlOnlyUnit){0};
     pthread_mutex_unlock(&gControlStatusLock);
+    scriptedListingFails = true;
     reply = hd2_status();
-    CHECK(!xpc_dictionary_get_value(reply, "controlOnlySelectedRegistryID"),
-          "hd2 17: failed listing without a choice omits the selected field");
+    CHECK(!xpc_dictionary_get_value(reply, "controlOnlySelectedRegistryID") &&
+          xpc_dictionary_get_bool(reply, "controlOnlyListingFailed"),
+          "hd2 17: failed listing without a choice still omits the selected field");
     scriptedListingFails = false;
 }
 
