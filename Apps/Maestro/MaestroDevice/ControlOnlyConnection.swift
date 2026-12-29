@@ -7,6 +7,7 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
     public static let minimumHelperVersion: UInt64 = 8
     public let supportsHDClockStatus: Bool
     public let token: UInt64
+    public let registryID: UInt64?
     public let supportsHeadphonesAndInserts: Bool
     public let supportsMonitor: Bool
     public let supportsMeters: Bool
@@ -26,12 +27,31 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
         gate = (transport as? MachXPCTransport)?.hardwareWriteGate ?? HardwareWriteGate()
         supportsHDClockStatus = info.version >= 14 && id.mode == .proToolsHD
         token = info.token
+        registryID = info.controlOnlyCurrentRegistryID
         supportsHeadphonesAndInserts = info.controlOnlyHeadphonesAndInserts
         supportsMonitor = info.controlOnlyMonitor
         supportsMeters = info.controlOnlyMeters
         supportsMainOutputClears = info.controlOnlyMainOutputClears
         supportsMainOutputFormat = info.controlOnlyMainOutputFormat
         self.identifier = id
+        self.transport = transport
+    }
+
+    init?(row: ControlOnlyUnitInfo, transport: MachXPCTransport) {
+        guard let session = row.session,
+              let id = USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: row.productID,
+                                           deviceUID: "usb-control-pair-\(session.attachment)"),
+              id.mode.isControlOnly, id.mode == row.mode, transport.bindControlRow(row) else { return nil }
+        gate = transport.hardwareWriteGate
+        registryID = row.registryID
+        token = session.sessionToken
+        supportsHDClockStatus = row.mode == .proToolsHD
+        supportsHeadphonesAndInserts = session.headphonesAndInserts
+        supportsMonitor = session.monitor
+        supportsMeters = session.meters
+        supportsMainOutputClears = session.mainOutputClears
+        supportsMainOutputFormat = session.mainOutputFormat
+        identifier = id
         self.transport = transport
     }
 

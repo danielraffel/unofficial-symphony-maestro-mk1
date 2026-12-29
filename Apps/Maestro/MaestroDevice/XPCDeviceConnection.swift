@@ -25,7 +25,51 @@ public struct XPCPropertyReply: Sendable {
     }
 }
 
+private func wireBool(_ message: xpc_object_t, _ key: String) -> Bool? {
+    guard let value = xpc_dictionary_get_value(message, key), xpc_get_type(value) == XPC_TYPE_BOOL else { return nil }
+    return xpc_bool_get_value(value)
+}
+
 public struct ControlOnlyUnitInfo: Sendable, Equatable, Identifiable {
+    public struct Session: Sendable, Equatable {
+        public enum State: String, Sendable { case listed, opening, retry, ready }
+        public let state: State
+        public let attachment, sessionToken, refusedRequests: UInt64
+        public let identity: UInt64?
+        public let firmware: String?
+        public let headphonesAndInserts, mainOutputFormat, mainOutputClears, monitor, meters: Bool
+
+        fileprivate init?(_ row: xpc_object_t) {
+            func number(_ key: String) -> UInt64? {
+                guard let field = xpc_dictionary_get_value(row, key), xpc_get_type(field) == XPC_TYPE_UINT64 else { return nil }
+                return xpc_uint64_get_value(field)
+            }
+            guard let raw = xpc_dictionary_get_string(row, "state"), let state = State(rawValue: String(cString: raw)),
+                  let attachment = number("attachment"), let token = number("sessionToken"),
+                  let refused = number("controlOnlyRefusedRequests"), (state == .ready) == (token != 0),
+                  state == .listed || attachment != 0,
+                  let hp = wireBool(row, "controlOnlyHeadphonesAndInserts"),
+                  let format = wireBool(row, "controlOnlyMainOutputFormat"),
+                  let clears = wireBool(row, "controlOnlyMainOutputClears"),
+                  let monitor = wireBool(row, "controlOnlyMonitor"), let meters = wireBool(row, "controlOnlyMeters")
+            else { return nil }
+            identity = number("identity")
+            firmware = xpc_dictionary_get_string(row, "firmware").map(String.init(cString:))
+            guard xpc_dictionary_get_value(row, "identity") == nil || (state == .ready && (identity ?? 0) != 0),
+                  xpc_dictionary_get_value(row, "firmware") == nil || (state == .ready && firmware?.isEmpty == false)
+            else { return nil }
+            self.state = state
+            self.attachment = attachment
+            sessionToken = token
+            refusedRequests = refused
+            headphonesAndInserts = hp
+            mainOutputFormat = format
+            mainOutputClears = clears
+            self.monitor = monitor
+            self.meters = meters
+        }
+    }
+    public let session: Session?
     public let registryID: UInt64
     public let locationID: UInt32
     public let productID: UInt16
@@ -33,7 +77,8 @@ public struct ControlOnlyUnitInfo: Sendable, Equatable, Identifiable {
     public let isCurrent: Bool
     public var id: UInt64 { registryID }
     public init(registryID: UInt64, locationID: UInt32, productID: UInt16, mode: USBMode,
-                isCurrent: Bool = false) {
+                isCurrent: Bool = false, session: Session? = nil) {
+        self.session = session
         self.registryID = registryID
         self.locationID = locationID
         self.productID = productID
@@ -75,6 +120,15 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     /// list is therefore a cached snapshot and cannot confirm a pending pick.
     /// Older helpers omit this field and decode as `false`.
     public let controlOnlyListingFailed: Bool
+    public let controlOnlyPairSupported, controlOnlyPairActive, controlOnlyAudioPresent: Bool
+
+    fileprivate var eligiblePair: [UInt64: UInt16]? {
+        guard controlOnlyPairSupported, !controlOnlyListingFailed, !controlOnlyAudioPresent,
+              controlOnlyUnits.count == 2 else { return nil }
+        let a = controlOnlyUnits[0], b = controlOnlyUnits[1]
+        guard a.registryID != b.registryID else { return nil }
+        return [a.registryID: a.productID, b.registryID: b.productID]
+    }
     public init(version: UInt64, followFrontPanel: Bool?, controlOnlyProductID: UInt16? = nil,
                 controlOnlyMode: USBMode? = nil, controlOnlyIdentity: UInt64? = nil,
                 controlOnlyHeadphonesAndInserts: Bool = false, controlOnlyMainOutputFormat: Bool = false,
@@ -82,7 +136,12 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
                 controlOnlyMeters: Bool = false, controlOnlyRefusedRequests: UInt64 = 0, token: UInt64 = 0,
                 firmware: String? = nil, refusals: [String: UInt64] = [:],
                 controlOnlyUnits: [ControlOnlyUnitInfo] = [], controlOnlyCurrentRegistryID: UInt64? = nil,
-                controlOnlySelectedRegistryID: UInt64? = nil, controlOnlyListingFailed: Bool = false) {
+                controlOnlySelectedRegistryID: UInt64? = nil, controlOnlyListingFailed: Bool = false,
+                controlOnlyPairSupported: Bool = false, controlOnlyPairActive: Bool = false,
+                controlOnlyAudioPresent: Bool = false) {
+        self.controlOnlyPairSupported = version >= 17 && controlOnlyPairSupported
+        self.controlOnlyPairActive = self.controlOnlyPairSupported && controlOnlyPairActive
+        self.controlOnlyAudioPresent = controlOnlyAudioPresent
         self.version = version
         self.followFrontPanel = followFrontPanel
         self.token = token
@@ -462,6 +521,9 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     private let queue: DispatchQueue
     public let hardwareWriteGate: HardwareWriteGate
     private var boundControlToken: UInt64 = 0
+    private var boundRegistryID: UInt64?
+    private var requestedPair: [UInt64: UInt16]?
+    private let pairGates = NSHashTable<HardwareWriteGate>.weakObjects()
     private var _connected = true
     private let lock = NSLock()
 
@@ -502,9 +564,13 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
 
     private var _helperEpoch: UInt64 = 0
     private var helperEpochObserver: (@Sendable () -> Void)?
-    private func bumpHelperEpoch() {
+    func bumpHelperEpoch() {
         let observer = lock.withLock {
             _helperEpoch &+= 1
+            if boundRegistryID != nil { hardwareWriteGate.retire() }
+            requestedPair = nil
+            for gate in pairGates.allObjects { gate.retire() }
+            pairGates.removeAllObjects()
             return helperEpochObserver
         }
         observer?()
@@ -521,6 +587,15 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         return _connected
     }
 
+    private func validControlReply(_ reply: xpc_object_t) -> Bool {
+        lock.withLock {
+            guard boundRegistryID != nil else { return true }
+            guard _helperEpoch == 0, hardwareWriteGate.allowsWrites,
+                  let status = xpc_dictionary_get_value(reply, "status") else { return false }
+            return xpc_get_type(status) == XPC_TYPE_INT64
+        }
+    }
+
     private func sendSetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, data: Data,
                                  controlOnly: Bool) async throws {
         try hardwareWriteGate.check()
@@ -529,10 +604,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(msg, "bRequest", UInt64(bRequest))
         xpc_dictionary_set_uint64(msg, "wValue", UInt64(wValue))
         xpc_dictionary_set_uint64(msg, "wIndex", UInt64(wIndex))
-        if controlOnly {
-            xpc_dictionary_set_bool(msg, "controlOnly", true)
-            xpc_dictionary_set_uint64(msg, "controlOnlyToken", lock.withLock { boundControlToken })
-        }
+        if controlOnly { try addressControlRequest(msg) }
         data.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
                 xpc_dictionary_set_data(msg, "data", base, ptr.count)
@@ -548,6 +620,10 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 }
                 guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else {
                     continuation.resume(throwing: DeviceConnectionError.transportError("XPC reply not a dictionary"))
+                    return
+                }
+                if controlOnly && self?.validControlReply(reply) == false {
+                    continuation.resume(throwing: DeviceConnectionError.notConnected)
                     return
                 }
                 // A successful reply proves the connection is alive again.
@@ -579,10 +655,7 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         xpc_dictionary_set_uint64(msg, "wIndex", UInt64(wIndex))
         xpc_dictionary_set_uint64(msg, "dataLength", UInt64(dataLength))
         if headphoneEdit { xpc_dictionary_set_bool(msg, "headphoneEdit", true) }
-        if controlOnly {
-            xpc_dictionary_set_bool(msg, "controlOnly", true)
-            xpc_dictionary_set_uint64(msg, "controlOnlyToken", lock.withLock { boundControlToken })
-        }
+        if controlOnly { try addressControlRequest(msg) }
 
         return try await withCheckedThrowingContinuation { continuation in
             xpc_connection_send_message_with_reply(connection, msg, queue) { [weak self] reply in
@@ -594,6 +667,10 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                 guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY else {
                     continuation.resume(throwing: DeviceConnectionError.transportError(
                         "XPC reply not a dictionary"))
+                    return
+                }
+                if controlOnly && self?.validControlReply(reply) == false {
+                    continuation.resume(throwing: DeviceConnectionError.notConnected)
                     return
                 }
                 // S5: a successful reply proves the connection is alive again.
@@ -696,9 +773,15 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                         return true
                     }
                 }
+                let active = wireBool(reply, "controlOnlyPairActive")
+                let audio = wireBool(reply, "controlOnlyAudioPresent")
+                let failed = wireBool(reply, "controlOnlyListingFailed")
+                var supported = version >= 17 && wireBool(reply, "controlOnlyPairSupported") == true &&
+                    active != nil && audio != nil && failed != nil
                 var units = [ControlOnlyUnitInfo]()
                 if let listed = xpc_dictionary_get_value(reply, "controlOnlyUnits"), xpc_get_type(listed) == XPC_TYPE_ARRAY {
-                    for i in 0..<xpc_array_get_count(listed) {
+                    let count = xpc_array_get_count(listed)
+                    for i in 0..<(version >= 17 ? min(count, 4) : count) {
                         let value = xpc_array_get_value(listed, i)
                         guard xpc_get_type(value) == XPC_TYPE_DICTIONARY else { continue }
                         let product = UInt16(exactly: xpc_dictionary_get_uint64(value, "productID")) ?? 0
@@ -707,13 +790,34 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                               String(cString: modeString) == (mode == .proToolsHD ? "proToolsHD" : "standalone") else { continue }
                         let registryID = xpc_dictionary_get_uint64(value, "registryID")
                         guard registryID != 0 else { continue }
+                        let session = version >= 17 ? ControlOnlyUnitInfo.Session(value) : nil
+                        if version >= 17 {
+                            guard session != nil, wireBool(value, "current") != nil,
+                                  let location = xpc_dictionary_get_value(value, "locationID"),
+                                  xpc_get_type(location) == XPC_TYPE_UINT64,
+                                  UInt32(exactly: xpc_uint64_get_value(location)) != nil else { continue }
+                        }
                         units.append(ControlOnlyUnitInfo(
                             registryID: registryID,
                             locationID: UInt32(truncatingIfNeeded: xpc_dictionary_get_uint64(value, "locationID")),
                             productID: product, mode: mode,
-                            isCurrent: xpc_dictionary_get_bool(value, "current")))
+                            isCurrent: xpc_dictionary_get_bool(value, "current"), session: session))
                     }
-                }
+                    if version >= 17 {
+                        // Drop both sides of an ambiguous binding. Never promote
+                        // two survivors of a malformed larger list to a pair.
+                        let rows = units
+                        units.removeAll { a in
+                            rows.filter { b in
+                                a.registryID == b.registryID ||
+                                (a.locationID != 0 && a.locationID == b.locationID) ||
+                                (a.session?.sessionToken != 0 && a.session?.sessionToken == b.session?.sessionToken) ||
+                                (a.session?.attachment != 0 && a.session?.attachment == b.session?.attachment)
+                            }.count > 1
+                        }
+                        supported = supported && units.count == count
+                    }
+                } else { supported = false }
                 let currentRegistry = xpc_dictionary_get_uint64(reply, "controlOnlyCurrentRegistryID")
                 let selectedRegistry = xpc_dictionary_get_uint64(reply, "controlOnlySelectedRegistryID")
                 once.resume(XPCHelperVersionReply(version: version,
@@ -731,9 +835,74 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
                                                   refusals: refusals, controlOnlyUnits: units,
                                                   controlOnlyCurrentRegistryID: currentRegistry == 0 ? nil : currentRegistry,
                                                   controlOnlySelectedRegistryID: selectedRegistry == 0 ? nil : selectedRegistry,
-                                                  controlOnlyListingFailed: xpc_dictionary_get_bool(reply, "controlOnlyListingFailed")))
+                                                  controlOnlyListingFailed: failed ?? false,
+                                                  controlOnlyPairSupported: supported, controlOnlyPairActive: active ?? false,
+                                                  controlOnlyAudioPresent: audio ?? false))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
+        }
+    }
+
+    /// Retain this discovery transport for the life of the pair. A receipt
+    /// alone never authorizes a connection, even when another app opted in.
+    public func openControlOnlyPair() async -> ControlOnlySelectionResult {
+        let epoch = helperEpoch
+        guard let info = await helperVersionInfo(), let pair = info.eligiblePair,
+              epoch == helperEpoch else { return .refused }
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", "openControlOnlyPair")
+        let ids = xpc_array_create(nil, 0)
+        for row in info.controlOnlyUnits { xpc_array_append_value(ids, xpc_uint64_create(row.registryID)) }
+        xpc_dictionary_set_value(msg, "registryIDs", ids)
+        let receipt = await selectionReceipt(msg)
+        return lock.withLock {
+            guard epoch == _helperEpoch else { return .noReply }
+            requestedPair = receipt == .refused ? nil : pair
+            return receipt
+        }
+    }
+
+    /// A lost receipt can be resolved by fresh status on this same peer.
+    /// A slow unit does not delay binding the ready one.
+    public func controlOnlyPairConnections() async -> [ControlOnlyConnection] {
+        await controlOnlyPairConnections { MachXPCTransport() }
+    }
+
+    func controlOnlyPairConnections(makeTransport: () -> MachXPCTransport) async -> [ControlOnlyConnection] {
+        let epoch = helperEpoch
+        guard let pair = lock.withLock({ requestedPair }), let info = await helperVersionInfo(),
+              info.controlOnlyPairActive, info.eligiblePair == pair else { return [] }
+        let connections = info.controlOnlyUnits.compactMap { row -> ControlOnlyConnection? in
+            guard row.session?.state == .ready else { return nil }
+            return ControlOnlyConnection(row: row, transport: makeTransport())
+        }
+        return lock.withLock {
+            guard epoch == _helperEpoch, requestedPair == pair else { return [] }
+            for connection in connections { pairGates.add(connection.hardwareWriteGate) }
+            return connections
+        }
+    }
+
+    func bindControlRow(_ row: ControlOnlyUnitInfo) -> Bool {
+        lock.withLock {
+            guard boundControlToken == 0, _helperEpoch == 0, let session = row.session,
+                  session.state == .ready, session.sessionToken != 0 else { return false }
+            boundControlToken = session.sessionToken
+            boundRegistryID = row.registryID
+            return true
+        }
+    }
+
+    private func addressControlRequest(_ msg: xpc_object_t) throws {
+        xpc_dictionary_set_bool(msg, "controlOnly", true)
+        try lock.withLock {
+            if let id = boundRegistryID {
+                guard _helperEpoch == 0, hardwareWriteGate.allowsWrites else { throw DeviceConnectionError.notConnected }
+                xpc_dictionary_set_uint64(msg, "registryID", id)
+                xpc_dictionary_set_uint64(msg, "sessionToken", boundControlToken)
+            } else {
+                xpc_dictionary_set_uint64(msg, "controlOnlyToken", boundControlToken)
+            }
         }
     }
 
@@ -746,7 +915,11 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "selectControlOnlyUnit")
         xpc_dictionary_set_uint64(msg, "registryID", registryID)
-        return await requestReply(msg, timeout: 2, fallback: ControlOnlySelectionResult.noReply) { reply in
+        return await selectionReceipt(msg)
+    }
+
+    private func selectionReceipt(_ msg: xpc_object_t) async -> ControlOnlySelectionResult {
+        await requestReply(msg, timeout: 2, fallback: ControlOnlySelectionResult.noReply) { reply in
             xpc_dictionary_get_value(reply, "status").map {
                 xpc_get_type($0) == XPC_TYPE_INT64 && xpc_int64_get_value($0) == 0
                     ? .accepted : .refused

@@ -1,3 +1,4 @@
+import XPC
 import Testing
 import Foundation
 @testable import MaestroDevice
@@ -916,4 +917,230 @@ private final class ShadowTransport: XPCTransport, @unchecked Sendable {
     func setSwReturnLevel(_ dB: Double) {}
     func setSwReturnProcessing(_ enabled: Bool) {}
     func resetAudioOutput() {}
+}
+
+// MARK: - Signed-helper wire contract (anonymous local XPC, no Mach service)
+
+private final class PairPeer: @unchecked Sendable {
+    let listener = xpc_connection_create(nil, .main)
+    var version: UInt64 = 17
+    var active = false, loseReceipt = false, refuse = false, badStatus = false
+    var duringReply: (() -> Void)?
+    var extraRow = false
+    var requests = 0
+    var packets: [String] = []
+    var change: ((xpc_object_t, xpc_object_t) -> Void)?
+
+    init() {
+        xpc_connection_set_event_handler(listener) { [weak self] peer in
+            guard xpc_get_type(peer) == XPC_TYPE_CONNECTION else { return }
+            xpc_connection_set_target_queue(peer, .main)
+            xpc_connection_set_event_handler(peer) { [weak self] msg in
+                guard let self, xpc_get_type(msg) == XPC_TYPE_DICTIONARY,
+                      let sender = xpc_dictionary_get_remote_connection(msg),
+                      let reply = xpc_dictionary_create_reply(msg),
+                      let name = xpc_dictionary_get_string(msg, "command") else { return }
+                switch String(cString: name) {
+                case "helperVersion": status(reply)
+                case "openControlOnlyPair":
+                    requests += 1
+                    let ids = xpc_dictionary_get_array(msg, "registryIDs")
+                    #expect(ids.map { xpc_array_get_count($0) == 2 && xpc_array_get_uint64($0, 0) == 1 &&
+                        xpc_array_get_uint64($0, 1) == 2 } == true)
+                    active = !refuse
+                    if loseReceipt { return }
+                    xpc_dictionary_set_int64(reply, "status", refuse ? -1 : 0)
+                default:
+                    let id = xpc_dictionary_get_uint64(msg, "registryID")
+                    let token = xpc_dictionary_get_uint64(msg, "sessionToken")
+                    #expect(xpc_dictionary_get_bool(msg, "controlOnly"))
+                    #expect(xpc_dictionary_get_value(msg, "controlOnlyToken") == nil)
+                    #expect(token == 100 + id)
+                    let edit = xpc_dictionary_get_bool(msg, "headphoneEdit")
+                    packets.append("\(id) " + (edit ? "edit" : String(cString: name)))
+                    if !badStatus { xpc_dictionary_set_int64(reply, "status", 0) }
+                    var byte = UInt8(truncatingIfNeeded: id)
+                    xpc_dictionary_set_data(reply, "data", &byte, 1)
+                }
+                duringReply?()
+                xpc_connection_send_message(sender, reply)
+            }
+            xpc_connection_resume(peer)
+        }
+        xpc_connection_resume(listener)
+    }
+
+    func transport() -> MachXPCTransport {
+        let peer = xpc_connection_create_from_endpoint(xpc_endpoint_create(listener))
+        return MachXPCTransport(connection: peer, queue: DispatchQueue(label: "test.pair"))
+    }
+
+    private func status(_ reply: xpc_object_t) {
+        xpc_dictionary_set_uint64(reply, "helperVersion", version)
+        xpc_dictionary_set_uint64(reply, "controlOnlyProductID", 15)
+        xpc_dictionary_set_string(reply, "controlOnlyMode", "proToolsHD")
+        xpc_dictionary_set_uint64(reply, "controlOnlyToken", 101)
+        xpc_dictionary_set_uint64(reply, "controlOnlyCurrentRegistryID", 1)
+        xpc_dictionary_set_bool(reply, "controlOnlyPairSupported", true)
+        xpc_dictionary_set_bool(reply, "controlOnlyPairActive", active)
+        xpc_dictionary_set_bool(reply, "controlOnlyAudioPresent", false)
+        xpc_dictionary_set_bool(reply, "controlOnlyListingFailed", false)
+        let units = xpc_array_create(nil, 0)
+        for id: UInt64 in [2, 1] {
+            let row = xpc_dictionary_create(nil, nil, 0)
+            xpc_dictionary_set_uint64(row, "registryID", id)
+            xpc_dictionary_set_uint64(row, "locationID", id * 10)
+            xpc_dictionary_set_uint64(row, "productID", id == 1 ? 15 : 14)
+            xpc_dictionary_set_string(row, "mode", id == 1 ? "proToolsHD" : "standalone")
+            xpc_dictionary_set_bool(row, "current", id == 1)
+            xpc_dictionary_set_string(row, "state", "ready")
+            xpc_dictionary_set_uint64(row, "sessionToken", 100 + id)
+            xpc_dictionary_set_uint64(row, "attachment", id)
+            xpc_dictionary_set_uint64(row, "identity", 200 + id)
+            xpc_dictionary_set_string(row, "firmware", "1.2.3")
+            xpc_dictionary_set_uint64(row, "controlOnlyRefusedRequests", id)
+            for key in ["HeadphonesAndInserts", "MainOutputFormat", "MainOutputClears", "Meters", "Monitor"] {
+                xpc_dictionary_set_bool(row, "controlOnly" + key, id == 2)
+            }
+            if id == 2 { change?(reply, row) }
+            xpc_array_append_value(units, row)
+        }
+        if extraRow { xpc_array_append_value(units, xpc_bool_create(false)) }
+        xpc_dictionary_set_value(reply, "controlOnlyUnits", units)
+    }
+}
+
+@MainActor
+struct PairTransportTests {
+    @Test func olderHelpersKeepLegacyBinding() async throws {
+        let peer = PairPeer()
+        defer { xpc_connection_cancel(peer.listener) }
+        for version: UInt64 in 8...16 {
+            peer.version = version
+            let transport = peer.transport()
+            let info = try #require(await transport.helperVersionInfo())
+            let unit = try #require(ControlOnlyConnection(info: info, transport: transport))
+            #expect(unit.supportsHDClockStatus == (version >= 14))
+            #expect(unit.token == 101 && !info.controlOnlyPairSupported)
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        #expect(peer.requests == 0)
+    }
+
+    @Test func malformedPairNeverOptsIn() async throws {
+        let peer = PairPeer(), transport = peer.transport()
+        defer { xpc_connection_cancel(peer.listener) }
+        peer.extraRow = true
+        #expect(await transport.openControlOnlyPair() == .refused)
+        peer.extraRow = false
+        peer.change = { _, row in xpc_dictionary_set_uint64(row, "registryID", 1) }
+        let duplicate = try #require(await transport.helperVersionInfo())
+        #expect(duplicate.controlOnlyUnits.isEmpty)
+        for field in ["controlOnlyPairSupported", "controlOnlyPairActive", "controlOnlyAudioPresent", "controlOnlyListingFailed"] {
+            peer.change = { reply, _ in xpc_dictionary_set_value(reply, field, nil) }
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        for field in ["controlOnlyAudioPresent", "controlOnlyListingFailed"] {
+            peer.change = { reply, _ in xpc_dictionary_set_bool(reply, field, true) }
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        for field in ["registryID", "productID", "locationID", "mode", "current", "state", "attachment",
+                      "sessionToken", "controlOnlyMonitor", "controlOnlyMeters", "controlOnlyMainOutputFormat",
+                      "controlOnlyHeadphonesAndInserts", "controlOnlyMainOutputClears", "controlOnlyRefusedRequests",
+                      "firmware", "identity"] {
+            peer.change = { _, row in xpc_dictionary_set_int64(row, field, 1) }
+            let info = try #require(await transport.helperVersionInfo())
+            #expect(info.controlOnlyUnits.count == 1, "wrong type for \(field)")
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        for (field, number): (String, UInt64) in [("registryID", 1), ("locationID", 10), ("sessionToken", 101),
+                                                   ("attachment", 1), ("registryID", 0), ("locationID", .max),
+                                                   ("productID", 15), ("attachment", 0), ("sessionToken", 0), ("identity", 0)] {
+            peer.change = { _, row in xpc_dictionary_set_uint64(row, field, number) }
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        peer.change = { _, row in xpc_dictionary_set_string(row, "firmware", "") }
+        #expect(await transport.openControlOnlyPair() == .refused)
+        for state in ["missing", "retry", "opening", "listed"] {
+            peer.change = { _, row in xpc_dictionary_set_string(row, "state", state) }
+            #expect(await transport.openControlOnlyPair() == .refused)
+        }
+        #expect(peer.requests == 0)
+    }
+
+    @Test func pairBindingAndRestart() async throws {
+        let peer = PairPeer(), discovery = peer.transport()
+        defer { xpc_connection_cancel(peer.listener) }
+        peer.active = true
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+        peer.refuse = true
+        #expect(await discovery.openControlOnlyPair() == .refused)
+        peer.active = true
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+        peer.refuse = false
+        peer.loseReceipt = true
+        #expect(await discovery.openControlOnlyPair() == .noReply)
+        peer.active = false
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+        peer.active = true
+        peer.change = { _, row in xpc_dictionary_set_uint64(row, "registryID", 3) }
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+        peer.change = { _, row in
+            xpc_dictionary_set_string(row, "state", "retry")
+            xpc_dictionary_set_uint64(row, "sessionToken", 0)
+            xpc_dictionary_set_value(row, "identity", nil)
+            xpc_dictionary_set_value(row, "firmware", nil)
+        }
+        let partial = await discovery.controlOnlyPairConnections(makeTransport: peer.transport)
+        #expect(partial.map(\.registryID) == [1])
+        peer.change = nil
+        let pair = await discovery.controlOnlyPairConnections(makeTransport: peer.transport)
+        try #require(pair.count == 2)
+        let a = pair[0], b = pair[1]
+        #expect(a.registryID == 1 && b.registryID == 2 && a.token == 101 && b.token == 102)
+        #expect(a.identifier.mode == .proToolsHD && b.identifier.mode == .standalone)
+        #expect(!a.supportsMonitor && b.supportsMonitor && !a.supportsMeters && b.supportsMeters)
+        #expect(a.hardwareWriteGate !== b.hardwareWriteGate)
+        _ = await b.transport.helperVersionInfo()
+        let read = USBControlRequest(direction: .read, request: 0x23, data: Data([0]))
+        let write = USBControlRequest(direction: .write, request: 0x23, data: Data([21]))
+        #expect(try await b.read(read) == Data([2]))
+        #expect(try await a.headphoneAssignmentForEdit() == 1)
+        await a.disconnect()
+        await #expect(throws: (any Error).self) { try await a.userWrite(write) }
+        try await b.userWrite(write)
+        #expect(peer.packets == ["2 getProperty", "1 edit", "2 setProperty"])
+        peer.badStatus = true
+        await #expect(throws: (any Error).self) { try await b.userWrite(write) }
+        await #expect(throws: (any Error).self) { try await b.read(read) }
+        peer.badStatus = false
+        discovery.bumpHelperEpoch()
+        #expect(b.hardwareWriteGate?.allowsWrites == false)
+        await #expect(throws: (any Error).self) { try await b.read(read) }
+        #expect(peer.packets.count == 5)
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+        peer.loseReceipt = false
+        peer.duringReply = {
+            if peer.requests == 3 { discovery.bumpHelperEpoch() }
+        }
+        #expect(await discovery.openControlOnlyPair() == .noReply)
+        peer.duringReply = nil
+        #expect(await discovery.openControlOnlyPair() == .accepted)
+        let renewed = await discovery.controlOnlyPairConnections(makeTransport: peer.transport)
+        let unit = try #require(renewed.first)
+        let transport = try #require(unit.transport as? MachXPCTransport)
+        transport.bumpHelperEpoch()
+        #expect(!transport.hardwareWriteGate.allowsWrites)
+        await #expect(throws: (any Error).self) { try await unit.read(read) }
+        #expect(peer.packets.count == 5)
+        let other = try #require(renewed.last)
+        peer.duringReply = { discovery.bumpHelperEpoch() }
+        await #expect(throws: (any Error).self) { try await other.read(read) }
+        #expect(await discovery.openControlOnlyPair() == .refused)
+        #expect(peer.requests == 4)
+        peer.duringReply = nil
+        #expect(await discovery.openControlOnlyPair() == .accepted)
+        peer.duringReply = { discovery.bumpHelperEpoch() }
+        #expect(await discovery.controlOnlyPairConnections(makeTransport: peer.transport).isEmpty)
+    }
 }

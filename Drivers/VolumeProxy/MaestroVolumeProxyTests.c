@@ -374,6 +374,7 @@ static kern_return_t test_destroy_usb_plugin(IOCFPlugInInterface **plugin)
    before inspecting it. No lock spans a callback or an XPC call. */
 static _Atomic unsigned requestsInTransit, repliesInTransit;
 static dispatch_group_t fixturePeers;
+static dispatch_semaphore_t peerGone;
 static xpc_connection_t testPeer;
 static xpc_handler_t testPeerHandler;
 static xpc_object_t testVolumeState;
@@ -390,7 +391,10 @@ static void test_set_event_handler(xpc_connection_t peer, xpc_handler_t handler)
         xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
             if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY) assert(atomic_fetch_sub(&requestsInTransit, 1));
             handler(msg);
-            if (msg == XPC_ERROR_CONNECTION_INVALID) dispatch_group_leave(fixturePeers);
+            if (msg == XPC_ERROR_CONNECTION_INVALID) {
+                if (peerGone) dispatch_semaphore_signal(peerGone);
+                dispatch_group_leave(fixturePeers);
+            }
         });
     }
 }
@@ -541,7 +545,6 @@ static IOReturn fixture_allow_power(io_connect_t root, long argument)
 }
 #define IOAllowPowerChange fixture_allow_power
 #define dispatch_queue_create fixture_queue
-#define MAESTRO_CONTROL_PAIR_TEST 1
 static dispatch_queue_t check_enqueue(dispatch_queue_t queue);
 #define dispatch_async(queue, ...) dispatch_async(check_enqueue(queue), __VA_ARGS__)
 #define main maestro_proxy_daemon_main
@@ -3503,7 +3506,7 @@ static void test_control_discovery_kept_log(void)
     CHECK(scriptedApogeeListings == 448 + 9 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
           "448 ticks and nine minute listings (attached at minute three), all released");
     const char *log = captured_log();
-    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 16)") &&
+    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 17)") &&
           strstr(log, "[proxy] no Apogee USB device in the registry") &&
           strstr(log, "[proxy] Control-only PID 0x0F: seen 12 s after helper start") &&
           strstr(log, "[proxy] Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s") &&
@@ -3819,7 +3822,7 @@ static void test_control_logs(void)
     char buf[8192] = {0};
     size_t count = fread(buf, 1, sizeof(buf)-1, log);
     CHECK(count < sizeof(buf)-1 && strstr(buf, "Control-only unit: Pro Tools HD, PID 0x0F: first read answered after 3400 ms") &&
-          strstr(buf, "identity 0x000000000000002A, firmware 1.6.72") &&
+          strstr(buf, "identity available, firmware 1.6.72") &&
           strstr(buf, "card in slot 1 = 3") && strstr(buf, "card in slot 2 = 1") &&
           strstr(buf, "Control-only unit: detached PID 0x0F"), "attachment, cards and detach logged");
     CHECK(strstr(buf, "WRITE 0x20 index 2 wValue 0x8000 bytes [01 7F] OK") &&
@@ -3970,6 +3973,10 @@ static void test_control_only_lifecycle_and_handlers(void)
     unsigned before = endpoint->transfers;
     CHECK(send_control_property(0x53, false, true, true) == -1 && endpoint->transfers == before,
           "Standalone refuses the HD star-clock command");
+    send_pair_message(test_restore_command("helperVersion"));
+    xpc_object_t one = xpc_array_get_value(xpc_dictionary_get_array(testVolumeState, "controlOnlyUnits"), 0);
+    CHECK(gControl.refusals && xpc_dictionary_get_uint64(one, "controlOnlyRefusedRequests") == gControl.refusals,
+          "singleton refusals are attributed to the live session");
     useFixtureRequirement = false;
     send_pair_message(test_restore_command("helperVersion"));
     CHECK(xpc_dictionary_get_count(testVolumeState) == 3 &&
@@ -4576,7 +4583,6 @@ static void serial_schedule(void)
 static void serial_sleep(void) { serial_first_read(true); }
 static void serial_stop(void) { serial_first_read(false); }
 
-#ifdef MAESTRO_CONTROL_PAIR_TEST
 /* Only the test thread waits. These fences also cover close acknowledgements
    and the fresh listing they may schedule. Never fence the blocked side. */
 static void fixture_fence(dispatch_queue_t queue, const char *why)
@@ -4627,6 +4633,25 @@ static void fence_all(void)
     fixture_fence(gQueue, "close acknowledgement");
 }
 
+static xpc_object_t pair_message(uint64_t a, uint64_t b)
+{
+    xpc_object_t message = test_restore_command("openControlOnlyPair");
+    xpc_object_t ids = xpc_array_create(NULL, 0);
+    xpc_array_set_uint64(ids, XPC_ARRAY_APPEND, a);
+    xpc_array_set_uint64(ids, XPC_ARRAY_APPEND, b);
+    xpc_dictionary_set_value(message, "registryIDs", ids);
+    xpc_release(ids);
+    return message;
+}
+
+static void ask_pair(void)
+{
+    CHECK(!send_pair_message(pair_message(scriptedApogee[0].registry, scriptedApogee[1].registry)),
+          "signed opt-in for the exact two units");
+    hd2_status(); /* receipt precedes submission, cross the same peer */
+    fixture_fence(gQueue, "pair reconciliation");
+}
+
 static void pair_pass(void)
 {
     dispatch_async(gQueue, ^{ reconcile_audio_binding(); });
@@ -4669,7 +4694,11 @@ static xpc_object_t fixture_request(uint64_t token, uint8_t op, unsigned index, 
 {
     xpc_object_t m = test_restore_command(byte < 0 ? "getProperty" : "setProperty");
     xpc_dictionary_set_bool(m, "controlOnly", true);
-    xpc_dictionary_set_uint64(m, "controlOnlyToken", token);
+    pthread_mutex_lock(&gControlStatusLock);
+    uint64_t id = token && token == gSecond.token ? gSecond.registryID : gControl.registryID;
+    pthread_mutex_unlock(&gControlStatusLock);
+    xpc_dictionary_set_uint64(m, "registryID", id);
+    xpc_dictionary_set_uint64(m, "sessionToken", token);
     xpc_dictionary_set_uint64(m, "bRequest", op);
     xpc_dictionary_set_uint64(m, "wValue", 0);
     xpc_dictionary_set_uint64(m, "wIndex", index);
@@ -4704,9 +4733,9 @@ static void prove_progress(unsigned id)
     PendingReply p;
     fixture_send(&p, secondAppClient, test_restore_command("helperVersion"));
     xpc_object_t r = fixture_reply(&p);
-    CHECK(xpc_dictionary_get_uint64(r, "helperVersion") == 16 &&
+    CHECK(xpc_dictionary_get_uint64(r, "helperVersion") == 17 &&
           xpc_array_get_count(xpc_dictionary_get_array(r, "controlOnlyUnits")) == 2,
-          "status available during a hold without a protocol change");
+          "v17 status available during a hold");
     xpc_release(r);
     fence_unit(id);
     uint64_t token = fixture_token(id);
@@ -4725,6 +4754,9 @@ static void begin_pair(void)
     scriptedNowNs = 500 * NSEC_PER_SEC;
     hd2_bus(2);
     scriptedApogee[1].pid = hd2A.pid;
+    gControlChoice = (ControlOnlyUnit){0};
+    keptLog[0] = 0;
+    keptLength = 0;
     hd2Events[0] = 0;
     memset(hd2Counts, 0, sizeof hd2Counts);
     for (unsigned id = 101; id <= 107; ++id) {
@@ -4767,9 +4799,9 @@ static void test_independence(void)
         PendingReply pending;
         if (i < 3) {
             arm_hold(stalled, op);
-            dispatch_async(gQueue, ^{ first_usb_pass(); });
+            ask_pair();
         } else {
-            pair_pass();
+            ask_pair();
             fence_all();
             scriptedNowNs += 30 * NSEC_PER_SEC;
             arm_hold(stalled, op);
@@ -4784,6 +4816,7 @@ static void test_independence(void)
             CHECK(gControlUnitCount == 1, "only the stalled worker remains");
             scriptedApogee[freeID-101].pid = 0x0f;
             scriptedVanishedRegistry = 0;
+            ask_pair();
         }
         for (int tick = 0; tick < 3; ++tick) pair_pass();
         CHECK(control_reserved() && !gUSBDev, "audio excluded through open and transfer");
@@ -4820,7 +4853,7 @@ static void test_independence(void)
 static void test_control_request_queue(void)
 {
     begin_pair();
-    pair_pass();
+    ask_pair();
     fence_all();
     scriptedNowNs += 30 * NSEC_PER_SEC;
     const uint64_t token = fixture_token(101);
@@ -4873,7 +4906,7 @@ static void test_retire_during_boot(void)
     for (unsigned i = 0; i < 3; ++i) {
         begin_pair();
         arm_hold(101, holds[i]);
-        pair_pass();
+        ask_pair();
         await_hold(101);
         uint64_t old = fixture_token(101);
         fence_unit(102);
@@ -4884,6 +4917,7 @@ static void test_retire_during_boot(void)
         CHECK(!fixture_token(101) && !hd2Counts[101].closes && !hd2Counts[103].opens,
               "replacement cannot reuse the held boot slot");
         prove_progress(102);
+        ask_pair();
         PendingReply queued[3];
         for (unsigned q = 0; q < 3; ++q)
             fixture_send(&queued[q], secondAppClient, fixture_request(old, 0x23, 0, 20 + q));
@@ -4906,7 +4940,7 @@ static void test_pair_binding(void)
     scriptedApogee[0].noLocation = scriptedApogee[1].noLocation = true;
     scriptedApogee[2] = scriptedApogee[0];
     scriptedApogeeCount = 3;
-    pair_pass();
+    ask_pair();
     fence_all();
     uint64_t a = fixture_token(101), b = fixture_token(102);
     CHECK(a && b && a != b && gControl.identity == 101 && gSecond.identity == 102 &&
@@ -4957,9 +4991,13 @@ static void test_pair_retry(void)
     begin_pair();
     devices[101].failOpen = true;
     devices[102].noMetadata = true;
-    pair_pass();
+    ask_pair();
     fence_all();
     uint64_t b = fixture_token(102);
+    xpc_object_t status = hd2_status();
+    xpc_object_t retry = xpc_array_get_value(xpc_dictionary_get_array(status, "controlOnlyUnits"), 0);
+    CHECK(!strcmp(xpc_dictionary_get_string(retry, "state"), "retry") &&
+          !xpc_dictionary_get_uint64(retry, "sessionToken"), "retry state has no token");
     CHECK(!fixture_token(101) && b && !hd2Counts[101].transfers && !gSecond.identity &&
           !gSecond.firmware[0] && control_reserved(), "open failure sends nothing, peer awaits metadata only");
     devices[101].failOpen = false;
@@ -4985,7 +5023,7 @@ static void test_pair_retry(void)
         CHECK(hd2Counts[101].transfers == i+1, "patient retry never early");
         ++scriptedNowNs;
     }
-    CHECK(strstr(keptLog, "Control-only slot 1 PID 0x0F: first read failed") != NULL,
+    CHECK(strstr(keptLog, "Symphony 1 · HD · PID 0x0F") && strstr(keptLog, "PID 0x0F: first read failed"),
           "pair retry log names its slot");
     devices[101].silent = false;
     pair_pass();
@@ -4998,7 +5036,7 @@ static void test_pair_retry(void)
 static void test_pair_failed_requests(void)
 {
     begin_pair();
-    pair_pass();
+    ask_pair();
     fence_all();
     const uint64_t token = fixture_token(101);
     ControlOnlySession *session = fixture_slot(101);
@@ -5058,7 +5096,7 @@ static void test_pair_retirement(void)
     enum { Loss, Replug, Mode, Sleep, Audio, Stop };
     for (int event = Loss; event <= Stop; ++event) {
         begin_pair();
-        pair_pass();
+        ask_pair();
         fence_all();
         uint64_t old = fixture_token(101), other = fixture_token(102);
         unsigned acks = sleepAcks, exits = helperExits;
@@ -5097,6 +5135,7 @@ static void test_pair_retirement(void)
             CHECK(fixture_token(102) == other && hd2Counts[102].opens == 1 &&
                   !fixture_command(fixture_request(other, 0x30, 0, -1), 102), "survivor remains responsive");
         }
+        if (event == Replug || event == Mode) ask_pair();
         if (event == Audio) {
             /* The wildcard walk found audio beyond the four-unit cap.
                Make that exact service available before the delayed ack. */
@@ -5127,6 +5166,10 @@ static void test_pair_retirement(void)
         }
         if (event == Replug || event == Mode || event == Sleep) {
             unsigned id = event == Replug ? 103 : 101;
+            unsigned before = hd2Counts[id].transfers;
+            xpc_object_t stale = fixture_request(old, 0x23, 0, 32);
+            xpc_dictionary_set_uint64(stale, "registryID", id);
+            CHECK(fixture_command(stale, -1) && hd2Counts[id].transfers == before, "pre-replug token refused");
             ControlOnlySession *s = fixture_slot(id);
             CHECK(s && fixture_token(id) && fixture_token(id) != old && s->identity == id &&
                   s->pid == (event == Mode ? 0x0e : 0x0f) && !s->hpVerified &&
@@ -5155,7 +5198,7 @@ static void test_retry_alone(void)
     for (unsigned id = 101; id <= 102; id++) {
         begin_pair();
         devices[id].silent = true;
-        pair_pass();
+        ask_pair();
         fence_all();
         unsigned queues = workersCreated, exits = helperExits;
         scriptedApogee[0] = scriptedApogee[id-101];
@@ -5193,13 +5236,14 @@ static void test_mixed_owners(void)
         dispatch_async(gQueue, ^{ first_usb_pass(); });
         await_hold(101);
         CHECK(workersCreated == before && !devices[101].owner, "listed alone boots synchronously");
-        dispatch_async(gQueue, ^{
-            hd2_bus(2);
-            devices[101].silent = false;
-            scriptedNowNs += 2 * NSEC_PER_SEC;
-            reconcile_audio_binding();
-        });
+        hd2_bus(2);
+        CHECK(!send_pair_message(pair_message(101, 102)), "receipt while gQueue is held in the first read");
+        hd2_status();
         dispatch_semaphore_signal(devices[101].resume);
+        fence_all();
+        devices[101].silent = false;
+        scriptedNowNs += 2 * NSEC_PER_SEC;
+        pair_pass();
         fence_all();
         finish_hold(101);
         CHECK(workersCreated == before + 1 + fail && !!devices[101].owner == !!fail &&
@@ -5210,13 +5254,228 @@ static void test_mixed_owners(void)
     }
 }
 
+static xpc_object_t status_row(xpc_object_t status, unsigned id)
+{
+    xpc_object_t rows = xpc_dictionary_get_array(status, "controlOnlyUnits");
+    for (unsigned i = 0; i < xpc_array_get_count(rows); ++i) {
+        xpc_object_t row = xpc_array_get_value(rows, i);
+        if (xpc_dictionary_get_uint64(row, "registryID") == id) return row;
+    }
+    abort();
+}
+
+static void test_pair_receipt(void)
+{
+    begin_pair();
+    /* No control reservation. Even partial addresses must bypass the
+       generic audio handler. Its mock would see every forwarded request. */
+    uint64_t total = gRefusalCount;
+    for (unsigned i = 0; i < 3; ++i) {
+        xpc_object_t m = test_restore_command("getProperty");
+        xpc_dictionary_set_uint64(m, "bRequest", 0x23);
+        xpc_dictionary_set_uint64(m, "dataLength", 1);
+        const char *fields[] = {"registryID", "sessionToken", "registryIDs"};
+        xpc_dictionary_set_uint64(m, fields[i], 123);
+        CHECK(fixture_command(m, -1) && gRefusalCount == total + i + 1,
+              "partial addresses are control refusals even without a reservation");
+    }
+    useFixtureRequirement = false;
+    CHECK(fixture_command(pair_message(101, 102), -1), "unsigned peer cannot request a pair");
+    useFixtureRequirement = true;
+    CHECK(fixture_command(pair_message(101, 101), -1) && fixture_command(pair_message(0, 102), -1) &&
+          fixture_command(pair_message(101, 103), -1), "duplicate, zero and absent IDs refused");
+    xpc_object_t bad = pair_message(101, 102);
+    xpc_array_set_int64(xpc_dictionary_get_array(bad, "registryIDs"), 1, 102);
+    CHECK(fixture_command(bad, -1), "IDs must be unsigned");
+    bad = pair_message(101, 102);
+    xpc_array_set_uint64(xpc_dictionary_get_array(bad, "registryIDs"), XPC_ARRAY_APPEND, 103);
+    CHECK(fixture_command(bad, -1), "exactly two IDs required");
+    scriptedListingFails = true;
+    CHECK(fixture_command(pair_message(101, 102), -1), "failed walk cannot authorize");
+    scriptedListingFails = false;
+    scriptedApogee[2] = (ScriptedApogeeEntry){0x0f, 0x3000, 103, false};
+    scriptedApogeeCount = 3;
+    CHECK(fixture_command(pair_message(101, 102), -1), "three eligible units cannot authorize");
+    scriptedApogee[2].pid = 0x10;
+    CHECK(fixture_command(pair_message(101, 102), -1) &&
+          xpc_dictionary_get_bool(hd2_status(), "controlOnlyAudioPresent"), "audio vetoes request");
+    scriptedApogeeCount = 2;
+    fence_all();
+    CHECK(!hd2Events[0], "no refused pair request opened anything");
+    xpc_endpoint_t address = xpc_endpoint_create(pairListener);
+    xpc_connection_t transient = xpc_connection_create_from_endpoint(address);
+    xpc_release(address);
+    xpc_connection_set_event_handler(transient, ^(xpc_object_t event) { (void)event; });
+    xpc_connection_resume(transient);
+    dispatch_suspend(gQueue);
+    CHECK(!send_from_client(transient, pair_message(101, 102)), "receipt independent of blocked discovery");
+    xpc_connection_cancel(transient);
+    assert(!dispatch_semaphore_wait(peerGone, fixture_deadline()));
+    xpc_release(transient);
+    dispatch_resume(gQueue);
+    fence_all();
+    CHECK(!hd2Events[0], "client death before discovery invalidates pending request");
+    dispatch_suspend(gQueue);
+    CHECK(!send_pair_message(pair_message(102, 101)) &&
+          !xpc_dictionary_get_bool(hd2_status(), "controlOnlyPairActive"), "receipt precedes fresh confirmation");
+    scriptedApogee[1].registry = 103;
+    dispatch_resume(gQueue);
+    fence_all();
+    CHECK(!xpc_dictionary_get_bool(hd2_status(), "controlOnlyPairActive") &&
+          !hd2Events[0] && !gPairPeers, "in-flight change discards the receipt before any open");
+    end_pair();
+}
+
+static void test_pair_wire(void)
+{
+    begin_pair();
+    capture_log();
+    ask_pair();
+    fence_all();
+    const uint64_t a = fixture_token(101), b = fixture_token(102);
+    xpc_object_t reply = hd2_status(), row = status_row(reply, 102);
+    CHECK(xpc_dictionary_get_bool(reply, "controlOnlyPairSupported") &&
+          xpc_dictionary_get_bool(reply, "controlOnlyPairActive") &&
+          !strcmp(xpc_dictionary_get_string(row, "state"), "ready") &&
+          xpc_dictionary_get_uint64(row, "sessionToken") == b &&
+          xpc_dictionary_get_uint64(row, "identity") == 102 &&
+          xpc_dictionary_get_string(row, "firmware") &&
+          xpc_dictionary_get_bool(row, "controlOnlyMeters") &&
+          xpc_dictionary_get_uint64(row, "attachment") != xpc_dictionary_get_uint64(status_row(reply, 101), "attachment"),
+          "signed status carries each live binding and its features");
+    scriptedApogee[1].pid = 0x0e;
+    reply = hd2_status();
+    CHECK(!xpc_dictionary_get_uint64(status_row(reply, 102), "sessionToken") &&
+          !xpc_dictionary_get_bool(reply, "controlOnlyPairActive"), "changed PID never advertises an old token");
+    scriptedApogee[1].pid = 0x0f;
+    scriptedListingFails = true;
+    CHECK(!xpc_dictionary_get_uint64(status_row(hd2_status(), 101), "sessionToken"), "cached list cannot grant access");
+    scriptedListingFails = false;
+    for (unsigned n = 0; n < 10; ++n) {
+        hd2_switch(n % 2 ? 101 : 102);
+        CHECK(xpc_dictionary_get_uint64(testVolumeState, "controlOnlyToken") == (n % 2 ? a : b) &&
+              xpc_dictionary_get_uint64(testVolumeState, "controlOnlyCurrentRegistryID") == (n % 2 ? 101 : 102),
+              "legacy A to B to A exposes the unit's own token");
+    }
+    fence_all();
+    CHECK(hd2Counts[101].transfers == 7 && hd2Counts[102].transfers == 7 &&
+          hd2Counts[101].opens == 1 && hd2Counts[102].opens == 1 &&
+          !hd2Counts[101].closes && !hd2Counts[102].closes, "ten Settings switches send nothing");
+    CHECK(!control_payload_fixture(0x23, false, true, true, b, 1, 0, 0, (uint8_t[]){31}) &&
+          devices[102].unit.hpLevel[0] == 31, "overlapping legacy client can reach only its own token");
+    const unsigned before = hd2Counts[101].transfers + hd2Counts[102].transfers;
+    sTrace = 1;
+    for (unsigned i = 0; i < 11; ++i) {
+        xpc_object_t m = fixture_request(b, 0x23, 0, 32);
+        switch (i) {
+        case 0: xpc_dictionary_set_uint64(m, "sessionToken", a); break;
+        case 1: xpc_dictionary_set_value(m, "sessionToken", NULL); break;
+        case 2: xpc_dictionary_set_value(m, "registryID", NULL); break;
+        case 3: xpc_dictionary_set_uint64(m, "controlOnlyToken", b); break;
+        case 4: xpc_dictionary_set_value(m, "controlOnly", NULL); break;
+        case 5: xpc_dictionary_set_int64(m, "registryID", 102); break;
+        case 6: xpc_dictionary_set_uint64(m, "registryID", 999); break;
+        case 7: xpc_dictionary_set_uint64(m, "dataLength", 1); break;
+        case 8: xpc_dictionary_set_uint64(m, "headphoneEdit", 1); break;
+        case 9: xpc_dictionary_set_uint64(m, "registryIDs", 101); break;
+        default: useFixtureRequirement = false; break;
+        }
+        xpc_dictionary_set_string(m, "serial", "PRIVATE-USB-0001");
+        const bool admission = i < 6 || i >= 9;
+        if (admission) watchedOwner = gSecond.worker;
+        CHECK(fixture_command(m, -1), "partial, crossed, malformed or unsigned scoped write refused");
+        CHECK(!admission || watchedOwner, "bad address or authority never reaches the worker queue");
+        watchedOwner = NULL;
+        useFixtureRequirement = true;
+    }
+    sTrace = 0;
+    CHECK(before == hd2Counts[101].transfers + hd2Counts[102].transfers &&
+          xpc_dictionary_get_uint64(status_row(hd2_status(), 102), "controlOnlyRefusedRequests") == 10 &&
+          !gControl.refusals, "zero packets, refusals attributed by address, unknown ID unassigned");
+    xpc_object_t m = fixture_request(a, 0x23, 0, -1);
+    xpc_dictionary_set_data(m, "data", &(uint8_t){1}, 1);
+    CHECK(fixture_command(m, -1) && before == hd2Counts[101].transfers + hd2Counts[102].transfers,
+          "scoped read cannot carry a write payload");
+    PendingReply held;
+    arm_hold(101, 0x23);
+    fixture_send(&held, secondAppClient, fixture_request(a, 0x23, 0, 35));
+    await_hold(101);
+    scriptedApogee[0].location = 0x3000;
+    pair_pass();
+    dispatch_semaphore_signal(devices[101].resume);
+    CHECK(!fixture_result(&held, -1), "late write completes on its original handle");
+    finish_hold(101);
+    fence_all();
+    CHECK(!fixture_command(fixture_request(b, 0x23, 0, 33), -1), "edit after port renumbering");
+    devices[101].silent = true;
+    CHECK(fixture_command(fixture_request(a, 0x23, 0, 34), -1), "failed edit on other unit");
+    const char *log = captured_log();
+    char token[32];
+    snprintf(token, sizeof token, "%llu", b);
+    CHECK(occurrences(log, "numbering changed") == 2 &&
+          strstr(log, "Symphony 2 · HD · PID 0x0F · attachment") &&
+          strstr(log, "Symphony 1 · HD · PID 0x0F · attachment") && !strstr(log, "identity 0x") &&
+          !strstr(log, token) && !strstr(log, "PRIVATE-USB") && !strstr(log, "sessionToken"),
+          "slot, mode and PID present without raw identities or message bodies");
+    for (const char *line = log; *line; ) {
+        size_t n = strcspn(line, "\n");
+        const char *unit = strstr(line, "Control-only");
+        if (unit && unit < line + n) {
+            const char *tag = strstr(line, "Symphony ");
+            CHECK(tag && tag < unit, "every control line tagged while two listed");
+            if (strstr(unit, "WRITE") == unit + 13) {
+                const char *second = strstr(unit, "bytes [1F]");
+                const char *failure = strstr(unit, "bytes [22]");
+                bool slot2 = (second && second < line+n) || (failure && failure < line+n);
+                CHECK(tag && tag[9] == (slot2 ? '2' : '1'), "late and renumbered edits retain physical labels");
+            }
+        }
+        line += n + (line[n] != 0);
+    }
+    hd2_switch(101);
+    scriptedApogee[0].pid = 0x0e;
+    pair_pass();
+    fence_all();
+    CHECK(!fixture_token(101) && fixture_token(102) == b && hd2Counts[101].opens == 1 &&
+          !xpc_dictionary_get_bool(hd2_status(), "controlOnlyPairActive"),
+          "selected PID change awaits authorization without replacing the survivor");
+    end_pair();
+}
+
+/* The XPC invalidation event is common to cancellation and client death. */
+static void test_pair_disconnect(void)
+{
+    begin_pair();
+    ask_pair();
+    ask_pair();
+    fence_all();
+    CHECK(!fixture_command(pair_message(102, 101), -1), "second peer subscribes");
+    hd2_switch(102);
+    uint64_t token = fixture_token(102);
+    xpc_connection_cancel(pairClient);
+    assert(!dispatch_semaphore_wait(peerGone, fixture_deadline()));
+    fence_all();
+    pthread_mutex_lock(&gControlStatusLock);
+    unsigned peers = gPairPeers;
+    pthread_mutex_unlock(&gControlStatusLock);
+    CHECK(fixture_token(101) && fixture_token(102) == token && peers == 1, "one peer still interested");
+    xpc_connection_cancel(secondAppClient);
+    drain_fixture_peers();
+    fence_all();
+    CHECK(!gPairPeers && !fixture_token(101) && fixture_token(102) == token &&
+          hd2Counts[101].closes == 1 && !hd2Counts[102].closes, "last disconnect keeps current only");
+    end_pair();
+}
+
 static void test_pair_workers(void)
 {
     scriptedUSBEnvironment = useFixtureRequirement = controlFirmwareFixture = true;
     independentFixtures = hd2Recording = true;
-    gPairRequested = true;
     open_test_peer();
+    peerGone = dispatch_semaphore_create(0);
     open_pair_client();
+    test_pair_receipt();
+    test_pair_wire();
     test_independence();
     test_control_request_queue();
     test_retire_during_boot();
@@ -5226,18 +5485,17 @@ static void test_pair_workers(void)
     test_pair_retirement();
     test_mixed_owners();
     test_retry_alone();
-    xpc_connection_cancel(pairClient);
-    xpc_connection_cancel(secondAppClient);
+    test_pair_disconnect();
+    dispatch_release(peerGone);
+    peerGone = NULL;
     xpc_connection_cancel(pairListener);
     xpc_release(pairClient);
     xpc_release(secondAppClient);
     xpc_release(pairListener);
     close_test_peer();
-    gPairRequested = false;
     independentFixtures = hd2Recording = useFixtureRequirement = controlFirmwareFixture = false;
     end_control_discovery_test();
 }
-#endif
 
 static void test_hd2(void)
 {
@@ -5264,16 +5522,10 @@ static void test_hd2(void)
         pthread_mutex_lock(&gControlStatusLock);
         gControlChoice = (ControlOnlyUnit){0};
         pthread_mutex_unlock(&gControlStatusLock);
-#ifdef MAESTRO_CONTROL_PAIR_TEST
-        gPairRequested = cases[i] == serial_schedule || cases[i] == serial_sleep || cases[i] == serial_stop;
-#endif
         cases[i]();
         scriptedApogeeCount = scriptedProductID = 0;
         hd2_tick();
         CHECK(!workersCreated, "v16 and singleton cases create no worker or asynchronous drain");
-#ifdef MAESTRO_CONTROL_PAIR_TEST
-        gPairRequested = false;
-#endif
         CHECK(!scriptedEntriesOpen && !scriptedIteratorsOpen, "hd2: every registry object released");
     }
     xpc_connection_cancel(pairClient);
@@ -5540,9 +5792,7 @@ int main(void)
     gVolumeStateDirectory = controlDir;
     test_control_only_lifecycle_and_handlers();
     test_hd2();
-#ifdef MAESTRO_CONTROL_PAIR_TEST
     test_pair_workers();
-#endif
     int dir = open_volume_state_directory();
     assert(dir >= 0);
     unlinkat(dir, VOLUME_STATE_NAME, 0);

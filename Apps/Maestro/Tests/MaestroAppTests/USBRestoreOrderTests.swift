@@ -2470,6 +2470,18 @@ struct USBRestoreOrderTests {
         // The helper this app ships has everything the app can ask for.
         #expect(number >= XPCDeviceConnection.restorePlanHelperVersion)
         #expect(number >= ControlOnlyConnection.minimumHelperVersion)
+        #expect(number >= 17)
+        let app = source.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Apps/Maestro/MaestroApp")
+        let files = try #require(FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil))
+        var checked = 0
+        for case let file as URL in files where file.pathExtension == "swift" {
+            let swift = try String(contentsOf: file, encoding: .utf8)
+            #expect(!swift.contains("openControlOnlyPair") && !swift.contains("controlOnlyPairConnections"),
+                    "Shipping app must keep single-unit discovery in \(file.lastPathComponent)")
+            checked += 1
+        }
+        #expect(checked > 0)
         #expect(number >= XPCDeviceConnection.protectedPairsHelperVersion)
         #expect(number >= XPCDeviceConnection.frontPanelFollowHelperVersion)
         #expect(number >= XPCDeviceConnection.headphoneStateHelperVersion)

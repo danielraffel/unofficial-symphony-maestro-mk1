@@ -278,8 +278,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    and digital format across app restores and reports replay gate failures.
    14: signed HD clients can read the clock source in parameter updates.
    16: signed clients can list and choose a control-only unit.
+   17: signed peers can request two independently addressed units.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 16u
+#define MAESTRO_HELPER_VERSION 17u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -393,28 +394,25 @@ typedef struct {
     dispatch_queue_t worker;
     _Atomic bool retiring;
     unsigned admitted; /* worker operations queued or running, under the status lock */
-    uint64_t refusals;
+    uint64_t refusals, attachment;
+    unsigned logSlot; /* physical order, retained through detach */
+    _Atomic bool retrying;
 } ControlOnlySession;
 static ControlOnlySession gControl = { .lastReplyByte = -1, .lastWriteByte = -1 };
 
 static ControlOnlySession gSecond;
 static ControlOnlySession *const controlSlots[] = { &gControl, &gSecond };
-#ifdef MAESTRO_CONTROL_PAIR_TEST
-static bool gPairRequested;   /* C fixtures only, set between scenarios */
-#else
-static const bool gPairRequested = false;
-#endif
 static _Atomic bool gPairActive;  /* includes retry and drain, even without a token */
 static bool gPairSleeping, gPairStopping, gResumeAudio;  /* gQueue */
 
 static bool pair_active(void)
 {
-    return gPairRequested && gPairActive;
+    return gPairActive;
 }
 
 static bool control_retiring(const ControlOnlySession *session)
 {
-    return gPairRequested && session->retiring;
+    return session->retiring;
 }
 
 static bool control_reserved(void)
@@ -431,6 +429,13 @@ typedef struct {
 #define CONTROL_WAITING_LIMIT 32u
 static ControlOnlyUnit gControlUnits[CONTROL_ONLY_UNIT_LIMIT];
 static unsigned gControlUnitCount;
+/* Protected by gControlStatusLock. Peer generations count only interest
+   in this exact set. gPairActive separately covers workers still draining. */
+static ControlOnlyUnit gPairUnits[2];
+static _Atomic uint64_t gPairGeneration;
+static uint64_t gAttachment, gCurrentID;
+static unsigned gPairPeers;
+static bool gPairConfirmed, gKeepSurvivor;
 /* Peer queues record choices under gControlStatusLock. gQueue owns
    discovery. A new enumeration at the chosen USB location inherits the choice. */
 static ControlOnlyUnit gControlChoice;
@@ -3144,7 +3149,26 @@ static uint64_t usb_registry_entry_id(io_service_t svc)
 }
 
 /* quiet: the caller has already logged a failed open of this enumeration. */
-static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool quiet, const bool *unlockOwed)
+typedef struct { unsigned slot, pid; uint64_t attachment; } ControlLabel;
+
+static ControlLabel control_label(const ControlOnlySession *s)
+{
+    if (!s) return (ControlLabel){0};
+    pthread_mutex_lock(&gControlStatusLock);
+    ControlLabel label = {s->logSlot, s->pid, s->attachment};
+    pthread_mutex_unlock(&gControlStatusLock);
+    return label;
+}
+
+#define UNIT_LOG(log, label, fmt, ...) do { \
+    ControlLabel tag = (label); \
+    if (tag.slot) log("Symphony %u · %s · PID 0x%02X · attachment %llu: " fmt, \
+        tag.slot, (tag.pid == 0x0f || tag.pid == 0x09) ? "HD" : "Standalone", \
+        tag.pid, tag.attachment, ##__VA_ARGS__); \
+    else log(fmt, ##__VA_ARGS__); \
+} while (0)
+
+static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool quiet, const bool *unlockOwed, ControlOnlySession *session)
 {
     /* Create plugin interface → USB device interface */
     IOCFPlugInInterface **plugin = NULL;
@@ -3155,7 +3179,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
     IOObjectRelease(svc);
 
     if (kr != kIOReturnSuccess || !plugin) {
-        if (!*unlockOwed && !quiet) LOG_ERR("IOCreatePlugInInterface failed: 0x%08X", kr);
+        if (!*unlockOwed && !quiet) UNIT_LOG(LOG_ERR, control_label(session), "IOCreatePlugInInterface failed: 0x%08X", kr);
         return NULL;
     }
 
@@ -3167,7 +3191,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
     IODestroyPlugInInterface(plugin);
 
     if (hr != S_OK || !dev) {
-        if (!*unlockOwed && !quiet) LOG_ERR("QueryInterface for USB device failed");
+        if (!*unlockOwed && !quiet) UNIT_LOG(LOG_ERR, control_label(session), "QueryInterface for USB device failed");
         return NULL;
     }
 
@@ -3178,7 +3202,7 @@ static IOUSBDeviceInterface245 **open_ep0(io_service_t svc, bool seize, bool qui
         kr = (*dev)->USBDeviceOpenSeize(dev);
     }
     if (kr != kIOReturnSuccess) {
-        if (!*unlockOwed && !quiet) LOG_ERR("USBDeviceOpen failed: 0x%08X", kr);
+        if (!*unlockOwed && !quiet) UNIT_LOG(LOG_ERR, control_label(session), "USBDeviceOpen failed: 0x%08X", kr);
         (*dev)->Release(dev);
         return NULL;
     }
@@ -3237,7 +3261,7 @@ static int open_usb_device(void)
         IOObjectRelease(svc);
         return -1;
     }
-    IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false, &gUnlockOwed);
+    IOUSBDeviceInterface245 **dev = open_ep0(svc, true, false, &gUnlockOwed, NULL);
     if (!dev) return -1;
     gReplayAudioDevice = find_usb_device();
     gOpenedAtNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -3297,6 +3321,9 @@ static bool control_transfer(ControlOnlySession *session, bool read, uint8_t com
     };
     /* A write that reports success with fewer bytes than sent did not land:
        a sequence such as "clear Dim, clear Mute, change format" must stop there. */
+    /* A slow reply belongs to the slot shown when it was submitted. */
+    const ControlLabel label = session->worker ? control_label(session) :
+        (ControlLabel){session->logSlot, session->pid, session->attachment};
     if (control_retiring(session)) return false;
     const IOReturn result = (*session->dev)->DeviceRequestTO(session->dev, &req);
     if (control_retiring(session)) return false;  /* do not consume a late completion */
@@ -3307,11 +3334,11 @@ static bool control_transfer(ControlOnlySession *session, bool read, uint8_t com
     } else if (!ok && !session->failureLogged) {
         /* Once per attachment: the report then names the request that failed first. */
         session->failureLogged = true;
-        LOG_KEEP("Control-only request 0x%02X index %u failed (0x%08X) after %llu ms, %llu ms after opening; "
+        UNIT_LOG(LOG_KEEP, label, "Control-only request 0x%02X index %u failed (0x%08X) after %llu ms, %llu ms after opening; "
                  "later failures on this connection are not logged", command, index, result, tookMS, sinceOpenMS);
     } else if (ok && settling && tookMS >= 100 && session->slowLogged < 8) {
         ++session->slowLogged;
-        LOG_KEEP("Control-only request 0x%02X index %u answered after %llu ms, %llu ms after opening",
+        UNIT_LOG(LOG_KEEP, label, "Control-only request 0x%02X index %u answered after %llu ms, %llu ms after opening",
                  command, index, tookMS, sinceOpenMS);
     }
     if (read || !ok) {
@@ -3366,16 +3393,15 @@ static void refresh_control_metadata(ControlOnlySession *session)
     }
     /* A worker can be revoked immediately after unlock. gQueue remains
        the sole writer on the synchronous path. */
-    const bool worker = gPairRequested && session->worker;
+    const bool worker = session->worker != NULL;
     const bool first = worker && !session->token;
     if (identity) session->identity = identity;
     if (firmware) snprintf(session->firmware, sizeof session->firmware, "%u.%u.%u",
                            control_bcd(fw[0]), control_bcd(fw[1]), control_bcd(fw[2]));
     pthread_mutex_unlock(&gControlStatusLock);
     if ((worker ? first : !session->token) || identity || firmware) {
-        char id[24] = "unavailable";
-        if (session->identity) snprintf(id, sizeof id, "0x%016llX", session->identity);
-        LOG("Control-only unit: identity %s, firmware %s", id, *session->firmware ? session->firmware : "unavailable");
+        UNIT_LOG(LOG, control_label(session), "Control-only unit: identity %s, firmware %s", session->identity ? "available" : "unavailable",
+            *session->firmware ? session->firmware : "unavailable");
     }
     session->metadataRetryAt = now + 2 * NSEC_PER_SEC;
 }
@@ -3508,6 +3534,30 @@ static bool control_choice_matches(ControlOnlyUnit unit)
                                      : unit.registryID == gControlChoice.registryID;
 }
 
+/* Under the status lock. A mode change is a different binding even when
+   the registry ID survives. Discovery order is not part of the binding. */
+static bool matches_pair(const ControlOnlyUnit *units, unsigned count)
+{
+    if (!gPairPeers || count != 2) return false;
+    unsigned first = units[0].registryID == gPairUnits[0].registryID ? 0 : 1;
+    for (unsigned i = 0; i < 2; ++i)
+        if (units[i].registryID != gPairUnits[first ^ i].registryID ||
+            units[i].productID != gPairUnits[first ^ i].productID) return false;
+    return true;
+}
+
+static unsigned control_slot(const ControlOnlyUnit *units, unsigned count, ControlOnlyUnit unit)
+{
+    if (count < 2) return 0;
+    unsigned slot = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t location = units[i].locationID;
+        if (location == unit.locationID ? units[i].registryID < unit.registryID :
+            location && (!unit.locationID || location < unit.locationID)) ++slot;
+    }
+    return slot;
+}
+
 /* Find the service for a particular registry entry. A direct match is kept as
    the fast path for the one-unit case and a full iterator handles two units
    sharing a product ID. */
@@ -3618,41 +3668,35 @@ static void publish_control_token(ControlOnlySession *session)
 
 static bool open_control(ControlOnlySession *session, io_service_t svc, uint16_t pid, const bool *unlockOwed)
 {
-    session->dev = open_ep0(svc, false, session->openFailureLogged, unlockOwed);
+    const ControlLabel label = control_label(session);
+    session->retrying = false;
+    session->dev = open_ep0(svc, false, session->openFailureLogged, unlockOwed, session);
     if (control_retiring(session)) return true;
     if (!session->dev) {
         // IOKit can publish the registry entry before its user client opens.
         // Registry callbacks may coincide with an open failure. The periodic
         // 2 s reconcile tick can retry it immediately, regardless of timer jitter.
         session->retryAt = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 2 * NSEC_PER_SEC;
+        session->retrying = true;
         ++session->openFailures;
         if (!session->openFailureLogged) {
             session->openFailureLogged = true;
-            if (gPairRequested && session->worker)
-                LOG_KEEP("Control-only slot %u PID 0x%02X: open failed, nothing sent; "
-                         "trying again every 2 s, not logged again until it opens",
-                         session == &gControl ? 1u : 2u, pid);
-            else
-                LOG_KEEP("Control-only PID 0x%02X: open failed, nothing sent; "
+            UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: open failed, nothing sent; "
                          "trying again every 2 s, not logged again until it opens", pid);
         }
         return true;
     }
     if (!session->openRecoveryLogged && session->openFailures) {
         session->openRecoveryLogged = true;
-        if (gPairRequested && session->worker)
-            LOG_KEEP("Control-only slot %u PID 0x%02X: opened after %u failed attempts",
-                     session == &gControl ? 1u : 2u, pid, session->openFailures);
-        else
-            LOG_KEEP("Control-only PID 0x%02X: opened after %u failed attempts", pid, session->openFailures);
+        UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: opened after %u failed attempts", pid, session->openFailures);
     } else if (!session->openLogged) {
-        LOG_KEEP("Control-only PID 0x%02X: opened", pid);
+        UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: opened", pid);
     }
     session->openLogged = true;
     session->openFailures = 0;
     session->openedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint8_t card;
-    LOG_KEEP("Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
+    UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: first read sent (attempt %u), waiting up to 30 s",
              pid, ++session->readAttempts);
     const uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     // Same packet as the audio path's first slot read. DeviceRequest has
@@ -3661,17 +3705,13 @@ static bool open_control(ControlOnlySession *session, io_service_t svc, uint16_t
         close_control_device(session);
         if (control_retiring(session)) return true;
         const uint64_t failed = control_backoff(session);
-        if (gPairRequested && session->worker)
-            LOG_KEEP("Control-only slot %u PID 0x%02X: first read failed after %llu ms, retry in %u s",
-                     session == &gControl ? 1u : 2u, pid,
-                     (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
-        else
-            LOG_KEEP("Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
+        session->retrying = true;
+        UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: first read failed after %llu ms, retry in %u s", pid,
                      (failed - started) / NSEC_PER_MSEC, session->retrySeconds);
         return true;
     }
     if (pair_active()) session->retrySeconds = 0;
-    LOG_KEEP("Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
+    UNIT_LOG(LOG_KEEP, label, "Control-only unit: %s, PID 0x%02X: first read answered after %llu ms",
         (pid == 0x0f || pid == 0x09) ? "Pro Tools HD" : "Standalone", pid,
         (clock_gettime_nsec_np(CLOCK_MONOTONIC) - started) / NSEC_PER_MSEC);
     refresh_control_metadata(session);
@@ -3782,9 +3822,12 @@ static bool reconcile_pair(const ControlOnlyUnit *units, unsigned count, bool au
         const bool wasReady = s->token != 0;
         pthread_mutex_unlock(&gControlStatusLock);
         if (wasReady)
-            LOG_KEEP("Control-only slot %u: detached PID 0x%02X", i + 1, (unsigned)s->pid);
+            UNIT_LOG(LOG_KEEP, control_label(s), "Control-only unit: detached PID 0x%02X", (unsigned)s->pid);
     }
     retire_controls(!matches[0], !matches[1]);
+    /* Back on the legacy picker, wait for close before opening a
+       different target. A surviving handle stays on its original owner. */
+    if (count == 1 && !matches[0] && !matches[1] && (gControl.retiring || gSecond.retiring)) return true;
     /* Give both survivors priority over any newcomers. Never open a
        replacement of the same registry entry while its old PID drains. */
     ControlOnlySession *sync = NULL;
@@ -3804,12 +3847,10 @@ static bool reconcile_pair(const ControlOnlyUnit *units, unsigned count, bool au
         if (!unit) continue;
         io_service_t svc = control_service_for(unit);
         if (!svc) continue;
-        if (!s->pid || s->pid != unit->productID || s->registryID != unit->registryID)
-            LOG_KEEP("Control-only slot %u PID 0x%02X: seen %llu s after helper start", i + 1,
-                     (unsigned)unit->productID,
-                     (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
+        const bool seen = !s->pid;
         pthread_mutex_lock(&gControlStatusLock);
-        if (s->admitted || (s->token && s->identity && *s->firmware)) {
+        if (s->admitted || (s->token && s->identity && *s->firmware) ||
+            (count == 2 && (!gPairConfirmed || !matches_pair(units, count)))) {
             pthread_mutex_unlock(&gControlStatusLock);
             IOObjectRelease(svc);
             continue;
@@ -3818,6 +3859,9 @@ static bool reconcile_pair(const ControlOnlyUnit *units, unsigned count, bool au
             s->pid = unit->productID;
             s->registryID = unit->registryID;
             s->identity = s->refusals = 0;
+            s->attachment = ++gAttachment;
+            s->retrying = false;
+            s->logSlot = control_slot(gControlUnits, gControlUnitCount, *unit);
             s->firmware[0] = 0;
             s->retryAt = s->metadataRetryAt = s->retrySeconds = 0;
             s->openFailures = s->readAttempts = s->slowLogged = 0;
@@ -3833,6 +3877,10 @@ static bool reconcile_pair(const ControlOnlyUnit *units, unsigned count, bool au
         }
         s->admitted = s->worker != NULL;
         pthread_mutex_unlock(&gControlStatusLock);
+        if (seen)
+            UNIT_LOG(LOG_KEEP, control_label(s), "Control-only PID 0x%02X: seen %llu s after helper start",
+                     (unsigned)unit->productID,
+                     (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
         if (!s->worker) {
             sync = s;
             syncService = svc;
@@ -3860,7 +3908,8 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
     bool audioPresent = false;
     ControlOnlyUnit discovered[CONTROL_ONLY_UNIT_LIMIT] = {0};
     unsigned discoveredCount = 0;
-    if (gPairRequested && (gPairSleeping || gPairStopping)) return true;
+    if (gPairSleeping || gPairStopping) return true;
+    const uint64_t pairGeneration = gPairGeneration;
     if (!discover_control_only_units(discovered, &discoveredCount, &audioPresent))
         return pair_active() || session->dev != NULL;
     ControlOnlyUnit selected = {0};
@@ -3876,10 +3925,48 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
             if (unit.registryID == session->registryID) selected = unit;
         }
     }
+    if (pairGeneration != gPairGeneration && !audioPresent) {
+        pthread_mutex_unlock(&gControlStatusLock);
+        return true; /* superseded during the walk */
+    }
+    gPairConfirmed = !audioPresent && matches_pair(discovered, discoveredCount);
+    const bool both = gPairConfirmed;
+    if (!both && gPairPeers) {
+        gKeepSurvivor = true;
+        gPairPeers = 0;
+        if (!gPairActive && !audioPresent && discoveredCount >= 2) {
+            /* The requested set changed before its first pass. This
+               receipt must not open even the default replacement. */
+            gKeepSurvivor = false;
+            pthread_mutex_unlock(&gControlStatusLock);
+            return true;
+        }
+    }
+    ControlOnlyUnit survivor = {0};
+    ControlLabel remap[2] = {0};
+    for (unsigned i = 0; i < discoveredCount; ++i) {
+        ControlOnlyUnit u = discovered[i];
+        for (unsigned j = 0; j < 2; ++j) {
+            ControlOnlySession *s = controlSlots[j];
+            if (s->retiring || s->registryID != u.registryID || s->pid != u.productID) continue;
+            const unsigned slot = control_slot(discovered, discoveredCount, u);
+            if (slot && slot != s->logSlot) remap[j] = (ControlLabel){slot, s->pid, s->attachment};
+            s->logSlot = slot;
+            if (!survivor.registryID || u.registryID == gCurrentID) survivor = u;
+        }
+    }
+    /* A replacement needs fresh consent. Preserve the other live handle
+       even if the replacement inherited the remembered port. */
+    if (both || !survivor.registryID || audioPresent) gKeepSurvivor = false;
+    if (gKeepSurvivor) selected = survivor;
+    if (both || gPairActive) gCurrentID = selected.registryID;
     pthread_mutex_unlock(&gControlStatusLock);
-    if (gPairRequested && (gPairActive || (discoveredCount >= 2 && !audioPresent))) {
+    for (unsigned j = 0; j < 2; ++j)
+        if (remap[j].slot) UNIT_LOG(LOG_KEEP, remap[j], "Control-only unit: numbering changed");
+    if (gPairActive || both) {
         if (gPowerLockRequested) return true;
-        return reconcile_pair(discovered, audioPresent ? 0 : discoveredCount, audioPresent, periodicTick);
+        return reconcile_pair(both ? discovered : &selected, both ? 2 : !!selected.registryID,
+                              audioPresent, periodicTick);
     }
     if (selected.registryID) {
         svc = control_service_for(&selected);
@@ -3905,9 +3992,11 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
         session->failureLogged = false;
         session->slowLogged = 0;
     }
-    if (session->token) LOG_KEEP("Control-only unit: detached PID 0x%02X", (unsigned)session->pid);
-    if (pid && (pid != session->pid || registry != session->registryID)) {
-        LOG_KEEP("Control-only PID 0x%02X: seen %llu s after helper start", pid,
+    if (session->token) UNIT_LOG(LOG_KEEP, control_label(session), "Control-only unit: detached PID 0x%02X", (unsigned)session->pid);
+    const bool seen = pid && (pid != session->pid || registry != session->registryID);
+    if (seen) {
+        ControlLabel label = {control_slot(discovered, discoveredCount, selected), pid, gAttachment + 1};
+        UNIT_LOG(LOG_KEEP, label, "Control-only PID 0x%02X: seen %llu s after helper start", pid,
                  (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gHelperStartNs) / NSEC_PER_SEC);
     }
     if (session->pid || pid) {
@@ -3917,6 +4006,12 @@ static bool reconcile_control_only_usb(ControlOnlySession *session, bool periodi
             IOObjectRelease(svc);
             return true;
         }
+        if (seen || !pid) {
+            session->attachment = pid ? ++gAttachment : 0;
+            session->refusals = 0;
+            session->logSlot = control_slot(discovered, discoveredCount, selected);
+        }
+        gCurrentID = registry;
         session->registryID = registry;
         session->pid = pid;
         session->token = session->identity = 0;
@@ -5268,7 +5363,7 @@ static void stop_helper(const char *reason)
         service_owed_unlock();
     }
     flush_volume_state();
-    if (gPairRequested && gPairStopping) {
+    if (gPairStopping) {
         /* Give an already submitted patient transfer its full deadline,
            but never let a stuck USB stack prevent process replacement. */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 31 * NSEC_PER_SEC), gQueue, ^{
@@ -6009,16 +6104,26 @@ static bool control_command_allowed(const ControlOnlySession *session, uint8_t o
     }
 }
 
-static void control_status_reply(const ControlOnlySession *session, xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount)
+static void control_features(xpc_object_t reply)
+{
+    xpc_dictionary_set_bool(reply, "controlOnlyHeadphonesAndInserts", true);
+    xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true);
+    xpc_dictionary_set_bool(reply, "controlOnlyMainOutputClears", true);
+    xpc_dictionary_set_bool(reply, "controlOnlyMonitor", true);
+    xpc_dictionary_set_bool(reply, "controlOnlyMeters", true);
+}
+
+static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *listed, unsigned listedCount, bool audio)
 {
     pthread_mutex_lock(&gControlStatusLock);
-    uint16_t pid = session->token ? session->pid : 0;
+    const ControlOnlySession *session = gCurrentID && gSecond.registryID == gCurrentID ? &gSecond : &gControl;
+    uint16_t pid = session->token && !session->retiring && session->registryID == gCurrentID ? session->pid : 0;
+    xpc_dictionary_set_bool(reply, "controlOnlyPairSupported", true);
+    xpc_dictionary_set_bool(reply, "controlOnlyPairActive",
+                            listed && !audio && gPairConfirmed && matches_pair(listed, listedCount));
+    xpc_dictionary_set_bool(reply, "controlOnlyAudioPresent", audio);
     if (pid) {
-        xpc_dictionary_set_bool(reply, "controlOnlyHeadphonesAndInserts", true);
-        xpc_dictionary_set_bool(reply, "controlOnlyMainOutputFormat", true);
-        xpc_dictionary_set_bool(reply, "controlOnlyMainOutputClears", true);
-        xpc_dictionary_set_bool(reply, "controlOnlyMonitor", true);
-        xpc_dictionary_set_bool(reply, "controlOnlyMeters", true);
+        control_features(reply);
         xpc_dictionary_set_uint64(reply, "controlOnlyProductID", pid);
         xpc_dictionary_set_string(reply, "controlOnlyMode", pid == 0x0f || pid == 0x09 ? "proToolsHD" : "standalone");
         xpc_dictionary_set_uint64(reply, "controlOnlyToken", session->token);
@@ -6034,7 +6139,22 @@ static void control_status_reply(const ControlOnlySession *session, xpc_object_t
         xpc_dictionary_set_uint64(unit, "registryID", source[i].registryID);
         xpc_dictionary_set_uint64(unit, "productID", source[i].productID);
         xpc_dictionary_set_uint64(unit, "locationID", source[i].locationID);
+        const ControlOnlySession *s = NULL;
+        for (unsigned j = 0; j < 2; ++j) {
+            const ControlOnlySession *candidate = controlSlots[j];
+            if (!candidate->retiring && candidate->registryID == source[i].registryID &&
+                candidate->pid == source[i].productID) s = candidate;
+        }
+        const bool ready = listed && !audio && s && s->token;
         xpc_dictionary_set_bool(unit, "current", pid && source[i].registryID == session->registryID);
+        xpc_dictionary_set_string(unit, "state", ready ? "ready" : !s || !listed || audio ? "listed" :
+                                  s->retrying ? "retry" : "opening");
+        xpc_dictionary_set_uint64(unit, "attachment", s ? s->attachment : 0);
+        xpc_dictionary_set_uint64(unit, "sessionToken", ready ? s->token : 0);
+        xpc_dictionary_set_uint64(unit, "controlOnlyRefusedRequests", s ? s->refusals : 0);
+        control_features(unit);
+        if (ready && s->identity) xpc_dictionary_set_uint64(unit, "identity", s->identity);
+        if (ready && *s->firmware) xpc_dictionary_set_string(unit, "firmware", s->firmware);
         /* A failed discovery uses gControlUnits, the last good list. Keep
            reporting the remembered choice against that list so a pending app
            switch does not look like a fallback to the old unit. With no choice
@@ -6064,16 +6184,17 @@ static bool has_uint64(xpc_object_t message, const char *key)
     return field && xpc_get_type(field) == XPC_TYPE_UINT64;
 }
 
-static void record_control_refusal(ControlOnlySession *session, const char *cmd, bool read, bool write,
+static void record_control_refusal(ControlOnlySession *session, ControlLabel label, const char *cmd, bool read, bool write,
                                    uint64_t op, const char *refusal)
 {
     char key[96];
     if (read || write) snprintf(key, sizeof key, "%s 0x%02llX", cmd, op);
     else snprintf(key, sizeof key, "%.64s", cmd);
-    LOG("Control-only refused %s: %s", key, refusal);
+    if (!session) LOG("Unassigned refusal: %s", refusal);
+    else UNIT_LOG(LOG, label, "Control-only refused %s: %s", read || write ? key : "unsupported command", refusal);
     pthread_mutex_lock(&gControlStatusLock);
     ++gRefusalCount;
-    if (session) ++session->refusals;
+    if (session && session->attachment == label.attachment) ++session->refusals;
     if (!gRefusals) gRefusals = xpc_dictionary_create(NULL, NULL, 0);
     if (!xpc_dictionary_get_value(gRefusals, key) && xpc_dictionary_get_count(gRefusals) >= 600)
         strcpy(key, "other requests");
@@ -6086,36 +6207,40 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
     const bool signedApp = flagged && signed_maestro_message(msg);
     xpc_retain(peer);
     xpc_retain(msg);
-    /* Stage 2 exercises this with fixture tokens only. No wire change.
-       Serialize admission and enqueue with retirement, never the I/O. */
-    const bool paired = pair_active();
-    const uint64_t requested = paired ? xpc_dictionary_get_uint64(msg, "controlOnlyToken") : 0;
-    dispatch_queue_t owner = NULL;
-    if (paired) {
-        pthread_mutex_lock(&gControlStatusLock);
-        if (requested && requested == gSecond.token) session = &gSecond;
-        owner = session->worker;
-        const bool stale = !owner || !requested || requested != session->token || session->retiring;
-        const bool full = owner && !stale && session->admitted >= CONTROL_WAITING_LIMIT;
-        if (owner && (stale || full)) {
-            pthread_mutex_unlock(&gControlStatusLock);
-            const char *cmd = xpc_dictionary_get_string(msg, "command");
-            record_control_refusal(session, cmd, !strcmp(cmd, "getProperty"), !strcmp(cmd, "setProperty"),
-                                   xpc_dictionary_get_uint64(msg, "bRequest"), full ? "too many waiting requests" : "stale attachment");
-            xpc_object_t reply = xpc_dictionary_create_reply(msg);
-            if (reply) {
-                xpc_dictionary_set_int64(reply, "status", -1);
-                xpc_connection_send_message(peer, reply);
-                xpc_release(reply);
-            }
-            xpc_release(msg);
-            xpc_release(peer);
-            return;
+    const bool scoped = xpc_dictionary_get_value(msg, "sessionToken") || xpc_dictionary_get_value(msg, "registryID");
+    const uint64_t requested = xpc_dictionary_get_uint64(msg, scoped ? "sessionToken" : "controlOnlyToken");
+    const uint64_t registry = xpc_dictionary_get_uint64(msg, "registryID");
+    /* A crossed token is charged to its addressed row. Never fall back
+       to generic USB or to the other unit. Capture the generation before
+       enqueue, under the same lock as retirement. */
+    pthread_mutex_lock(&gControlStatusLock);
+    if (registry ? registry == gSecond.registryID : requested && requested == gSecond.token) session = &gSecond;
+    const bool known = registry ? registry == session->registryID :
+        !pair_active() || (requested && requested == session->token);
+    const ControlLabel label = known ? (ControlLabel){session->logSlot, session->pid, session->attachment} :
+                                     (ControlLabel){0};
+    dispatch_queue_t owner = session->worker;
+    const bool stale = !requested || requested != session->token || session->retiring;
+    const bool full = owner && session->admitted >= CONTROL_WAITING_LIMIT;
+    if (xpc_dictionary_get_value(msg, "registryIDs") ||
+        (scoped && (!flagged || !signedApp || !registry || !known || stale || xpc_dictionary_get_value(msg, "controlOnlyToken"))) ||
+        (owner && (stale || full))) {
+        pthread_mutex_unlock(&gControlStatusLock);
+        const char *cmd = xpc_dictionary_get_string(msg, "command");
+        record_control_refusal(known ? session : NULL, label, cmd, !strcmp(cmd, "getProperty"), !strcmp(cmd, "setProperty"),
+                               xpc_dictionary_get_uint64(msg, "bRequest"), !flagged ? "missing control-only flag" : !signedApp ? "unsigned peer" :
+                               full ? "too many waiting requests" : "stale attachment");
+        xpc_object_t reply = xpc_dictionary_create_reply(msg);
+        if (reply) {
+            xpc_dictionary_set_int64(reply, "status", -1);
+            xpc_connection_send_message(peer, reply);
+            xpc_release(reply);
         }
-        if (owner) ++session->admitted;
-        /* Keep the lock until the block is queued. Otherwise a retirement could
-           close, free this queue and reuse the slot before the block lands. */
+        xpc_release(msg);
+        xpc_release(peer);
+        return;
     }
+    if (owner) ++session->admitted;
     dispatch_async(owner ?: gQueue, ^{
         const char *cmd = xpc_dictionary_get_string(msg, "command");
         bool read = strcmp(cmd, "getProperty") == 0;
@@ -6129,8 +6254,8 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
         if (read) length = xpc_dictionary_get_uint64(msg, "dataLength");
         bool hpEdit = xpc_dictionary_get_bool(msg, "headphoneEdit");
         /* An old gQueue message may precede promotion of a failed open. */
-        const bool wrongQueue = gPairRequested && !owner && session->worker;
-        const bool onWorker = gPairRequested && owner;
+        const bool wrongQueue = !owner && session->worker;
+        const bool onWorker = owner != NULL;
         bool singleHPRead = !wrongQueue && read && op == 0x54 && (session->pid == 0x0f || session->pid == 0x09) &&
             session->hpVerified && session->lastReplyByte >= 0;
         const char *refusal = NULL;
@@ -6138,9 +6263,14 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
         else if (!signedApp) refusal = "unsigned peer";
         else if (wrongQueue || !session->dev || (onWorker ? control_retiring(session) : !session->token))
             refusal = "unit not ready";
-        else if (xpc_dictionary_get_uint64(msg, "controlOnlyToken") != (onWorker ? requested : session->token))
+        else if ((!onWorker && requested != session->token) ||
+                 (scoped && (registry != session->registryID || label.attachment != session->attachment)))
             refusal = "stale attachment";
         else if (!read && !write) refusal = "unsupported command";
+        else if (scoped && ((read && xpc_dictionary_get_value(msg, "data")) || (write && xpc_dictionary_get_value(msg, "dataLength")) ||
+                 (xpc_dictionary_get_value(msg, "headphoneEdit") &&
+                  xpc_get_type(xpc_dictionary_get_value(msg, "headphoneEdit")) != XPC_TYPE_BOOL)))
+            refusal = "malformed request";
         else if (hpEdit && !singleHPRead) refusal = "headphone edit read unavailable";
         else if (!has_uint64(msg, "bRequest") || !has_uint64(msg, "wValue") || !has_uint64(msg, "wIndex") ||
                  op > UINT8_MAX || value > UINT16_MAX || index > UINT16_MAX ||
@@ -6178,17 +6308,17 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
                 char hex[3 * sizeof bytes];
                 for (size_t i = 0; i < length; ++i)
                     snprintf(hex + 3 * i, sizeof hex - 3 * i, "%02X%s", bytes[i], i + 1 < length ? " " : "");
-                LOG("Control-only WRITE 0x%02llX index %llu wValue 0x%04llX bytes [%s] %s",
+                UNIT_LOG(LOG, label, "Control-only WRITE 0x%02llX index %llu wValue 0x%04llX bytes [%s] %s",
                     op, index, value, hex, ok ? "OK" : "FAILED");
             }
             if (read && op == 0xa1) {
                 uint8_t previous = session->cards[index];
                 session->cards[index] = ok ? bytes[0] : UINT8_MAX;
                 if (ok && previous != bytes[0])
-                    LOG("Control-only unit: card in slot %llu = %u", index + 1, bytes[0]);
+                    UNIT_LOG(LOG, label, "Control-only unit: card in slot %llu = %u", index + 1, bytes[0]);
             }
         } else {
-            record_control_refusal(gPairRequested && paired ? session : NULL, cmd, read, write, op, refusal);
+            record_control_refusal(known ? session : NULL, label, cmd, read, write, op, refusal);
         }
         if (onWorker) {
             pthread_mutex_lock(&gControlStatusLock);
@@ -6206,10 +6336,52 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
         xpc_release(msg);
         xpc_release(peer);
     });
-    if (paired) pthread_mutex_unlock(&gControlStatusLock);
+    pthread_mutex_unlock(&gControlStatusLock);
+}
+
+/* The connection's serial event handler owns its interest. Receipt only
+   schedules discovery. No USB work or waiting for gQueue on this peer. */
+static void open_control_pair(xpc_connection_t peer, xpc_object_t msg, uint64_t *interest)
+{
+    xpc_object_t ids = xpc_dictionary_get_array(msg, "registryIDs");
+    ControlOnlyUnit units[CONTROL_ONLY_UNIT_LIMIT];
+    unsigned count = 0;
+    bool audio = false;
+    uint64_t generation = 0;
+    if (ids && xpc_array_get_count(ids) == 2 && signed_maestro_message(msg) &&
+        discover_control_only_units(units, &count, &audio) && !audio && count == 2) {
+        uint64_t a = xpc_array_get_uint64(ids, 0), b = xpc_array_get_uint64(ids, 1);
+        if ((a == units[0].registryID && b == units[1].registryID) ||
+            (a == units[1].registryID && b == units[0].registryID)) {
+            pthread_mutex_lock(&gControlStatusLock);
+            if (!matches_pair(units, count)) {
+                memcpy(gPairUnits, units, sizeof gPairUnits);
+                ++gPairGeneration;
+                gPairPeers = 0;
+                gPairConfirmed = false;
+            }
+            generation = gPairGeneration;
+            if (*interest != generation) ++gPairPeers;
+            *interest = generation;
+            pthread_mutex_unlock(&gControlStatusLock);
+        }
+    }
+    xpc_object_t reply = xpc_dictionary_create_reply(msg);
+    if (reply) {
+        xpc_dictionary_set_int64(reply, "status", generation ? 0 : -1);
+        xpc_connection_send_message(peer, reply);
+        xpc_release(reply);
+    }
+    if (generation) dispatch_async(gQueue, ^{
+        pthread_mutex_lock(&gControlStatusLock);
+        bool latest = gPairPeers && generation == gPairGeneration;
+        pthread_mutex_unlock(&gControlStatusLock);
+        if (latest) reconcile_control_only_usb(&gControl, false);
+    });
 }
 
 static void handle_peer(xpc_connection_t peer) {
+    __block uint64_t interest = 0;
     LOG("New XPC peer connected");
     xpc_retain(peer);
     dispatch_async(gQueue, ^{
@@ -6219,11 +6391,26 @@ static void handle_peer(xpc_connection_t peer) {
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
         if (xpc_get_type(msg) == XPC_TYPE_ERROR) {
             LOG("XPC peer disconnected");
+            pthread_mutex_lock(&gControlStatusLock);
+            const bool last = interest && interest == gPairGeneration && gPairPeers && !--gPairPeers;
+            if (last) {
+                gPairConfirmed = false;
+                ++gPairGeneration;
+            }
+            interest = 0;
+            pthread_mutex_unlock(&gControlStatusLock);
             xpc_retain(peer);
             dispatch_async(gQueue, ^{
                 if (gAudioPluginPeer == peer) {
                     xpc_release(gAudioPluginPeer);
                     gAudioPluginPeer = NULL;
+                }
+                if (last && gPairActive) {
+                    pthread_mutex_lock(&gControlStatusLock);
+                    const bool retire = !gPairPeers;
+                    const bool keepSecond = gSecond.registryID == gCurrentID;
+                    pthread_mutex_unlock(&gControlStatusLock);
+                    if (retire) retire_controls(keepSecond, !keepSecond);
                 }
                 peer_record_remove(peer);
                 xpc_release(peer);
@@ -6236,7 +6423,8 @@ static void handle_peer(xpc_connection_t peer) {
            its output is multi-line, so an always-on copy of this was ~95% of the
            log file by volume at metering rate. */
         if (sTrace && !(xpc_get_type(msg) == XPC_TYPE_DICTIONARY &&
-                        xpc_dictionary_get_bool(msg, "controlOnly"))) {
+                        (xpc_dictionary_get_bool(msg, "controlOnly") ||
+                         xpc_dictionary_get_value(msg, "sessionToken")))) {
             char *desc = xpc_copy_description(msg);
             LOG("XPC raw event: type=%s desc=%.200s",
                 xpc_get_type(msg) == XPC_TYPE_DICTIONARY ? "dict" : "other",
@@ -6250,7 +6438,16 @@ static void handle_peer(xpc_connection_t peer) {
         if (!cmd) return;
 
         const bool flagged = xpc_dictionary_get_bool(msg, "controlOnly");
-        if (flagged || (control_reserved() && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
+        const bool selection = !strcmp(cmd, "selectControlOnlyUnit");
+        if (!strcmp(cmd, "openControlOnlyPair") && !flagged &&
+            !xpc_dictionary_get_value(msg, "registryID") && !xpc_dictionary_get_value(msg, "sessionToken") &&
+            !xpc_dictionary_get_value(msg, "controlOnlyToken")) {
+            open_control_pair(peer, msg, &interest);
+            return;
+        }
+        if (flagged || xpc_dictionary_get_value(msg, "sessionToken") || xpc_dictionary_get_value(msg, "registryIDs") ||
+            (!selection && xpc_dictionary_get_value(msg, "registryID")) ||
+            (control_reserved() && strcmp(cmd, "helperVersion") && strcmp(cmd, "selectControlOnlyUnit") && strcmp(cmd, "getWriteShadow") && strcmp(cmd, "discardPlan") &&
                         strcmp(cmd, "requestAudioShmem"))) {
             handle_control_request(&gControl, peer, msg, flagged);
             return;
@@ -6887,12 +7084,18 @@ static void handle_peer(xpc_connection_t peer) {
                 for (unsigned i = 0; i < count; ++i) {
                     if (listed[i].registryID != requested) continue;
                     pthread_mutex_lock(&gControlStatusLock);
+                    gKeepSurvivor = false;
                     gControlChoice = listed[i];
                     generation = ++gControlChoiceGeneration;
-                    current = gControl.token && gControl.registryID == requested;
+                    const bool active = gPairConfirmed && matches_pair(listed, count);
+                    if (active) gCurrentID = requested;
+                    ControlOnlySession *target = gSecond.registryID == requested ? &gSecond : &gControl;
+                    current = active || (target->registryID == requested && target->token);
+                    ControlLabel label = {control_slot(listed, count, listed[i]), listed[i].productID,
+                                          target->registryID == requested ? target->attachment : 0};
                     pthread_mutex_unlock(&gControlStatusLock);
                     accepted = true;
-                    LOG_KEEP("Control-only unit: chose PID 0x%02X at USB location 0x%08X, %u listed%s",
+                    UNIT_LOG(LOG_KEEP, label, "Control-only unit: chose PID 0x%02X at USB location 0x%08X, %u listed%s",
                              (unsigned)listed[i].productID, listed[i].locationID, count,
                              current ? ", already open" : "");
                     break;
@@ -6922,10 +7125,7 @@ static void handle_peer(xpc_connection_t peer) {
                     unsigned listedCount = 0;
                     bool audioPresent = false;
                     const bool listedOK = discover_control_only_units(listed, &listedCount, &audioPresent);
-                    if (listedOK)
-                        control_status_reply(&gControl, reply, listed, listedCount);
-                    else
-                        control_status_reply(&gControl, reply, NULL, 0);
+                    control_status_reply(reply, listedOK ? listed : NULL, listedCount, audioPresent);
                     xpc_dictionary_set_bool(reply, "controlOnlyListingFailed", !listedOK);
                 }
                 xpc_dictionary_set_uint64(reply, "helperVersion", MAESTRO_HELPER_VERSION);
@@ -7425,7 +7625,7 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), gQueue, ^{
             if (gLockedForPower) { LOG("Power: still running a minute after shutdown/restart was announced; unlocking"); set_power_lock(false); }
             else gPowerLockRequested = false;
-            if (gPairRequested && gPairSleeping) {
+            if (gPairSleeping) {
                 gPairSleeping = false;
                 init_usb_hardware();
             }
@@ -7434,7 +7634,7 @@ static void power_callback(void *refcon, io_service_t service, natural_t message
     else if (action == POWER_UNLOCK) {
         if (gLockedForPower) set_power_lock(false);
         else gPowerLockRequested = false;
-        if (gPairRequested && gPairSleeping) {
+        if (gPairSleeping) {
             gPairSleeping = false;
             init_usb_hardware();
         }
