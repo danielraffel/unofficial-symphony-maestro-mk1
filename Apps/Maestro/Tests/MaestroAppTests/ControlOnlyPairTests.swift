@@ -2156,11 +2156,14 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
     @Test func pickSettlesWhileAudioIsPresent() async throws {
         let bus = PairBus()
         bus.version = 16
+        bus.ready = [false, false]
         let s = await bus.start()
-        let unit = try #require(s.controlOnly)
-        let other = try #require(s.controlOnlyUnits.first { $0.registryID != unit.registryID })
+        await s.pollControlOnlyPresence()
+        try #require(s.controlOnly == nil && s.controlOnlyUnits.count == 2)
+        let task = s.selectControlOnlyUnit(s.controlOnlyUnits[0])
+        bus.ready = [true, true]
         bus.audio = true
-        await s.selectControlOnlyUnit(other)?.value
+        await task?.value
         await s.pollControlOnlyPresence()
         #expect(s.controlOnlyPending == nil)
     }
