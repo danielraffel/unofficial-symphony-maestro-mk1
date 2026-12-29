@@ -377,11 +377,11 @@ struct DeviceSettingsView: View {
     private var isProToolsMode: Bool { deviceMode == 3 }
 
     var body: some View {
-        if let page = ControlOnlyPage(appState) {
+        if let session = appState.controlOnlySettingsSession, let page = ControlOnlyPage(appState, session: session) {
             settingsForm(page)
                 .disabled(appState.hardwareWritesSuspended)
-                .allowsHitTesting(!appState.controlOnlyBusy)   // no grey flash on every edit
-        } else {
+                .allowsHitTesting(!page.session.busy)   // no grey flash on every edit
+        } else if appState.controlOnlyPair == nil {
             audioSettings
         }
     }
@@ -418,8 +418,8 @@ struct DeviceSettingsView: View {
             if page == nil {
                 namingSection
                 infoSection
-            } else {
-                controlOnlyInfoSection
+            } else if let page {
+                controlOnlyInfoSection(page)
             }
 
             if page == nil, let error = errorMessage {
@@ -524,7 +524,7 @@ struct DeviceSettingsView: View {
     @ViewBuilder private func clockSection(_ page: ControlOnlyPage?) -> some View {
         Section {
             if let page {
-                if let rate = appState.controlOnlyMeasuredRate {
+                if let rate = page.session.clock?.measuredRate {
                     LabeledContent("Sample Rate", value: formatSampleRate(Double(rate)))
                 }
                 if let row = page.settings[.loopSync] {
@@ -1267,17 +1267,17 @@ struct DeviceSettingsView: View {
     /// The app's own version lines are in App Settings › About.
     /// Info for a unit in Pro Tools HD or Standalone mode, from what the
     /// helper and the unit report in that mode.
-    @ViewBuilder private var controlOnlyInfoSection: some View {
+    @ViewBuilder private func controlOnlyInfoSection(_ page: ControlOnlyPage) -> some View {
         Section {
-            aimRow(appState.controlOnly?.identifier.mode == .standalone ? "Standalone" : "Pro Tools HD")
-            if let report = appState.controlOnlyReport {
+            aimRow(page.unit.identifier.mode == .standalone ? "Standalone" : "Pro Tools HD")
+            if let report = page.session.report {
                 if let identity = report.controlOnlyIdentity {
                     LabeledContent("Hardware ID", value: String(identity, radix: 16).uppercased())
                 }
                 if let firmware = report.firmware { LabeledContent("Firmware", value: firmware) }
             }
-            if let card = appState.controlOnlyCards.0 { LabeledContent("IOBoard1", value: card.productName) }
-            if let card = appState.controlOnlyCards.1 { LabeledContent("IOBoard2", value: card.productName) }
+            if let card = page.session.cards.0 { LabeledContent("IOBoard1", value: card.productName) }
+            if let card = page.session.cards.1 { LabeledContent("IOBoard2", value: card.productName) }
         } header: {
             Text("Info")
         }

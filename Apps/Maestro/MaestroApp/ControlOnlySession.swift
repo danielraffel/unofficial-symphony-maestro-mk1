@@ -3,20 +3,48 @@ import MaestroCore
 import MaestroDevice
 import Observation
 
-/// Lives as long as AppState. The helper may return the same attachment
-/// after reconnect or wake, so only a changed token resets its history.
+/// A session moves with its attachment. Only the primary resolves through
+/// AppState.device. An obsolete session must never resolve a replacement.
 @Observable
 final class ControlOnlySession {
-    // Resolve both live. AppState owns the connection and invalidates its
-    // generation even on paths that do not bind a control-only device.
+    private(set) var secondaryConnection: ControlOnlyConnection?
+    @ObservationIgnored var secondaryGeneration = UUID()
+    // Continue checking remapped callbacks after a pair collapses.
+    @ObservationIgnored var requiresValidation = false
+    @ObservationIgnored var refreshTask: Task<Void, Never>?
+
     func connection(in state: AppState) -> ControlOnlyConnection? {
-        state.device as? ControlOnlyConnection
+        self === state.controlOnlySession ? state.device as? ControlOnlyConnection : secondaryConnection
     }
 
-    func generation(in state: AppState) -> UUID { state.unitAGeneration }
+    func generation(in state: AppState) -> UUID {
+        self === state.controlOnlySession ? state.unitAGeneration : secondaryGeneration
+    }
 
     func isActive(in state: AppState) -> Bool {
-        connection(in: state) != nil && (state.connectionMode == .hardware || state.controlOnlySimulation != nil)
+        connection(in: state) != nil && (state.connectionMode == .hardware || state.controlOnlySimulation != nil
+                                         || self === state.secondControlOnlySession)
+    }
+
+    /// Do not touch route and bank history or an admitted format transaction.
+    func assignSecondary(_ connection: ControlOnlyConnection?) {
+        if secondaryConnection !== connection { secondaryGeneration = UUID() }
+        secondaryConnection = connection
+    }
+
+    func invalidateEdits() {
+        secondaryGeneration = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
+        knobOwners.removeAll()
+        levelGesture = nil
+        busy = false
+        rows = []
+        cards = (nil, nil)
+        clock = nil
+        retryAt = 0
+        retryDelay = 0
+        panelPollAt = .infinity
     }
 
     var rows: [ControlOnlySetting] = []

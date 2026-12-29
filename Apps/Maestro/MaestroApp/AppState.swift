@@ -436,7 +436,8 @@ final class AppState: @unchecked Sendable {
                     USBPlanRow.retryDiscards(on: (newValue as? XPCDeviceConnection) ?? lastUSBPlanConnection)
                 }
                 usbPlanDebounce?.cancel()
-                if device is ControlOnlyConnection {
+                if !placingControlOnlySessions, controlOnlyPair != nil { endControlOnlyPair() }
+                if device is ControlOnlyConnection && !placingControlOnlySessions {
                     controlOnlyCards = (nil, nil)
                     controlOnlyMeterPoll?.stop(self)
                     controlOnlyMeterPoll = nil
@@ -538,17 +539,30 @@ final class AppState: @unchecked Sendable {
     var statusMessage: String = "Initializing..."
     /// USB control-only Symphony modes have no Core Audio device. The helper's
     /// status reply identifies the attachment for signed property requests.
-    let controlOnlySession = ControlOnlySession()
+    var controlOnlySession = ControlOnlySession()
+    var secondControlOnlySession: ControlOnlySession?
+    @ObservationIgnored var controlOnlyPairEnabled = false
+    var controlOnlyPair: ControlOnlyPair?
+    @ObservationIgnored var placingControlOnlySessions = false
+    @ObservationIgnored var controlOnlyDiscoveryEpoch = 0
+    @ObservationIgnored var controlOnlyPairRefusedSet: [UInt64: UInt16]?
+    @ObservationIgnored var controlOnlyPairRetryAt: TimeInterval = 0
+    @ObservationIgnored var controlOnlyPreference: ControlOnlyUnitInfo?
     var controlOnly: ControlOnlyConnection? { controlOnlySession.connection(in: self) }
-    var isControlOnlyUnit: Bool { controlOnlySession.isActive(in: self) }
+    var isControlOnlyUnit: Bool {
+        controlOnlySession.isActive(in: self) || controlOnlyPair != nil && controlSessionsContainActivePair
+    }
+    private var controlSessionsContainActivePair: Bool {
+        secondControlOnlySession?.isActive(in: self) == true
+    }
     let controlOnlySimulation: ControlOnlySimulation?
     var controlOnlyStatusLine: String? {
         guard isControlOnlyUnit, controlOnlyPending == nil else { return nil }
-        return controlOnly?.identifier.mode == .proToolsHD
-            ? "Pro Tools HD mode" : "Standalone mode"
+        if let unit = controlOnly { return unit.identifier.mode == .proToolsHD ? "Pro Tools HD mode" : "Standalone mode" }
+        return "Waiting for Symphony 1…"
     }
     var controlOnlySettingsCaption: String {
-        controlOnly?.identifier.mode == .proToolsHD
+        controlOnlySettingsSession?.connection(in: self)?.identifier.mode == .proToolsHD
             ? "Pro Tools controls clock, sample rate and routing."
             : "Set clock and sample rate on the front panel. Headphone sources follow the routing stored in the unit."
     }
@@ -593,6 +607,11 @@ final class AppState: @unchecked Sendable {
     /// paths, and invalidates late replies from an old picker probe.
     @MainActor
     func clearControlOnlyDiscoveryState() {
+        if controlOnlyPairEnabled {
+            controlOnlyDiscoveryEpoch &+= 1
+            controlOnlyPairRefusedSet = nil
+            if controlOnlyPair != nil { disconnectControlOnlyPair() }
+        }
         endControlOnlyWaiting(includingBound: true)
         if controlOnlyEndedSelectionLocations != nil { controlOnlyEndedSelectionLocations = nil }
         if controlOnlyProbe != nil { controlOnlyProbe = nil }
@@ -612,6 +631,9 @@ final class AppState: @unchecked Sendable {
     }
     var controlOnlyPending: PendingControlOnlySelection?
     var controlOnlyPickerSelection: UInt64 {
+        if controlOnlyPair != nil, controlOnlyUnits.count == 2 {
+            return controlOnlyUnits[selectedUnit == .a ? 0 : 1].registryID
+        }
         if let pending = controlOnlyPending {
             return pending.unit.registryID
         }
@@ -636,6 +658,11 @@ final class AppState: @unchecked Sendable {
 
     @MainActor @discardableResult
     func selectControlOnlyUnit(_ unit: ControlOnlyUnitInfo) -> Task<Void, Never>? {
+        if controlOnlyPair != nil {
+            guard let index = controlOnlyUnits.firstIndex(where: { $0.registryID == unit.registryID }) else { return nil }
+            selectedUnit = index == 0 ? .a : .b
+            return nil
+        }
         guard controlOnlyUnitPickerVisible,
               let index = controlOnlyUnits.firstIndex(where: { $0.registryID == unit.registryID }),
               unit.registryID != 0, controlOnlyPending != nil || !controlOnlyUnits[index].isCurrent else { return nil }
@@ -2425,7 +2452,13 @@ final class AppState: @unchecked Sendable {
         }
     }
     /// The unit the per-unit pages show. Only `.b` while the picker is shown.
-    var selectedUnit: DeviceUnit = .a
+    var selectedUnit: DeviceUnit = .a {
+        didSet {
+            if controlOnlyPair != nil, !placingControlOnlySessions, controlOnlyUnits.count == 2 {
+                controlOnlyPreference = controlOnlyUnits[selectedUnit == .a ? 0 : 1]
+            }
+        }
+    }
     /// The unit whose monitor receives Mac volume keys. Unit A is the default;
     /// the picker is only shown for two configured Symphony I/Os at 64 channels.
     var monitorDevice: DeviceUnit = .a
@@ -3820,7 +3853,13 @@ final class AppState: @unchecked Sendable {
 
     /// A single missed probe is inconclusive on a live picker. Keep the
     /// binding for one poll, but detach on a dead peer or repeated absence.
+    @MainActor
     private func missedControlOnlyProbe() -> Bool {
+        if let pair = controlOnlyPair {
+            if pair.live && !pair.missed { pair.missed = true; return true }
+            disconnectControlOnlyPair()
+            return false
+        }
         let firstMiss = controlOnlyWaiting == nil
         endControlOnlyWaiting()
         guard firstMiss, isControlOnlyUnit, controlOnlyUnits.count >= 2,
@@ -3835,6 +3874,10 @@ final class AppState: @unchecked Sendable {
     /// app/helper compatibility boundary.
     @MainActor
     func connectControlOnlyIfPresent() async -> Bool {
+        if let pair = controlOnlyPair, !pair.live {
+            disconnectControlOnlyPair()
+        }
+        let epoch = controlOnlyDiscoveryEpoch
         let session = controlOnlySession
         let pending = controlOnlyPending
         if pending == nil, controlOnlySimulation != nil { return session.isActive(in: self) }
@@ -3859,10 +3902,13 @@ final class AppState: @unchecked Sendable {
         // A pick retires the old gate even if the helper refuses it. Probe on
         // a fresh peer so a same-token result also gets a new, writable gate.
         if pending != nil { transport = controlOnlyTransport() }
+        else if let pair = controlOnlyPair { transport = pair.discovery }
         else if let bound = controlOnly?.transport { transport = bound }
         else if let probe = controlOnlyProbe { transport = probe }
         else { transport = controlOnlyTransport(); controlOnlyProbe = transport }
+        let peerEpoch = transport.helperEpoch
         let reply = await transport.helperVersionInfo()
+        guard epoch == controlOnlyDiscoveryEpoch else { return false }
         guard pending?.id == controlOnlyPending?.id else { return true }
         guard let info = reply else {
             noteControlPresence(present: true, token: nil)
@@ -3875,6 +3921,31 @@ final class AppState: @unchecked Sendable {
             // The transport binds to the first token it sees; do not reuse it for a later unit.
             if controlOnly == nil, info.token != 0 { controlOnlyProbe = nil }
             return false
+        }
+        if controlOnlyPairEnabled, pending == nil {
+            guard peerEpoch == transport.helperEpoch else { return missedControlOnlyProbe() }
+            if let pair = controlOnlyPair, !pair.live || info.controlOnlyListingFailed {
+                return missedControlOnlyProbe()
+            }
+            if let set = info.eligiblePair, set != controlOnlyPairRefusedSet || controlOnlyNow() >= controlOnlyPairRetryAt,
+               let discovery = transport as? any ControlOnlyPairDiscovery {
+                controlOnlyProbe = nil
+                controlOnlyWaiting = nil
+                // A pre-existing singleton must keep its own peer if it survives.
+                let owner = controlOnlyPair == nil && controlOnly != nil
+                    ? controlOnlyTransport() as? any ControlOnlyPairDiscovery : discovery
+                guard let owner else { return false }
+                if await reconcileControlOnlyPair(info, set: set, discovery: owner) { return true }
+                // Refused. The sessions may have changed since this call began.
+                return await connectControlOnlyIfPresent()
+            }
+            if controlOnlyPair != nil {
+                if collapseControlOnlyPair(info) { return true }
+                disconnectControlOnlyPair()
+                // A discovery peer can have latched the previous top-level token.
+                // Start legacy discovery on an unbound peer.
+                return await connectControlOnlyIfPresent()
+            }
         }
         if controlOnly != nil, controlOnlyWaiting != nil { controlOnlyWaiting = nil }
         noteControlPresence(present: true, token: info.token)
@@ -4014,7 +4085,7 @@ final class AppState: @unchecked Sendable {
         return session.connection(in: self) === connection
     }
 
-    private func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply, session: ControlOnlySession) {
+    func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply, session: ControlOnlySession) {
         if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
         noteControlPresence(present: true, token: report.token)
         device = connection
@@ -4054,11 +4125,12 @@ final class AppState: @unchecked Sendable {
     @MainActor
     func startControlOnlyMonitoring() {
         guard controlOnlyMonitor == nil, cardSimulation == nil else { return }
-        controlOnlyMonitor = Task { @MainActor [weak self, session = controlOnlySession] in
+        controlOnlyMonitor = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.pollControlOnlyPresence()
-                let remaining = session.retryAt - self.controlOnlyNow()
+                let session = self.controlOnlySession
+                let remaining = self.controlOnlyPair == nil ? session.retryAt - self.controlOnlyNow() : 2
                 let delay = session.isActive(in: self) && remaining > 0 ? min(2, remaining) : 2
                 try? await Task.sleep(for: .seconds(delay))
             }
@@ -5185,7 +5257,7 @@ final class AppState: @unchecked Sendable {
             if let unit = controlOnly, !controlOnlyBusy { await refreshControlOnlySettings(unit) }
             return
         }
-        if hardwareSleepState == .validating, connectionMode == .disconnected {
+        if hardwareSleepState == .validating, connectionMode == .disconnected, controlOnlyPair == nil {
             endWakeValidationForReconnect()
         }
         guard admitConnectionWork() else { return }
@@ -5193,7 +5265,7 @@ final class AppState: @unchecked Sendable {
             print("[Maestro] CARD SIMULATION: reconnect ignored — session pinned to the simulated unit")
             return
         }
-        clearControlOnlyDiscoveryState()
+        if controlOnlyPair == nil { clearControlOnlyDiscoveryState() }
         if isReconnecting {
             reconnectRequestedWhileReconnecting = true
             if let appeared { reconnectQueuedAppearedIDs.formUnion(appeared) } else { reconnectQueuedForOtherReason = true }
@@ -5220,6 +5292,18 @@ final class AppState: @unchecked Sendable {
                     print("[Maestro] reconnect: device(s) \(queuedIDs.sorted()) appeared during the reconnect, which already found them; not reconnecting again")
                 }
             }
+        }
+        if let pair = controlOnlyPair {
+            controlOnlyDiscoveryEpoch &+= 1
+            let discovered: [CoreAudioDeviceConnection.DiscoveredSymphonyIO]
+            if let launchDiscoveryOperation { discovered = await launchDiscoveryOperation() }
+            else { discovered = await Task.detached { CoreAudioDeviceConnection.discoverAllSymphonyIO() }.value }
+            guard admitConnectionWork(generation: reconnectGeneration), !Task.isCancelled else { return }
+            if discovered.isEmpty, controlOnlyPair === pair {
+                invalidateControlOnlySessions()
+                if await connectControlOnlyIfPresent() { return }
+            }
+            clearControlOnlyDiscoveryState()
         }
         stopThunderboltHealthCheck()
         thunderboltWatchTask?.cancel()

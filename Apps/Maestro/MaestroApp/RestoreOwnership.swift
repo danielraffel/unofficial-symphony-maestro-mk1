@@ -356,7 +356,8 @@ extension AppState {
         // What the next launch may adopt, decided while nothing is retired.
         decideOwnerStampAtQuit()
         var gates: [HardwareWriteGate] = []
-        for gate in [device?.hardwareWriteGate, unitBDevice?.hardwareWriteGate].compactMap({ $0 })
+        for gate in [device?.hardwareWriteGate, unitBDevice?.hardwareWriteGate,
+                     secondControlOnlySession?.secondaryConnection?.hardwareWriteGate].compactMap({ $0 })
             where !gates.contains(where: { $0 === gate }) {
             gates.append(gate)
         }

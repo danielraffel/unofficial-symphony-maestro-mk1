@@ -90,6 +90,7 @@ struct ControlOnlyEdit {
         // view goes away. A failed transfer still releases any queued pick.
         try Task.checkCancellation()
         guard current() else { throw DeviceConnectionError.notConnected }
+        let paired = state.controlOnlyPair != nil
         let writes = Task { @MainActor [enabled] in
             defer { state.finishControlOnlyFormatWrites(on: unit, session: session) }
             var unmuting = false
@@ -103,7 +104,7 @@ struct ControlOnlyEdit {
             } catch {
                 // The user is leaving a previously muted unit. Its last
                 // write may have landed even if the reply never arrived.
-                if unmuting, state.controlOnlyPending != nil, current() {
+                if unmuting, paired || state.controlOnlyPending != nil || state.controlOnlyPair != nil, current() {
                     do {
                         try await write(SymphonyIOPropertyMapper.buildWriteRequest(
                             for: ControlOnlySpeakerSwitch.mute.address, value: .bool(true)))
@@ -123,6 +124,7 @@ struct ControlOnlyEdit {
         // the previous reply, which with meters running is a meter word (often
         // zero, the same byte as "both headphones on the first pair").
         _ = try await unit.read(SymphonyIORequestBuilder.getHeadphoneAssignments())
+        guard !session.requiresValidation || current() else { throw DeviceConnectionError.notConnected }
         let saved = try await unit.headphoneAssignmentForEdit()
         try await write(SymphonyIORequestBuilder.setHeadphoneAssignments(
             hp1: hp == .headphone1 ? pair : saved & 15,
@@ -231,7 +233,7 @@ extension AppState {
     func updateControlOnlyReport(_ report: XPCHelperVersionReply, unit: ControlOnlyConnection, session: ControlOnlySession) {
         session.report = report
         controlOnlyUnits = report.controlOnlyUnits
-        unitAIdentity = report.controlOnlyIdentity
+        if session === controlOnlySession { unitAIdentity = report.controlOnlyIdentity }
         if report.controlOnlyIdentity != nil {
             for (bank, value) in session.unidentifiedBankEdits {
                 saveControlOnlyMeterSource(value.byte, bank: bank, unit: unit, session: session, at: value.date)
@@ -582,8 +584,10 @@ extension AppState {
     @MainActor
     private func refreshControlOnlyClock(_ unit: ControlOnlyConnection, session: ControlOnlySession) async {
         let wake = wakeValidationGeneration
+        let generation = session.generation(in: self)
         func current() -> Bool {
-            controlOnlyPending == nil && session.connection(in: self) === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+            controlOnlyPending == nil && session.connection(in: self) === unit
+                && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         guard current() else { return }
         let rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
@@ -603,11 +607,16 @@ extension AppState {
     @MainActor
     func refreshControlOnlyFrontPanel(_ unit: ControlOnlyConnection, session: ControlOnlySession) async {
         let wake = wakeValidationGeneration
+        let generation = session.generation(in: self)
         func current() -> Bool {
-            controlOnlyPending == nil && session.connection(in: self) === unit && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
+            controlOnlyPending == nil && session.connection(in: self) === unit
+                && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         session.busy = true
-        defer { if session.connection(in: self) === unit && wakeValidationGeneration == wake { session.busy = false } }
+        defer {
+            if session.connection(in: self) === unit, wakeValidationGeneration == wake,
+               !session.requiresValidation || session.generation(in: self) == generation { session.busy = false }
+        }
         session.panelPollAt = controlOnlyNow() + 10
         let area = selectedArea
         await refreshControlOnlyClock(unit, session: session)
@@ -647,8 +656,10 @@ extension AppState {
         let wake = wakeValidationGeneration
         let generation = session.generation(in: self)
         func current() -> Bool {
-            (controlOnlyPending == nil || (row.key == .mainFormat && session.formatWrites != nil))
-                && session.connection(in: self) === unit && session.generation(in: self) == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended
+            let finishing = row.key == .mainFormat && session.formatWrites != nil
+            return (controlOnlyPending == nil || finishing) && session.connection(in: self) === unit
+                && (session.generation(in: self) == generation || (session.requiresValidation && finishing))
+                && wakeValidationGeneration == wake && !hardwareWritesSuspended
         }
         var acknowledged = false
         do {
@@ -684,9 +695,12 @@ extension AppState {
     func resetControlOnlyTrims(_ area: NavigationArea, on unit: ControlOnlyConnection, session: ControlOnlySession) async {
         guard controlOnlyPending == nil, session.connection(in: self) === unit, !hardwareWritesSuspended, !session.busy, session.levelGesture == nil else { return }
         let wake = wakeValidationGeneration
-        let edit = ControlOnlyEdit(session: session, unit: unit, current: {
-            self.controlOnlyPending == nil && session.connection(in: self) === unit && self.wakeValidationGeneration == wake && !self.hardwareWritesSuspended
-        }, didRoute: { _ in })
+        let generation = session.generation(in: self)
+        func current() -> Bool {
+            controlOnlyPending == nil && session.connection(in: self) === unit
+                && (!session.requiresValidation || session.generation(in: self) == generation)
+                && wakeValidationGeneration == wake && !hardwareWritesSuspended
+        }
         let changed = session.rows.filter {
             if case let .channel(side, _, .trim) = $0.key, side == area {
                 session.supersedeKnob($0.key)
@@ -697,13 +711,17 @@ extension AppState {
         guard !changed.isEmpty else { return }
         session.busy = true
         for row in changed {
+            let edit = ControlOnlyEdit(session: session, unit: unit, current: {
+                current() && (!session.requiresValidation || session.rows.contains { $0.revision == row.revision })
+            }, didRoute: { _ in })
+            guard !session.requiresValidation || edit.current() else { return }
             do {
                 try await row.validateTrim?(unit)
                 try await row.edit?(0, edit)
             }
             catch { break }
         }
-        if edit.current() { await refreshControlOnlySettings(unit, session: session, recallAtConnect: false) }
+        if current() { await refreshControlOnlySettings(unit, session: session, recallAtConnect: false) }
     }
 
     private static func bankLabel(_ raw: UInt8) -> String {

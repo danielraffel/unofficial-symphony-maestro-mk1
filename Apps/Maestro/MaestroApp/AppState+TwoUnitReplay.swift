@@ -326,6 +326,13 @@ extension AppState {
         wakeStableProbeCount = 0
         wakeDownProbeCount = 0
         device?.hardwareWriteGate?.holdForValidation()
+        if controlOnlyPair != nil {
+            secondControlOnlySession?.secondaryConnection?.hardwareWriteGate?.holdForValidation()
+            invalidateControlOnlySessions()
+            isHardwareInitialized = false
+            stopMeterPolling()
+            return
+        }
         unitBDevice?.hardwareWriteGate?.holdForValidation()
         twoUnitReplayNeeded = true
         (unitBDevice as? ThunderboltUnitBConnection)?.invalidate()
@@ -398,7 +405,9 @@ extension AppState {
             for _ in 0..<self.wakeRetryLimit {
                 guard !Task.isCancelled, self.hardwareSleepState == .validating,
                       self.wakeValidationGeneration == generation else { return }
-                if let connection = self.device {
+                if self.controlOnlyPair != nil {
+                    if await self.validateControlOnlyPairAfterWake() { return }
+                } else if let connection = self.device {
                     if let tb = connection as? ThunderboltDeviceConnection {
                         let link: LinkState?
                         if let probe = self.wakeLinkProbe { link = await probe(tb) }
@@ -451,7 +460,8 @@ extension AppState {
             }
             guard !Task.isCancelled, self.wakeValidationGeneration == generation,
                   self.hardwareSleepState == .validating else { return }
-            self.markHardwareDisconnected()
+            if self.controlOnlyPair != nil { self.disconnectControlOnlyPair() }
+            else { self.markHardwareDisconnected() }
             self.device?.hardwareWriteGate?.retire()
             self.hardwareSleepState = .awake
             self.reconnectRequestedWhileSuspended = false

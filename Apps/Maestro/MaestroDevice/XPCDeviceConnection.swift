@@ -39,6 +39,24 @@ public struct ControlOnlyUnitInfo: Sendable, Equatable, Identifiable {
         public let firmware: String?
         public let headphonesAndInserts, mainOutputFormat, mainOutputClears, monitor, meters: Bool
 
+        public init(state: State, attachment: UInt64, sessionToken: UInt64,
+                    refusedRequests: UInt64 = 0, identity: UInt64? = nil,
+                    firmware: String? = nil, headphonesAndInserts: Bool = true,
+                    mainOutputFormat: Bool = true, mainOutputClears: Bool = true,
+                    monitor: Bool = true, meters: Bool = true) {
+            self.state = state
+            self.attachment = attachment
+            self.sessionToken = sessionToken
+            self.refusedRequests = refusedRequests
+            self.identity = identity
+            self.firmware = firmware
+            self.headphonesAndInserts = headphonesAndInserts
+            self.mainOutputFormat = mainOutputFormat
+            self.mainOutputClears = mainOutputClears
+            self.monitor = monitor
+            self.meters = meters
+        }
+
         fileprivate init?(_ row: xpc_object_t) {
             func number(_ key: String) -> UInt64? {
                 guard let field = xpc_dictionary_get_value(row, key), xpc_get_type(field) == XPC_TYPE_UINT64 else { return nil }
@@ -122,7 +140,7 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     public let controlOnlyListingFailed: Bool
     public let controlOnlyPairSupported, controlOnlyPairActive, controlOnlyAudioPresent: Bool
 
-    fileprivate var eligiblePair: [UInt64: UInt16]? {
+    package var eligiblePair: [UInt64: UInt16]? {
         guard controlOnlyPairSupported, !controlOnlyListingFailed, !controlOnlyAudioPresent,
               controlOnlyUnits.count == 2 else { return nil }
         let a = controlOnlyUnits[0], b = controlOnlyUnits[1]
@@ -515,8 +533,15 @@ extension XPCTransport {
     public func observeHelperEpoch(_ observer: @escaping @Sendable () -> Void) {}
 }
 
+/// Pair discovery owns the opt-in. Use the already enumerated set for
+/// the request, then a fresh report from this peer to bind each ready row.
+package protocol ControlOnlyPairDiscovery: XPCTransport, AnyObject {
+    func requestSessions(for info: XPCHelperVersionReply, epoch: UInt64) async -> ControlOnlySelectionResult
+    @MainActor func connection(for row: ControlOnlyUnitInfo, in info: XPCHelperVersionReply, epoch: UInt64) -> ControlOnlyConnection?
+}
+
 /// XPC transport connecting to the MaestroVolumeProxy LaunchDaemon.
-public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
+public final class MachXPCTransport: ControlOnlyPairDiscovery, @unchecked Sendable {
     private let connection: xpc_connection_t
     private let queue: DispatchQueue
     public let hardwareWriteGate: HardwareWriteGate
@@ -847,7 +872,12 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
     /// alone never authorizes a connection, even when another app opted in.
     public func openControlOnlyPair() async -> ControlOnlySelectionResult {
         let epoch = helperEpoch
-        guard let info = await helperVersionInfo(), let pair = info.eligiblePair,
+        guard let info = await helperVersionInfo() else { return .refused }
+        return await requestSessions(for: info, epoch: epoch)
+    }
+
+    package func requestSessions(for info: XPCHelperVersionReply, epoch: UInt64) async -> ControlOnlySelectionResult {
+        guard let pair = info.eligiblePair,
               epoch == helperEpoch else { return .refused }
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", "openControlOnlyPair")
@@ -880,6 +910,19 @@ public final class MachXPCTransport: XPCTransport, @unchecked Sendable {
             guard epoch == _helperEpoch, requestedPair == pair else { return [] }
             for connection in connections { pairGates.add(connection.hardwareWriteGate) }
             return connections
+        }
+    }
+
+    /// No extra status trip and no throwaway peers for already bound tokens.
+    package func connection(for row: ControlOnlyUnitInfo, in info: XPCHelperVersionReply,
+                            epoch: UInt64) -> ControlOnlyConnection? {
+        guard info.controlOnlyPairActive, let pair = info.eligiblePair, info.controlOnlyUnits.contains(row),
+              row.session?.state == .ready else { return nil }
+        return lock.withLock {
+            guard epoch == _helperEpoch, requestedPair == pair,
+                  let unit = ControlOnlyConnection(row: row, transport: MachXPCTransport()) else { return nil }
+            pairGates.add(unit.hardwareWriteGate)
+            return unit
         }
     }
 
