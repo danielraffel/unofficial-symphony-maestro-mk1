@@ -6751,8 +6751,7 @@ static void ReprogramCardAfterReset(SymphonyThunderbridge_IVars *ivars, uint32_t
     ApplyConverterRouting(ivars, "card reprogrammed after reset", true);
     // Meter DMA registers (buffer retained).
     if (ivars->meterDMAActive) {
-        WriteRegister(dev, mi, kRegMeterTimer,
-                      ivars->isLegacyPCIe2100 ? kMeterTimerPCIeCard : kMeterTimerThunderBridge);
+        WriteRegister(dev, mi, kRegMeterTimer, kMeterTimer);
         WriteRegister(dev, mi, kRegMeterHBA, (uint32_t)ivars->meterPhysAddr);
     }
     // Audio DMA registers (buffers retained).
@@ -9311,15 +9310,13 @@ kern_return_t IMPL(SymphonyThunderbridge, Start)
                 kIOMemoryMapCacheModeInhibit, 0, 0, 0, 0, &ivars->meterMap);
             if (mret == kIOReturnSuccess) {
                 ivars->meterWords = (uint32_t *)ivars->meterMap->GetAddress();
-                const uint32_t meterTimer =
-                    ivars->isLegacyPCIe2100 ? kMeterTimerPCIeCard : kMeterTimerThunderBridge;
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
-                              kRegMeterTimer, meterTimer);
+                              kRegMeterTimer, kMeterTimer);
                 WriteRegister(ivars->pciDevice, ivars->barMemoryIndex,
                               kRegMeterHBA, (uint32_t)ivars->meterPhysAddr);
                 ivars->meterDMAActive = true;
                 STLOG("Meter DMA: buffer io=0x%llx timer=%u mapped — ready (FPGA v%u)",
-                      ivars->meterPhysAddr, meterTimer, ivars->fpgaVersion);
+                      ivars->meterPhysAddr, kMeterTimer, ivars->fpgaVersion);
             } else {
                 STERR("Meter DMA: CreateMapping failed 0x%x — metering off", mret);
             }
