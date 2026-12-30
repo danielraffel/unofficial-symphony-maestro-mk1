@@ -9,7 +9,7 @@ import MaestroCore
 enum HelpSectionID: String {
     case whatItDoes, connecting, controls, settings, clock, inputOutput, modules
     case micPreStrip, micPreQuestions, routing, mixer, mixerUSB, volumeKeys
-    case vbus, usbOutput, interfaceMode, twoUnits, troubleshooting
+    case vbus, usbOutput, interfaceMode, proToolsHD, twoUnits, troubleshooting
     case apogeeDrivers, uninstalling, about, feedback, donate
 }
 

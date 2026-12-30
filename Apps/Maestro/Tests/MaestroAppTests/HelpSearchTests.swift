@@ -50,8 +50,8 @@ struct HelpSearchTests {
             #expect(shown.map(\.id) == all.map(\.id))
             #expect(shown.map(\.items.count) == all.map(\.items.count))
         }
-        #expect(all.count == 23)
-        #expect(HelpSection.all(micPreInstalled: false).count == 21)
+        #expect(all.count == 24)
+        #expect(HelpSection.all(micPreInstalled: false).count == 22)
     }
 
     @Test("A word in a question's title finds that question")
@@ -166,7 +166,10 @@ struct HelpSearchTests {
         #expect(settings.contains("SeeHelpLink(section: .interfaceMode, appState: appState, popover: $showAIMInfo)"))
         #expect(monitor.contains("SeeHelpLink(section: .troubleshooting, appState: appState, popover: $showPortMessageInfo)"))
         #expect(settings.contains("SeeHelpLink(section: .clock, appState: appState, popover: $showClockStatusInfo)"))
-        #expect(settings.components(separatedBy: "SeeHelpLink(").count == 6)
+        #expect(settings.contains("SeeHelpLink(section: .proToolsHD, appState: appState, popover: .constant(false), label: \"Learn more\")"))
+        #expect(HelpSection.all(micPreInstalled: false).first { $0.id == .proToolsHD }?.items.first?.title
+                == "What does Maestro control in Pro Tools HD mode?")
+        #expect(settings.components(separatedBy: "SeeHelpLink(").count == 7)
         #expect(SeeHelpLink.title == "See Help for more.")
         // The status bar's pop-up is closed when its message goes, by the bar
         // (the button that owns the pop-up is gone by then).
@@ -238,7 +241,7 @@ struct HelpSearchTests {
             }
             found += targets
         }
-        #expect(Set(found) == ["twoUnits", "vbus", "interfaceMode", "troubleshooting", "clock", "feedback"])
+        #expect(Set(found) == ["twoUnits", "vbus", "interfaceMode", "proToolsHD", "troubleshooting", "clock", "feedback"])
         // The check itself: a name Help does not have is not in the set.
         #expect(Self.linkTargets(in: "SeeHelpLink(section: .nowhere, appState: a, popover: $p)") == ["nowhere"])
         #expect(!shown.contains("nowhere") && !shown.contains("micPreStrip"))

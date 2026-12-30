@@ -34,7 +34,7 @@ struct MeterRedrawBenchmark {
     private func measure(_ name: String, _ s: AppState, _ view: AnyView,
                          update: (Int) -> Void) {
         let host = NSHostingView(rootView: view)
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
@@ -91,7 +91,7 @@ struct MeterRedrawBenchmark {
                 let ids = s.converterSystem!.channelRanges(input: false).map(\.foldID)
                 if !s.converterDisplay.isFolded(ids[0], page: ids) { s.converterDisplay.toggle(ids[0], page: ids, all: false) }
             }
-            let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
+            let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
                                   styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.orderFrontRegardless()
@@ -182,7 +182,7 @@ struct MeterRedrawBenchmark {
         let start = ms()
         let host = NSHostingView(rootView: Page(hover: hover, layout: ConverterRoutingLayout(system: try #require(
             ConverterSystem(simulationName: "ad16x+da16x+ad16x+da16x|da16x")))))
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1100, height: 400),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 1100, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
@@ -231,7 +231,7 @@ struct MeterRedrawBenchmark {
                                  ("input", AnyView(InputControlsView(appState: s).environment(s))),
                                  ("mixer", AnyView(MixerView(appState: s).environment(s)))] {
                 let host = NSHostingView(rootView: view)
-                let window = NSWindow(contentRect: NSRect(x: -9000, y: 0, width: 4000, height: 760),
+                let window = OffscreenWindow(contentRect: NSRect(x: -9000, y: 0, width: 4000, height: 760),
                                       styleMask: [.borderless], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.contentView = host

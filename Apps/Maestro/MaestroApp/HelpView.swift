@@ -333,10 +333,12 @@ struct SeeHelpLink: View {
     let section: HelpSectionID
     let appState: AppState
     @Binding var popover: Bool
+    /// Shorter where the link is part of a line of text, not a pop-up.
+    var label = Self.title
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button(Self.title) {
+        Button(label) {
             popover = false
             HelpWindow.open(at: section, state: appState, openWindow: openWindow)
         }
@@ -387,7 +389,7 @@ extension HelpSection {
     static func all(micPreInstalled: Bool, shortcuts: HelpShortcuts = HelpShortcuts()) -> [HelpSection] {
         [whatItDoes, connecting, controls, settings(shortcuts), clock, inputOutput, modules]
             + (micPreInstalled ? [micPreStrip, micPreQuestions] : [])
-            + [routing, mixer, mixerUSB, volumeKeys, usbOutput, vbus, interfaceMode, twoUnits,
+            + [routing, mixer, mixerUSB, volumeKeys, usbOutput, vbus, interfaceMode, proToolsHD, twoUnits,
                troubleshooting, apogeeDrivers, uninstalling, about, feedback, donate]
     }
 
@@ -740,6 +742,12 @@ extension HelpSection {
                 .bullet("USB", "for use as a USB audio interface on any USB-equipped Mac. This is the mode the USB path here needs."),
                 .bullet("Standalone", "for use as a standalone converter, with parameter control over USB."),
             ]),
+        ])
+    }
+
+    /// Its own section, so "Learn more" in Device Settings opens right at it.
+    private static var proToolsHD: HelpSection {
+        HelpSection(id: .proToolsHD, title: "Pro Tools HD & Standalone modes", items: [
             HelpItem(title: "What does Maestro control in Pro Tools HD mode?", blocks: [
                 .text("Maestro was tested on an HD Native system with one Symphony I/O. Audio travels over DigiLink to the Avid card. Pro Tools sets the clock, sample rate and routing. Connect USB to adjust calibration on the Input and Output channel strips. With a Mic Pre in slot 2, use Input to choose an insert and switch its return on or off."),
                 .text("On Output, choose the source for each headphone. To use outputs 1–2 at line level, turn your external monitor controller down first, then choose Line under Main Output. Changing the Main Output format turns off Mute, Dim and Sum to Mono, as Apogee’s software did. In HD and Standalone modes, use the toolbar, Output page or front panel to adjust speaker and headphone levels and mutes. The status row shows the measured sample rate and has Clear Meters. Output also has Dim and Sum to Mono. The Input and Output meters show signal and overs."),
@@ -774,7 +782,7 @@ extension HelpSection {
             // driver's Source menu names.
             HelpItem(title: "Can I connect more than one Symphony I/O?",
                      blocks: (PortSelection.helpText + SecondUnitHelp.lines).map { .text($0) } + [
-                         .text("**Pro Tools HD and Standalone modes.** Connect both units by USB. Input and Output show both. Choose a unit in Device Settings. See **What does Maestro control in Pro Tools HD mode?** under Audio Interface Modes."),
+                         .text("**Pro Tools HD and Standalone modes.** Connect both units by USB. Input and Output show both. Choose a unit in Device Settings. See **What does Maestro control in Pro Tools HD mode?** under **Pro Tools HD & Standalone modes**."),
                      ]),
             HelpItem(title: "Does Maestro work with AD-16X, DA-16X or Rosetta converters?", blocks: [
                 .text("Yes. These older Apogee converters connect to a ThunderBridge or Symphony 64 card with the same PC-32 cable. Maestro supports them as Apogee's software did."),

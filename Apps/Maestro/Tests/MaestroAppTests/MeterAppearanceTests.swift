@@ -29,7 +29,7 @@ struct MeterAppearanceTests {
         }
         func meter(_ name: NSAppearance.Name) async -> (NSWindow, NSView) {
             let host = NSHostingView(rootView: LEDMeterView(read: { (-10, -10) }, label: "", height: 200, width: 20))
-            let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: 240),
+            let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: 240),
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: name)

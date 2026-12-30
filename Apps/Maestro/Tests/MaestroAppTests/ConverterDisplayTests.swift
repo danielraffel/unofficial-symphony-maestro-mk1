@@ -92,7 +92,7 @@ struct ConverterDisplayTests {
             }
             .padding(.horizontal, ChannelRackStyle.sectionGap)
         }.defaultScrollAnchor(.topLeading))
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 600, height: 200),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 600, height: 200),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

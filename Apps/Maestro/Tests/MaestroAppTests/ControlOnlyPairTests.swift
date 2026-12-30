@@ -1334,7 +1334,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
     }
 
     private func mount(_ state: AppState, width: CGFloat = 1520, height: CGFloat = 960) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
+        let window = OffscreenWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: Pages(state: state))
@@ -1647,7 +1647,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
             ClearMetersCommand(appState: s)
         }.environment(s))
         host.frame = NSRect(x: 0, y: 0, width: 900, height: 150)
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = OffscreenWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer { window.close() }

@@ -701,8 +701,7 @@ struct ControlOnlyTests {
         #expect(fields.first { $0.name == "doing" }?.value == "Sample rate 96 kHz. DAW: ")
         #expect(!state.reportBugURL.absoluteString.lowercased().contains("abcd12"))
         #expect(!state.controlOnlyDiagnostics!.lowercased().contains("abcd12"))
-        fixture.clockSource = 1 // Internal: locked without an external clock
-        fixture.externalLock = 0
+        fixture.clockSource = 0
         state.usbMeterWindowVisible = { true }
         for area in [NavigationArea.deviceSettings, .input, .deviceSettings] {
             state.selectedArea = area
@@ -1338,7 +1337,7 @@ struct ControlOnlyTests {
 
     private func offscreenWindow<V: View>(_ view: V, width: CGFloat, height: CGFloat) -> (NSWindow, NSHostingView<V>) {
         let host = NSHostingView(rootView: view)
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: width, height: height),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: width, height: height),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
@@ -1389,7 +1388,7 @@ struct ControlOnlyTests {
         let page = try #require(ControlOnlyPage(state))
         let host = NSHostingView(rootView: ControlOnlyRack(page: page, area: .input)
             .frame(width: 800, height: 550))
-        let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 550),
+        let window = OffscreenWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 550),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

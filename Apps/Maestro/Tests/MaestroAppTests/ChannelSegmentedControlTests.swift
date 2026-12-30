@@ -15,7 +15,7 @@ struct ChannelSegmentedControlTests {
 
     private func host(_ view: some View) -> (NSWindow, NSSegmentedControl?) {
         let host = NSHostingView(rootView: AnyView(view.frame(width: ChannelReleasesRow.width)))
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 400, height: 100),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 400, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

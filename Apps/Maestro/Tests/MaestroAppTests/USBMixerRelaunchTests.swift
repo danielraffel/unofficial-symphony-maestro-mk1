@@ -197,7 +197,7 @@ extension StandardDefaultsSuites.USBRestoreOrderTests {
         defaults.set("[" + Array(repeating: "false", count: 16).joined(separator: ",") + "]",
                      forKey: "mixerChannelVisibility")
         state.selectedArea = .mixer
-        let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 550),
+        let window = OffscreenWindow(contentRect: NSRect(x: -4000, y: 0, width: 800, height: 550),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: MixerView(appState: state).defaultAppStorage(defaults))

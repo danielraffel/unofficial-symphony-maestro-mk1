@@ -18,7 +18,7 @@ import Testing
     private func makeToolbar(_ delegate: Delegate) -> (NSToolbar, NSWindow) {
         let toolbar = NSToolbar(identifier: "test-unbordered-\(UUID().uuidString)")
         toolbar.delegate = delegate
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 400, height: 300),
                               styleMask: [.titled], backing: .buffered, defer: true)
         window.toolbar = toolbar
         return (toolbar, window)

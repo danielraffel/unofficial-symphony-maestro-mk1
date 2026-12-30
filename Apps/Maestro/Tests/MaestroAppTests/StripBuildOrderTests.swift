@@ -69,7 +69,7 @@ struct StripBuildOrderTests {
     func buildsAll() async throws {
         let page = Page(), counts = Counts()
         let host = NSHostingView(rootView: Rack(page: page, counts: counts))
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1220, height: 300),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 1220, height: 300),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

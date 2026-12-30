@@ -62,7 +62,7 @@ struct ThunderBridgeBannerLayoutTests {
             .frame(minWidth: 800, minHeight: 500)
         )
         let host = NSHostingView(rootView: root)
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 1440, height: 700),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

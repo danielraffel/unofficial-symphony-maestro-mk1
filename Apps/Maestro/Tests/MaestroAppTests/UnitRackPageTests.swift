@@ -259,8 +259,8 @@ struct UnitRackPageTests {
     }
 
     private func window(_ view: some View, width: CGFloat = 5200, height: CGFloat = 700) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
-                              styleMask: [.titled], backing: .buffered, defer: false)
+        let window = OffscreenWindow(contentRect: NSRect(x: -9000, y: 0, width: width, height: height),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: view)
         window.orderFrontRegardless()

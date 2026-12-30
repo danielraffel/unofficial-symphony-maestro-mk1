@@ -432,6 +432,10 @@ struct DeviceSettingsView: View {
             Image(systemName: "info.circle.fill").foregroundStyle(.blue)
             // No fixedSize: measured at no width it makes the window taller.
             Text(appState.controlOnlySettingsCaption)
+                .accessibilityElement(children: .combine)
+            Spacer(minLength: 8)
+            SeeHelpLink(section: .proToolsHD, appState: appState, popover: .constant(false), label: "Learn more")
+                .fixedSize()
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -439,7 +443,7 @@ struct DeviceSettingsView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 8).strokeBorder(Color.blue.opacity(0.45), lineWidth: 1)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .padding(.horizontal, 20)
         .padding(.top, 12)
     }

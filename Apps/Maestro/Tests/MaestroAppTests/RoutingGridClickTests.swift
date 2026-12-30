@@ -30,7 +30,7 @@ struct RoutingGridClickTests {
         let model = Model(), log = Log(), hover = RoutingHover()
         let host = NSHostingView(rootView: Page(model: model, log: log, hover: hover))
         host.frame.size = host.fittingSize
-        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: 0), size: host.fittingSize),
+        let window = OffscreenWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: 0), size: host.fittingSize),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host

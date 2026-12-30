@@ -33,7 +33,7 @@ struct MeterLadderTests {
     }
 
     private func window(_ view: some View, height: CGFloat = 240) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: height),
+        let window = OffscreenWindow(contentRect: NSRect(x: -5000, y: 0, width: 60, height: height),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: view)
