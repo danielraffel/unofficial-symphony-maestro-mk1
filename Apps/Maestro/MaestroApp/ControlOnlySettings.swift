@@ -593,6 +593,21 @@ extension AppState {
             session.retryAt = .infinity
         }
         session.panelPollAt = controlOnlyNow() + 10
+
+        // Only after a complete settings pass. Keep optional version failures
+        // out of read(), which schedules a retry for missing settings.
+        guard !missing, !rows.isEmpty, session.attachmentToken == unit.token,
+              let report = session.report, report.token == unit.token, report.controlOnlyFPGAVersions,
+              session.fpgaVersions == nil else { return }
+        session.fpgaVersions = SymphonyVersions()
+        for component in SymphonyVersions.componentsToRead(slot1: first, slot2: second) where component != .overall {
+            guard current(), unit.isConnected else { return }
+            let request = USBControlRequest(direction: .read, request: SymphonyIOCommand.symphonyIOVersion.rawValue,
+                                            value: 0, index: UInt16(component.rawValue), data: Data(count: SymphonyVersionReply.byteCount))
+            let bytes = try? await unit.read(request)
+            guard current(), unit.isConnected else { return }
+            session.fpgaVersions?.replies[component] = bytes.flatMap(SymphonyVersionReply.init(data:))
+        }
     }
 
     private func noteHDHeadphoneRoute(_ route: USBControlRequest, token: UInt64, session: ControlOnlySession) {
@@ -788,7 +803,6 @@ extension AppState {
             ["Mode: \(unit.identifier.mode.modeDescription)",
              String(format: "USB product ID: 0x%02X", unit.identifier.productID),
              "Firmware: \(report.firmware ?? "unavailable")",
-             "Hardware ID: \(report.controlOnlyIdentity.map { String($0, radix: 16) } ?? "unavailable")",
              "Cards: \(controlOnlyCards.0?.productName ?? "unavailable") / \(controlOnlyCards.1?.productName ?? "unavailable")"]
         return lines.joined(separator: "\n")
     }

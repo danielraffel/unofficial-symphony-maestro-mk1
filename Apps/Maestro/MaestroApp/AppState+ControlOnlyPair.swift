@@ -325,6 +325,7 @@ extension XPCHelperVersionReply {
             firmware: details.firmware, refusals: self.refusals, controlOnlyUnits: controlOnlyUnits,
             controlOnlyCurrentRegistryID: row.registryID,
             controlOnlySelectedRegistryID: self.controlOnlySelectedRegistryID,
-            controlOnlyPairSupported: true, controlOnlyPairActive: self.controlOnlyPairActive)
+            controlOnlyPairSupported: true, controlOnlyPairActive: self.controlOnlyPairActive,
+            controlOnlyFPGAVersions: self.controlOnlyFPGAVersions)
     }
 }

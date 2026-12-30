@@ -121,6 +121,7 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
     public let followFrontPanel: Bool?
     public let controlOnlyProductID: UInt16?
     public let controlOnlyMode: USBMode?
+    public let controlOnlyFPGAVersions: Bool
     public let controlOnlyMonitor: Bool
     public let controlOnlyMeters: Bool
     public let controlOnlyMainOutputClears: Bool
@@ -156,7 +157,8 @@ public struct XPCHelperVersionReply: Sendable, Equatable {
                 controlOnlyUnits: [ControlOnlyUnitInfo] = [], controlOnlyCurrentRegistryID: UInt64? = nil,
                 controlOnlySelectedRegistryID: UInt64? = nil, controlOnlyListingFailed: Bool = false,
                 controlOnlyPairSupported: Bool = false, controlOnlyPairActive: Bool = false,
-                controlOnlyAudioPresent: Bool = false) {
+                controlOnlyAudioPresent: Bool = false, controlOnlyFPGAVersions: Bool = false) {
+        self.controlOnlyFPGAVersions = version >= 18 && controlOnlyFPGAVersions
         self.controlOnlyPairSupported = version >= 17 && controlOnlyPairSupported
         self.controlOnlyPairActive = self.controlOnlyPairSupported && controlOnlyPairActive
         self.controlOnlyAudioPresent = controlOnlyAudioPresent
@@ -862,7 +864,8 @@ public final class MachXPCTransport: ControlOnlyPairDiscovery, @unchecked Sendab
                                                   controlOnlySelectedRegistryID: selectedRegistry == 0 ? nil : selectedRegistry,
                                                   controlOnlyListingFailed: failed ?? false,
                                                   controlOnlyPairSupported: supported, controlOnlyPairActive: active ?? false,
-                                                  controlOnlyAudioPresent: audio ?? false))
+                                                  controlOnlyAudioPresent: audio ?? false,
+                                                  controlOnlyFPGAVersions: wireBool(reply, "controlOnlyFPGAVersions") == true))
             }
             queue.asyncAfter(deadline: .now() + 2) { once.resume(nil) }
         }

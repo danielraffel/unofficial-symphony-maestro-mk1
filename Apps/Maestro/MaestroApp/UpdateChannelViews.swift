@@ -290,7 +290,14 @@ struct UpdateChannelSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460, alignment: .leading)
+        .frame(width: Self.width(for: dialog), alignment: .leading)
+    }
+
+    /// The go-back dialog has four buttons whose names must be readable in
+    /// full; it still fits the smallest window (800 points).
+    static func width(for dialog: UpdateChannelDialog) -> CGFloat {
+        if case .goBack = dialog { return 600 }
+        return 460
     }
 
     @ViewBuilder private var content: some View {
@@ -329,29 +336,17 @@ struct UpdateChannelSheet: View {
                                                  stableDate: item.date.map { ChannelReleases.dateText($0) }), id: \.self) {
                 Text($0).fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
-                if let notes = item.notesURL {
-                    Button(UpdateChannelCopy.seeWhatsNew) { NSWorkspace.shared.open(notes) }
-                        .buttonStyle(.link)
-                }
-                Spacer()
-                Button("Cancel", action: close)
-                    .keyboardShortcut(.cancelAction)
-                if offerSwitchOnly {
-                    Button("Switch Without Installing") {
-                        updates.setPreference(.stable)
-                        stillOnBetaNote = true
-                        close()
-                    }
-                }
-                Button(UpdateChannelCopy.switchAndInstall(item.displayVersion)) {
-                    guard !updates.isSessionInProgress else { return }
-                    updates.setPreference(.stable)
-                    installing = true
-                    updates.reinstaller.start(item: item)
-                }
-                .keyboardShortcut(.defaultAction)
-            }
+            GoBackButtons(notes: item.notesURL, version: item.displayVersion, cancel: close,
+                          switchOnly: offerSwitchOnly ? {
+                              updates.setPreference(.stable)
+                              stillOnBetaNote = true
+                              close()
+                          } : nil, install: {
+                              guard !updates.isSessionInProgress else { return }
+                              updates.setPreference(.stable)
+                              installing = true
+                              updates.reinstaller.start(item: item)
+                          })
         case .feedUnreachable:
             Text(UpdateChannelCopy.feedUnreachable).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -360,6 +355,32 @@ struct UpdateChannelSheet: View {
             }
         case .refused(let reason):
             FailureView(headline: UpdateChannelCopy.feedRefused, reason: reason, close: close)
+        }
+    }
+}
+
+/// The go-back dialog's buttons; `UpdateChannelSheet.width` has room for them.
+struct GoBackButtons: View {
+    let notes: URL?
+    let version: String
+    let cancel: () -> Void
+    let switchOnly: (() -> Void)?
+    let install: () -> Void
+
+    var body: some View {
+        HStack {
+            if let notes {
+                Button(UpdateChannelCopy.seeWhatsNew) { NSWorkspace.shared.open(notes) }
+                    .buttonStyle(.link)
+            }
+            Spacer()
+            Button("Cancel", action: cancel)
+                .keyboardShortcut(.cancelAction)
+            if let switchOnly {
+                Button("Switch Without Installing", action: switchOnly)
+            }
+            Button(UpdateChannelCopy.switchAndInstall(version), action: install)
+                .keyboardShortcut(.defaultAction)
         }
     }
 }

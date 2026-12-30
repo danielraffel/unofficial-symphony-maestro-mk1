@@ -1227,7 +1227,10 @@ static IOReturn endpoint_control(RestoreEndpoint *unit, IOUSBDevRequest *r)
             for (unsigned i = 0; i < 8; ++i)
                 unit->residue[7-i] = (uint8_t)(unit->unit >> (8*i));
             break;
-        case 0xa0: memcpy(unit->residue, controlFirmwareFixture ? (uint8_t[]){1,6,0x72} : (uint8_t[]){7,2,3}, 3); break;
+        case 0xa0:
+            if (r->bRequest != echoControlCommand)
+                memcpy(unit->residue, controlFirmwareFixture ? (uint8_t[]){1,6,0x72} : (uint8_t[]){7,2,3}, 3);
+            break;
         case 0xa1: if (r->wIndex < 2) unit->residue[0] = unit->cards[r->wIndex]; break;
         case 0xdb: unit->residue[0] = unit->startup; break;
         case 0x23: if (r->wIndex < 2) unit->residue[0]=unit->hpLevel[r->wIndex]; break;
@@ -3506,7 +3509,7 @@ static void test_control_discovery_kept_log(void)
     CHECK(scriptedApogeeListings == 448 + 9 && !scriptedIteratorsOpen && !scriptedEntriesOpen,
           "448 ticks and nine minute listings (attached at minute three), all released");
     const char *log = captured_log();
-    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 17)") &&
+    CHECK(strstr(log, "[proxy] MaestroVolumeProxy starting (pid") && strstr(log, "helper version 18)") &&
           strstr(log, "[proxy] no Apogee USB device in the registry") &&
           strstr(log, "[proxy] Control-only PID 0x0F: seen 12 s after helper start") &&
           strstr(log, "[proxy] Control-only PID 0x0F: first read sent (attempt 1), waiting up to 30 s") &&
@@ -3515,6 +3518,52 @@ static void test_control_discovery_kept_log(void)
     for (unsigned t = 0; t < endpoint->transfers; ++t)
         CHECK(endpoint->trace[t].read, "discovery only reads");
     end_control_discovery_test();
+}
+
+static void test_control_fpga_versions(void)
+{
+    uint8_t saved[2];
+    memcpy(saved, gControl.cards, 2);
+    send_pair_message(test_restore_command("helperVersion"));
+    CHECK(xpc_dictionary_get_bool(testVolumeState, "controlOnlyFPGAVersions"), "advertises FPGA reads");
+    endpoint->transfers = 0;
+    for (unsigned index = 0; index < 2; ++index) {
+        for (unsigned card = 0; card <= UINT8_MAX; ++card) {
+            gControl.cards[index] = card;
+            CHECK(control_command_allowed(&gControl, 0xa0, true, gControl.pid, 0, index + 2, 3, NULL)
+                  == (card >= 2 && card <= 7), "only an installed converter has a card FPGA");
+        }
+    }
+    for (unsigned value = 1; value <= 3; ++value) {
+        CHECK(control_address_fixture(0xa0, true, true, true, gControl.token, 3, 1, value) != 0 &&
+              control_address_fixture(0xa0, true, true, true, gControl.token, 2, 0, value) != 0 &&
+              control_address_fixture(0xa0, true, true, true, gControl.token ^ 1, 3, 0, value) != 0 &&
+              control_payload_fixture(0xa0, false, true, true, gControl.token, 3, 0, value, (uint8_t[]){1,2,3}) != 0,
+              "reject wValue, length, stale token and writes");
+    }
+    for (unsigned value = 2; value <= 6; ++value)
+        CHECK(control_address_fixture(0xa0, true, true, true, gControl.token, 3, 0, value) != 0 &&
+              !endpoint->transfers, "unknown cards and hardware versions never reach USB");
+
+    gControl.cards[0] = 3;
+    gControl.cards[1] = 2;
+    endpoint->unit = 0x0106990000000000ULL;
+    for (unsigned value = 1; value <= 3; ++value) {
+        // Even a version identical to firmware and the other FPGA is real.
+        echoControlCommand = value == 3 ? 0xa0 : 0;
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            int status = control_address_fixture(0xa0, true, true, true, gControl.token, 3, 0, value);
+            CHECK((status == 0) == (value != 3), "equal versions pass, identity echo fails");
+            unsigned t = 2 * (value - 1);
+            CHECK(endpoint->transfers == t + 2 && endpoint->trace[t].request == 0xc0 &&
+                  endpoint->trace[t+1].read && endpoint->trace[t+1].request == 0xa0 &&
+                  endpoint->values[t+1] == 0 && endpoint->trace[t+1].index == value &&
+                  endpoint->trace[t+1].length == 3, "one identity primer and one original USB GET, no retries");
+        }
+    }
+    echoControlCommand = 0;
+    endpoint->unit = 42;
+    memcpy(gControl.cards, saved, 2);
 }
 
 static void test_control_addresses(void)
@@ -3542,7 +3591,7 @@ static void test_control_addresses(void)
     }
     const struct { uint8_t op, length; uint16_t value, index; } invalidReads[] = {
         {0xa1, 1, 0, 2}, {0x60, 1, 0x8000, 8}, {0x20, 2, 0x8004, 4},
-        {0x51, 5, 0, 1}, {0x54, 1, 1, 0}, {0xa0, 3, 0, 1},
+        {0x51, 5, 0, 1}, {0x54, 1, 1, 0}, {0xa0, 3, 0, 4}, {0xa0, 3, 1, 0},
         {0xc0, 8, 1, 0}, {0xde, 4, 0, 1}
     };
     for (size_t i = 0; i < sizeof invalidReads / sizeof *invalidReads; ++i) {
@@ -4001,6 +4050,7 @@ static void test_control_only_lifecycle_and_handlers(void)
     test_hd_headphone_edit_transfers();
     test_control_headphones_and_inserts(true);
     test_control_addresses();
+    test_control_fpga_versions();
     endpoint->transfers = 0;
     CHECK(control_address_fixture(0x28, true, true, true, gControl.token, 12, 0, 1) == 0 &&
           endpoint->transfers == 2 && endpoint->trace[0].read && endpoint->trace[0].request == 0xa0 &&
@@ -4733,7 +4783,7 @@ static void prove_progress(unsigned id)
     PendingReply p;
     fixture_send(&p, secondAppClient, test_restore_command("helperVersion"));
     xpc_object_t r = fixture_reply(&p);
-    CHECK(xpc_dictionary_get_uint64(r, "helperVersion") == 17 &&
+    CHECK(xpc_dictionary_get_uint64(r, "helperVersion") == 18 &&
           xpc_array_get_count(xpc_dictionary_get_array(r, "controlOnlyUnits")) == 2,
           "v17 status available during a hold");
     xpc_release(r);

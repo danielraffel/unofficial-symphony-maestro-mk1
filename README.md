@@ -192,7 +192,7 @@ The source is available for community maintenance, learning and further developm
 
 ## Acknowledgments
 
-Many thanks to Apogee for their cooperation during development, for trusting me and for making it possible to explore restoring support for this hardware on modern versions of macOS. “Apogee”, “Symphony”, “Maestro”, “AD-16X”, “DA-16X” and “Rosetta 800” are trademarks of their respective owners, used here only for identification and compatibility.
+Many thanks to Apogee for their cooperation during development, for trusting me and for making it possible to explore restoring support for this hardware on modern versions of macOS. “Apogee”, “Symphony”, “Maestro”, “AD-16X”, “DA-16X” and “Rosetta 800” are trademarks of their respective owners, used here only for identification and compatibility. Pro Tools, Pro Tools | HD, HDX, HD Native and DigiLink are trademarks or registered trademarks of Avid Technology, Inc. or its subsidiaries in the United States and/or other countries. This project is not affiliated with, endorsed by or supported by Avid.
 
 Thanks also to the testers who have filed detailed reports on GitHub and in the Gearspace thread; most of the fixes since the first release came directly from them.
 

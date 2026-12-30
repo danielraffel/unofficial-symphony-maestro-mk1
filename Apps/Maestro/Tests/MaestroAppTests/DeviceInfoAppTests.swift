@@ -32,7 +32,7 @@ struct DeviceInfoAppTests {
         text.components(separatedBy: needle).count - 1
     }
 
-    /// The 0xA0 version reads have two triggers: Device Settings' properties
+    /// Audio-mode 0xA0 reads have two triggers: Device Settings' properties
     /// load and the start of Diagnostics. Never connect, recovery or a timer.
     @Test func versionReadsOnlyFromTheDeviceSettingsLoad() throws {
         var readCallers: [String] = []
@@ -63,13 +63,16 @@ struct DeviceInfoAppTests {
         #expect(!appState.contains("readSymphonyVersions"))
     }
 
-    /// Device Info's Copy button copies the same Device-then-Software text
+    /// Audio-mode Device Info's Copy button copies the same Device-then-Software text
     /// as the About box, from this page's report.
     @Test func deviceInfoCopyIsTheAboutBoxText() throws {
         let settings = try source("MaestroApp/SettingsViews.swift")
         #expect(settings.contains("appState.deviceInfoSnapshot = currentDeviceReport()\n"
-            + "                        NSPasteboard.general.clearContents()\n"
-            + "                        NSPasteboard.general.setString(appState.copyText, forType: .string)"))
+            + "                    return appState.copyText"))
+        #expect(settings.contains("infoCopyButton { page.infoText }"))
+        #expect(settings.contains("let text = copy()\n"
+            + "                NSPasteboard.general.clearContents()\n"
+            + "                NSPasteboard.general.setString(text, forType: .string)"))
         let about = try source("MaestroApp/Misc.swift")
         #expect(about.contains("NSPasteboard.general.setString(appState.copyText, forType: .string)"))
         #expect(!about.contains("setString(appState.diagnosticsText"))

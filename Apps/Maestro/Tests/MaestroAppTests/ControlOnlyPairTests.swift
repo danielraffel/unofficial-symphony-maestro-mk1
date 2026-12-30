@@ -139,7 +139,7 @@ private enum Acting { @TaskLocal static var unit: Int? }
             token: current.map { tokens[$0] } ?? 0, controlOnlyUnits: rows,
             controlOnlyCurrentRegistryID: current.map { ids[$0] }, controlOnlySelectedRegistryID: selected,
             controlOnlyListingFailed: failed, controlOnlyPairSupported: version >= 17,
-            controlOnlyPairActive: active, controlOnlyAudioPresent: audio)
+            controlOnlyPairActive: active, controlOnlyAudioPresent: audio, controlOnlyFPGAVersions: true)
     }
 }
 
@@ -227,6 +227,58 @@ struct ControlOnlyPairTests {
     private func page(_ state: AppState, _ index: Int) throws -> ControlOnlyPage {
         let session = try #require(state.controlOnlySession(for: index == 0 ? .a : .b))
         return try #require(ControlOnlyPage(state, session: session))
+    }
+
+    @Test func versionRowsFollowTheirUnitThroughSelectionAndRescan() async throws {
+        let bus = PairBus()
+        bus.version = 18
+        bus.units[1].pid = 8
+        bus.units[1].fpga[1] = [0x72, 0, 0]
+        bus.units[1].fpga[2] = [0x30, 0, 0]
+        bus.units[1].clockBytes = [1, 0, 0, 0xbb, 0x80]
+        let state = await bus.start()
+        for i in [1, 0, 1] {
+            state.selectControlOnlyUnit(state.controlOnlyUnits[i])
+            let selected = try #require(state.controlOnlySettingsSession)
+            let view = try #require(ControlOnlyPage(state, session: selected))
+            #expect(state.controlOnlyDeviceName == "Symphony \(i + 1)")
+            #expect(view.infoText.hasPrefix("Device Name: Symphony \(i + 1)\n"))
+            #expect(view.infoText.contains(i == 0 ? "Hardware ID: 1234" : "Hardware ID: 5678"))
+            #expect(view.infoText.contains(i == 0 ? "FPGA Version: v73" : "FPGA Version: v72"))
+            #expect(view.infoText.contains(i == 0 ? "Version: v33" : "Version: v30"))
+            #expect(view.clockSource == (i == 0 ? "Pro Tools" : nil))
+        }
+        let fields = try #require(URLComponents(url: state.reportBugURL, resolvingAgainstBaseURL: false)?.queryItems)
+        let rates = try #require(fields.first { $0.name == "doing" }?.value)
+        #expect(rates.contains("Symphony 1 · Sample rate 96 kHz") && rates.contains("Symphony 2 · Sample rate 48 kHz"))
+        #expect(!state.reportBugURL.absoluteString.contains("5678"))
+        await state.reconnectHardware()
+        await bus.settle(state)
+        for unit in bus.units {
+            #expect(unit.versionGets == [Transfer(0xa0, 0, 1, [3]), Transfer(0xa0, 0, 2, [3])])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func lateVersionCannotSurviveSleepOrRemoval(sleep: Bool) async throws {
+        let bus = PairBus()
+        bus.version = 18
+        let hold = bus.hold(1, 0xa0)
+        defer { hold.release() }
+        let state = bus.state()
+        await state.completeLaunchDiscovery()
+        let session = try #require(state.secondControlOnlySession)
+        let task = try #require(session.refreshTask)
+        try await hold.wait()
+        if sleep { state.suspendTwoUnitReplay() }
+        else {
+            bus.listed = [0]
+            await state.pollControlOnlyPresence()
+        }
+        hold.release()
+        await task.value
+        #expect(session.fpgaVersions?.replies.isEmpty == true)
+        #expect(bus.units[1].versionGets == [Transfer(0xa0, 0, 1, [3])])
     }
 
     @Test(arguments: [0, 1], [false, true])
@@ -1044,7 +1096,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         let comparison = legacy.state(enabled: false)
         await comparison.completeLaunchDiscovery()
         let report = try #require(s.controlOnlyDiagnostics)
-        #expect(report.contains("Hardware ID: 1234"))
+        #expect(!report.contains("Hardware ID"))
         #expect(report == comparison.controlOnlyDiagnostics)
         bus.units[1].identity = bus.units[0].identity
         bus.listed = [1, 0]

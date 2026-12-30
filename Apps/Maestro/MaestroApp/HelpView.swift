@@ -447,9 +447,12 @@ extension HelpSection {
     /// are `ClockSourceMenu.usb`, `.thunderbolt` and `.converters`.
     private static var clock: HelpSection {
         HelpSection(id: .clock, title: "Clock", items: [
-            HelpItem(title: "What is Use Loop Sync?", blocks: (LoopSyncInfo.paragraphs + [LoopSyncInfo.availability]).map { .text($0) }),
+            HelpItem(title: "What is Use Loop Sync?", blocks:
+                ([LoopSyncInfo.availability] + LoopSyncInfo.hdParagraphs
+                 + ["**On ThunderBridge or the Symphony 64 PCIe card**"] + LoopSyncInfo.paragraphs).map { .text($0) }),
             HelpItem(title: "How do I set the sample rate and the clock source?", blocks: [
-                .text("Both are in **Device Settings › Clock**. **Sample Rate** sets the rate of the Symphony's audio device, and the Symphony changes to it when it is set, from here, from Audio MIDI Setup or from an audio application."),
+                .text("In Pro Tools HD mode, set both in Pro Tools. In Standalone mode, use the front panel."),
+                .text("In USB Audio and Symphony modes, both are in **Device Settings › Clock**. **Sample Rate** sets the rate of the Symphony's audio device, and the Symphony changes to it when it is set, from here, from Audio MIDI Setup or from an audio application."),
                 .text("An audio application with a session open, such as Logic or Pro Tools, keeps the Symphony at its session's rate and changes it back if you pick another one here. Change the rate in that application, or quit it first."),
                 .text("**Clock Source** is where the Symphony takes its clock from. What you can choose depends on how it is connected:"),
             ] + SettingsInfoText.clockSource.dropFirst().map { .text($0) } + [
@@ -740,6 +743,8 @@ extension HelpSection {
             HelpItem(title: "What does Maestro control in Pro Tools HD mode?", blocks: [
                 .text("Maestro was tested on an HD Native system with one Symphony I/O. Audio travels over DigiLink to the Avid card. Pro Tools sets the clock, sample rate and routing. Connect USB to adjust calibration on the Input and Output channel strips. With a Mic Pre in slot 2, use Input to choose an insert and switch its return on or off."),
                 .text("On Output, choose the source for each headphone. To use outputs 1–2 at line level, turn your external monitor controller down first, then choose Line under Main Output. Changing the Main Output format turns off Mute, Dim and Sum to Mono, as Apogee’s software did. In HD and Standalone modes, use the toolbar, Output page or front panel to adjust speaker and headphone levels and mutes. The status row shows the measured sample rate and has Clear Meters. Output also has Dim and Sum to Mono. The Input and Output meters show signal and overs."),
+                .text("In **Device Settings**, **Connection** shows that USB carries control only. **Rescan** checks both units, just like **File › Rescan**. **Clock** shows the measured rate. In HD mode, you change the rate and clock source in Pro Tools."),
+                .text("**Info** shows the selected unit’s mode, hardware ID, firmware, main FPGA and cards. **Copy** copies them."),
                 .text("Device Settings has front-panel metering, optical format and the HD Loop Sync switch. In HD and Standalone modes the Symphony stores the meter bank sources itself. You can disconnect USB after setting up the unit. In Standalone mode the front panel sets clock and sample rate, and the unit keeps its routing, including headphone sources."),
                 .text("Connect each Symphony I/O by USB. Both can be in Pro Tools HD mode, both in Standalone, or one in each. **Input** and **Output** show both units and their modes. In HD mode, each unit carries audio over DigiLink to the Avid card."),
                 .text("Choose **Stacked** for a row per unit or **Side by Side** for one long row. Click a triangle to fold a unit down to small meters. Each section controls only the unit in its title. **Show Trims** reveals both sets of trims. For **Reset Trims**, choose a unit by name."),
@@ -900,7 +905,7 @@ extension HelpSection {
                 .text("**Connection types**, **I/O modules** and **Two units & converters** have the details."),
             ]),
             HelpItem(title: "Can I update the firmware of the Symphony I/O or its modules?", blocks: [
-                .text("**Device Settings › Info** shows the version of the Symphony I/O's firmware, its main FPGA and each module, over USB (not in Pro Tools HD or Standalone mode) and over ThunderBridge or PCIe. An orange warning triangle next to a row's name means its version is not the one in Apogee's last release (5.4c); click it to see the latest version and a link to the unofficial firmware updater's page. Up-to-date versions have no icon."),
+                .text("**Device Settings › Info** shows the firmware and FPGA versions the Symphony I/O and its modules report over USB, ThunderBridge or PCIe, including USB control in Pro Tools HD and Standalone modes. An orange warning triangle next to a row's name means its version is not the one in Apogee's last release (5.4c); click it to see the latest version and a link to the unofficial firmware updater's page. Up-to-date versions have no icon."),
                 .text("Maestro does not update firmware. Apogee's own firmware updater comes with their [Symphony I/O Release 5.4c installer](https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg); use it if you have a Mac that can run it."),
                 .text("If you don't, there is a separate, unofficial [Symphony I/O MK1 Firmware Updater](https://github.com/danielraffel/unofficial-symphony-io-mk1-firmware-updater) for current Macs. We used it to update one of our own modules and it worked well, but it has been tested on that one unit only, a firmware update cannot always be undone, and you use it entirely at your own risk. Read its terms before you try it."),
             ]),

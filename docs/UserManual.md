@@ -92,6 +92,12 @@ The toolbar adjusts speaker and headphone levels and mutes on **Symphony 1**. Th
 
 In **Device Settings**, choose **Symphony 1** or **Symphony 2**. This doesn’t change which unit plays. Moving USB cables can swap the numbers. To identify Symphony 1, select it, change a front-panel meter bank, see which display changes and restore the old setting.
 
+In **Device Settings**, **Connection** shows that USB carries control only. **Rescan** checks both units, just like **File › Rescan**. **Clock** shows the measured rate. In HD mode, you change the rate and clock source in Pro Tools.
+
+**Use Loop Sync** (Pro Tools HD mode) keeps two or more units on the same clock, through a cable from each unit's **Loop Out** to the next unit's **Loop In**. Apogee recommends it. Turn it off to clock each unit separately (“star clocking”), for example from a word clock. Standalone mode has no Loop Sync switch.
+
+**Info** shows the selected unit’s mode, hardware ID, firmware, main FPGA and cards. **Copy** copies them.
+
 Meters can stay blank for about three seconds after a unit connects. Switching in Device Settings doesn’t restart that delay. If one unit takes longer, use the other. Check power, mode and USB on the missing unit, then choose **Rescan** (⌘R). If you disconnect one unit, the other stays on screen.
 
 If Maestro shows a **Symphony 1 / Symphony 2** picker above every page, it could not open both units yet. You can control one at a time. Maestro tries again by itself after a few seconds. If the picker stays, restart the Mac. We haven’t checked two units together on real hardware yet.
@@ -216,7 +222,7 @@ defaults delete com.danielraffel.maestro
 
 ## Firmware updates
 
-**Device Settings › Info** shows the version of the Symphony I/O's firmware, its main FPGA and each module, over USB (not in Pro Tools HD or Standalone mode) and over ThunderBridge or PCIe. An orange warning triangle next to a row's name means its version is not the one in Apogee's last release (5.4c); click it to see the latest version and a link to the unofficial firmware updater's page. Up-to-date versions have no icon.
+**Device Settings › Info** shows the firmware and FPGA versions the Symphony I/O and its modules report over USB, ThunderBridge or PCIe, including USB control in Pro Tools HD and Standalone modes. An orange warning triangle next to a row's name means its version is not the one in Apogee's last release (5.4c); click it to see the latest version and a link to the unofficial firmware updater's page. Up-to-date versions have no icon.
 
 Maestro does not update the firmware of the Symphony I/O or its modules. Apogee's own firmware updater comes with their [Symphony I/O Release 5.4c installer](https://22712264.fs1.hubspotusercontent-na1.net/hubfs/22712264/Software%20Installers/Symphony%20IO/SymphonyIO_Release_5.4c.dmg); use it if you have a Mac that can run it.
 

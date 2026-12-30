@@ -103,6 +103,49 @@ struct ControlOnlyPage {
         Task { await state.editControlOnly(row, to: value, on: unit, session: session) }
     }
 
+    var clockSource: String? {
+        guard unit.identifier.mode == .proToolsHD, let raw = session.clock?.updates?.clockSource,
+              let source = SymphonyIOClockSource(rawValue: raw), source != .unknown else { return nil }
+        return StatusBarClock.hdSource
+    }
+
+    struct InfoRow {
+        let label: String
+        let value: String
+        var component: SymphonyVersionComponent?
+        var card: IOCardType?
+    }
+
+    // The page and Copy use the same rows, including partial readings.
+    var infoRows: [InfoRow] {
+        var rows = [InfoRow(label: "Audio Interface Mode", value: unit.identifier.mode.modeDescription)]
+        guard isCurrent, let report = session.report, report.token == unit.token else { return rows }
+        if let id = report.controlOnlyIdentity {
+            rows.append(InfoRow(label: "Hardware ID", value: SymphonyHardwareID.text(id)))
+        }
+        if let firmware = report.firmware, DeviceInfoReport.versionText(firmware) != "Unknown" {
+            rows.append(InfoRow(label: "Firmware", value: firmware, component: .overall))
+        }
+        let versions = session.fpgaVersions
+        if let main = versions?.text(.mainFPGA) {
+            rows.append(InfoRow(label: "FPGA Version", value: main, component: .mainFPGA))
+        }
+        for (index, card) in [session.cards.0, session.cards.1].enumerated() {
+            guard let card else { continue }
+            let component = SymphonyVersionComponent.fpga(slot: index)
+            let value = DeviceInfoReport.boardLine(.detected(card), version: versions?.text(component))
+                .replacingOccurrences(of: ", Version: Unknown", with: "")
+            rows.append(InfoRow(label: "IOBoard \(index + 1)", value: value, component: component, card: card))
+        }
+        return rows
+    }
+
+    var infoText: String {
+        // Copied text says which of two units it describes.
+        let name = state.controlOnlyUnits.count >= 2 ? ["Device Name: \(state.controlOnlyDeviceName)"] : []
+        return (name + infoRows.map { "\($0.label): \($0.value)" }).joined(separator: "\n")
+    }
+
     var monitorRows: [ControlOnlySetting] {
         let keys: [ControlOnlyKey] = [.mainFormat] + ControlOnlySpeakerSwitch.allCases.map(ControlOnlyKey.speakerSwitch)
             + [.headphone(1), .headphone(2)]

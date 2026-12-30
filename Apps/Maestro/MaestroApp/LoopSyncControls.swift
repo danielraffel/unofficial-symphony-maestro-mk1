@@ -63,7 +63,7 @@ struct LoopSyncControls: View {
                     }
                 }
             }
-                .maestroHelp("Lock Symphony I/Os to the same clock over their Loop Sync connection.")
+                .maestroHelp(LoopSyncInfo.toggleHelp)
                 .onChange(of: enabled) { _, value in
                     guard let state = appState.loopSyncState, value != state.settings.enabled else { return }
                     Task { await appState.setLoopSync(.init(enabled: value, master: state.settings.master)); resync() }

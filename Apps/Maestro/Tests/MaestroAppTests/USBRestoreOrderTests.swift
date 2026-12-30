@@ -2470,7 +2470,7 @@ struct USBRestoreOrderTests {
         // The helper this app ships has everything the app can ask for.
         #expect(number >= XPCDeviceConnection.restorePlanHelperVersion)
         #expect(number >= ControlOnlyConnection.minimumHelperVersion)
-        #expect(number >= 17)
+        #expect(number >= 18)
         let app = source.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Apps/Maestro/MaestroApp")
         let files = try #require(FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil))
