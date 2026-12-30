@@ -241,6 +241,8 @@ struct ControlOnlyPairTests {
             state.selectControlOnlyUnit(state.controlOnlyUnits[i])
             let selected = try #require(state.controlOnlySettingsSession)
             let view = try #require(ControlOnlyPage(state, session: selected))
+            #expect(state.controlOnlyDeviceName == "Symphony \(i + 1)")
+            #expect(view.infoText.hasPrefix("Device Name: Symphony \(i + 1)\n"))
             #expect(view.infoText.contains(i == 0 ? "Hardware ID: 1234" : "Hardware ID: 5678"))
             #expect(view.infoText.contains(i == 0 ? "FPGA Version: v73" : "FPGA Version: v72"))
             #expect(view.infoText.contains(i == 0 ? "Version: v33" : "Version: v30"))

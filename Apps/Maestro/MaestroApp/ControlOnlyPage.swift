@@ -141,7 +141,9 @@ struct ControlOnlyPage {
     }
 
     var infoText: String {
-        infoRows.map { "\($0.label): \($0.value)" }.joined(separator: "\n")
+        // Copied text says which of two units it describes.
+        let name = state.controlOnlyUnits.count >= 2 ? ["Device Name: \(state.controlOnlyDeviceName)"] : []
+        return (name + infoRows.map { "\($0.label): \($0.value)" }).joined(separator: "\n")
     }
 
     var monitorRows: [ControlOnlySetting] {
