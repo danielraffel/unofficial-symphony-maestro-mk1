@@ -241,6 +241,8 @@ struct ControlOnlyPairTests {
             state.selectControlOnlyUnit(state.controlOnlyUnits[i])
             let selected = try #require(state.controlOnlySettingsSession)
             let view = try #require(ControlOnlyPage(state, session: selected))
+            #expect(state.controlOnlyDeviceName == "Symphony \(i + 1)")
+            #expect(view.infoText.hasPrefix("Device Name: Symphony \(i + 1)\n"))
             #expect(view.infoText.contains(i == 0 ? "Hardware ID: 1234" : "Hardware ID: 5678"))
             #expect(view.infoText.contains(i == 0 ? "FPGA Version: v73" : "FPGA Version: v72"))
             #expect(view.infoText.contains(i == 0 ? "Version: v33" : "Version: v30"))
@@ -1895,7 +1897,8 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         try await waitForView(window) { messages[slot] == "Connecting…" }
     }
 
-    @Test func rememberedPairScroll() async throws {
+    @Test(arguments: [NavigationArea.input, .output])
+    func rememberedPairScroll(area: NavigationArea) async throws {
         let restore = preserveLayout()
         defer { restore() }
         let defaults = UserDefaults.standard, key = "rememberControlTabScrollPositions"
@@ -1903,10 +1906,11 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         defer { defaults.set(old, forKey: key) }
         defaults.set(true, forKey: key)
         let bus = PairBus(), s = await bus.start()
-        s.selectedArea = .input
-        s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
-        s.stackUnits(false, input: true)
-        s.setControlTabScrollOffset(230, for: .input)
+        let input = area == .input
+        s.selectedArea = area
+        s.converterDisplay.setAll(s.foldableUnits(input: input).map(\.id), folded: false)
+        s.stackUnits(false, input: input)
+        s.setControlTabScrollOffset(230, for: area)
         func scroll(_ view: NSView) -> NSScrollView? {
             (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scroll).first
         }
@@ -1920,15 +1924,21 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         b.editing.wrappedValue = 0
         try await waitForView(window) { rack.contentView.bounds.minX > 450 }
         let offset = rack.contentView.bounds.minX
-        try await waitForView(window) { abs(s.controlTabScrollOffset(for: .input) - offset) <= 1 }
-        #expect(s.controlTabScrollOffset(for: .output) == 0)
+        try await waitForView(window) { abs(s.controlTabScrollOffset(for: area) - offset) <= 1 }
+        #expect(s.controlTabScrollOffset(for: area == .input ? .output : .input) == 0)
         s.selectedArea = .deviceSettings
         try await waitForView(window) { picker(window.contentView) != nil }
-        s.selectedArea = .input
+        s.selectedArea = area
         try await waitForView(window) {
             guard let back = scroll(window.contentView!) else { return false }
             return abs(back.contentView.bounds.minX - offset) <= 1
         }
+        defaults.set(false, forKey: key)
+        try await waitForView(window) {
+            abs(s.controlTabScrollOffset(for: area)) <= 1
+                && (scroll(window.contentView!)?.contentView.bounds.minX ?? 1) <= 1
+        }
+        #expect(s.controlTabScrollOffset(for: area == .input ? .output : .input) == 0)
     }
 
     @Test func pairTransitions() async throws {

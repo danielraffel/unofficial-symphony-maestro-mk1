@@ -1,10 +1,25 @@
+import SwiftUI
 import Testing
+import MaestroCore
 @testable import MaestroApp
 
 /// The channel wording is the approved copy of the release-channels plan (§6)
 /// and names no feature: the notes link comes from the feed.
 @Suite("Update channel copy")
 struct UpdateChannelCopyTests {
+    /// The buttons were cut to "Switch Without I…" and "Switch and Inst…".
+    @MainActor @Test func goBackButtonsFitWithoutCutting() {
+        let row = GoBackButtons(notes: URL(string: "https://example.com"), version: "10.10.10",
+                                cancel: {}, switchOnly: {}, install: {})
+        let needed = NSHostingView(rootView: row.fixedSize()).fittingSize.width
+        let item = FeedItem(version: "10.10.10", channel: nil, notesURL: nil, enclosureURL: nil, length: nil,
+                            edSignature: nil, installationType: nil, minimumSystemVersion: nil)
+        let width = UpdateChannelSheet.width(for: .goBack(item, offerSwitchOnly: true))
+        #expect(needed > 420, "the row was not measured")
+        #expect(needed + 40 <= width)
+        #expect(width <= 760, "must fit the smallest window, 800 points")
+    }
+
     @Test func betaConfirmationNamesNoFeature() {
         let text = [UpdateChannelCopy.betaTitle, UpdateChannelCopy.betaBody, UpdateChannelCopy.betaBack].joined(separator: " ")
         for word in ["64", "two-port", "Two-port", "second unit", "0.9"] {

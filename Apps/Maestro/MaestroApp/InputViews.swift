@@ -108,7 +108,6 @@ struct AudioInputControlsView: View {
     @State private var gainDragActive = false
     @State private var micPreDAWReload = MicPreDAWDeferredReload()
     @State private var lastFrontPanelGainRevision = 0
-    @State private var scrollPosition: ScrollPosition
     /// The strip whose trim value is being typed into, if any — one at a time.
     @State private var editingTrim: Int?
     /// Keyboard focus among the trim readouts; Tab moves it along the strips.
@@ -132,10 +131,6 @@ struct AudioInputControlsView: View {
             }
         }
     }
-    @State private var scrollRestorationPending = true
-    @State private var scrollObservationEnabled = false
-    @State private var scrollRestorationTarget: CGFloat?
-    @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
     init(appState: AppState, unit: DeviceUnit, section: SymphonyRackSection? = nil) {
@@ -148,9 +143,6 @@ struct AudioInputControlsView: View {
         _channels = State(initialValue: channels)
         _appliedGains = State(initialValue: channels.map(\.gain))
         _didInitializeChannels = State(initialValue: true)
-        let offset = ControlTabScrollPreferences.remembers
-            ? appState.controlTabScrollOffset(for: .input) : 0
-        _scrollPosition = State(initialValue: ScrollPosition(x: offset))
     }
 
     private static func seedChannels(_ scope: UnitScope) -> [InputChannelState] {
@@ -577,14 +569,11 @@ struct AudioInputControlsView: View {
         .task(id: appState.viewReloadToken) {
             initializeChannels()
             await loadSettings()
-            restoreSessionScrollPosition()
         }
         // Board detection is async and lands AFTER the first `.task` — without
         // this the strip array keeps whatever count the pre-detection layout had.
         .onChange(of: appState.cardLayoutToken) { _, _ in
-            scrollRestorationPending = true
             initializeChannels()
-            restoreSessionScrollPosition()
         }
         .onChange(of: appState.phantomObservationRevision) { _, _ in
             let saved: [InputChannelState] = scope.channelStore.load(ChannelStateStore.inputKey) ?? []
@@ -676,79 +665,55 @@ struct AudioInputControlsView: View {
             // ViewportReader), so the strips are not rebuilt while the window
             // resizes (owner, 2026-12-17).
             ViewportReader {
-            ScrollViewReader { scrollProxy in
-            ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
-                let captions = visibleRowCaptions
-                let rack = isStacked
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
-                rack {
-                    if !captions.isEmpty {
-                        Color.clear.frame(width: rowCaptionWidth, height: 0)
-                    }
-                    rackColumns
-                }
-                .overlayPreferenceValue(InputRowAnchors.self) { anchors in
-                    GeometryReader { geometry in
-                        ForEach(captions, id: \.self) { caption in
-                            if let anchor = anchors[caption] {
-                                let bounds = geometry[anchor]
-                                rowCaption(caption.rawValue)
-                                    .frame(width: rowCaptionWidth - 6, alignment: .trailing)
-                                    .position(x: rowCaptionWidth / 2,
-                                              y: caption == .levelTrim ? bounds.minY + 8 : bounds.midY)
-                            }
-                        }
-                    }
-                    .allowsHitTesting(false)
-                }
-                .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
-                .channelRack(isStacked: isStacked)
-                .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
-                // 34 = 16 pt of padding + room for an always-visible scroll bar
-                // (mouse users); filling the whole view hid the bar on this page.
-                .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
-                .padding(.horizontal, 9)
-                .padding(.vertical, 8)
-                .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
-                .background {
+                ScrollViewReader { scrollProxy in
                     ControlTabScrollObserver(
-                        tab: "Input",
-                        restorationOffset: appState.controlTabScrollOffset(for: .input)
-                    ) { offset in
-                        guard rememberControlTabScrollPositions, scrollObservationEnabled else { return }
-                        if offset == 0 && !scrollPosition.isPositionedByUser { return }
-                        if scrollPosition.isPositionedByUser, scrollRestorationTarget != nil {
-                            scrollRestorationTarget = nil
-                            scrollRestorationGeneration += 1
-                            scrollRestorationPending = false
+                        appState: appState,
+                        area: .input,
+                        axes: isStacked ? [.horizontal, .vertical] : .horizontal,
+                        restoreToken: ControlTabScrollRestoreToken(
+                            cardLayout: appState.cardLayoutToken, reload: appState.viewReloadToken),
+                        defaultScrollAnchor: .topLeading
+                    ) {
+                        let captions = visibleRowCaptions
+                        let rack = isStacked
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
+                            : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
+                        rack {
+                            if !captions.isEmpty {
+                                Color.clear.frame(width: rowCaptionWidth, height: 0)
+                            }
+                            rackColumns
                         }
-                        if let target = scrollRestorationTarget {
-                            if offset == 0 || abs(offset - target) <= 1 { return }
-                            scrollRestorationTarget = nil
+                        .overlayPreferenceValue(InputRowAnchors.self) { anchors in
+                            GeometryReader { geometry in
+                                ForEach(captions, id: \.self) { caption in
+                                    if let anchor = anchors[caption] {
+                                        let bounds = geometry[anchor]
+                                        rowCaption(caption.rawValue)
+                                            .frame(width: rowCaptionWidth - 6, alignment: .trailing)
+                                            .position(x: rowCaptionWidth / 2,
+                                                      y: caption == .levelTrim ? bounds.minY + 8 : bounds.midY)
+                                    }
+                                }
+                            }
+                            .allowsHitTesting(false)
                         }
-                        appState.setControlTabScrollOffset(offset, for: .input)
-                    } onDetachOffset: { offset in
-                        guard rememberControlTabScrollPositions else { return }
-                        appState.setControlTabScrollOffset(offset, for: .input)
+                        .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
+                        .channelRack(isStacked: isStacked)
+                        .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
+                        // Leaves room for an always-visible scroll bar (mouse
+                        // users); filling the whole view hid the bar on this page.
+                        .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+                    }
+                    // Tab can move editing to a strip that is scrolled out of view;
+                    // bring it in by the smallest amount (no move when already visible).
+                    .onChange(of: editingTrim) { _, strip in
+                        if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
                     }
                 }
-            }
-            .defaultScrollAnchor(.topLeading)
-            .scrollPosition($scrollPosition)
-            .onChange(of: rememberControlTabScrollPositions) { _, enabled in
-                if !enabled {
-                    scrollRestorationTarget = nil
-                    scrollPosition.scrollTo(x: 0)
-                    appState.setControlTabScrollOffset(0, for: .input)
-                }
-            }
-            // Tab can move editing to a strip that is scrolled out of view;
-            // bring it in by the smallest amount (no move when already visible).
-            .onChange(of: editingTrim) { _, strip in
-                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
-            }
-            }
             }
 
             if let error = errorMessage {
@@ -765,44 +730,7 @@ struct AudioInputControlsView: View {
         // Not greyed out for a short load: see `PageLoading`.
         .refusesInputWhileLoading(!canEditHardware)
         .navigationTitle("Input")
-        .onAppear {
-            scrollRestorationPending = true
-            restoreSessionScrollPosition()
-        }
-        .onDisappear {
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
-        }
-        .onChange(of: appState.selectedArea) { _, area in
-            guard area != .input else { return }
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
-        }))
-    }
-
-    /// Channel content is populated asynchronously after the view is created.
-    /// Reapply the in-memory session offset after that content exists so SwiftUI
-    /// does not clamp a valid saved position back to zero during tab switches.
-    /// Publish the saved session offset to the native observer. The observer is
-    /// the only restoration writer. SwiftUI's delayed `ScrollPosition.scrollTo`
-    /// retries used to write zero first and then the saved value as the document
-    /// width settled, which produced the small visible slide when returning to a
-    /// tab. The native observer applies the offset without an animated SwiftUI
-    /// transaction and retries only against the clip view while layout settles.
-    private func restoreSessionScrollPosition() {
-        scrollRestorationGeneration += 1
-        guard rememberControlTabScrollPositions else {
-            scrollRestorationTarget = nil
-            scrollRestorationPending = false
-            scrollObservationEnabled = true
-            return
-        }
-        scrollRestorationTarget = appState.controlTabScrollOffset(for: .input) > 0
-            ? appState.controlTabScrollOffset(for: .input) : nil
-        scrollRestorationPending = false
-        scrollObservationEnabled = true
+        ))
     }
 
     private func initializeChannels() {

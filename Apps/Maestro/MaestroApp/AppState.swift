@@ -653,6 +653,14 @@ final class AppState: @unchecked Sendable {
         if controlOnlyStartupPickerVisible { return controlOnlyWaiting?.selected ?? 0 }
         return controlOnlyUnits.first(where: { $0.isCurrent })?.registryID ?? 0
     }
+    /// The device name in Device Settings: with two units, the one shown, by
+    /// the name its switch and the Input and Output pages use.
+    var controlOnlyDeviceName: String {
+        guard controlOnlyUnits.count >= 2,
+              let index = controlOnlyUnits.firstIndex(where: { $0.registryID == controlOnlyPickerSelection })
+        else { return "Symphony I/O" }
+        return "Symphony \(index + 1)"
+    }
     @ObservationIgnored private var controlOnlyPresenceCheck: Task<Void, Never>?
     /// One probe connection reused until it binds to a unit, so a unit that
     /// has not answered yet does not cost a new helper connection per poll.

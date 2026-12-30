@@ -141,7 +141,9 @@ struct ControlOnlyPage {
     }
 
     var infoText: String {
-        infoRows.map { "\($0.label): \($0.value)" }.joined(separator: "\n")
+        // Copied text says which of two units it describes.
+        let name = state.controlOnlyUnits.count >= 2 ? ["Device Name: \(state.controlOnlyDeviceName)"] : []
+        return (name + infoRows.map { "\($0.label): \($0.value)" }).joined(separator: "\n")
     }
 
     var monitorRows: [ControlOnlySetting] {
@@ -215,6 +217,7 @@ struct ControlOnlyRack: View {
     let page: ControlOnlyPage
     let area: NavigationArea
     @State private var showTrims = false
+    @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
     /// Measured height of an analog strip, so the digital meters match it as on the normal pages.
     @State private var analogStripHeight: CGFloat = 0
     @State private var confirmReset = false
@@ -240,23 +243,32 @@ struct ControlOnlyRack: View {
                     }
                 }
             }
-            GeometryReader { viewport in
+            ViewportReader {
                 ScrollViewReader { proxy in
-                    ScrollView(.horizontal) {   // horizontal only, as Input/Output
+                    ControlTabScrollObserver(
+                        appState: page.state,
+                        area: area,
+                        axes: .horizontal,
+                        restoreToken: ControlTabScrollRestoreToken(cardLayout: page.state.cardLayoutToken),
+                        defaultScrollAnchor: .topLeading,
+                        defaultScrollAnchorRole: .alignment
+                    ) {
                         // As Input/Output: strips and dividers are as tall as the
                         // strips' content; the rack fills the page so the scroll
                         // bar sits flush at the bottom.
                         ControlOnlyColumns(page: page, area: area, strips: strips, showTrims: showTrims,
-                                           analogStripHeight: analogStripHeight, editing: $editing, focus: $focus)
+                                           analogStripHeight: analogStripHeight,
+                                           openingOffset: rememberControlTabScrollPositions
+                                               ? page.state.controlTabScrollOffset(for: area) : 0,
+                                           editing: $editing, focus: $focus)
                             .fixedSize(horizontal: false, vertical: true)
                             .channelRack()
                             .frame(maxHeight: .infinity, alignment: .top)
-                            .frame(minHeight: StripRackSizing.height(in: viewport.size.height), alignment: .top)
+                            .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
                             .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 8)
                     }
-                    .defaultScrollAnchor(.topLeading, for: .alignment)
                     .onChange(of: editing) { _, id in if let id { proxy.scrollTo(TrimStripID(strip: id, unit: page.slot)) } }
                 }
             }
@@ -278,8 +290,22 @@ struct ControlOnlyColumns: View {
     let strips: [ControlOnlyStrip]
     let showTrims: Bool
     let analogStripHeight: CGFloat
+    let openingOffset: CGFloat
     @Binding var editing: Int?
     let focus: FocusState<Int?>.Binding
+
+    init(page: ControlOnlyPage, area: NavigationArea, strips: [ControlOnlyStrip], showTrims: Bool,
+         analogStripHeight: CGFloat, openingOffset: CGFloat = 0, editing: Binding<Int?>,
+         focus: FocusState<Int?>.Binding) {
+        self.page = page
+        self.area = area
+        self.strips = strips
+        self.showTrims = showTrims
+        self.analogStripHeight = analogStripHeight
+        self.openingOffset = openingOffset
+        self._editing = editing
+        self.focus = focus
+    }
 
     var body: some View {
         let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
@@ -287,6 +313,7 @@ struct ControlOnlyColumns: View {
             && (page.unit.supportsMonitor || page.monitorRows.contains { $0.edit != nil })
         return HStack(alignment: .top, spacing: 0) {
             AnalogChannelStrips(indices: strips, sectionFollows: monitorShown || !coax.isEmpty,
+                                openingOffset: openingOffset,
                                 before: { _ in EmptyView() }) { strip in
                 let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: focus) { current, forward in
                     LevelEntry.neighbour(of: current, in: strips.map(\.id), forward: forward) { index in

@@ -795,7 +795,7 @@ struct DeviceSettingsView: View {
     @ViewBuilder private var connectionSection: some View {
         Section("Connection") {
             if appState.isControlOnlyUnit {
-                LabeledContent("Device Name", value: "Symphony I/O")
+                LabeledContent("Device Name", value: appState.controlOnlyDeviceName)
                 LabeledContent("Connection", value: ConnectionLabel.text(isThunderbolt: false, pciIdentifier: nil) + " (control only)")
                 if appState.connectionMode == .hardware { rescanButton }
             } else if appState.connectionMode == .hardware {

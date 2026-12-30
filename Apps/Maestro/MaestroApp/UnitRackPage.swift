@@ -133,17 +133,11 @@ struct UnitRackPage: View {
     @State private var reset: RackReset?
     @State private var errors: [DeviceUnit: String] = [:]
     @State private var loads = SerialLoads()
-    @State private var scrollPosition: ScrollPosition
-    @State private var scrollObservationEnabled = false
-    @State private var scrollRestorationTarget: CGFloat?
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
     init(appState: AppState, input: Bool) {
         self.appState = appState
         self.input = input
-        let offset = ControlTabScrollPreferences.remembers
-            ? appState.controlTabScrollOffset(for: input ? .input : .output) : 0
-        _scrollPosition = State(initialValue: ScrollPosition(x: offset))
     }
 
     private var area: NavigationArea { input ? .input : .output }
@@ -176,12 +170,6 @@ struct UnitRackPage: View {
             }
         }
         .navigationTitle(area.rawValue)
-        .onAppear { restoreSessionScrollPosition() }
-        .onDisappear { scrollObservationEnabled = false }
-        .onChange(of: appState.selectedArea) { _, selected in
-            if selected != area { scrollObservationEnabled = false }
-        }
-        .onChange(of: appState.cardLayoutToken) { _, _ in restoreSessionScrollPosition() }
     }
 
     // MARK: Buttons above the strips
@@ -257,7 +245,13 @@ struct UnitRackPage: View {
         let rack = isStacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
-        return ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
+        return ControlTabScrollObserver(
+            appState: appState,
+            area: area,
+            axes: isStacked ? [.horizontal, .vertical] : .horizontal,
+            restoreToken: ControlTabScrollRestoreToken(cardLayout: appState.cardLayoutToken),
+            defaultScrollAnchor: .topLeading
+        ) {
             rack {
                 if appState.controlOnlyPair != nil {
                     let ids = appState.foldableUnits(input: input).map(\.id)
@@ -278,16 +272,6 @@ struct UnitRackPage: View {
                 .padding(.vertical, 8)
                 // Kept while every unit is folded and there is none to measure.
                 .onPreferenceChange(AnalogStripHeightKey.self) { if $0 > 0 { stripHeight = $0 } }
-                .background { scrollObserver }
-        }
-        .defaultScrollAnchor(.topLeading)
-        .scrollPosition($scrollPosition)
-        .onChange(of: rememberControlTabScrollPositions) { _, enabled in
-            if !enabled {
-                scrollRestorationTarget = nil
-                scrollPosition.scrollTo(x: 0)
-                appState.setControlTabScrollOffset(0, for: area)
-            }
         }
     }
 
@@ -365,30 +349,4 @@ struct UnitRackPage: View {
         return panel * 2 + CGFloat(strips) * StripBuildOrder.stripWidth
     }
 
-    // MARK: Scroll position (as the single-unit pages: the native observer is the only writer)
-
-    private var scrollObserver: some View {
-        ControlTabScrollObserver(
-            tab: area.rawValue,
-            restorationOffset: appState.controlTabScrollOffset(for: area)
-        ) { offset in
-            guard rememberControlTabScrollPositions, scrollObservationEnabled else { return }
-            if offset == 0 && !scrollPosition.isPositionedByUser { return }
-            if scrollPosition.isPositionedByUser { scrollRestorationTarget = nil }
-            if let target = scrollRestorationTarget {
-                if offset == 0 || abs(offset - target) <= 1 { return }
-                scrollRestorationTarget = nil
-            }
-            appState.setControlTabScrollOffset(offset, for: area)
-        } onDetachOffset: { offset in
-            guard rememberControlTabScrollPositions else { return }
-            appState.setControlTabScrollOffset(offset, for: area)
-        }
-    }
-
-    private func restoreSessionScrollPosition() {
-        let offset = appState.controlTabScrollOffset(for: area)
-        scrollRestorationTarget = rememberControlTabScrollPositions && offset > 0 ? offset : nil
-        scrollObservationEnabled = true
-    }
 }

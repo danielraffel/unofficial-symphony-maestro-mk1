@@ -49,19 +49,10 @@ struct MixerView: View {
     @State private var editor: MixerEditorState
     @State private var errorMessage: String?
     @State private var showMixerResetAlert = false
-    /// SwiftUI reports the newly-created scroll view's initial zero offset
-    /// before the saved session offset is restored. Ignore that one callback
-    /// so it cannot overwrite the session position.
-    @State private var scrollRestorationPending = true
-    @State private var scrollObservationEnabled = false
-    @State private var scrollRestorationTarget: CGFloat?
-    @State private var scrollRestorationGeneration = 0
     /// AppKit's field editor does not resign when a SwiftUI sibling is clicked.
     /// Keep a view-scoped monitor so mixer labels behave like native controls.
     @State private var outsideClickMonitor: Any?
     @State private var keyboardMonitor: Any?
-    @State private var scrollPosition: ScrollPosition
-    @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
     /// The fader level readout being typed into, if any — one at a time.
     @State private var editingReadout: MixerLevelReadout?
     /// Keyboard focus among the fader level readouts; Tab moves it along the strips.
@@ -94,9 +85,6 @@ struct MixerView: View {
         _selectedMixer = State(initialValue: mixer)
         if appState.unitBKnownAbsent { appState.resetSoftwareReturnSourcesBeyondOneUnit() }
         _editor = State(initialValue: MixerEditorState(appState: appState, selectedMixer: mixer))
-        let offset = ControlTabScrollPreferences.remembers
-            ? appState.controlTabScrollOffset(for: .mixer) : 0
-        _scrollPosition = State(initialValue: ScrollPosition(x: offset))
     }
 
     // MARK: - Channel Selection & Batch Operations
@@ -318,7 +306,12 @@ struct MixerView: View {
             ViewportReader {
             ScrollViewReader { scrollProxy in
             ZStack(alignment: .topLeading) {
-            ScrollView(.horizontal) {
+            ControlTabScrollObserver(
+                appState: appState,
+                area: .mixer,
+                axes: .horizontal,
+                restoreToken: ControlTabScrollRestoreToken(cardLayout: appState.cardLayoutToken)
+            ) {
                 HStack(alignment: .top, spacing: 0) {
                     // Input channel strips (filtered by visibility)
                     ForEach(Array(0..<min(editor.channels.count, channelCount)), id: \.self) { i in
@@ -462,38 +455,8 @@ struct MixerView: View {
                     selectedChannels.removeAll()
                     lastSelectedChannel = nil
                 })
-                .background {
-                    ControlTabScrollObserver(
-                        tab: "Mixer",
-                        restorationOffset: appState.controlTabScrollOffset(for: .mixer)
-                    ) { offset in
-                        guard rememberControlTabScrollPositions, scrollObservationEnabled else { return }
-                        if offset == 0 && !scrollPosition.isPositionedByUser { return }
-                        if scrollPosition.isPositionedByUser, scrollRestorationTarget != nil {
-                            scrollRestorationTarget = nil
-                            scrollRestorationGeneration += 1
-                            scrollRestorationPending = false
-                        }
-                        if let target = scrollRestorationTarget {
-                            if offset == 0 || abs(offset - target) <= 1 { return }
-                            scrollRestorationTarget = nil
-                        }
-                        appState.setControlTabScrollOffset(offset, for: .mixer)
-                    } onDetachOffset: { offset in
-                        guard rememberControlTabScrollPositions else { return }
-                        appState.setControlTabScrollOffset(offset, for: .mixer)
-                    }
-                }
             }
-            .scrollPosition($scrollPosition)
             .onPreferenceChange(MixerStripFramePreferenceKey.self) { mixerStripFrames = $0 }
-            .onChange(of: rememberControlTabScrollPositions) { _, enabled in
-                if !enabled {
-                    scrollRestorationTarget = nil
-                    scrollPosition.scrollTo(x: 0)
-                    appState.setControlTabScrollOffset(0, for: .mixer)
-                }
-            }
             }
             // Tab can move editing to a strip that is scrolled out of view;
             // bring it in by the smallest amount (no move when already visible).
@@ -569,22 +532,9 @@ struct MixerView: View {
         // On the page, not on the menu's toggle: an observer inside a
         // menu may not run.
         .onChange(of: preMuteMetering) { _, _ in appState.refreshSoftwareReturnMeterGains() }
-        .onAppear {
-            scrollRestorationPending = true
-            restoreSessionScrollPosition()
-        }
         .onDisappear {
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
             removeOutsideClickMonitor()
             removeKeyboardMonitor()
-        }
-        .onChange(of: appState.selectedArea) { _, area in
-            guard area != .mixer else { return }
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
         }
         .alert("Reset Mixer Defaults?", isPresented: $showMixerResetAlert) {
             Button("Cancel", role: .cancel) { }
@@ -603,7 +553,6 @@ struct MixerView: View {
             // waits for this task. No partial strip layout is exposed meanwhile.
             ensureNamesAndVisibility()
             await syncMixerToHardware(recalling: true)
-            restoreSessionScrollPosition()
         }
         .onAppear { appState.startMeterPolling() }
         .onExitCommand { selectedChannels.removeAll() }
@@ -611,10 +560,8 @@ struct MixerView: View {
         // Reconcile saved state when that happens; @State initializers only seed
         // the first lifetime of this view.
         .onChange(of: appState.cardLayoutToken) { _, _ in
-            scrollRestorationPending = true
             initializeChannels()
             ensureNamesAndVisibility()
-            restoreSessionScrollPosition()
             Task { await syncMixerToHardware(recalling: true) }
         }
 
@@ -632,27 +579,6 @@ struct MixerView: View {
             }
             print("[Maestro] MixerView: Reloaded mixer state after recovery")
         }
-    }
-
-    /// Reapply the session offset after a tab recreation or card-layout update.
-    /// Publish the saved session offset to the native observer. The observer is
-    /// the only restoration writer. SwiftUI's delayed `ScrollPosition.scrollTo`
-    /// retries used to write zero first and then the saved value as the document
-    /// width settled, which produced the small visible slide when returning to a
-    /// tab. The native observer applies the offset without an animated SwiftUI
-    /// transaction and retries only against the clip view while layout settles.
-    private func restoreSessionScrollPosition() {
-        scrollRestorationGeneration += 1
-        guard rememberControlTabScrollPositions else {
-            scrollRestorationTarget = nil
-            scrollRestorationPending = false
-            scrollObservationEnabled = true
-            return
-        }
-        scrollRestorationTarget = appState.controlTabScrollOffset(for: .mixer) > 0
-            ? appState.controlTabScrollOffset(for: .mixer) : nil
-        scrollRestorationPending = false
-        scrollObservationEnabled = true
     }
 
     private func installOutsideClickMonitor() {
