@@ -4,7 +4,7 @@
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
-See and control two Symphony I/Os together in Pro Tools HD mode, a fix for a Symphony that stopped answering in that mode, and faster Mixer meters with the Symphony 64 PCIe card. This update replaces the ThunderBridge and PCIe driver (build 177). Afterwards, unplug the ThunderBridge and plug it in again, or restart the Mac. USB-only setups need nothing.
+See and control two Symphony I/Os together in Pro Tools HD mode, a fix for a Symphony that stopped answering in that mode, and faster Mixer meters with the Symphony 64 PCIe card. This update replaces the ThunderBridge and PCIe driver (build 177). Afterwards, with a ThunderBridge, unplug it and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
 
 ### What's changed
 

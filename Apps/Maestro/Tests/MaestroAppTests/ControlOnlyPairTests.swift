@@ -1959,14 +1959,18 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         defer { window.close() }
         try await waitForView(window) { s.showsUnitRack(input: false) }
         #expect(picker(window.contentView) == nil && drawn.entries.isEmpty)
+        // Only Symphony 2 unfolded, so that the headphone menu drawn is its own.
+        s.converterDisplay.showOnly(ids[1], page: ids)
         bus.ready = [true, true]
         await s.pollControlOnlyPresence()
         await bus.settle(s)
-        try await waitForView(window) { drawn.entries.count == 16 }
+        try await waitForView(window) { drawn.entries.count == 8 }
         let a = try page(s, 0), b = try page(s, 1)
         s.selectControlOnlyUnit(s.controlOnlyUnits[1])
         let reset = try drawn.action("Reset Trims", choice: "Symphony 2")
         let old = try drawn.action("Headphone 1 Routing")
+        s.converterDisplay.setAll(ids, folded: false)
+        try await waitForView(window) { drawn.entries.count == 16 }
         let before = bus.units.map(\.writes)
         bus.listed = [0]
         await s.pollControlOnlyPresence()
