@@ -28,6 +28,7 @@ extension AppState {
 // MARK: - Status Bar
 
 struct StatusBarClock {
+    static let hdSource = "Pro Tools"
     let rate: Double?
     let source: String?
     let locked: Bool?
@@ -38,7 +39,7 @@ struct StatusBarClock {
         link = state.transportType == .thunderbolt ? state.thunderboltPortLink : .other
         if let unit = state.controlOnly, state.isControlOnlyUnit {
             rate = state.controlOnlyMeasuredRate.map(Double.init)
-            source = state.controlOnlyPending == nil && unit.identifier.mode == .proToolsHD ? "Pro Tools" : nil
+            source = state.controlOnlyPending == nil && unit.identifier.mode == .proToolsHD ? Self.hdSource : nil
             locked = state.controlOnlyClock?.locked
         } else if state.controlOnlyPair != nil {
             rate = nil

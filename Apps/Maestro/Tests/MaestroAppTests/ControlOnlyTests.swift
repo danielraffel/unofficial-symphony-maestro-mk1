@@ -37,6 +37,11 @@ private func insertWrites(_ masks: [UInt8], channel: UInt16 = 0, enabled: UInt8)
 /// Models the reported settings of an 8x8 optical module plus a Mic Pre.
 final class ControlFixture: XPCTransport, @unchecked Sendable {
     var token: UInt64 = 123, version: UInt64 = 8
+    var fpgaFeature = true
+    var fpga: [UInt16: [UInt8]] = [1: [0x73, 0, 0], 2: [0x33, 0, 0], 3: [0x32, 0, 0]]
+    var versionGets: [Transfer] {
+        events.compactMap { if case .get(let t) = $0, t.op == 0xa0 { t } else { nil } }
+    }
     let defaults = ScratchUserDefaults(suiteName: "control-only-\(UUID().uuidString)")!
     var identity: UInt64? = 0x1234
     var listed: [ControlOnlyUnitInfo] = []
@@ -104,7 +109,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
             controlOnlyMainOutputFormat: supportsFormat, controlOnlyMainOutputClears: supportsClears,
             controlOnlyMonitor: supportsMonitor, controlOnlyMeters: supportsMeters,
             controlOnlyRefusedRequests: refusalCount, token: token, firmware: "4.5.6", refusals: refusalCount == 0 ? [:] : ["setProperty 0x53": refusalCount],
-            controlOnlyUnits: listed, controlOnlyCurrentRegistryID: listed.first(where: { $0.isCurrent })?.registryID)
+            controlOnlyUnits: listed, controlOnlyCurrentRegistryID: listed.first(where: { $0.isCurrent })?.registryID, controlOnlyFPGAVersions: fpgaFeature)
     }
 
     func readHeadphoneAssignmentForEdit() async throws -> XPCPropertyReply {
@@ -134,6 +139,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         switch (op, value, index) {
         case (0x20, _, _) where value & 0xff != currentType(value, index) && typeTrims[Self.typeTrimKey(value, index)] != nil:
             bytes = [0, typeTrims[Self.typeTrimKey(value, index)]!]
+        case (0xa0, 0, 1...3): bytes = fpga[index] ?? []
         case (0xa1, 0, 0...1): bytes = [cards[Int(index)]]
         case (0x51, 0, 0): bytes = clockBytes
         case (0x28, 0, 1): bytes = (updatesRate ?? Array(clockBytes.suffix(4))) + [externalLock, clockSource, 0, 0, 0, 20, 0, 0]
@@ -160,8 +166,9 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         case (0x21, 0x8000, 2..<8), (0x21, 0, 0..<8): bytes = [3]
         case (0x20, _, _): bytes = [0, 0] // a level's stored trim, never set
         case (0x22, 0, 0..<8): bytes = [2]
-        case (0x34, 0, 0): bytes = [1]
-        case (0x35, 0, 0), (0x36, 0, 0): bytes = [2]
+        case (0x34, 0, 0...1): bytes = [1]
+        case (0x35, 0, 0...1), (0x36, 0, 0...1): bytes = [2]
+        case (0x60, _, 8..<16), (0x21, _, 8..<16), (0x22, _, 8..<16): bytes = [1]
         case (0xc3, 0, 0), (0xc4, 0, 1): bytes = [gain]
         case (0xc5, 0, 0...1): bytes = [phase]
         case (0xca, 0, 0...1): bytes = [hpf]
@@ -266,7 +273,8 @@ struct ControlOnlyTests {
                 defer { xpc_connection_send_message(sender, reply) }
                 let command = String(cString: name)
                 if command == "helperVersion" {
-                    xpc_dictionary_set_uint64(reply, "helperVersion", fixture.listed.isEmpty ? 13 : 16)
+                    xpc_dictionary_set_uint64(reply, "helperVersion", fixture.version >= 17 ? fixture.version : (fixture.listed.isEmpty ? 13 : 16))
+                    if fixture.fpgaFeature { xpc_dictionary_set_bool(reply, "controlOnlyFPGAVersions", true) }
                     if !fixture.listed.isEmpty {
                         let units = xpc_array_create(nil, 0)
                         for item in fixture.listed {
@@ -628,6 +636,94 @@ struct ControlOnlyTests {
         await state.refreshControlOnlySettings(unit)
         #expect(state.controlOnlyMeasuredRate == 96000)
         #expect(!fixture.events.contains(.get(Transfer(0x51, [5]))) && !fixture.readOps.contains(0x51))
+    }
+
+    @Test func versionsFollowSettingsOncePerAttachment() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 18
+        fixture.identity = 0xFE00000000ABCD12
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        let expected = [Transfer(0xa0, 0, 1, [3]), Transfer(0xa0, 0, 2, [3])]
+        #expect(fixture.versionGets == expected)
+        #expect(Array(fixture.events.suffix(6)) == initialHeadphoneRoutes.map(ControlEvent.set) + expected.map(ControlEvent.get))
+        #expect(page.clockSource == "Pro Tools")
+        #expect(page.infoText == """
+        Audio Interface Mode: Pro Tools HD
+        Hardware ID: ABCD12
+        Firmware: 4.5.6
+        FPGA Version: v73
+        IOBoard 1: 8x8 OPT (detected), Version: v33
+        IOBoard 2: 8MicPre (detected)
+        """)
+        let fields = try #require(URLComponents(url: state.reportBugURL, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(fields.first { $0.name == "hardware" }?.value == "Symphony I/O: slot 1 8x8 OPT, slot 2 8MicPre")
+        #expect(fields.first { $0.name == "doing" }?.value == "Sample rate 96 kHz. DAW: ")
+        #expect(!state.reportBugURL.absoluteString.lowercased().contains("abcd12"))
+        #expect(!state.controlOnlyDiagnostics!.lowercased().contains("abcd12"))
+        fixture.clockSource = 0
+        state.usbMeterWindowVisible = { true }
+        for area in [NavigationArea.deviceSettings, .input, .deviceSettings] {
+            state.selectedArea = area
+            fixture.clock += 11
+            await state.pollControlOnlyPresence()
+            #expect(ControlOnlyPage(state)?.infoText == page.infoText)
+        }
+        #expect(page.clockSource == nil)
+        await state.reconnectHardware()
+        #expect(fixture.versionGets == expected)
+        fixture.token += 1
+        fixture.pid = 8
+        fixture.cards = [3, 3]
+        fixture.fpga[1] = [0x74, 0, 0]
+        await state.pollControlOnlyPresence()
+        let standalone = try #require(ControlOnlyPage(state))
+        #expect(standalone.clockSource == nil && standalone.settings[.loopSync] == nil)
+        #expect(standalone.infoText.contains("FPGA Version: v74"))
+        #expect(standalone.infoText.contains("IOBoard 2: 8x8 OPT (detected), Version: v32"))
+        #expect(fixture.versionGets == expected + expected + [Transfer(0xa0, 0, 3, [3])])
+        #expect(fixture.legacy.isEmpty)
+    }
+
+    @Test func helperMustAdvertiseVersionReads() async throws {
+        for (version, feature) in [(17, true), (18, false), (18, true)] {
+            let fixture = ControlFixture()
+            fixture.version = UInt64(version)
+            fixture.fpgaFeature = feature
+            let (listener, transport) = monitorPeer(fixture)
+            defer { xpc_connection_cancel(listener) }
+            let state = await launch(fixture, transport: transport)
+            let page = try #require(ControlOnlyPage(state))
+            let enabled = version == 18 && feature
+            #expect(fixture.versionGets.count == (enabled ? 2 : 0))
+            #expect(page.infoText.contains("FPGA Version") == enabled)
+            #expect(!page.infoText.contains("Unknown"))
+        }
+    }
+
+    @Test func failedVersionsNeverRetryOrBlockOtherRows() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 18
+        fixture.slotFailures = 1
+        fixture.fpga[1] = [0x73] // short
+        fixture.identity = nil
+        let state = await launch(fixture)
+        let page = try #require(ControlOnlyPage(state))
+        #expect(fixture.versionGets.isEmpty && state.controlOnlyRetryDelay > 0)
+        #expect(!page.infoText.contains("IOBoard 1"))
+        await state.refreshControlOnlySettings(page.unit)
+        #expect(!page.infoText.contains("Hardware ID") && !page.infoText.contains("FPGA Version"))
+        #expect(page.infoText.contains("Version: v33"))
+        #expect(state.controlOnlyRetryAt == .infinity && state.controlOnlyRetryDelay == 0)
+        await state.refreshControlOnlySettings(page.unit)
+        #expect(fixture.versionGets.count == 2)
+        fixture.token += 1
+        fixture.failRead = 0xa0
+        await state.pollControlOnlyPresence()
+        let replacement = try #require(ControlOnlyPage(state))
+        #expect(!replacement.infoText.contains("Version") && !replacement.infoText.contains("Unknown"))
+        #expect(replacement.infoText.contains("Firmware: 4.5.6") && replacement.infoText.contains("IOBoard 1"))
+        #expect(fixture.versionGets.count == 4 && state.controlOnlyRetryAt == .infinity)
     }
 
     @Test func deviceSettingsHidesHeadingsWithNoRows() async throws {
@@ -2345,8 +2441,8 @@ struct ControlOnlyTests {
         #expect(fixture.writes.last == Transfer(0x53, 0, 0, [1]))
         #expect(state.controlOnlyRows.first { $0.id == row.id }?.displayed == "On")
         await state.pollControlOnlyPresence()
-        for field in ["Pro Tools HD", "0x0F", "4.5.6", "1234", "96000 Hz", "Input 1 gain: 37 dB",
-                      "Hardware ID: 1234", "setProperty 0x53: 1"] {
+        #expect(!state.diagnosticsText.contains("Hardware ID: 1234"))
+        for field in ["Pro Tools HD", "0x0F", "4.5.6", "96000 Hz", "Input 1 gain: 37 dB", "setProperty 0x53: 1"] {
             #expect(state.diagnosticsText.contains(field), "\(field)")
         }
         #expect(!state.diagnosticsText.contains("Units:"))
@@ -3351,12 +3447,11 @@ extension StandardDefaultsSuites.ControlOnlyTests {
         fixture.cards = [0, 0]
         fixture.listed = [ControlOnlyUnitInfo(registryID: 1, locationID: 10, productID: 15, mode: .proToolsHD, isCurrent: true)]
         let state = await launch(fixture)
-        // Captured with this fixture on origin/dev, less the 0x51 line: it is no longer sent.
+        // Single-unit diagnostics omit the hardware ID, as pair diagnostics do.
         let summary = """
         Mode: Pro Tools HD
         USB product ID: 0x0F
         Firmware: 4.5.6
-        Hardware ID: 1234
         Cards: None / None
         """
         let diagnostics = """

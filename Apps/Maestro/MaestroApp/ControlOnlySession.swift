@@ -68,7 +68,11 @@ final class ControlOnlySession {
     @ObservationIgnored var panelPollAt: TimeInterval = .infinity
 
     // Kept across reconnect/wake when the helper reports the same attachment.
-    @ObservationIgnored var attachmentToken: UInt64 = 0
+    @ObservationIgnored var attachmentToken: UInt64 = 0 {
+        didSet { if attachmentToken != oldValue { fpgaVersions = nil } }
+    }
+    // nil until attempted. An empty result also survives Rescan and wake.
+    var fpgaVersions: SymphonyVersions?
     @ObservationIgnored var connectBanks: [UInt8]?
     @ObservationIgnored var latestBanks: [UInt8]?
     // A successful edit can precede the helper's first successful hardware ID read.

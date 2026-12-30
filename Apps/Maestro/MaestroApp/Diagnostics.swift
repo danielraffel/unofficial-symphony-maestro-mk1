@@ -51,19 +51,42 @@ extension AppState {
         var version = info.versionLine
         if let channel = info.updateChannel { version += channel == .beta ? ", Beta" : ", Stable" }
         if let dext = info.installedDextVersion { version += ", ThunderBridge driver \(dext)" }
-        let rate = connectionMode == .hardware ? channelNaming.sampleRate : nil
+        let rate: String?
+        if isControlOnlyUnit {
+            rate = controlReportLines { session in
+                session.clock?.measuredRate.map { "Sample rate " + BugReportLink.rateText(Double($0)) }
+            }
+        } else {
+            rate = connectionMode == .hardware ? channelNaming.sampleRate.map { "Sample rate " + BugReportLink.rateText($0) } : nil
+        }
         return BugReportLink.url(
             version: version,
             macAndOS: BugReportLink.macAndOS(model: BugReportLink.modelIdentifier, osVersion: info.osVersion),
             connection: connectionMode == .hardware ? connectionShortName : nil,
             hardware: bugReportHardware,
-            doing: rate.map { "Sample rate \(BugReportLink.rateText($0)). DAW: " })
+            doing: rate.map { "\($0). DAW: " })
+    }
+
+    private func controlReportLines(_ describe: (ControlOnlySession) -> String?) -> String? {
+        guard connectionMode == .hardware, controlOnlyPending == nil else { return nil }
+        let lines = [controlOnlySession, secondControlOnlySession].compactMap { session -> String? in
+            guard let session, session.connection(in: self) != nil, let text = describe(session) else { return nil }
+            return controlPrefix(session) + text
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     /// The I/O modules of each Symphony I/O, a second unit and any converters,
     /// as detected, for the bug form's Hardware field.
     var bugReportHardware: String? {
         guard connectionMode == .hardware else { return nil }
+        if isControlOnlyUnit {
+            return controlReportLines { session in
+                let (first, second) = session.cards
+                guard first != nil || second != nil else { return nil }
+                return "Symphony I/O: slot 1 \(first?.productName ?? "not read"), slot 2 \(second?.productName ?? "not read")"
+            }
+        }
         // Converter rows carry each unit's firmware; no serial numbers,
         // hardware IDs or paths go into the form.
         let ports = converterSystem?.ports.map { $0.map(\.rowValue) } ?? []

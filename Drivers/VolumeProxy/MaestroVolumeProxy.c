@@ -279,8 +279,9 @@ static const char kBundleID[]  = "com.danielraffel.Maestro.volumeproxy";
    14: signed HD clients can read the clock source in parameter updates.
    16: signed clients can list and choose a control-only unit.
    17: signed peers can request two independently addressed units.
+   18: signed control-only clients can read FPGA versions.
    A helper from before the version command does not answer it at all. */
-#define MAESTRO_HELPER_VERSION 17u
+#define MAESTRO_HELPER_VERSION 18u
 
 /* The "getProperty" status for "no unit is open" (XPCDeviceConnection
    helperStatusUnitNotOpen). Any other failure is -1. */
@@ -379,6 +380,7 @@ typedef struct {
     uint64_t identity, token;
     char firmware[16];
     uint8_t cards[2]; /* verified slot reads for this enumeration */
+    struct { bool attempted, valid; uint8_t bytes[3]; } fpga[3];
     uint64_t openedNs, retryAt, metadataRetryAt;
     unsigned retrySeconds;
     /* Discovery log state for one control-only enumeration (registry entry). */
@@ -3664,6 +3666,7 @@ static void publish_control_token(ControlOnlySession *session)
 {
     if (control_retiring(session)) return;
     const ControlOnlySession *other = session == &gControl ? &gSecond : &gControl;
+    memset(session->fpga, 0, sizeof session->fpga);
     do { arc4random_buf(&session->token, sizeof session->token); }
     while (!session->token || (pair_active() && session->token == other->token));
 }
@@ -6111,7 +6114,12 @@ static bool control_command_allowed(const ControlOnlySession *session, uint8_t o
     case 0xc4: return preamp && index < 4 && byte <= 65;
     case 0xc5: case 0xc6: case 0xca: return preamp && byte <= 1;
     case 0xc7: return preamp && byte <= 8;
-    case 0x51: case 0xa0: case 0xc0: case 0xde: return read && global;
+    case 0xa0:
+        if (!read || value || index > 3) return false;
+        if (index <= 1) return true; // overall firmware and main FPGA
+        card = session->cards[index - 2];
+        return card >= 2 && card < sizeof inputs;
+    case 0x51: case 0xc0: case 0xde: return read && global;
     case 0x60: return read && analog;
     case 0xa1: return read && board;
     default: return false;
@@ -6152,6 +6160,7 @@ static void control_status_reply(xpc_object_t reply, const ControlOnlyUnit *list
         session->pid == listed[0].productID && session->token && !session->retiring) {
         pid = session->pid;
     }
+    xpc_dictionary_set_bool(reply, "controlOnlyFPGAVersions", true);
     xpc_dictionary_set_bool(reply, "controlOnlyPairSupported", true);
     xpc_dictionary_set_bool(reply, "controlOnlyPairActive",
                             listed && !audio && gPairConfirmed && matches_pair(listed, listedCount));
@@ -6322,6 +6331,25 @@ static void handle_control_request(ControlOnlySession *session, xpc_connection_t
                 bool wasHP = session->lastReplyWasHP;
                 ok = control_transfer(session, true, op, value, index, bytes, length, ControlRequestMS) &&
                      (bytes[0] != previous || wasHP) && bytes[0] != previousWrite;
+            } else if (read && op == 0xa0 && index) {
+                // One GET per FPGA per token, even across app restarts. Prime
+                // with the existing identity probe, never another version:
+                // firmware and multiple FPGAs may return identical bytes.
+                // Compare all three bytes and fail closed on an ambiguous echo.
+                // The component is wIndex, as the original sent it over USB
+                // (SimpleControlProtocolUSB.cpp:56-57, SymphonyIOControl.cpp:1120-1142).
+                unsigned slot = index - 1;
+                if (!session->fpga[slot].attempted) {
+                    uint8_t uid[8];
+                    session->fpga[slot].attempted = true;
+                    session->fpga[slot].valid =
+                        control_transfer(session, true, 0xc0, 0, 0, uid, sizeof uid, ControlRequestMS) &&
+                        control_transfer(session, true, op, 0, index, bytes, length, ControlRequestMS) &&
+                        memcmp(bytes, uid, length) != 0;
+                    if (session->fpga[slot].valid) memcpy(session->fpga[slot].bytes, bytes, length);
+                }
+                ok = session->fpga[slot].valid;
+                if (ok) memcpy(bytes, session->fpga[slot].bytes, length);
             } else if (read && op == 0x28) {
                 // This register clears panel events on read. Prime EP0 with the
                 // firmware version so an echo cannot pass as a clock update.

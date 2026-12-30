@@ -392,6 +392,11 @@ struct DeviceSettingsView: View {
         }
     }
 
+    private static let bankHelp = "Choose which inputs or outputs this front-panel meter bank shows."
+    private static let peakHelp = "How long peak indications are held, on Maestro's meters and the Symphony's front panel."
+    private static let overHelp = "How long over indications are held, on Maestro's meters and the Symphony's front panel."
+    private static let opticalHelp = "Choose whether this card's optical ports use ADAT/SMUX or S/PDIF format."
+
     @ViewBuilder private func controlPicker(_ page: ControlOnlyPage, _ key: ControlOnlyKey, _ title: String) -> some View {
         if let row = page.settings[key] {
             settingsPicker(title, selection: Binding(get: { row.value }, set: { page.edit(row, to: $0) }),
@@ -410,7 +415,7 @@ struct DeviceSettingsView: View {
     /// has not answered yet, or has stopped answering, has no settings to show.
     static func showsClock(_ page: ControlOnlyPage?) -> Bool {
         guard let page else { return true }
-        return page.session.clock?.measuredRate != nil || page.settings[.loopSync] != nil
+        return page.session.clock?.measuredRate != nil || page.clockSource != nil || page.settings[.loopSync] != nil
     }
 
     static func showsFrontPanel(_ page: ControlOnlyPage?) -> Bool {
@@ -545,8 +550,14 @@ struct DeviceSettingsView: View {
                 if let rate = page.session.clock?.measuredRate {
                     LabeledContent("Sample Rate", value: formatSampleRate(Double(rate)))
                 }
+                if let source = page.clockSource {
+                    LabeledContent("Clock Source", value: source)
+                }
                 if let row = page.settings[.loopSync] {
-                    Toggle(row.id, isOn: Binding(get: { row.value == 0 }, set: { page.edit(row, to: $0 ? 0 : 1) }))
+                    Toggle(isOn: Binding(get: { row.value == 0 }, set: { page.edit(row, to: $0 ? 0 : 1) })) {
+                        InfoLabel(title: row.id, paragraphs: LoopSyncInfo.hdParagraphs, helpSection: .clock, appState: appState)
+                    }
+                    .maestroHelp(LoopSyncInfo.toggleHelp)
                 }
             } else if appState.activeUnit == .b, let unitB = appState.unitB {
                 if appState.loopSyncVisible {
@@ -732,10 +743,6 @@ struct DeviceSettingsView: View {
         }
     }
 
-    @ViewBuilder private var connectionSection: some View {
-        if !appState.isControlOnlyUnit { audioConnectionSection }
-    }
-
     /// Unit A's name: the connected unit's model, else what the firmware read
     /// said, else the name that read will give (Symphony I/O over
     /// ThunderBridge, the USB product name otherwise), as
@@ -773,9 +780,13 @@ struct DeviceSettingsView: View {
             && (appState.servingDextBuild == nil || SymphonyExtendedSelectors.supported(by: appState.servingDextBuild))
     }
 
-    private var audioConnectionSection: some View {
+    @ViewBuilder private var connectionSection: some View {
         Section("Connection") {
-            if appState.connectionMode == .hardware {
+            if appState.isControlOnlyUnit {
+                LabeledContent("Device Name", value: "Symphony I/O")
+                LabeledContent("Connection", value: ConnectionLabel.text(isThunderbolt: false, pciIdentifier: nil) + " (control only)")
+                if appState.connectionMode == .hardware { rescanButton }
+            } else if appState.connectionMode == .hardware {
                 if appState.activeUnit == .b {
                     LabeledContent("Device Name", value: "Symphony I/O")
                     LabeledContent("Connection", value: appState.connectionLabel)
@@ -871,15 +882,7 @@ struct DeviceSettingsView: View {
                     LabeledContent("Symphony Source") { Text("—").foregroundStyle(.secondary) }
                 }
 
-                // Same action as the File > Rescan menu item; one concept,
-                // one name. This copy is gated on connectionMode == .hardware
-                // so it is only ever visible once a device is ALREADY found,
-                // which is why the menu item exists as well.
-                Button("Rescan") {
-                    Task { await appState.reconnectHardware() }
-                }
-                .maestroHelp("Re-establish the link to Symphony and rebuild the audio "
-                      + "path. Same as File > Rescan (⌘R).")
+                rescanButton
             } else if appState.connectionMode == .simulated, let unit = appState.connectedUnit {
                 // Converter simulation: the same rows a real converter gets.
                 LabeledContent("Device Name", value: unit.modelName ?? "Unknown unit")
@@ -904,6 +907,14 @@ struct DeviceSettingsView: View {
                 LabeledContent("Connection", value: "Offline")
             }
         }
+    }
+
+    private var rescanButton: some View {
+        Button("Rescan") {
+            Task { await appState.reconnectHardware() }
+        }
+        .maestroHelp("Re-establish the link to Symphony and rebuild the audio "
+              + "path. Same as File > Rescan (⌘R).")
     }
 
     // The original's System Setup › "VBus" pop-up
@@ -1090,17 +1101,17 @@ struct DeviceSettingsView: View {
     @ViewBuilder private func frontPanelSection(_ page: ControlOnlyPage?) -> some View {
         Section("Front Panel") {
             if let page {
-                controlPicker(page, .bank(1), "Bank 1 Source")
-                controlPicker(page, .bank(2), "Bank 2 Source")
-                controlPicker(page, .peakHold, "Peak Hold")
-                controlPicker(page, .overHold, "Over Hold")
+                controlPicker(page, .bank(1), "Bank 1 Source").maestroHelp(Self.bankHelp)
+                controlPicker(page, .bank(2), "Bank 2 Source").maestroHelp(Self.bankHelp)
+                controlPicker(page, .peakHold, "Peak Hold").maestroHelp(Self.peakHelp)
+                controlPicker(page, .overHold, "Over Hold").maestroHelp(Self.overHelp)
             } else {
                 // P3F-52: Per-bank source selection (eMaestroEnum_MetersShowValues).
                 // Element 1 = bank 1, element 2 = bank 2.
                 // Evidence: og_source/generic/mAEstroTypes.h:17-39,
                 //           og_source/maestro2/App/Controllers/APDeviceMetersViewController.m:205-246
                 settingsPicker("Bank 1 Source", selection: $meterBank1Source, choices: meterSourceOptions)
-                .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
+                .maestroHelp(Self.bankHelp)
                 .onChange(of: meterBank1Source) { _, newValue in
                     // The load set this value (`loadedByRead`); not the user's choice. A
                     // different value is, even if a mark was left behind. Checked first.
@@ -1112,7 +1123,7 @@ struct DeviceSettingsView: View {
                 }
 
                 settingsPicker("Bank 2 Source", selection: $meterBank2Source, choices: meterSourceOptions)
-                .maestroHelp("Choose which inputs or outputs this front-panel meter bank shows.")
+                .maestroHelp(Self.bankHelp)
                 .onChange(of: meterBank2Source) { _, newValue in
                     // The load set this value (`loadedByRead`); not the user's choice. A
                     // different value is, even if a mark was left behind. Checked first.
@@ -1124,7 +1135,7 @@ struct DeviceSettingsView: View {
                 }
 
                 settingsPicker("Peak Hold", selection: $peakHoldMode, choices: peakHoldOptions)
-                .maestroHelp("How long peak indications are held, on Maestro's meters and the Symphony's front panel.")
+                .maestroHelp(Self.peakHelp)
                 .onChange(of: peakHoldMode) { _, newValue in
                     // The load set this value (`loadedByRead`); not the user's choice. A
                     // different value is, even if a mark was left behind. Checked first.
@@ -1136,7 +1147,7 @@ struct DeviceSettingsView: View {
                 }
 
                 settingsPicker("Over Hold", selection: $overHoldMode, choices: overHoldOptions)
-                .maestroHelp("How long over indications are held, on Maestro's meters and the Symphony's front panel.")
+                .maestroHelp(Self.overHelp)
                 .onChange(of: overHoldMode) { _, newValue in
                     // The load set this value (`loadedByRead`); not the user's choice. A
                     // different value is, even if a mark was left behind. Checked first.
@@ -1210,8 +1221,8 @@ struct DeviceSettingsView: View {
                 // has none at all (user guide p. 11), so a format picker for it
                 // writes a setting nothing can act on.
                 if let page {
-                    controlPicker(page, .optical(0), "Card 1 Optical Format")
-                    controlPicker(page, .optical(1), "Card 2 Optical Format")
+                    controlPicker(page, .optical(0), "Card 1").maestroHelp(Self.opticalHelp)
+                    controlPicker(page, .optical(1), "Card 2").maestroHelp(Self.opticalHelp)
                 } else if hasOptical {
                     Group {
                         if layout.hasOpticalPorts(slot: 0) {
@@ -1224,7 +1235,7 @@ struct DeviceSettingsView: View {
                                 Text("ADAT/SMUX").tag(UInt32(0) as UInt32?)
                                 Text("SPDIF").tag(UInt32(1) as UInt32?)
                             }
-                            .maestroHelp("Choose whether this card's optical ports use ADAT/SMUX or S/PDIF format.")
+                            .maestroHelp(Self.opticalHelp)
                         }
 
                         if layout.hasOpticalPorts(slot: 1) {
@@ -1235,7 +1246,7 @@ struct DeviceSettingsView: View {
                                 Text("ADAT/SMUX").tag(UInt32(0) as UInt32?)
                                 Text("SPDIF").tag(UInt32(1) as UInt32?)
                             }
-                            .maestroHelp("Choose whether this card's optical ports use ADAT/SMUX or S/PDIF format.")
+                            .maestroHelp(Self.opticalHelp)
                         }
                     }
                     .disabled(showsLoadingLook || isWritingOpticalFormat)
@@ -1287,17 +1298,26 @@ struct DeviceSettingsView: View {
     /// helper and the unit report in that mode.
     @ViewBuilder private func controlOnlyInfoSection(_ page: ControlOnlyPage) -> some View {
         Section {
-            aimRow(page.unit.identifier.mode == .standalone ? "Standalone" : "Pro Tools HD")
-            if let report = page.session.report {
-                if let identity = report.controlOnlyIdentity {
-                    LabeledContent("Hardware ID", value: String(identity, radix: 16).uppercased())
+            ForEach(page.infoRows, id: \.label) { row in
+                if let component = row.component {
+                    LabeledContent {
+                        Text(row.value)
+                    } label: {
+                        VersionLabel(title: row.label, component: component, card: row.card,
+                                     versions: page.session.fpgaVersions, firmware: component == .overall ? row.value : nil)
+                    }
+                } else if row.label == "Audio Interface Mode" {
+                    aimRow(row.value)
+                } else {
+                    LabeledContent(row.label, value: row.value)
                 }
-                if let firmware = report.firmware { LabeledContent("Firmware", value: firmware) }
             }
-            if let card = page.session.cards.0 { LabeledContent("IOBoard1", value: card.productName) }
-            if let card = page.session.cards.1 { LabeledContent("IOBoard2", value: card.productName) }
         } header: {
-            Text("Info")
+            HStack {
+                Text("Info")
+                Spacer()
+                infoCopyButton { page.infoText }
+            }
         }
     }
 
@@ -1598,31 +1618,36 @@ struct DeviceSettingsView: View {
             HStack {
                 Text("Info")
                 Spacer()
-                if appState.connectionMode == .hardware {
-                    Button {
-                        appState.refreshSecondPortState()
-                        // The same text as the About box: this page's device
-                        // report, then the software.
-                        appState.deviceInfoSnapshot = currentDeviceReport()
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(appState.copyText, forType: .string)
-                        showCopied = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            showCopied = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
-                            Text(showCopied ? "Copied!" : "Copy")
-                        }
-                        .foregroundStyle(showCopied ? .green : .secondary)
-                        .font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .maestroHelp("Copy device info to clipboard")
+                infoCopyButton {
+                    appState.refreshSecondPortState()
+                    appState.deviceInfoSnapshot = currentDeviceReport()
+                    return appState.copyText
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func infoCopyButton(copy: @escaping () -> String) -> some View {
+        if appState.connectionMode == .hardware {
+            Button {
+                let text = copy()
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                showCopied = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.5))
+                    showCopied = false
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
+                    Text(showCopied ? "Copied!" : "Copy")
+                }
+                .foregroundStyle(showCopied ? .green : .secondary)
+                .font(.caption)
+            }
+            .buttonStyle(.plain)
+            .maestroHelp("Copy device info to clipboard")
         }
     }
 
@@ -2799,6 +2824,8 @@ private struct VersionLabel: View {
     let component: SymphonyVersionComponent
     var card: IOCardType? = nil
     let versions: SymphonyVersions?
+    // Control-only firmware already arrived formatted in the helper status.
+    var firmware: String? = nil
     @State private var showInfo = false
 
     var body: some View {
@@ -2806,9 +2833,9 @@ private struct VersionLabel: View {
             Text(title)
             // In the place of an info icon, and opened the same way: a popover
             // that explains, with the link to the updater inside it.
-            if let reply = versions?.replies[component],
-               SymphonyLatestFirmware.isNotLatest(component, reply, card: card),
-               let latest = SymphonyLatestFirmware.latestText(component, card: card) {
+            if let current = firmware ?? versions?.text(component),
+               let latest = SymphonyLatestFirmware.latestText(component, card: card),
+               firmware != nil ? current != latest : SymphonyLatestFirmware.isNotLatest(component, versions?.replies[component], card: card) {
                 Button { showInfo.toggle() } label: {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(RackPalette.warningText)
@@ -2818,7 +2845,7 @@ private struct VersionLabel: View {
                 .accessibilityLabel("\(title): a newer version is available")
                 .popover(isPresented: $showInfo, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("\(title) is at version \(component.displayText(reply)). The latest, "
+                        Text("\(title) is at version \(current). The latest, "
                              + "from Apogee's last release (5.4c), is \(latest).")
                         Text("You can update it with the unofficial Symphony I/O MK1 Firmware "
                              + "Updater. Read its warnings first: use it at your own risk.")

@@ -54,10 +54,16 @@ public enum LoopSyncInfo {
         "As in Apogee's software it is on by default, and Maestro remembers your choice.",
     ]
 
-    /// For Help: when the option is not there, as Apogee's support note
-    /// "No loop sync option in Maestro" lists.
+    public static let hdParagraphs = [
+        "With two or more Symphony I/Os, **Loop Sync** keeps them on the same clock, through a cable from each unit's **Loop Out** to the next unit's **Loop In**. Apogee recommends it.",
+        "Turn it off to clock each unit separately (\"star clocking\"), for example from a word clock.",
+        "With one Symphony I/O, you can leave it as it is.",
+    ]
+
+    public static let toggleHelp = "Lock Symphony I/Os to the same clock over their Loop Sync connection."
+
     public static let availability =
-        "**Use Loop Sync** appears only on ThunderBridge and the Symphony 64 PCIe card. As in Apogee's software, it is not shown over USB, or when an AD-16X, DA-16X or Rosetta (with the X-Symphony card) is connected to the card's other port."
+        "**Use Loop Sync** appears in Pro Tools HD mode over USB, and on ThunderBridge or the Symphony 64 PCIe card. It is hidden in USB Audio and Standalone modes and when an AD-16X, DA-16X or Rosetta with an X-Symphony card is on the other port."
 }
 
 /// Configuration is never evidence of lock. Selector 13 reports each separately.

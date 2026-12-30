@@ -14,6 +14,8 @@ struct HelpSearchTests {
     }
 
     @Test func hdHelpCoversTestedSystemAndRestart() {
+        #expect(titles("star clocking").contains("What is Use Loop Sync?"))
+        #expect(titles("Pro Tools HD mode").contains("What is Use Loop Sync?"))
         #expect(titles("tested on an HD Native").contains("What does Maestro control in Pro Tools HD mode?"))
         #expect(titles("after a Mac restart").contains("Symphony is powered on and connected, but Maestro can't see it."))
     }
@@ -28,11 +30,12 @@ struct HelpSearchTests {
             #expect(titles(term).contains(question))
         }
         for text in [help, manual] {
-            for phrase in ["both units and their modes", "picker above every page, it could not open both units yet", "three seconds after a unit connects",
+            for phrase in ["USB carries control only", "**Copy** copies them", "star clocking", "**Loop Out**",
+                           "both units and their modes", "picker above every page, it could not open both units yet", "three seconds after a unit connects",
                            "⌘K clear Symphony 1", "We haven’t checked two units together on real hardware yet."] {
                 #expect(text.contains(phrase))
             }
-            for old in ["picker appears above Input", "three seconds after you switch", "choose which one to control with"] {
+            for old in ["not in Pro Tools HD or Standalone mode", "appears only on ThunderBridge", "picker appears above Input", "three seconds after you switch", "choose which one to control with"] {
                 #expect(!text.contains(old))
             }
         }
