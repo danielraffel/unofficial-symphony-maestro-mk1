@@ -150,7 +150,6 @@ struct AudioOutputControlsView: View {
         }
     }
     @State private var isMonitorLoading = true
-    @State private var scrollPosition: ScrollPosition
     /// The strip whose trim value is being typed into, if any — one at a time.
     @State private var editingTrim: Int?
     /// Keyboard focus among the trim readouts; Tab moves it along the strips.
@@ -168,10 +167,6 @@ struct AudioOutputControlsView: View {
             return LevelEntry.neighbour(of: current, in: strips, forward: forward) { _ in enabled }
         }
     }
-    @State private var scrollRestorationPending = true
-    @State private var scrollObservationEnabled = false
-    @State private var scrollRestorationTarget: CGFloat?
-    @State private var scrollRestorationGeneration = 0
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
 
     init(appState: AppState, unit: DeviceUnit = .a, monitorFor page: ControlOnlyPage? = nil,
@@ -186,7 +181,6 @@ struct AudioOutputControlsView: View {
         bMonitor = appState.unitBMonitor
         if page != nil {
             _channels = State(initialValue: [])
-            _scrollPosition = State(initialValue: ScrollPosition(x: 0))
             return
         }
         let count = max(scope.cardLayout.analogOutputStripCount, 1)
@@ -198,9 +192,6 @@ struct AudioOutputControlsView: View {
         } else {
             _channels = State(initialValue: (0..<count).map { _ in OutputChannelState() })
         }
-        let offset = ControlTabScrollPreferences.remembers
-            ? appState.controlTabScrollOffset(for: .output) : 0
-        _scrollPosition = State(initialValue: ScrollPosition(x: offset))
     }
 
     /// Speaker output **mode** — not a source selector. The IDs are
@@ -581,14 +572,11 @@ struct AudioOutputControlsView: View {
         .task(id: appState.viewReloadToken) {
             initializeOutputChannels()
             await loadSettings()
-            restoreSessionScrollPosition()
         }
         // Board detection is async and lands AFTER the first `.task` — without
         // this the strip array keeps whatever count the pre-detection layout had.
         .onChange(of: appState.cardLayoutToken) { _, _ in
-            scrollRestorationPending = true
             initializeOutputChannels()
-            restoreSessionScrollPosition()
         }
     }
 
@@ -669,56 +657,32 @@ struct AudioOutputControlsView: View {
             .padding(.vertical, 6)
 
             ScrollViewReader { scrollProxy in
-            ScrollView(isStacked ? [.horizontal, .vertical] : .horizontal) {
-                let rack = isStacked
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
-                rack {
-                    rackColumns
-                }
-                .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
-                .channelRack(isStacked: isStacked)
-                .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom
-                .padding(.horizontal, 9)
-                .padding(.vertical, 8)
-                .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
-                .background {
-                    ControlTabScrollObserver(
-                        tab: "Output",
-                        restorationOffset: appState.controlTabScrollOffset(for: .output)
-                    ) { offset in
-                        guard rememberControlTabScrollPositions, scrollObservationEnabled else { return }
-                        if offset == 0 && !scrollPosition.isPositionedByUser { return }
-                        if scrollPosition.isPositionedByUser, scrollRestorationTarget != nil {
-                            scrollRestorationTarget = nil
-                            scrollRestorationGeneration += 1
-                            scrollRestorationPending = false
-                        }
-                        if let target = scrollRestorationTarget {
-                            if offset == 0 || abs(offset - target) <= 1 { return }
-                            scrollRestorationTarget = nil
-                        }
-                        appState.setControlTabScrollOffset(offset, for: .output)
-                    } onDetachOffset: { offset in
-                        guard rememberControlTabScrollPositions else { return }
-                        appState.setControlTabScrollOffset(offset, for: .output)
+                ControlTabScrollObserver(
+                    appState: appState,
+                    area: .output,
+                    axes: isStacked ? [.horizontal, .vertical] : .horizontal,
+                    restoreToken: ControlTabScrollRestoreToken(
+                        cardLayout: appState.cardLayoutToken, reload: appState.viewReloadToken),
+                    defaultScrollAnchor: .topLeading
+                ) {
+                    let rack = isStacked
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: ChannelRackStyle.sectionGap))
+                        : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
+                    rack {
+                        rackColumns
                     }
+                    .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
+                    .channelRack(isStacked: isStacked)
+                    .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 8)
+                    .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
                 }
-            }
-            .defaultScrollAnchor(.topLeading)
-            .scrollPosition($scrollPosition)
-            .onChange(of: rememberControlTabScrollPositions) { _, enabled in
-                if !enabled {
-                    scrollRestorationTarget = nil
-                    scrollPosition.scrollTo(x: 0)
-                    appState.setControlTabScrollOffset(0, for: .output)
+                // Tab can move editing to a strip that is scrolled out of view;
+                // bring it in by the smallest amount (no move when already visible).
+                .onChange(of: editingTrim) { _, strip in
+                    if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
                 }
-            }
-            // Tab can move editing to a strip that is scrolled out of view;
-            // bring it in by the smallest amount (no move when already visible).
-            .onChange(of: editingTrim) { _, strip in
-                if let strip { scrollProxy.scrollTo(TrimStripID(strip: strip, unit: unit)) }
-            }
             }
 
             if let error = errorMessage {
@@ -735,21 +699,7 @@ struct AudioOutputControlsView: View {
         // Not greyed out for a short load: see `PageLoading`.
         .refusesInputWhileLoading(!canEditHardware)
         .navigationTitle("Output")
-        .onAppear {
-            scrollRestorationPending = true
-            restoreSessionScrollPosition()
-        }
-        .onDisappear {
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
-        }
-        .onChange(of: appState.selectedArea) { _, area in
-            guard area != .output else { return }
-            scrollRestorationGeneration += 1
-            scrollObservationEnabled = false
-            scrollRestorationPending = true
-        }))
+        ))
     }
 
     private var resetMonitorMessage: String {
@@ -757,28 +707,6 @@ struct AudioOutputControlsView: View {
             return "Speaker and headphone levels return to -20 dB; mute, dim and sum turn off; speaker mode returns to Stereo; headphone sources return to Line 1-2; outputs freed from speaker sets return to their default routes; all output trims return to 0.0 dB."
         }
         return "Speaker and headphone levels return to -20 dB; mute, dim and sum turn off; speaker mode returns to Stereo; headphone sources return to Line 1-2; outputs freed from speaker sets return to their default routes. Trims are not changed."
-    }
-
-    /// Reapply the session offset after asynchronous channel and monitor state
-    /// loading has established the scroll content width.
-    /// Publish the saved session offset to the native observer. The observer is
-    /// the only restoration writer. SwiftUI's delayed `ScrollPosition.scrollTo`
-    /// retries used to write zero first and then the saved value as the document
-    /// width settled, which produced the small visible slide when returning to a
-    /// tab. The native observer applies the offset without an animated SwiftUI
-    /// transaction and retries only against the clip view while layout settles.
-    private func restoreSessionScrollPosition() {
-        scrollRestorationGeneration += 1
-        guard rememberControlTabScrollPositions else {
-            scrollRestorationTarget = nil
-            scrollRestorationPending = false
-            scrollObservationEnabled = true
-            return
-        }
-        scrollRestorationTarget = appState.controlTabScrollOffset(for: .output) > 0
-            ? appState.controlTabScrollOffset(for: .output) : nil
-        scrollRestorationPending = false
-        scrollObservationEnabled = true
     }
 
     private var speakerDim: Bool {

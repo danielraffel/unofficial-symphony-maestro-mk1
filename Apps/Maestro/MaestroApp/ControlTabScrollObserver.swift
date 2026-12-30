@@ -1,11 +1,128 @@
 import AppKit
 import SwiftUI
 
+/// The events after which the saved position is the target again: card
+/// discovery changes the document width, and a page reload can recreate the
+/// strips. Neither moves a page the user has already scrolled.
+struct ControlTabScrollRestoreToken: Equatable {
+    let cardLayout: Int
+    let reload: UUID?
+
+    init(cardLayout: Int, reload: UUID? = nil) {
+        self.cardLayout = cardLayout
+        self.reload = reload
+    }
+}
+
+/// Owns the scroll view and the session position for every wide control tab.
+/// The parent builds `content` so strip observation and redraw scope remain in
+/// the page that owns the controls.
+struct ControlTabScrollObserver<Content: View>: View {
+    let appState: AppState
+    let area: NavigationArea
+    let axes: Axis.Set
+    let restoreToken: ControlTabScrollRestoreToken
+    let defaultScrollAnchor: UnitPoint?
+    let defaultScrollAnchorRole: ScrollAnchorRole?
+    let content: Content
+
+    @State private var scrollPosition: ScrollPosition
+    @State private var scrollObservationEnabled = false
+    @State private var scrollRestorationTarget: CGFloat?
+    @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
+
+    init(
+        appState: AppState,
+        area: NavigationArea,
+        axes: Axis.Set,
+        restoreToken: ControlTabScrollRestoreToken,
+        defaultScrollAnchor: UnitPoint? = nil,
+        defaultScrollAnchorRole: ScrollAnchorRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.appState = appState
+        self.area = area
+        self.axes = axes
+        self.restoreToken = restoreToken
+        self.defaultScrollAnchor = defaultScrollAnchor
+        self.defaultScrollAnchorRole = defaultScrollAnchorRole
+        self.content = content()
+        let offset = ControlTabScrollPreferences.remembers
+            ? appState.controlTabScrollOffset(for: area) : 0
+        _scrollPosition = State(initialValue: ScrollPosition(x: offset))
+    }
+
+    var body: some View {
+        scrollView
+            .onAppear { restoreSessionScrollPosition() }
+            .onDisappear { scrollObservationEnabled = false }
+            .onChange(of: appState.selectedArea) { _, selected in
+                if selected != area { scrollObservationEnabled = false }
+            }
+            .onChange(of: restoreToken) { _, _ in restoreSessionScrollPosition() }
+    }
+
+    @ViewBuilder private var scrollView: some View {
+        let view = ScrollView(axes) {
+            content
+                .background {
+                    ControlTabScrollPositionObserver(
+                        tab: area.rawValue,
+                        restorationOffset: rememberControlTabScrollPositions
+                            ? appState.controlTabScrollOffset(for: area) : 0
+                    ) { offset in
+                        guard rememberControlTabScrollPositions, scrollObservationEnabled else { return }
+                        if offset == 0 && !scrollPosition.isPositionedByUser { return }
+                        if scrollPosition.isPositionedByUser, scrollRestorationTarget != nil {
+                            scrollRestorationTarget = nil
+                        }
+                        if let target = scrollRestorationTarget {
+                            if offset == 0 || abs(offset - target) <= 1 { return }
+                            scrollRestorationTarget = nil
+                        }
+                        appState.setControlTabScrollOffset(offset, for: area)
+                    } onDetachOffset: { offset in
+                        guard rememberControlTabScrollPositions else { return }
+                        appState.setControlTabScrollOffset(offset, for: area)
+                    }
+                }
+        }
+        .scrollPosition($scrollPosition)
+        .onChange(of: rememberControlTabScrollPositions) { _, enabled in
+            if !enabled {
+                scrollRestorationTarget = nil
+                scrollPosition.scrollTo(x: 0)
+                appState.setControlTabScrollOffset(0, for: area)
+            }
+        }
+        if let defaultScrollAnchor, let defaultScrollAnchorRole {
+            view.defaultScrollAnchor(defaultScrollAnchor, for: defaultScrollAnchorRole)
+        } else if let defaultScrollAnchor {
+            view.defaultScrollAnchor(defaultScrollAnchor)
+        } else {
+            view
+        }
+    }
+
+    /// Restoring here keeps the saved origin out of SwiftUI's delayed
+    /// `ScrollPosition` writes. The native observer applies it synchronously
+    /// when the document first has a width, so the first painted frame is
+    /// already at the saved position. A user's first movement cancels the
+    /// pending target, and leaving the page commits the native origin.
+    private func restoreSessionScrollPosition() {
+        scrollRestorationTarget = rememberControlTabScrollPositions
+            ? appState.controlTabScrollOffset(for: area) > 0
+                ? appState.controlTabScrollOffset(for: area) : nil
+            : nil
+        scrollObservationEnabled = true
+    }
+}
+
 /// Reports the horizontal origin of the enclosing native scroll view.
 /// The control tabs are backed by an NSScrollView whose clip view reports both
 /// trackpad movement and AppKit accessibility scroll actions. Keeping this as
 /// the sole persistence path avoids duplicate SwiftUI/AppKit writes per frame.
-struct ControlTabScrollObserver: NSViewRepresentable {
+struct ControlTabScrollPositionObserver: NSViewRepresentable {
     let tab: String
     let onOffsetChange: (CGFloat) -> Void
     let onDetachOffset: ((CGFloat) -> Void)?
@@ -216,10 +333,9 @@ struct ControlTabScrollObserver: NSViewRepresentable {
             // main-queue write runs. Commit the native position synchronously
             // so rapid Input → Output → Mixer navigation cannot lose the last
             // position for the tab being left.
-            if let onDetachOffset {
-                let offset = observedClipView?.bounds.origin.x
-                    ?? pendingOffset
-                    ?? 0
+            // A view removed before it found its scroll view has no position
+            // to commit; writing 0 would lose the saved one.
+            if let onDetachOffset, let offset = observedClipView?.bounds.origin.x ?? pendingOffset {
                 onDetachOffset(offset)
             }
             pendingOffset = nil

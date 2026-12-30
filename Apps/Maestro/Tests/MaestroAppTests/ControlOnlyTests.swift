@@ -1209,6 +1209,14 @@ struct ControlOnlyTests {
         return (window, host)
     }
 
+    private func waitForView(_ window: NSWindow, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !ready() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(ready())
+    }
+
     private func controlOnlyPicker(in view: NSView) -> NSSegmentedControl? {
         if let control = view as? NSSegmentedControl,
            control.segmentCount == 2,
@@ -1348,6 +1356,53 @@ struct ControlOnlyTests {
                 }
             }
         }
+    }
+
+    @Test(arguments: [NavigationArea.input, .output])
+    func rememberedSingleScroll(area: NavigationArea) async throws {
+        let defaults = UserDefaults.standard, key = "rememberControlTabScrollPositions"
+        let old = defaults.object(forKey: key)
+        defer { defaults.set(old, forKey: key) }
+        defaults.set(true, forKey: key)
+
+        let state = AppState(arguments: ["--simulate-control-only", "hd", "--simulate-cards", "6,1"])
+        await state.completeLaunchDiscovery()
+        let root = ContentView().environment(state)
+            .environmentObject(UpdateController(startsUpdater: false)).environment(DiagnosticsRecorder())
+        let (window, host) = offscreenWindow(root, width: 880, height: 700)
+        defer { window.close() }
+        // ContentView picks its own first page at launch, so open the page after it.
+        state.selectedArea = .deviceSettings
+        try await waitForView(window) { window.title == "Device Settings" }
+        state.setControlTabScrollOffset(230, for: area)
+        state.selectedArea = area
+
+        func scroll(_ view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scroll).first
+        }
+        try await waitForView(window) {
+            guard let rack = scroll(host) else { return false }
+            return abs(rack.contentView.bounds.minX - 230) <= 1
+        }
+        let rack = try #require(scroll(host))
+        let offset = rack.contentView.bounds.minX
+        try await waitForView(window) { abs(state.controlTabScrollOffset(for: area) - offset) <= 1 }
+        #expect(state.controlTabScrollOffset(for: area == .input ? .output : .input) == 0)
+
+        state.selectedArea = .deviceSettings
+        try await waitForView(window) { window.title == "Device Settings" }
+        state.selectedArea = area
+        try await waitForView(window) {
+            guard let back = scroll(host) else { return false }
+            return abs(back.contentView.bounds.minX - offset) <= 1
+        }
+
+        defaults.set(false, forKey: key)
+        try await waitForView(window) {
+            abs(state.controlTabScrollOffset(for: area)) <= 1
+                && (scroll(host)?.contentView.bounds.minX ?? 1) <= 1
+        }
+        #expect(state.controlTabScrollOffset(for: area == .input ? .output : .input) == 0)
     }
 
     @Test(arguments: [nil, UInt8(1), UInt8(3)])
