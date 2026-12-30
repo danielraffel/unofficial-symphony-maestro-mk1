@@ -12,7 +12,7 @@ See and control two Symphony I/Os together in Pro Tools HD mode, a fix for a Sym
 - **Pro Tools HD and Standalone modes: two Symphony I/Os connected by USB now share the Input and Output pages.** Each has its own section with its own meters and controls, as two units on a ThunderBridge do. In 1.0.9 you had to switch between them.
 - **Device Settings has a Symphony 1 / Symphony 2 switch** that chooses whose settings you see. The toolbar, the status row and ⌘K belong to Symphony 1. Every control changes one unit only.
 - **If one unit is slow, switched off or unplugged, the other keeps working.**
-- **This was tested with simulated units, not with two real ones.** If you have two Symphony I/Os in Pro Tools HD mode, please tell us how it works. Help explains how to see which unit is which.
+- **Two units, and the Standalone mode changes, were tested with simulated units only.** If you have two Symphony I/Os in Pro Tools HD mode, or use Standalone mode, please tell us how it works. Help explains how to see which unit is which.
 - **Quitting Maestro with Identify on is no longer held up by a Symphony that has stopped answering.** Maestro now quits after a few seconds.
 - **Pro Tools HD and Standalone modes: the up and down arrow keys no longer stop on pages the sidebar doesn't show,** and Device Settings leaves out headings with nothing under them.
 - **Pro Tools HD and Standalone modes: if a Symphony does stop answering, Maestro now says so.** It says which unit, and to switch it off and on. Until now it kept saying "USB Connected".
