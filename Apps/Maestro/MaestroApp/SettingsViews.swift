@@ -423,21 +423,37 @@ struct DeviceSettingsView: View {
         return [ControlOnlyKey.bank(1), .bank(2), .peakHold, .overHold].contains { page.settings[$0] != nil }
     }
 
+    /// Who sets the clock, rate and routing in Pro Tools HD and Standalone
+    /// modes. Above the form: a grouped Form on macOS ignores
+    /// listRowBackground, and draws the heading after a header-only section small.
+    /// Tint and border as `OriginalApogeeDriversWarning`.
+    private var controlOnlyNote: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "info.circle.fill").foregroundStyle(.blue)
+            // No fixedSize: measured at no width it makes the window taller.
+            Text(appState.controlOnlySettingsCaption)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8).strokeBorder(Color.blue.opacity(0.45), lineWidth: 1)
+        }
+        .accessibilityElement(children: .combine)
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
     private func settingsForm(_ page: ControlOnlyPage?) -> some View {
-        Form {
-            if page != nil {
-                Label {
-                    Text(appState.controlOnlySettingsCaption)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                } icon: {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.blue)
-                }
-                .padding(.vertical, 2)
-                .accessibilityElement(children: .combine)
-                .listRowBackground(Color.blue.opacity(0.10))
+        settingsSections(page)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if page != nil { controlOnlyNote.padding(.bottom, 4).background(RackPalette.page) }
             }
+        .navigationTitle("Device Settings")
+    }
+
+    private func settingsSections(_ page: ControlOnlyPage?) -> some View {
+        Form {
             // Above everything, and never greyed out by a load: this is the one
             // thing on the page that may explain why the rest misbehaves.
             if page == nil, let found = appState.originalApogeeDrivers, !found.isEmpty {
@@ -467,7 +483,6 @@ struct DeviceSettingsView: View {
         .formStyle(.grouped)
         // The page colour behind every page (`ContentView`), not the form's own.
         .scrollContentBackground(.hidden)
-        .navigationTitle("Device Settings")
     }
 
     private var audioSettings: some View {

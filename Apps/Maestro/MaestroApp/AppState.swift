@@ -984,7 +984,9 @@ final class AppState: @unchecked Sendable {
         // the message changes at once, as every status message does.
         if !launchRevealed, connectionMode == .hardware { return "Looking for your Symphony…" }
         if let hardwareSuspendedNote { return hardwareSuspendedNote }
-        if let unit = controlOnlyNotAnswering { return "\(unit) not answering. Switch \(unit == "Symphony 1 and 2" ? "them" : "it") off and on." }
+        // The badge beside it says which unit is not answering; this says what
+        // to do, short enough for the bar with two units.
+        if let unit = controlOnlyNotAnswering { return unit == "Symphony" ? "Switch the Symphony off and on" : "Restart \(unit)" }
         if controlOnlyPair != nil, controlOnly == nil { return "Waiting for Symphony 1…" }
         if connectionMode == .hardware, restoreNoteShown, let restoreStatusNote { return restoreStatusNote }
         if endpointDisconnected {

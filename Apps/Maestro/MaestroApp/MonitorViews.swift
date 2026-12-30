@@ -144,10 +144,14 @@ struct StatusBarView: View {
                 .maestroHelp(appState.controlOnlyPair != nil ? "Pro Tools sets Symphony 1’s clock source." : appState.isControlOnlyUnit ? "Pro Tools sets the clock source." : "Clock Source: where the Symphony I/O takes its clock from. Change it in Device Settings > Clock.")
             }
             }
+            // With two units the bar is full at the smallest window: these
+            // stay on one line and the message shortens.
+            .lineLimit(1)
+            .fixedSize()
             .opacity(appState.launchRevealed ? 1 : 0)
             .animation(StatusFade.animation, value: appState.launchRevealed)
 
-            Spacer()
+            Spacer(minLength: 0)
 
             // System status + reconnect. The whole message, icon included, is
             // one piece keyed by what it says: a change fades the old one out
@@ -207,6 +211,7 @@ struct StatusBarView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .lineLimit(1)
             .id(statusPieceID)
             .transition(.opacity)
             }
@@ -219,9 +224,15 @@ struct StatusBarView: View {
             Button {
                 clearMeters()
             } label: {
-                Text(appState.clearMetersTitle)
-                    .font(.system(size: 11))
+                // The bar starts with "Symphony 1", so the name can go when
+                // there is no room for it.
+                ViewThatFits(in: .horizontal) {
+                    Text(appState.clearMetersTitle).fixedSize()
+                    Text("Clear Meters").fixedSize()
+                }
+                .font(.system(size: 11))
             }
+            .accessibilityLabel(appState.clearMetersTitle)
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(appState.isControlOnlyUnit && !appState.canClearControlOnlyMeters)

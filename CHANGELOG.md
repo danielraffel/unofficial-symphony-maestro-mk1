@@ -15,6 +15,14 @@ See and control two Symphony I/Os together in Pro Tools HD mode, and a fix for a
 - **This was tested with simulated units, not with two real ones.** If you have two Symphony I/Os in Pro Tools HD mode, please tell us how it works. Help explains how to see which unit is which.
 - **Quitting Maestro with Identify on is no longer held up by a Symphony that has stopped answering.** Maestro now quits after a few seconds.
 - **Pro Tools HD and Standalone modes: the up and down arrow keys no longer stop on pages the sidebar doesn't show,** and Device Settings leaves out headings with nothing under them.
+- **Pro Tools HD and Standalone modes: if a Symphony does stop answering, Maestro now says so.** It says which unit, and to switch it off and on. Until now it kept saying "USB Connected".
+- **Pro Tools HD and Standalone modes: Device Settings shows what the other modes show:** the connection with Rescan, the clock source (Pro Tools HD mode), an explanation of Loop Sync, the FPGA and card versions, and Copy.
+- **Standalone mode: the status row shows whether the clock is locked.**
+- **Pro Tools HD and Standalone modes: if changing the Main Output format fails while the output is muted, Maestro mutes it again.** With one Symphony it could stay unmuted.
+- **Pro Tools HD and Standalone modes: Input and Output remember where you scrolled with one Symphony,** as in the other modes.
+- **Diagnostics records more about Pro Tools HD and Standalone modes:** how the Symphony answers, and which Avid cards, drivers and Pro Tools version the Mac has. The Privacy Policy lists it. As before, nothing is sent unless you choose to.
+- **The buttons are no longer cut off when you switch from Beta to Stable.**
+- **Help, the Terms and the installer say that Pro Tools and the related names are Avid's trademarks,** and that Maestro is not connected with Avid.
 
 ## 1.0.9 (beta)
 

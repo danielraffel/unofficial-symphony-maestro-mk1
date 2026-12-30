@@ -669,7 +669,7 @@ struct ControlOnlyTests {
         state.usbMeterWindowVisible = { true }
         state.updateControlOnlyHealth()
         #expect(state.controlOnlyNotAnswering == "Symphony")
-        #expect(state.endpointStatusMessage == "Symphony not answering. Switch it off and on.")
+        #expect(state.endpointStatusMessage == "Switch the Symphony off and on")
         #expect(state.diagnosticsText.contains("Not answering entered: first failed opcode 0x28"))
         #expect(state.diagnosticsText.contains("now (ongoing)"))
         await state.refreshControlOnlySettings(unit)
