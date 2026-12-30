@@ -227,6 +227,34 @@ struct USBMeterPollingTests {
         #expect(unitReads.count == 0, "no meter read goes to the unit for this")
     }
 
+    /// The driver answers a meter read after the command it is busy with. That
+    /// wait must not hold up the interface, and the frame the loop's wait
+    /// found is shown without reading it again (until 1.0.9 it did both).
+    @Test func cardReadsStayOffTheMainThread() async throws {
+        let (state, _, driver) = try makeCardState()
+        let onMain = UnitReadCount()
+        driver.onMeterRead = {
+            if Thread.isMainThread { onMain.add() }
+            usleep(12_000)
+        }
+        let shown = Array(repeating: UInt32(128) << 24, count: 132)
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        try await Task.sleep(for: .milliseconds(400))
+        driver.meterWords = shown
+        let limit = ContinuousClock.now + .seconds(20)
+        while state.mixerMeterLevels[5] < -10, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(state.mixerMeterLevels[5] > -10 && onMain.count == 0)
+
+        // The words the wait found are the ones the next pass shows.
+        state.stopMeterPolling()
+        let device = try #require(state.device as? ThunderboltDeviceConnection)
+        state.cardMeterFrames.note(shown, now: ProcessInfo.processInfo.systemUptime - 1)
+        driver.meterWords = shown.map { $0 / 2 }
+        #expect(await state.waitForNextMeterPoll(until: .now + .seconds(20), cardMeters: device) == .cardFrame)
+        #expect(state.cardMeterWordsFound == driver.meterWords)
+    }
+
     @Test func usbMixerFallsWhenHardwareMasterUnavailable() async throws {
         let (state, _, unit) = try makeState(visible: true, area: .output)
         var echo = Data(count: 64)

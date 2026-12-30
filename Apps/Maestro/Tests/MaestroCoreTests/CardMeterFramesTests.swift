@@ -46,26 +46,53 @@ struct CardMeterFramesTests {
     }
 
     /// The meter loop against a card that writes a frame every `period`:
-    /// passes per second, and how late the frames were picked up.
-    private func run(period: Double) -> (passes: Double, late: Double, seen: Int) {
-        var frames = CardMeterFrames(), passes = 0, now = 0.0, passAt = 0.0, shown: UInt32 = 0
-        var late: [Double] = []
+    /// passes per second, how late the frames were picked up, and how much
+    /// the time between two passes varies.
+    private func run(period: Double) -> (passes: Double, late: Double, seen: Int, uneven: Double) {
+        var frames = CardMeterFrames(), now = 0.0, shown: UInt32 = 0
+        var late: [Double] = [], passes = [0.0]
         while now < 20 {
             now += 0.0055   // the loop's 5 ms sleep, a little late
             let word = UInt32(now / period)
             let early = frames.shouldLook(now: now) && frames.look([word], now: now)
-            guard early || now - passAt >= CardMeterFrames.longestPause else { continue }
+            guard early || now - passes.last! >= frames.longestPause else { continue }
             frames.note([word], now: now)
-            passes += 1; passAt = now
+            passes.append(now)
             if word != shown { late.append(now - Double(word) * period); shown = word }
         }
-        return (Double(passes) / 20, late.reduce(0, +) / Double(late.count), late.count)
+        let gaps = zip(passes.dropFirst(), passes).map { $0 - $1 }.dropFirst(10)
+        let mean = gaps.reduce(0, +) / Double(gaps.count)
+        let uneven = (gaps.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(gaps.count)).squareRoot()
+        return (Double(passes.count) / 20, late.reduce(0, +) / Double(late.count), late.count, uneven)
     }
 
-    @Test("both card speeds: every frame is shown, soon, without doubling the passes")
+    @Test("both card speeds: every frame is shown, soon, in even steps, without doubling the passes")
     func paces() {
         let fast = run(period: 0.0525), slow = run(period: 0.105)
-        #expect(fast.seen >= 378 && fast.late < 0.010 && fast.passes < 21)
-        #expect(slow.seen >= 188 && slow.late < 0.010 && slow.passes < 21)
+        #expect(fast.seen >= 378 && fast.late < 0.010 && fast.passes < 21, "\(fast)")
+        #expect(slow.seen >= 188 && slow.late < 0.010 && slow.passes < 21, "\(slow)")
+        #expect(fast.uneven < 0.008 && slow.uneven < 0.008, "\(fast.uneven) \(slow.uneven)")
+    }
+
+    @Test("silence between two sounds does not slow the pace down again")
+    func paceStays() {
+        var frames = CardMeterFrames()
+        #expect(frames.longestPause == 0.05)
+        for (i, at) in [1.0, 1.0525, 1.105].enumerated() { frames.note([UInt32(i)], now: at) }
+        #expect(frames.longestPause == 0.065)
+        frames.note([9], now: 30)
+        #expect(frames.longestPause == 0.065)
+    }
+
+    @Test("the Mixer line counts redraws, new frames and the longest gap")
+    func statistics() throws {
+        var statistics = CardMeterStatistics(), line: String?
+        for i in 0...200 {
+            let now = Double(i) * 0.05 + (i > 100 ? 0.25 : 0)
+            statistics.pass([UInt32(i / 2)], read: i % 2 == 0 ? 0.002 : nil, work: 0.001, now: now)
+            line = line ?? statistics.tick(now: now)
+        }
+        let text = try #require(line)
+        #expect(text.hasPrefix("Mixer card meters (10.0 s): redraws=19.6/s new frames=9.8/s longest gap=300 ms pass mean=1.0 ms max=1.0 ms card read mean=2.0 ms"), "\(text)")
     }
 }

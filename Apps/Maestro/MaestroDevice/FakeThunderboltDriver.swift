@@ -393,7 +393,13 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
         }
     }
     public var meterWords: [UInt32]?
-    public func readMeters() -> [UInt32]? { lock.withLock { meterReadCount += 1 }; return meterWords }
+    /// Called on the reading thread, before the words are taken.
+    public var onMeterRead: (@Sendable () -> Void)?
+    public func readMeters() -> [UInt32]? {
+        lock.withLock { meterReadCount += 1 }
+        onMeterRead?()
+        return meterWords
+    }
     public func probeHardwareResponse() -> Bool { isConnected }
     public func readDriverBuild() -> UInt32? { driverBuild }
     public func readPort2State() -> SecondPortState? { port2 }

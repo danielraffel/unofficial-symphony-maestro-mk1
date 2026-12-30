@@ -682,6 +682,9 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored var unitMeterReplyArrived = false
     /// The card's own meter frames, so a new one is shown when it is written.
     @ObservationIgnored var cardMeterFrames = CardMeterFrames()
+    /// A new frame the wait found, for the pass it starts.
+    @ObservationIgnored var cardMeterWordsFound: [UInt32]?
+    @ObservationIgnored var cardMeterStatistics = CardMeterStatistics()
 
     @MainActor @discardableResult
     func selectControlOnlyUnit(_ unit: ControlOnlyUnitInfo) -> Task<Void, Never>? {
@@ -5734,6 +5737,9 @@ final class AppState: @unchecked Sendable {
                 self.thunderboltInputMeterWordsPollStamp = -1
                 self.thunderboltOutputMeterWordsPollStamp = -1
                 self.unitBOutputMeterWordsPollStamp = -1
+                // Perhaps another driver, with another frame time.
+                self.cardMeterFrames = CardMeterFrames()
+                self.cardMeterWordsFound = nil
             }
             while !Task.isCancelled {
                 guard let self, let device = self.device, self.isHardwareInitialized else {
@@ -5748,6 +5754,7 @@ final class AppState: @unchecked Sendable {
                 var over: [DisplayMeterBank: Set<Int>] = [:]
                 // Set while the page shows the ThunderBridge card's own words.
                 var cardMetersShown: ThunderboltDeviceConnection?
+                var cardPass: (words: [UInt32]?, read: Duration?)?
                 var newInput: [Double]
                 var newOutput: [Double]
                 // USB: only the meters on screen are read (`USBMeterPlan`).
@@ -6024,11 +6031,21 @@ final class AppState: @unchecked Sendable {
                         }
                     }
                     let words: [UInt32]?
+                    var cardRead: Duration?
+                    defer { cardPass = (words, cardRead) }
                     if !allowMeterRead {
                         words = nil
+                    } else if let found = self.cardMeterWordsFound {
+                        words = found
                     } else {
-                        words = tbDev.readMeters()
+                        // Off the main thread: the driver answers after the
+                        // command it is busy with, such as a fader's.
+                        let asked = ContinuousClock.now
+                        words = await Task.detached(priority: .userInitiated) { tbDev.readMeters() }.value
+                        cardRead = asked.duration(to: .now)
+                        guard !Task.isCancelled, self.device === device else { continue }
                     }
+                    self.cardMeterWordsFound = nil
                     if words != nil || !allowMeterRead { cardMeterMissedPolls = 0 }
                     else { cardMeterMissedPolls += 1 }
                     let holdLastLevels = words == nil && CardMeterReadRule.holdsLastLevels(
@@ -6374,6 +6391,7 @@ final class AppState: @unchecked Sendable {
                 self.inputMeterLevels = self.smoothMeterLevels(\.inputMeterLevels, raw: newInput)
                 self.outputMeterLevels = self.smoothMeterLevels(\.outputMeterLevels, raw: newOutput)
                 self.updateMeterHolds(over: over)
+                self.noteCardMeterPass(cardPass, since: pollStart)
                 // 20 fps while the hardware answers; 1 Hz once it stops.
                 //
                 // Every cycle in the failed state is a round trip that can only
@@ -6403,13 +6421,27 @@ final class AppState: @unchecked Sendable {
                         // sleeps, each a little late, gave 16 a second, not 20.
                         // At least 10 ms is always left for the interface.
                         let pause: Duration = cardMetersShown == nil
-                            ? .milliseconds(50) : .seconds(CardMeterFrames.longestPause)
+                            ? .milliseconds(50) : .seconds(self.cardMeterFrames.longestPause)
                         let next = max(pollStart + pause, .now + .milliseconds(10))
                         await self.waitForNextMeterPoll(until: next, cardMeters: cardMetersShown)
                     }
                 }
             }
         }
+    }
+
+    /// The Mixer page's pace, for diagnostics (`CardMeterStatistics`).
+    @MainActor
+    private func noteCardMeterPass(_ pass: (words: [UInt32]?, read: Duration?)?, since start: ContinuousClock.Instant) {
+        guard let pass, selectedArea == .mixer, usbMeterWindowVisible() else {
+            cardMeterStatistics = CardMeterStatistics()
+            return
+        }
+        let read = pass.read ?? .zero
+        let now = controlOnlyNow()
+        cardMeterStatistics.pass(pass.words, read: pass.read.map { $0 / .seconds(1) },
+                                 work: (start.duration(to: .now) - read) / .seconds(1), now: now)
+        if let line = cardMeterStatistics.tick(now: now) { noteMeterEvent(line) }
     }
 
     enum MeterWaitEnd { case deadline, unitReply, cardFrame }
@@ -6439,7 +6471,10 @@ final class AppState: @unchecked Sendable {
         while ContinuousClock.now < next, !unitMeterReplyArrived, !Task.isCancelled {
             if let cardMeters, cardMeterFrames.shouldLook(now: ProcessInfo.processInfo.systemUptime) {
                 let words = await Task.detached(priority: .userInitiated) { cardMeters.readMeters() }.value
-                if cardMeterFrames.look(words, now: ProcessInfo.processInfo.systemUptime) { return .cardFrame }
+                if cardMeterFrames.look(words, now: ProcessInfo.processInfo.systemUptime) {
+                    cardMeterWordsFound = words
+                    return .cardFrame
+                }
             }
             try? await Task.sleep(for: .milliseconds(5))
         }

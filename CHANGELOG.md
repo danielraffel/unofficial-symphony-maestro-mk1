@@ -18,11 +18,12 @@ See and control two Symphony I/Os together in Pro Tools HD mode, a fix for a Sym
 - **Pro Tools HD and Standalone modes: if a Symphony does stop answering, Maestro now says so.** It says which unit, and to switch it off and on. Until now it kept saying "USB Connected".
 - **Pro Tools HD and Standalone modes: Device Settings shows what the other modes show:** the connection with Rescan, the clock source (Pro Tools HD mode), an explanation of Loop Sync, the FPGA and card versions, and Copy. The note at the top has a **Learn more** link to Help.
 - **Pro Tools HD and Standalone modes: Rescan, or a connection that drops for a moment, no longer opens another page.**
-- **Symphony 64 PCIe card: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast.** The card now sends its levels about twenty times a second instead of ten, as the ThunderBridge has since 1.0.7. We have no PCIe card to test this on, so please tell us how it works. Nothing changes on a ThunderBridge.
+- **Symphony 64 PCIe card: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast.** The card now sends its levels about twenty times a second instead of ten, as the ThunderBridge has since 1.0.7. In 1.0.7 to 1.0.9 these meters also fell in uneven steps with this card; that is fixed. We have no PCIe card to test this on, so please tell us how it works.
+- **ThunderBridge and PCIe: reading the card's meters no longer holds up the rest of Maestro** when the driver is busy, for example while you move a fader.
 - **Standalone mode: the status row shows whether the clock is locked.**
 - **Pro Tools HD and Standalone modes: if changing the Main Output format fails while the output is muted, Maestro mutes it again.** With one Symphony it could stay unmuted.
 - **Pro Tools HD and Standalone modes: Input and Output remember where you scrolled with one Symphony,** as in the other modes.
-- **Diagnostics records more about Pro Tools HD and Standalone modes:** how the Symphony answers, and which Avid cards, drivers and Pro Tools version the Mac has. The Privacy Policy lists it. As before, nothing is sent unless you choose to.
+- **Diagnostics records more about Pro Tools HD and Standalone modes:** how the Symphony answers, and which Avid cards, drivers and Pro Tools version the Mac has. The Privacy Policy lists it. It also records how often the Mixer page's meters update over ThunderBridge and PCIe. As before, nothing is sent unless you choose to.
 - **The buttons are no longer cut off when you switch from Beta to Stable.**
 - **Help, the Terms and the installer say that Pro Tools and the related names are Avid's trademarks,** and that Maestro is not connected with Avid.
 
