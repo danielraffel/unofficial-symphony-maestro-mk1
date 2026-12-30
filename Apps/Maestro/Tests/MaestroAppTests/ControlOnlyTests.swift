@@ -1494,6 +1494,42 @@ struct ControlOnlyTests {
         }
     }
 
+    /// Rescan, a wake or a loose cable drops the connection for a moment. That
+    /// opened the page last used in another mode (App Settings, 2026-12-29).
+    @Test func aDroppedConnectionKeepsTheOpenPage() async throws {
+        let defaults = UserDefaults.standard, key = "MaestroSelectedArea"
+        let old = defaults.object(forKey: key)
+        defer { defaults.set(old, forKey: key) }
+        defaults.set(NavigationArea.appSettings.rawValue, forKey: key)
+        let state = await launch(ControlFixture())
+        let root = ContentView().environment(state)
+            .environmentObject(UpdateController(startsUpdater: false)).environment(DiagnosticsRecorder())
+        let (window, _) = offscreenWindow(root, width: 880, height: 700)
+        defer { window.close() }
+        state.selectedArea = .deviceSettings
+        try await waitForView(window) { window.title == "Device Settings" }
+
+        let unit = state.device
+        for dropped in [unit, nil] {
+            state.connectionMode = .disconnected
+            state.device = dropped
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(!state.isControlOnlyUnit && state.selectedArea == .deviceSettings)
+            state.device = unit
+            state.connectionMode = .hardware
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(state.isControlOnlyUnit && state.selectedArea == .deviceSettings)
+        }
+        // Back in another mode, its own last page opens.
+        state.connectionMode = .disconnected
+        state.device = nil
+        try await Task.sleep(for: .milliseconds(150))
+        state.device = SimulatedDevice(identifier: USBDeviceIdentifier(vendorID: ApogeeUSB.vendorID, productID: 0x12, deviceUID: "test")!)
+        state.connectionMode = .hardware
+        try await waitForView(window) { state.selectedArea == .appSettings }
+        #expect(state.selectedArea == .appSettings)
+    }
+
     @Test(arguments: [NavigationArea.input, .output])
     func rememberedSingleScroll(area: NavigationArea) async throws {
         let defaults = UserDefaults.standard, key = "rememberControlTabScrollPositions"

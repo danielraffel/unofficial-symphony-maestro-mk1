@@ -2,9 +2,9 @@ import Foundation
 
 /// When to look in the ThunderBridge / PCIe card's meter buffer for a new frame.
 ///
-/// The card writes a frame about every 52 ms on a ThunderBridge with driver 171
-/// or later, and every 105 ms on the PCIe card and with older drivers (macOS can
-/// keep one running after an update). A loop that runs at its own pace shows a
+/// The card writes a frame about every 52 ms with driver 171 or later on a
+/// ThunderBridge and 177 on the PCIe card, and every 105 ms with older drivers
+/// (macOS can keep one running after an update). A loop that runs at its own pace shows a
 /// finished frame late, by up to its whole period; looking for the frame when
 /// it is due shows it within about 10 ms. The times below suit both.
 public struct CardMeterFrames: Sendable {

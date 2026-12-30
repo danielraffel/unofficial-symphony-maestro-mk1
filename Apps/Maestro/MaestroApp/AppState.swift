@@ -558,6 +558,12 @@ final class AppState: @unchecked Sendable {
         // A listed pair owns the pages even while both units are opening.
         controlOnlyPair != nil || controlOnlySession.isActive(in: self)
     }
+    /// Whether the connected Symphony is in Pro Tools HD or Standalone mode;
+    /// nil while none is connected, which says nothing about the mode.
+    var connectedControlOnly: Bool? {
+        if isControlOnlyUnit { return true }
+        return device == nil || device is ControlOnlyConnection ? nil : false
+    }
     let controlOnlySimulation: ControlOnlySimulation?
     var controlOnlyStatusLine: String? {
         guard isControlOnlyUnit, controlOnlyPending == nil else { return nil }

@@ -92,6 +92,8 @@ struct ContentView: View {
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .auto
     @AppStorage("maestro.thunderbridge.bannerDismissedToken") private var dismissedThunderBridgeBanner = ""
     @AppStorage("MaestroSelectedArea") private var storedSelectedArea = "Input"
+    /// The last connected Symphony was in Pro Tools HD or Standalone mode.
+    @State private var wasControlOnly = false
     @Environment(DiagnosticsRecorder.self) private var diagnostics
 
     private var thunderBridgeReport: SoftwareInfoReport { appState.softwareInfoReport }
@@ -188,6 +190,7 @@ struct ContentView: View {
             if UserDefaults.standard.string(forKey: "MaestroInitialArea") == nil {
                 appState.selectedArea = NavigationArea.named(storedSelectedArea) ?? .input
             }
+            wasControlOnly = appState.isControlOnlyUnit
             if appState.isControlOnlyUnit,
                !NavigationArea.visible(forControlOnly: true).contains(appState.selectedArea) {
                 appState.selectedArea = .deviceSettings
@@ -199,12 +202,15 @@ struct ContentView: View {
         .onChange(of: appState.selectedArea) { _, area in
             if !appState.isControlOnlyUnit { storedSelectedArea = area.rawValue }
         }
-        .onChange(of: appState.isControlOnlyUnit) { _, controlOnly in
-            if !controlOnly {
+        .onChange(of: appState.connectedControlOnly) { _, controlOnly in
+            // Nothing connected: Rescan, a wake or a cable. Keep the page.
+            guard let controlOnly else { return }
+            if !controlOnly, wasControlOnly {
                 appState.selectedArea = NavigationArea.named(storedSelectedArea) ?? .input
-            } else if !NavigationArea.visible(forControlOnly: true).contains(appState.selectedArea) {
+            } else if controlOnly, !NavigationArea.visible(forControlOnly: true).contains(appState.selectedArea) {
                 appState.selectedArea = .deviceSettings
             }
+            wasControlOnly = controlOnly
         }
         .sheet(isPresented: $state.showAbout) {
             AboutView()
