@@ -7,6 +7,43 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.10</title>
+      <pubDate>Wed, 30 Dec 2026 08:19:14 GMT</pubDate>
+      <sparkle:version>1.0.10</sparkle:version>
+      <sparkle:shortVersionString>1.0.10</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.10</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+See and control two Symphony I/Os together in Pro Tools HD mode, a fix for a Symphony that stopped answering in that mode, and faster Mixer meters with the Symphony 64 PCIe card. This update replaces the ThunderBridge and PCIe driver (build 177). Afterwards, with a ThunderBridge, unplug it and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD mode: a Symphony no longer stops answering Maestro after a few minutes.** Input, Output and Device Settings went blank until you switched the Symphony off and on. Maestro asked it for something Apogee's own app never did. This also affected earlier versions, with one Symphony or two.
+- **Pro Tools HD and Standalone modes: two Symphony I/Os connected by USB now share the Input and Output pages.** Each has its own section with its own meters and controls, as two units on a ThunderBridge do. In 1.0.9 you had to switch between them.
+- **Device Settings has a Symphony 1 / Symphony 2 switch** that chooses whose settings you see. The toolbar, the status row and ⌘K belong to Symphony 1. Every control changes one unit only.
+- **If one unit is slow, switched off or unplugged, the other keeps working.**
+- **Two units, and the Standalone mode changes, were tested with simulated units only.** If you have two Symphony I/Os in Pro Tools HD mode, or use Standalone mode, please tell us how it works. Help explains how to see which unit is which.
+- **Quitting Maestro with Identify on is no longer held up by a Symphony that has stopped answering.** Maestro now quits after a few seconds.
+- **Pro Tools HD and Standalone modes: the up and down arrow keys no longer stop on pages the sidebar doesn't show,** and Device Settings leaves out headings with nothing under them.
+- **Pro Tools HD and Standalone modes: if a Symphony does stop answering, Maestro now says so.** It says which unit, and to switch it off and on. Until now it kept saying "USB Connected".
+- **Pro Tools HD and Standalone modes: Device Settings shows what the other modes show:** the connection with Rescan, the clock source (Pro Tools HD mode), an explanation of Loop Sync, the FPGA and card versions, and Copy. The note at the top has a **Learn more** link to Help.
+- **Pro Tools HD and Standalone modes: Rescan, or a connection that drops for a moment, no longer opens another page.**
+- **Symphony 64 PCIe card: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast.** The card now sends its levels about twenty times a second instead of ten, as the ThunderBridge has since 1.0.7. In 1.0.7 to 1.0.9 these meters also fell in uneven steps with this card; that is fixed. We have no PCIe card to test this on, so please tell us how it works.
+- **ThunderBridge and PCIe: reading the card's meters no longer holds up the rest of Maestro** when the driver is busy, for example while you move a fader.
+- **Standalone mode: the status row shows whether the clock is locked.**
+- **Pro Tools HD and Standalone modes: if changing the Main Output format fails while the output is muted, Maestro mutes it again.** With one Symphony it could stay unmuted.
+- **Pro Tools HD and Standalone modes: Input and Output remember where you scrolled with one Symphony,** as in the other modes.
+- **Diagnostics records more about Pro Tools HD and Standalone modes:** how the Symphony answers, and which Avid cards, drivers and Pro Tools version the Mac has. The Privacy Policy lists it. It also records how often the Mixer page's meters update over ThunderBridge and PCIe. As before, nothing is sent unless you choose to.
+- **The buttons are no longer cut off when you switch from Beta to Stable.**
+- **Help, the Terms and the installer say that Pro Tools and the related names are Avid's trademarks,** and that Maestro is not connected with Avid.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.10/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="oSyCuJYUvBaeaM7a48Buw8jDh4Flr/rq1++VpwIAUsJc2X7VB84J4mwz0BgNPi8LS48qhHr4mkCiQ8t7S3LwDg==" length="8367356" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.9</title>
       <pubDate>Tue, 29 Dec 2026 08:36:37 GMT</pubDate>
       <sparkle:version>1.0.9</sparkle:version>
@@ -3187,6 +3224,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: OoEXwuujbCsrklKd4r/5Q+ZqKxeP3bUFM1/QnFLaZgqzYfxLqLg3KLAanJjuBg2TKRKADC3fe+6lqDsjwkqiCQ==
-length: 336218
+edSignature: SZopWDQLRpqI5TvycTfLISPQqNT/BYOUGQpHNnozP9Dzgjos0qCR4OSAbbqp4uD3F7cx5Go0EkbVL7PGSQZuDA==
+length: 341252
 -->
