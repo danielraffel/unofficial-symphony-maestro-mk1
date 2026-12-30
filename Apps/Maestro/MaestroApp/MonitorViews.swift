@@ -266,7 +266,8 @@ struct StatusBarView: View {
     }
 
     private var hasConnectionIssue: Bool {
-        appState.statusMessage.contains("not responding")
+        appState.controlOnlyNotAnswering != nil
+            || appState.statusMessage.contains("not responding")
             || appState.statusMessage.contains("No hardware")
             || appState.statusMessage.contains("error")
             || appState.endpointDisconnected

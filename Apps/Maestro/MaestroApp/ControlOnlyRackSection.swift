@@ -148,7 +148,7 @@ struct ControlOnlyRackSection: View {
 
     private func section(_ page: ControlOnlyPage?) -> some View {
         let fold = fold(page)
-        let mode = state.controlOnlyUnits.indices.contains(slot.rawValue)
+        let mode = page?.session.notAnswering == true ? "Not answering" : state.controlOnlyUnits.indices.contains(slot.rawValue)
             ? state.controlOnlyUnits[slot.rawValue].mode.modeDescription : ""
         let startsRow = stacked || slot == .a || state.converterDisplay.isFolded(AppState.foldID(.a), page: ids)
         let height = stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)

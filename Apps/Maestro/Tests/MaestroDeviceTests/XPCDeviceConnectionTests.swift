@@ -1020,7 +1020,7 @@ struct PairTransportTests {
             let transport = peer.transport()
             let info = try #require(await transport.helperVersionInfo())
             let unit = try #require(ControlOnlyConnection(info: info, transport: transport))
-            #expect(unit.supportsHDClockStatus == (version >= 14))
+            #expect(unit.supportsClockUpdates == (version >= 14))
             #expect(unit.token == 101 && !info.controlOnlyPairSupported)
             #expect(await transport.openControlOnlyPair() == .refused)
         }

@@ -4017,7 +4017,8 @@ static void test_control_only_lifecycle_and_handlers(void)
     test_control_format();
     test_control_speaker_clears();
     test_control_monitor_and_meters();
-    check_control_transfer(0x28, true, 0, 1, NULL, 12, false);
+    check_control_transfer(0x28, true, 0, 1, NULL, 12, true); // Standalone's clock, as HD's
+    check_control_transfer(0x28, true, 0, 0, NULL, 12, false);
     test_control_headphones_and_inserts(false);
     unsigned before = endpoint->transfers;
     CHECK(send_control_property(0x53, false, true, true) == -1 && endpoint->transfers == before,

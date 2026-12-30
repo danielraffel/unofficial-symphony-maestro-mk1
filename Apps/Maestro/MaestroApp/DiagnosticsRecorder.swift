@@ -46,6 +46,7 @@ final class DiagnosticsRecorder {
     @ObservationIgnored private var lastSnapshotText = ""
     @ObservationIgnored private var lastFullSnapshot = Date.distantPast
     @ObservationIgnored var proxyLogOffset: UInt64 = 0
+    @ObservationIgnored private var controlOnlySeen = false
 
     nonisolated static var workDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -70,6 +71,7 @@ final class DiagnosticsRecorder {
         let now = Date()
         startedAt = now
         isRecording = true
+        controlOnlySeen = appState?.isControlOnlyUnit == true
         hasUnfinishedSession = false
         lastLink = nil
         lastSnapshotText = ""
@@ -90,6 +92,7 @@ final class DiagnosticsRecorder {
         Task {
             // The firmware and card versions (0xA0), so the report carries them
             // even when Device Settings was not opened; the end block shows them.
+            // Nothing is sent to a unit in Pro Tools HD or Standalone mode.
             if let appState {
                 let cards = appState.installedCards
                 _ = await appState.loadUnitVersions(slot1: cards.0, slot2: cards.1)
@@ -359,6 +362,8 @@ final class DiagnosticsRecorder {
 
     private func runChecks() async {
         let pciPresent = SystemExtensionInstaller.shared.isThunderBridgePresent()
+        let includeControlOnlyEnvironment = controlOnlySeen || appState?.isControlOnlyUnit == true
+        if includeControlOnlyEnvironment { controlOnlySeen = true }
         // Each tool call has its own limit; Core Audio's device list does not,
         // so the whole set gets one: a stuck Core Audio must never hold up
         // Stop Diagnostics or the save.
@@ -373,9 +378,100 @@ final class DiagnosticsRecorder {
             out.append(Self.audioAppsBlock())
             out.append(Self.coreAudioHealth())
             out.append(Self.coreAudioSummary())
+            if includeControlOnlyEnvironment {
+                out.append(Self.controlOnlyEnvironmentBlock(pciPresent: pciPresent))
+            }
             return out.joined(separator: "\n\n")
         } ?? "\(Self.coreAudioHealth())\nThe checks did not finish within 45 s (Core Audio or a system tool not answering)."
         append(section("Checks", text))
+    }
+
+    /// What else a Pro Tools HD system has, for a report about a unit in
+    /// Pro Tools HD or Standalone mode. Reads only; every probe has a deadline,
+    /// and one that did not finish says so instead of "none found".
+    nonisolated static func controlOnlyEnvironmentBlock(pciPresent: Bool) -> String {
+        let profile = run("/usr/sbin/system_profiler", ["-detailLevel", "mini", "SPPCIDataType", "SPThunderboltDataType"], timeout: 20)
+        let extensions = run("/usr/bin/systemextensionsctl", ["list"], timeout: 10)
+        let loaded = run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeout: 10)
+        let running = NSWorkspace.shared.runningApplications.contains { $0.localizedName?.hasPrefix("Pro Tools") == true }
+        func avidFiles(_ folder: String) -> String {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return "folder not read" }
+            return listed(names.filter(isAvid).sorted())
+        }
+        let apps = ((try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? [])
+            .filter { $0.hasPrefix("Pro Tools") && $0.hasSuffix(".app") }.sorted()
+            .map { name -> String in
+                let info = NSDictionary(contentsOfFile: "/Applications/\(name)/Contents/Info.plist")
+                return "\(name.dropLast(4)) \(info?["CFBundleShortVersionString"] as? String ?? "(version not read)")"
+            }
+        return """
+        Pro Tools HD environment
+        PCIe and Thunderbolt cards:
+        \(cardLines(profile))
+        Avid driver extensions: \(avidLines(extensions))
+        Avid kernel extensions loaded: \(avidLines(loaded))
+        Avid kernel extensions installed: \(avidFiles("/Library/Extensions"))
+        Avid audio plug-ins: \(avidFiles("/Library/Audio/Plug-Ins/HAL"))
+        Avid audio devices: \(avidAudioDevices())
+        Pro Tools: \(listed(apps)); running: \(running ? "yes" : "no")
+        ThunderBridge or Symphony 64 card also attached: \(pciPresent ? "yes" : "no")
+        """
+    }
+
+    nonisolated static func isAvid(_ text: String) -> Bool {
+        ["avid", "digidesign", "digidal"].contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    nonisolated private static func listed(_ items: [String]) -> String {
+        items.isEmpty ? "none found" : items.joined(separator: ", ")
+    }
+
+    /// The lines of a tool's output that name Avid; `run`'s own note when the
+    /// tool did not finish.
+    nonisolated static func avidLines(_ output: String) -> String {
+        if output.hasPrefix("(") { return output }
+        return listed(output.split(separator: "\n").filter { isAvid(String($0)) }
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") })
+    }
+
+    /// Card names, makers and driver state from System Information. All cards,
+    /// because an Avid card need not have "Avid" in its name.
+    nonisolated static func cardLines(_ profile: String) -> String {
+        if profile.hasPrefix("(") { return "  " + profile }
+        let keep = ["Type:", "Driver Installed:", "Vendor ID:", "Device ID:", "Subsystem ID:", "Subsystem Vendor ID:",
+                    "Tunnel Compatible:", "Link Width:", "Link Speed:", "Slot:", "Status:", "Vendor Name:", "Device Name:"]
+        let lines = profile.split(separator: "\n").map(String.init).filter { line in
+            let text = line.trimmingCharacters(in: .whitespaces)
+            return text.hasSuffix(":") || keep.contains { text.hasPrefix($0) }
+        }
+        return lines.isEmpty ? "  none found" : lines.map { "  " + $0 }.joined(separator: "\n")
+    }
+
+    /// Avid's audio devices only: other devices' names can be personal.
+    nonisolated private static func avidAudioDevices() -> String {
+        func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+            AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                       mElement: kAudioObjectPropertyElementMain)
+        }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devices = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr else { return "device list not read" }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &devices, 0, nil, &size, &ids) == noErr else { return "device list not read" }
+        func text(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
+            var where_ = address(selector), value: Unmanaged<CFString>?
+            var bytes = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &where_, 0, nil, &bytes, &value) == noErr, let value else { return "" }
+            return value.takeRetainedValue() as String
+        }
+        return listed(ids.compactMap { id in
+            let name = text(id, kAudioObjectPropertyName)
+            guard isAvid(name) || isAvid(text(id, kAudioObjectPropertyManufacturer)) else { return nil }
+            var where_ = address(kAudioDevicePropertyNominalSampleRate), rate: Float64 = 0
+            var bytes = UInt32(MemoryLayout<Float64>.size)
+            let read = AudioObjectGetPropertyData(id, &where_, 0, nil, &bytes, &rate) == noErr
+            return "\(name) (\(read ? String(format: "%.0f Hz", rate) : "rate not read"))"
+        })
     }
 
     nonisolated private static func systemBlock() -> String {

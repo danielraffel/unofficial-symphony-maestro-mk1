@@ -207,7 +207,10 @@ extension AppState {
             let stays = session === controlOnlySession ? session === first?.session : session === second?.session
             if stays { continue }
             let moving = session === first?.session || session === second?.session
-            if !moving { session.connection(in: self)?.hardwareWriteGate?.retire() }
+            if !moving {
+                session.connection(in: self)?.hardwareWriteGate?.retire()
+                if session.connection(in: self) != nil { session.recordLost(now: controlOnlyNow()) }
+            }
             retirePairMeters(session, moving: moving)
             session.assignSecondary(nil)
             session.invalidateEdits()
@@ -219,18 +222,22 @@ extension AppState {
         if secondaryChanged {
             secondControlOnlySession = second?.session
             if let session = second?.session {
+                if session.secondaryConnection != nil { session.recordLost(now: controlOnlyNow()) }
                 session.secondaryGeneration = UUID()
                 session.invalidateEdits()
                 session.assignSecondary(second?.unit)
                 session.attachmentToken = second?.unit.token ?? 0
                 session.retryAt = 0
+                if let second { session.recordOpened(second.unit, now: controlOnlyNow()) }
             }
         } else if let session = second?.session,
                   session.secondaryConnection !== second?.unit {
+            if session.secondaryConnection != nil { session.recordLost(now: controlOnlyNow()) }
             session.secondaryGeneration = UUID()
             session.invalidateEdits()
             session.assignSecondary(second?.unit)
             session.attachmentToken = second?.unit.token ?? 0
+            if let second { session.recordOpened(second.unit, now: controlOnlyNow()) }
         }
         if secondaryChanged, let second {
             bindPairMeters(second.session, unit: second.unit, slot: .b)

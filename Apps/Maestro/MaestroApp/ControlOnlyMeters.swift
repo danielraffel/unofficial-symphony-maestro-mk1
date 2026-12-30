@@ -106,6 +106,8 @@ final class ControlOnlyMeterPoll {
         let secondary = state.secondControlOnlySession?.meterPoll === self
         guard state.controlOnlyMeterPoll === self || (secondary && state.controlOnlyPair != nil) else { return }
         let slot: DeviceUnit = secondary ? .b : .a
+        let session = secondary ? state.secondControlOnlySession! : state.controlOnlySession
+        session.finishPolling(now: state.controlOnlyNow())
         print("[Maestro] " + state.controlMeterPrefix(slot) + "Control-only meters stopped")
         self.group = nil
         generation += 1
@@ -139,11 +141,13 @@ final class ControlOnlyMeterPoll {
                 && state.selectedArea == area && (area == .input || area == .output) && state.usbMeterWindowVisible()
         }
         guard visible() else {
+            session.finishPolling(now: state.controlOnlyNow())
             if session.meterPoll === self && session.connection(in: state) === unit {
                 stop(state, area: area == .input || area == .output ? area : nil)
             }
             return
         }
+        session.beginPolling(page: area, now: state.controlOnlyNow())
         if let line = statistics.tick("Control-only", now: state.controlOnlyNow()) { state.noteMeterEvent(prefix + line) }
         guard !read.pending else { statistics.skipped += 1; return }
         guard !session.busy, session.levelGesture == nil, state.controlOnlyNow() >= nextRead,

@@ -425,7 +425,19 @@ struct DeviceSettingsView: View {
 
     private func settingsForm(_ page: ControlOnlyPage?) -> some View {
         Form {
-            if page != nil { Text(appState.controlOnlySettingsCaption).font(.caption) }
+            if page != nil {
+                Label {
+                    Text(appState.controlOnlySettingsCaption)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.blue)
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+                .listRowBackground(Color.blue.opacity(0.10))
+            }
             // Above everything, and never greyed out by a load: this is the one
             // thing on the page that may explain why the rest misbehaves.
             if page == nil, let found = appState.originalApogeeDrivers, !found.isEmpty {

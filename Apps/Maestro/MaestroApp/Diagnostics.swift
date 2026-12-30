@@ -375,6 +375,7 @@ extension AppState {
         var blocks: [String] = []
         if let controlOnlyDiagnostics {
             blocks.append(controlOnlyDiagnostics)
+            if let details = controlOnlyDiagnosticDetails { blocks.append(details) }
         } else if let hardware = deviceInfoReportForDiagnostics {
             blocks.append(hardware.clipboardText)
         } else if connectionMode == .simulated, cardSimulation != nil {

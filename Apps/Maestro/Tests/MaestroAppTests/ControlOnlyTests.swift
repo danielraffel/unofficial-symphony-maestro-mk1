@@ -638,6 +638,46 @@ struct ControlOnlyTests {
         #expect(!fixture.events.contains(.get(Transfer(0x51, [5]))) && !fixture.readOps.contains(0x51))
     }
 
+    /// The original's request in Standalone too, once the helper allows it.
+    @Test(arguments: [UInt64(17), 18]) func standaloneClockRequest(version: UInt64) async throws {
+        let fixture = ControlFixture()
+        fixture.pid = 14
+        fixture.version = version
+        fixture.clockSource = 1 // Internal: locked without an external clock
+        fixture.externalLock = 0
+        let state = await launch(fixture)
+        #expect(fixture.readOps.contains(0x28) == (version >= 18) && fixture.readOps.contains(0x51) == (version < 18))
+        #expect(state.controlOnlyMeasuredRate == 96000)
+        #expect(state.controlOnlyClock?.locked == (version >= 18 ? true : nil))
+        #expect(state.diagnosticsText.contains("0x28: ") == (version >= 18))
+    }
+
+    /// A unit that goes silent says so everywhere and recovers by itself.
+    @Test func notAnsweringIsShownAndClears() async throws {
+        let fixture = ControlFixture()
+        fixture.version = 18
+        let state = await launch(fixture)
+        let unit = try #require(state.controlOnly), session = state.controlOnlySession
+        state.usbMeterWindowVisible = { true }
+        #expect(session.requestHealth === unit.requestHealth && state.controlOnlyNotAnswering == nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        unit.requestHealth.finish(opcode: 0x28, started: now, success: false, error: "timeout", at: now)
+        unit.requestHealth.finish(opcode: 0x30, started: now, success: false, error: "timeout", at: now + 6)
+        state.usbMeterWindowVisible = { false }
+        state.updateControlOnlyHealth()
+        #expect(state.controlOnlyNotAnswering == nil)
+        state.usbMeterWindowVisible = { true }
+        state.updateControlOnlyHealth()
+        #expect(state.controlOnlyNotAnswering == "Symphony")
+        #expect(state.endpointStatusMessage == "Symphony not answering. Switch it off and on.")
+        #expect(state.diagnosticsText.contains("Not answering entered: first failed opcode 0x28"))
+        #expect(state.diagnosticsText.contains("now (ongoing)"))
+        await state.refreshControlOnlySettings(unit)
+        state.updateControlOnlyHealth()
+        #expect(state.controlOnlyNotAnswering == nil && state.endpointStatusMessage == "Connected via USB")
+        #expect(state.diagnosticsText.contains("Not answering cleared"))
+    }
+
     @Test func versionsFollowSettingsOncePerAttachment() async throws {
         let fixture = ControlFixture()
         fixture.version = 18
@@ -661,7 +701,8 @@ struct ControlOnlyTests {
         #expect(fields.first { $0.name == "doing" }?.value == "Sample rate 96 kHz. DAW: ")
         #expect(!state.reportBugURL.absoluteString.lowercased().contains("abcd12"))
         #expect(!state.controlOnlyDiagnostics!.lowercased().contains("abcd12"))
-        fixture.clockSource = 0
+        fixture.clockSource = 1 // Internal: locked without an external clock
+        fixture.externalLock = 0
         state.usbMeterWindowVisible = { true }
         for area in [NavigationArea.deviceSettings, .input, .deviceSettings] {
             state.selectedArea = area
@@ -1633,7 +1674,7 @@ struct ControlOnlyTests {
 
     enum SpeakerScenario: CaseIterable {
         case allOn, onlyMute, sameFormat, muteUnreadable, dimUnreadable, muteAtMinimum
-        case attenuationUnreadable, dimWriteFails, formatReplyLost
+        case attenuationUnreadable, dimWriteFails, formatReplyLost, mutedFormatFails, mutedFormatReplyLost
     }
 
     @Test(arguments: [UInt16(15), UInt16(14)], SpeakerScenario.allCases)
@@ -1682,11 +1723,23 @@ struct ControlOnlyTests {
             fixture.mute = 0
             fixture.loseWriteReply = true
             expected = [format]
+        // Muted before the change: muted again when it fails.
+        case .mutedFormatFails:
+            fixture.sum = 0
+            fixture.dim = 0
+            fixture.failWrite = 0x25
+            expected = [unmute, format, Transfer(0x27, [1])]
+        case .mutedFormatReplyLost:
+            fixture.sum = 0
+            fixture.dim = 0
+            fixture.loseWriteReply = true
+            expected = [unmute, Transfer(0x27, [1])]
         }
         fixture.writes = []
         fixture.events = []
         await state.editControlOnly(row, to: 6, on: page.unit)
         #expect(fixture.writes == expected && fixture.legacy.isEmpty)
+        if scenario == .mutedFormatFails || scenario == .mutedFormatReplyLost { #expect(fixture.mute == 1) }
         let lastWrite = fixture.events.lastIndex { if case .set = $0 { true } else { false } }
         let readback = fixture.events.dropFirst(lastWrite.map { $0 + 1 } ?? 1)
         for query in [Transfer(0x25, [1]), Transfer(0xe8, 0, 2, [1]), Transfer(0xe7, 0, 2, [1]), Transfer(0x27, [1])] {

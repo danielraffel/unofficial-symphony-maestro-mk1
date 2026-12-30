@@ -60,6 +60,93 @@ final class ControlOnlySession {
     }
     var metersUnavailable = false
 
+    // Bounded diagnostics for this attachment. These values are deliberately
+    // session-scoped and contain no hardware identity.
+    @ObservationIgnored var requestHealth: ControlOnlyRequestHealth?
+    var notAnswering = false
+    @ObservationIgnored var notAnsweringPeriods: [(start: TimeInterval, end: TimeInterval?)] = []
+    @ObservationIgnored var connectionEvents: [String] = []
+    @ObservationIgnored var clockEvents: [String] = []
+    @ObservationIgnored var openedAt: TimeInterval?
+    @ObservationIgnored var firstFullSettingsReadAt: TimeInterval?
+    @ObservationIgnored var pollingSince: TimeInterval?
+    @ObservationIgnored var pollingSeconds: TimeInterval = 0
+    @ObservationIgnored var lastPollingPage: String?
+    @ObservationIgnored private var lastClockSignature: String?
+
+    enum HealthTransition { case none, entered, left }
+
+    private func note(_ event: String, in list: ReferenceWritableKeyPath<ControlOnlySession, [String]>) {
+        self[keyPath: list].append("[\(Date().ISO8601Format())] \(event)")
+        if self[keyPath: list].count > 20 { self[keyPath: list].removeFirst() }
+    }
+
+    /// A new attachment. The connection history is kept; the rest starts again.
+    func recordOpened(_ unit: ControlOnlyConnection, now: TimeInterval) {
+        requestHealth = unit.requestHealth
+        openedAt = now
+        firstFullSettingsReadAt = nil
+        notAnswering = false
+        notAnsweringPeriods.removeAll(keepingCapacity: true)
+        pollingSince = nil
+        pollingSeconds = 0
+        lastPollingPage = nil
+        lastClockSignature = nil
+        clockEvents.removeAll(keepingCapacity: true)
+        note("opened in \(unit.identifier.mode.modeDescription)", in: \.connectionEvents)
+    }
+
+    func recordLost(now: TimeInterval) {
+        finishPolling(now: now)
+        if let index = notAnsweringPeriods.indices.last, notAnsweringPeriods[index].end == nil {
+            notAnsweringPeriods[index].end = now
+            notAnswering = false
+        }
+        note("lost" + (openedAt.map { String(format: " after %.0f s", max(0, now - $0)) } ?? ""), in: \.connectionEvents)
+    }
+
+    func recordFullSettingsRead(now: TimeInterval) {
+        if firstFullSettingsReadAt == nil { firstFullSettingsReadAt = now }
+    }
+
+    func recordClock(_ clock: ControlOnlyClock) {
+        let source = clock.updates.map { String($0.clockSource) } ?? "unknown"
+        let lock = clock.locked.map { $0 ? "locked" : "unlocked" } ?? "unknown"
+        let rate = clock.measuredRate.map(String.init) ?? "unknown"
+        let signature = "source=\(source) lock=\(lock) rate=\(rate)"
+        guard signature != lastClockSignature else { return }
+        lastClockSignature = signature
+        note(signature, in: \.clockEvents)
+    }
+
+    func beginPolling(page: NavigationArea, now: TimeInterval) {
+        if pollingSince == nil { pollingSince = now }
+        lastPollingPage = page.rawValue
+    }
+
+    func finishPolling(now: TimeInterval) {
+        if let since = pollingSince { pollingSeconds += max(0, now - since) }
+        pollingSince = nil
+    }
+
+    func updateNotAnswering(now: TimeInterval, suppressed: Bool) -> HealthTransition {
+        guard !suppressed, let health = requestHealth else { return .none }
+        if health.qualifiesAsNotAnswering() {
+            guard !notAnswering else { return .none }
+            notAnswering = true
+            notAnsweringPeriods.append((now, nil))
+            return .entered
+        }
+        if notAnswering {
+            notAnswering = false
+            if let index = notAnsweringPeriods.indices.last, notAnsweringPeriods[index].end == nil {
+                notAnsweringPeriods[index].end = now
+            }
+            return .left
+        }
+        return .none
+    }
+
     @ObservationIgnored var formatWrites: Task<Void, Error>?
     @ObservationIgnored var knobOwners: [ControlOnlyKey: UUID] = [:]
     @ObservationIgnored var knobWaiters: [ControlOnlyKey: CheckedContinuation<Void, Never>] = [:]

@@ -90,7 +90,6 @@ struct ControlOnlyEdit {
         // view goes away. A failed transfer still releases any queued pick.
         try Task.checkCancellation()
         guard current() else { throw DeviceConnectionError.notConnected }
-        let paired = state.controlOnlyPair != nil
         let prefix = state.controlPrefix(session)
         let writes = Task { @MainActor [enabled] in
             defer { state.finishControlOnlyFormatWrites(on: unit, session: session) }
@@ -105,7 +104,7 @@ struct ControlOnlyEdit {
             } catch {
                 // The user is leaving a previously muted unit. Its last
                 // write may have landed even if the reply never arrived.
-                if unmuting, paired || state.controlOnlyPending != nil || state.controlOnlyPair != nil, current() {
+                if unmuting, current() {
                     do {
                         try await write(SymphonyIOPropertyMapper.buildWriteRequest(
                             for: ControlOnlySpeakerSwitch.mute.address, value: .bool(true)))
@@ -280,6 +279,8 @@ extension AppState {
             controlOnlyPending == nil && session.connection(in: self) === unit && session.generation(in: self) == generation && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         var missing = false
+        // One poll for "Not answering"; any answered request in it clears the count.
+        defer { if current() { session.requestHealth?.recordPoll(success: !missing) } }
         var bankBytes: [UInt8]?
         func read(_ request: USBControlRequest) async -> Data? {
             guard current() else { return nil }
@@ -594,6 +595,8 @@ extension AppState {
         }
         session.panelPollAt = controlOnlyNow() + 10
 
+        if !missing, !rows.isEmpty { session.recordFullSettingsRead(now: controlOnlyNow()) }
+
         // Only after a complete settings pass. Keep optional version failures
         // out of read(), which schedules a retry for missing settings.
         guard !missing, !rows.isEmpty, session.attachmentToken == unit.token,
@@ -624,21 +627,25 @@ extension AppState {
                 && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         guard current() else { return }
-        // One request, as the original. In Pro Tools HD mode it took the clock
+        // One request, as the original. In every mode it took the clock
         // from 0x28 alone (SymphonyIO.cpp:6459-6471) and never sent 0x51, whose
         // answer 0x28 already carries. Sending 0x51 every ten seconds as well
         // ended with the unit answering nothing until it was switched off and on
         // (one Symphony with no Avid card, three runs, 2026-12-29).
         var rate: Data?
         var updates: SymphonyIOParameterUpdates?
-        if unit.supportsHDClockStatus {
+        if unit.supportsClockUpdates {
             if let bytes = try? await unit.read(SymphonyIOParameterUpdates.readRequest) {
                 updates = SymphonyIOParameterUpdates(data: bytes)
             }
         } else {
             rate = try? await unit.read(SymphonyIORequestBuilder.getClockRateAndLock())
         }
-        if current() { session.clock = ControlOnlyClock(rate, mode: unit.identifier.mode, updates: updates) }
+        if current() {
+            let clock = ControlOnlyClock(rate, mode: unit.identifier.mode, updates: updates)
+            session.clock = clock
+            if let clock { session.recordClock(clock) }
+        }
     }
 
     @MainActor
@@ -655,6 +662,8 @@ extension AppState {
                 && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         session.busy = true
+        var pollSucceeded = false
+        defer { if current() { session.requestHealth?.recordPoll(success: pollSucceeded) } }
         defer {
             if session.connection(in: self) === unit, wakeValidationGeneration == wake,
                !session.requiresValidation || session.generation(in: self) == generation { session.busy = false }
@@ -662,6 +671,7 @@ extension AppState {
         session.panelPollAt = controlOnlyNow() + 10
         let area = selectedArea
         await refreshControlOnlyClock(unit, session: session)
+        pollSucceeded = session.clock != nil
         guard area == .input || (area == .output && unit.supportsMonitor) else { return }
         let gains = session.rows.filter { $0.frontPanelRead != nil && ($0.area == area || $0.area == .output) }
         for row in gains {
@@ -826,13 +836,15 @@ extension AppState {
 
     private func controlDetails(_ unit: ControlOnlyConnection, session: ControlOnlySession) -> [String] {
         var lines: [String] = []
-        if !unit.supportsHDClockStatus {   // otherwise never asked for
+        if !unit.supportsClockUpdates {   // otherwise never asked for
             let bytes = session.clock?.bytes?.map { String(format: "%02X", $0) }.joined(separator: " ")
             lines.append("0x51: \(bytes ?? "not read")")
         }
-        if unit.identifier.mode == .proToolsHD {
+        if unit.supportsClockUpdates || unit.identifier.mode == .proToolsHD {
             let packet = session.clock?.updates.map { "source \($0.clockSource), external lock \($0.externalClockLocked ? 1 : 0), measured \($0.measuredSampleRate) Hz" }
             lines.append("0x28: \(packet ?? "not read")")
+        }
+        if unit.identifier.mode == .proToolsHD {
             if unit.supportsHeadphonesAndInserts {
                 let confirmed = session.connectRoutes.values.filter { $0 }.count
                 lines.append("HD headphone source re-write: \(confirmed) of 4 destinations confirmed")

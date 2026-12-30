@@ -5,7 +5,9 @@ import MaestroCore
 /// Connect-time writes restore saved meter sources and the HD headphone crosspoints.
 public final class ControlOnlyConnection: DeviceConnection, Sendable {
     public static let minimumHelperVersion: UInt64 = 8
-    public let supportsHDClockStatus: Bool
+    /// The clock comes from 0x28, as in the original in every mode; it never sent
+    /// 0x51. Helpers before 14 (HD) and 18 (Standalone) refuse 0x28.
+    public let supportsClockUpdates: Bool
     public let token: UInt64
     public let registryID: UInt64?
     public let supportsHeadphonesAndInserts: Bool
@@ -15,6 +17,8 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
     public let supportsMainOutputFormat: Bool
     public let identifier: USBDeviceIdentifier
     public let transport: any XPCTransport
+    /// Every request this attachment sent, for diagnostics and "Not answering".
+    public let requestHealth = ControlOnlyRequestHealth()
     private let gate: HardwareWriteGate
     public var hardwareWriteGate: HardwareWriteGate? { gate }
     public var isConnected: Bool { transport.isConnected }
@@ -25,7 +29,7 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
                                            deviceUID: "usb-control-\(info.token)"),
               id.mode.isControlOnly, id.mode == info.controlOnlyMode else { return nil }
         gate = (transport as? MachXPCTransport)?.hardwareWriteGate ?? HardwareWriteGate()
-        supportsHDClockStatus = info.version >= 14 && id.mode == .proToolsHD
+        supportsClockUpdates = info.version >= (id.mode == .proToolsHD ? 14 : 18)
         token = info.token
         registryID = info.controlOnlyCurrentRegistryID
         supportsHeadphonesAndInserts = info.controlOnlyHeadphonesAndInserts
@@ -45,7 +49,8 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
         gate = transport.hardwareWriteGate
         registryID = row.registryID
         token = session.sessionToken
-        supportsHDClockStatus = row.mode == .proToolsHD
+        // Released helpers that open two units (18 on) allow 0x28 in both modes.
+        supportsClockUpdates = true
         supportsHeadphonesAndInserts = session.headphonesAndInserts
         supportsMonitor = session.monitor
         supportsMeters = session.meters
@@ -55,15 +60,35 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
         self.transport = transport
     }
 
+    /// Sends one request and records how it went. A request given up by the app
+    /// (a page left, a wake) says nothing about the unit, so it is not a failure.
+    private func recorded<T>(_ opcode: UInt8, _ send: () async throws -> T) async throws -> T {
+        let started = requestHealth.begin(opcode: opcode)
+        do {
+            let reply = try await send()
+            requestHealth.finish(opcode: opcode, started: started, success: true)
+            return reply
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                requestHealth.abandon(opcode: opcode)
+            } else {
+                requestHealth.finish(opcode: opcode, started: started, success: false, error: error.localizedDescription)
+            }
+            throw error
+        }
+    }
+
     public func read(_ request: USBControlRequest) async throws -> Data {
         try Task.checkCancellation()
-        let reply = try await transport.sendControlOnlyGetProperty(
-            bRequest: request.request, wValue: request.value, wIndex: request.index,
-            dataLength: UInt16(request.data.count))
-        guard reply.status == 0, reply.data.count == request.data.count else {
-            throw DeviceConnectionError.transportError("The Symphony did not return this setting.")
+        return try await recorded(request.request) {
+            let reply = try await transport.sendControlOnlyGetProperty(
+                bRequest: request.request, wValue: request.value, wIndex: request.index,
+                dataLength: UInt16(request.data.count))
+            guard reply.status == 0, reply.data.count == request.data.count else {
+                throw DeviceConnectionError.transportError("The Symphony did not return this setting.")
+            }
+            return reply.data
         }
-        return reply.data
     }
 
     public func getProperty(_ address: PropertyAddress) async throws -> PropertyValue {
@@ -75,18 +100,22 @@ public final class ControlOnlyConnection: DeviceConnection, Sendable {
     public func headphoneAssignmentForEdit() async throws -> UInt8 {
         try gate.check()
         try Task.checkCancellation()
-        let reply = try await transport.readHeadphoneAssignmentForEdit()
-        guard reply.status == 0, reply.data.count == 1 else {
-            throw DeviceConnectionError.transportError("The headphone assignment could not be read.")
+        return try await recorded(SymphonyIOCommand.headphoneAssignments.rawValue) {
+            let reply = try await transport.readHeadphoneAssignmentForEdit()
+            guard reply.status == 0, reply.data.count == 1 else {
+                throw DeviceConnectionError.transportError("The headphone assignment could not be read.")
+            }
+            return reply.data[0]
         }
-        return reply.data[0]
     }
 
     public func userWrite(_ request: USBControlRequest) async throws {
         try gate.check()
         try Task.checkCancellation()
-        try await transport.sendControlOnlySetProperty(bRequest: request.request, wValue: request.value,
-                                                      wIndex: request.index, data: request.data)
+        try await recorded(request.request) {
+            try await transport.sendControlOnlySetProperty(bRequest: request.request, wValue: request.value,
+                                                           wIndex: request.index, data: request.data)
+        }
     }
 
     public func setProperty(_ address: PropertyAddress, value: PropertyValue) async throws {

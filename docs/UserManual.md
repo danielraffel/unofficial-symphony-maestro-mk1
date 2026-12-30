@@ -94,6 +94,8 @@ In **Device Settings**, choose **Symphony 1** or **Symphony 2**. This doesn’t 
 
 In **Device Settings**, **Connection** shows that USB carries control only. **Rescan** checks both units, just like **File › Rescan**. **Clock** shows the measured rate. In HD mode, you change the rate and clock source in Pro Tools.
 
+In Pro Tools HD mode, leave the ThunderBridge unplugged from your Mac. With it plugged in, Maestro can stop responding. If Maestro says **Not answering**, the Symphony has stopped replying over USB. Turn your speakers down, then switch the Symphony off and on.
+
 **Use Loop Sync** (Pro Tools HD mode) keeps two or more units on the same clock, through a cable from each unit's **Loop Out** to the next unit's **Loop In**. Apogee recommends it. Turn it off to clock each unit separately (“star clocking”), for example from a word clock. Standalone mode has no Loop Sync switch.
 
 **Info** shows the selected unit’s mode, hardware ID, firmware, main FPGA and cards. **Copy** copies them.
@@ -117,6 +119,7 @@ Things to know:
 - Changing Pro Tools' **Playback Engine** (for example from the Mac's speakers to HD Native) makes Pro Tools ask to be quit and reopened. That is Pro Tools' own behaviour; Maestro's pages stay as they are while it switches.
 - Changing the **Main Output** format turns off Mute, Dim and Sum to Mono, as in Apogee's software. Outputs 1-2 are a volume-controlled speaker output by default (about 20 dB down); choose **Line** to make them fixed line level, for example with an external monitor controller. Turn that controller down first.
 - Once the settings are made you can unplug USB; Pro Tools does not need it.
+- Pro Tools, Pro Tools | HD, HDX, HD Native and DigiLink are trademarks or registered trademarks of Avid Technology, Inc. or its subsidiaries in the United States and/or other countries. Maestro is not affiliated with, endorsed by or supported by Avid.
 - Changing the mode back to **USB** or **Symphony** on the front panel returns Maestro to its normal pages, and your saved settings for that connection come back.
 - **Standalone** mode is recognised too, with the same settings except headphone source and Loop Sync. The front panel sets the clock source and sample rate, and the Symphony keeps the routing it has; Maestro cannot change Standalone routing yet.
 

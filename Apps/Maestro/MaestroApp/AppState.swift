@@ -572,6 +572,13 @@ final class AppState: @unchecked Sendable {
             ? "Pro Tools controls clock, sample rate and routing."
             : "Set clock and sample rate on the front panel. Headphone sources follow the routing stored in the unit."
     }
+    /// The unit that stopped answering: "Symphony", or which one of two.
+    var controlOnlyNotAnswering: String? {
+        guard isControlOnlyUnit || controlOnlyPair != nil else { return nil }
+        guard controlOnlyPair != nil else { return controlOnlySession.notAnswering ? "Symphony" : nil }
+        let first = controlOnlySession.notAnswering, second = secondControlOnlySession?.notAnswering == true
+        return first && second ? "Symphony 1 and 2" : first ? "Symphony 1" : second ? "Symphony 2" : nil
+    }
     /// The helper's additive list of control-only units. An older helper leaves
     /// this empty and keeps the original single-unit layout.
     var controlOnlyUnits: [ControlOnlyUnitInfo] = []
@@ -969,6 +976,7 @@ final class AppState: @unchecked Sendable {
         // the message changes at once, as every status message does.
         if !launchRevealed, connectionMode == .hardware { return "Looking for your Symphony…" }
         if let hardwareSuspendedNote { return hardwareSuspendedNote }
+        if let unit = controlOnlyNotAnswering { return "\(unit) not answering. Switch \(unit == "Symphony 1 and 2" ? "them" : "it") off and on." }
         if controlOnlyPair != nil, controlOnly == nil { return "Waiting for Symphony 1…" }
         if connectionMode == .hardware, restoreNoteShown, let restoreStatusNote { return restoreStatusNote }
         if endpointDisconnected {
@@ -4140,6 +4148,9 @@ final class AppState: @unchecked Sendable {
     }
 
     func bindControlOnly(_ connection: ControlOnlyConnection, report: XPCHelperVersionReply, session: ControlOnlySession) {
+        let prior = session.connection(in: self)
+        let newAttachment = prior !== connection || session.attachmentToken != report.token
+        if newAttachment { session.recordOpened(connection, now: controlOnlyNow()) }
         if firstControlConnect == nil { firstControlConnect = ProcessInfo.processInfo.systemUptime - launchUptime }
         if controlOnlyPair == nil { noteControlPresence(present: true, token: report.token) }
         device = connection
@@ -4187,10 +4198,33 @@ final class AppState: @unchecked Sendable {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.pollControlOnlyPresence()
+                self.updateControlOnlyHealth()
                 let session = self.controlOnlySession
                 let remaining = self.controlOnlyPair == nil ? session.retryAt - self.controlOnlyNow() : 2
                 let delay = session.isActive(in: self) && remaining > 0 ? min(2, remaining) : 2
                 try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+    }
+
+    @MainActor
+    func updateControlOnlyHealth() {
+        let now = controlOnlyNow()
+        let sessions = [controlOnlySession, secondControlOnlySession].compactMap { $0 }
+        for session in sessions {
+            let suppressed = hardwareWritesSuspended || isReconnecting || controlOnlyPending != nil
+                || !usbMeterWindowVisible() || !session.isActive(in: self)
+                || session.connection(in: self)?.isConnected != true
+            switch session.updateNotAnswering(now: now, suppressed: suppressed) {
+            case .none: break
+            case .entered:
+                let snapshot = session.requestHealth?.snapshot(now: now)
+                let first = snapshot?.firstFailureOpcode.map { String(format: "0x%02X", $0) } ?? "unknown"
+                let inflight = snapshot?.inFlightOpcodes.map { String(format: "0x%02X", $0) }.joined(separator: ",") ?? "none"
+                let last = snapshot?.lastSentOpcode.map { String(format: "0x%02X", $0) } ?? "none"
+                noteUSBEvent(controlPrefix(session) + "Not answering entered: first failed opcode \(first), seconds since connect \(String(format: "%.1f", snapshot?.firstFailureAfterConnect ?? 0)), in flight \(inflight), last sent \(last)")
+            case .left:
+                noteUSBEvent(controlPrefix(session) + "Not answering cleared on success")
             }
         }
     }
@@ -4235,6 +4269,7 @@ final class AppState: @unchecked Sendable {
                 controlOnlyEndedSelectionLocations = pending.numberedLocations
             }
             previous.hardwareWriteGate?.retire()
+            controlOnlySession.recordLost(now: controlOnlyNow())
             device = nil
             markHardwareDisconnected()
             transportPresent = false

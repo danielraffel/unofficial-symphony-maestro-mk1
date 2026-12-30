@@ -554,7 +554,8 @@ struct SidebarView: View {
                                         cardName: appState.connectionShortName,
                                         isSimulatingCards: appState.cardSimulation != nil,
                                         connecting: !appState.launchRevealed || appState.controlOnlyPending != nil
-                                            || (appState.controlOnlyPair != nil && appState.connectionMode == .disconnected))
+                                            || (appState.controlOnlyPair != nil && appState.connectionMode == .disconnected),
+                                        notAnswering: appState.controlOnlyNotAnswering)
                         if let line = appState.controlOnlyStatusLine {
                             Text(line).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -663,6 +664,8 @@ struct ConnectionBadge: View {
     /// Launch, before the connection has settled (`AppState.launchRevealed`):
     /// a neutral "Connecting…", not a "Disconnected" that is about to be wrong.
     var connecting: Bool = false
+    /// `AppState.controlOnlyNotAnswering`.
+    var notAnswering: String? = nil
 
     var body: some View {
         // The whole pill fades, text and capsule together, as the status bar's
@@ -680,6 +683,7 @@ struct ConnectionBadge: View {
 
     private var label: String {
         if connecting { return "Connecting…" }
+        if let notAnswering { return notAnswering == "Symphony" ? "Not answering" : "\(notAnswering) not answering" }
         switch mode {
         case .hardware:
             if hasError { return "\(transportName) Error" }
@@ -702,6 +706,7 @@ struct ConnectionBadge: View {
 
     private var color: Color {
         if connecting { return .secondary }
+        if notAnswering != nil { return .orange }
         switch mode {
         case .hardware:
             if hasError { return .orange }

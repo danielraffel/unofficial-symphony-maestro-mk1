@@ -6091,7 +6091,8 @@ static bool control_command_allowed(const ControlOnlySession *session, uint8_t o
     case 0x27: return global && byte <= 1;
     case 0xe7: case 0xe8: return !value && index <= 2 && byte <= 1;
     case 0xe9: return global && (read || (byte >= 1 && byte <= 7));
-    case 0x28: return hd && read && !value && index == 1;
+    // The original took the clock from this in every mode (SymphonyIO.cpp:6456-6471).
+    case 0x28: return read && !value && index == 1;
     case 0x30: return read && board;
     case 0x21: return analog && byte <= 5;
     case 0x22: return channel && byte <= 4;
