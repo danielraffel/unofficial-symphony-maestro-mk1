@@ -13,6 +13,25 @@ PASS=0
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok - $*"; }
 
+# Reproduce the installed app's readability from mode-600 signing inputs.
+(
+    set -eu
+    DEXT_SRC="$WORK/test.dext"
+    DEXT_BUNDLE=test.dext
+    APP_BUNDLE="$WORK/test.app"
+    mkdir -p "$DEXT_SRC"
+    printf 'test profile' > "$DEXT_SRC/embedded.provisionprofile"
+    chmod 600 "$DEXT_SRC/embedded.provisionprofile"
+    sed -n '/^mkdir -p "\$APP_BUNDLE\/Contents\/Library\/SystemExtensions"/,/^echo "  Embedded \$DEXT_BUNDLE/{ /^echo /!p; }' \
+        "$REPO_ROOT/Installer/build-installer.sh" > "$WORK/stage-extension.sh"
+    . "$WORK/stage-extension.sh"
+    staged="$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE/embedded.provisionprofile"
+    cmp -s "$DEXT_SRC/embedded.provisionprofile" "$staged" || exit 1
+    [ "$(stat -f '%Lp' "$DEXT_SRC/embedded.provisionprofile")" = 600 ] || exit 1
+    [ "$(stat -f '%Lp' "$staged")" = 644 ] || exit 1
+) || fail "the installed driver profile must be readable without changing the source"
+ok "the staged driver profile is readable and the private build input stays private"
+
 # ── Postinstall: reopen Maestro ─────────────────────────────────────────────
 CORE="$REPO_ROOT/Installer/scripts-core/postinstall"
 USB="$REPO_ROOT/Installer/scripts-usb/postinstall"
@@ -124,29 +143,48 @@ PLIST
 }
 
 P="$WORK/pkg"
-mkdir -p "$P/root"
-make_fake_app "$P/root"
-make_component_plist "$P/root" "$P/component.plist" >/dev/null
+root="$P/payload-core"
+(umask 077; mkdir -p "$root"; make_fake_app "$root")
+make_component_plist "$root" "$P/component.plist" >/dev/null
 python3 - "$P/component.plist" <<'PY' || fail "component plist flags"
 import plistlib, sys
 comps = plistlib.load(open(sys.argv[1], 'rb'))
 assert comps and all(c['BundleIsVersionChecked'] is False and c['BundleIsRelocatable'] is False for c in comps), comps
 PY
-pkgbuild --root "$P/root" --component-plist "$P/component.plist" --identifier com.example.fake --version 1 "$P/fixed.pkg" >/dev/null
-check_not_version_checked "$P/fixed.pkg" >/dev/null || fail "a package built with the fixed plist is still version-checked"
+pkgbuild --root "$root" --component-plist "$P/component.plist" --identifier com.example.fake --version 1 "$P/private.pkg" >/dev/null
+if check_component_package "$P/private.pkg" 2>"$P/modes.log"; then fail "accepted owner-only app"; fi
+grep -q "Unexpected installer payload mode" "$P/modes.log" || fail "wrong mode refusal"
+prepare_component_modes "$root"
+[ "$(stat -f %Lp "$root/Applications/Fake.app")" = 755 ] || fail "app mode"
+[ "$(stat -f %Lp "$root/Applications/Fake.app/Contents/Info.plist")" = 644 ] || fail "plist mode"
+[ "$(stat -f %Lp "$root/Applications/Fake.app/Contents/MacOS/Fake")" = 755 ] || fail "executable mode"
+pkgbuild --root "$root" --component-plist "$P/component.plist" --identifier com.example.fake --version 1 "$P/fixed.pkg" >/dev/null
+check_component_package "$P/fixed.pkg" >/dev/null || fail "unusable component package"
+ok "installer rejects a root-only payload and accepts a staged app built under umask 077"
+
+usb="$P/payload-usb"
+(umask 077; mkdir -p "$usb/usr/local/bin"; printf 'private' > "$P/input"; cp /usr/bin/true "$usb/usr/local/bin/example")
+ln -s "$P/input" "$usb/link"
+prepare_component_modes "$usb"
+[ "$(stat -f %Lp "$usb/usr/local/bin/example")" = 755 ] || fail "USB executable mode"
+ln "$P/input" "$usb/hardlink"
+if prepare_component_modes "$usb" 2>/dev/null; then fail "accepted hard-linked build input"; fi
+[ "$(stat -f %Lp "$P/input")" = 600 ] || fail "changed private file outside the payload"
+ok "USB staging skips symlink targets and refuses hard-linked inputs"
+
 pkgutil --expand "$P/fixed.pkg" "$P/fixed-expanded"
 grep -q '<upgrade-bundle>' "$P/fixed-expanded/PackageInfo" || fail "upgrade-bundle changed"
 grep -q '<strict-identifier>' "$P/fixed-expanded/PackageInfo" || fail "strict-identifier changed"
 ok "component plist turns the version check off; PackageInfo has an empty bundle-version"
 
 # Control: pkgbuild's default plist is version-checked, and the check says so.
-pkgbuild --analyze --root "$P/root" "$P/default.plist" >/dev/null
-pkgbuild --root "$P/root" --component-plist "$P/default.plist" --identifier com.example.fake --version 1 "$P/default.pkg" >/dev/null
-if check_not_version_checked "$P/default.pkg" 2>/dev/null; then fail "the check passed a version-checked package"; fi
+pkgbuild --analyze --root "$root" "$P/default.plist" >/dev/null
+pkgbuild --root "$root" --component-plist "$P/default.plist" --identifier com.example.fake --version 1 "$P/default.pkg" >/dev/null
+if check_component_package "$P/default.pkg" 2>/dev/null; then fail "the check passed a version-checked package"; fi
 ok "the check refuses a version-checked package"
 
-grep -q 'check_not_version_checked "\$CORE_PKG"' "$REPO_ROOT/Installer/build-installer.sh" || fail "build does not check the core package"
-grep -q 'check_not_version_checked "\$USB_PKG"' "$REPO_ROOT/Installer/build-installer.sh" || fail "build does not check the USB package"
+grep -q 'check_component_package "\$CORE_PKG"' "$REPO_ROOT/Installer/build-installer.sh" || fail "build does not check the core package"
+grep -q 'check_component_package "\$USB_PKG"' "$REPO_ROOT/Installer/build-installer.sh" || fail "build does not check the USB package"
 ok "the build checks both component packages"
 
 # ── Driver CDHash gate ──────────────────────────────────────────────────────

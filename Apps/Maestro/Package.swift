@@ -15,7 +15,7 @@ let package = Package(
         .library(name: "MaestroCore", targets: ["MaestroCore"]),
         .library(name: "MaestroDevice", targets: ["MaestroDevice"]),
     ],
-    dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0")],
+    dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.2")],
     targets: [
         // MARK: - App
         .executableTarget(

@@ -223,7 +223,7 @@ done
 SPARKLE_SRC="$REPO_ROOT/Apps/Maestro/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 if [ ! -d "$SPARKLE_SRC" ]; then
     echo "ERROR: Sparkle.framework not found at $SPARKLE_SRC"
-    echo "Run a release build first so SwiftPM resolves Sparkle 2.10.0."
+    echo "Run a release build first so SwiftPM resolves the pinned Sparkle version."
     exit 1
 fi
 ditto "$SPARKLE_SRC" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
@@ -292,6 +292,9 @@ check_dext_cdhash "$DEXT_SRC" "$DEXT_EXPECTED_CDHASH" "$DEXT_EXPECTED_BUILD"
 
 mkdir -p "$APP_BUNDLE/Contents/Library/SystemExtensions"
 ditto "$DEXT_SRC" "$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE"
+# A root-owned 0600 profile prevents a standard user from verifying Maestro.
+# Change only the public distribution copy, keeping the signed bytes intact.
+chmod 644 "$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE/embedded.provisionprofile"
 echo "  Embedded $DEXT_BUNDLE (v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DEXT_SRC/Info.plist"))"
 
 # Embed the app's Developer ID profile — required for system-extension.install to survive AMFI.
@@ -437,12 +440,18 @@ echo "  core payload: Maestro.app (dext embedded), restore LaunchAgent"
 echo "  usb  payload: ApogeeSymIO.driver, MaestroVolumeProxy, LaunchDaemon"
 
 # make_component_plist (Tools/lib/package-checks.sh) marks every top-level bundle
-# non-relocatable and not version-checked; check_not_version_checked proves it.
+# non-relocatable and not version-checked; check_component_package proves it.
 # shellcheck source=../Tools/lib/package-checks.sh
 . "$REPO_ROOT/Tools/lib/package-checks.sh"
 
 CORE_PKG="$BUILD_DIR/SymphonyMaestroCore.pkg"
 USB_PKG="$BUILD_DIR/SymphonyMaestroUSB.pkg"
+
+prepare_component_modes "$CORE_ROOT"
+prepare_component_modes "$USB_ROOT"
+codesign --verify --deep --strict "$CORE_ROOT/Applications/Maestro.app"
+codesign --verify --strict "$USB_ROOT/Library/Audio/Plug-Ins/HAL/ApogeeSymIO.driver"
+codesign --verify --strict "$USB_ROOT/usr/local/bin/MaestroVolumeProxy"
 
 make_component_plist "$CORE_ROOT" "$BUILD_DIR/component-core.plist"
 pkgbuild \
@@ -467,8 +476,8 @@ pkgbuild \
 echo "Component package built: $USB_PKG"
 
 # An older Maestro package must replace a newer app (going back to stable).
-check_not_version_checked "$CORE_PKG"
-check_not_version_checked "$USB_PKG"
+check_component_package "$CORE_PKG"
+check_component_package "$USB_PKG"
 
 # ── 5. Build distribution .pkg (with installer screens) ────────────────────
 

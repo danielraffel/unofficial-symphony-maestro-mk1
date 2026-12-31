@@ -62,6 +62,11 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/maestro-publish.XXXXXX")"
 trap 'remove_scratch "$WORK"' EXIT
 
 # ── 1. What is being published ──────────────────────────────────────────────
+# Use the same private snapshot for inspection, signing and upload.
+INPUT_PKG="$PKG"
+mkdir "$WORK/asset"
+PKG="$WORK/asset/$RELEASE_ASSET"
+cp "$INPUT_PKG" "$PKG"
 pkgutil --expand-full "$PKG" "$WORK/expanded" >/dev/null || die "cannot expand $PKG"
 VERSION="$(expanded_app_info "$WORK/expanded" CFBundleShortVersionString)"
 BUNDLE_VERSION="$(expanded_app_info "$WORK/expanded" CFBundleVersion)"
@@ -77,7 +82,7 @@ REPO_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
 python3 "$RELEASE_REPO_ROOT/Tools/check-versions.py" --feed "$FEED" --channel "$CHANNEL"
 SHA256="$(shasum -a 256 "$PKG" | cut -d' ' -f1)"
 echo "Publishing $CHANNEL $VERSION from $COMMIT"
-echo "  package $PKG ($(stat -f %z "$PKG") bytes, sha256 $SHA256)"
+echo "  package $INPUT_PKG ($(stat -f %z "$PKG") bytes, sha256 $SHA256)"
 
 ADD_ARGS=(add --feed "$WORK/feed.xml" --channel "$CHANNEL" --version "$VERSION" --pkg "$PKG" --notes "$NOTES")
 if [ -n "$LOCAL_BASE" ]; then
@@ -95,6 +100,10 @@ fi
 cp "$FEED" "$WORK/feed.xml"
 feed_py "${ADD_ARGS[@]}"
 feed_py lint --feed "$WORK/feed.xml" --previous "$FEED" >/dev/null
+ITEM="$(feed_py item "$VERSION" --feed "$WORK/feed.xml")"
+verify_package_bytes "$PKG" "$(sed -n 's/^edSignature=//p' <<<"$ITEM")" \
+    "$(sed -n 's/^length=//p' <<<"$ITEM")"
+cmp -s "$INPUT_PKG" "$PKG" || die "the input package changed during preflight"
 
 # ── 3. Release ──────────────────────────────────────────────────────────────
 if [ -n "$LOCAL_BASE" ]; then
@@ -114,9 +123,7 @@ else
     elif ! grep -q 'Not Found' <<<"$EXISTING"; then
         die "could not check for an existing release v$VERSION: $EXISTING"
     fi
-    mkdir "$WORK/asset"
-    cp "$PKG" "$WORK/asset/$RELEASE_ASSET"
-    CREATE=("$GH_BIN" release create "v$VERSION" "$WORK/asset/$RELEASE_ASSET" --repo "$RELEASE_SLUG"
+    CREATE=("$GH_BIN" release create "v$VERSION" "$PKG" --repo "$RELEASE_SLUG"
             --title "Symphony Maestro $VERSION" --notes-file "$NOTES" --target "$COMMIT")
     if [ "$CHANNEL" = beta ]; then CREATE+=(--prerelease --latest=false); else CREATE+=(--latest); fi
     if [ "$DRY_RUN" = true ]; then

@@ -16,6 +16,39 @@ remove_scratch() {  # $1 = directory from mktemp -d
     /usr/bin/find "$dir" -depth -delete
 }
 
+# pkgbuild preserves the staging modes but installs the files as root. A
+# private build umask must not hide the app or its drivers from other users.
+# Only process the final component copies. Never follow a framework symlink
+# or change a hard-linked source input.
+prepare_component_modes() {
+    python3 -I - "$1" <<'PY'
+import os, pathlib, stat, sys
+root = pathlib.Path(sys.argv[1])
+if root.name not in ('payload-core', 'payload-usb') or root.is_symlink() or not root.is_dir():
+    sys.exit("Expected a staged Maestro component")
+for path in [root, *root.rglob('*')]:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        continue
+    if stat.S_ISDIR(info.st_mode):
+        mode = 0o755
+    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        mode = 0o755 if info.st_mode & stat.S_IXUSR else 0o644
+    else:
+        sys.exit(f"Unexpected file or hard link in installer payload: {path.name}")
+    if stat.S_IMODE(info.st_mode) != mode:
+        os.chmod(path, mode, follow_symlinks=False)
+PY
+}
+
+# Check what Installer will actually install, independently of staging.
+check_component_modes() {
+    /usr/bin/lsbom -p m "$1" | awk '
+        /^(40755|100644|100755|120755|120777)$/ { next }
+        { print "Unexpected installer payload mode: " $0 > "/dev/stderr"; exit 1 }
+        END { if (!NR) exit 1 }'
+}
+
 # Writes the component plist for a payload root with every top-level bundle
 # non-relocatable and not version-checked.
 #
@@ -49,13 +82,15 @@ with open(path, 'wb') as f:
 PY
 }
 
-# Fails unless the component package's PackageInfo lists no version-checked
-# bundle (`<bundle-version/>` or an empty element).
-check_not_version_checked() {  # $1 = component .pkg
+# Check the packaged modes and refuse version-checked bundles.
+check_component_package() {  # $1 = component .pkg
     local dir
     dir="$(mktemp -d "${TMPDIR:-/tmp}/maestro-pkginfo.XXXXXX")"
     /bin/rmdir "$dir"
-    pkgutil --expand "$1" "$dir" >/dev/null
+    if ! pkgutil --expand "$1" "$dir" >/dev/null || ! check_component_modes "$dir/Bom"; then
+        remove_scratch "$dir"
+        return 1
+    fi
     if ! python3 - "$dir/PackageInfo" <<'PY'
 import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()

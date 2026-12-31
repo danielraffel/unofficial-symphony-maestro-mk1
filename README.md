@@ -211,6 +211,11 @@ Maestro follows your Mac by default with **Auto** appearance. You can choose **L
 
 Updates are downloaded from this repository; the updater collects no telemetry.
 
+**Still on 0.8.13?** That version uses an older update key. If it rejects an
+update, download the [latest stable installer](https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/latest/download/UnofficialSymphonyMaestro.pkg),
+verify it as described below, then run it to update Maestro. Leave macOS
+signature checks enabled.
+
 ### How to verify your download
 
 Every installer is signed with the developer's Apple certificate and checked (notarized) by Apple. macOS checks both when you open it. To check it yourself before opening, run this in Terminal from the folder with your download:

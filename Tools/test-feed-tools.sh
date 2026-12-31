@@ -113,6 +113,23 @@ if "${FEED_PY[@]}" add --feed "$F/t.xml" --channel beta --version 0.9.0 --pkg "$
 "${FEED_PY[@]}" lint --feed "$F/t.xml" >/dev/null || fail "lint of a good feed"
 ok "add beta: tagged, newest stable unchanged, duplicates refused, lint passes"
 
+identifier='<sparkle:bundleIdentifier>com.danielraffel.maestro</sparkle:bundleIdentifier>'
+[ "$(grep -Fc "$identifier" "$F/t.xml")" = 1 ] || fail "feed must identify Maestro once"
+"${FEED_PY[@]}" lint --feed "$F/base.xml" >/dev/null || fail "legacy feed without a bundle identifier"
+sed 's/com.danielraffel.maestro</org.example.other</' "$F/t.xml" > "$F/foreign.xml"
+"$SIGN_UPDATE" --ed-key-file "$SPARKLE_ED_KEY_FILE" "$F/foreign.xml" >/dev/null
+cp "$F/foreign.xml" "$F/foreign-before.xml"
+if "${FEED_PY[@]}" lint --feed "$F/foreign.xml" >/dev/null 2>&1; then fail "allowed another app's feed"; fi
+if "${FEED_PY[@]}" promote 0.9.0 --feed "$F/foreign.xml" --notes "$F/stable-notes.md" >/dev/null 2>&1; then
+    fail "promoted another app's feed"
+fi
+if "${FEED_PY[@]}" add --feed "$F/foreign.xml" --channel beta --version 0.9.1 --pkg "$F/0.9.1.pkg" \
+    --notes "$F/n-0.9.1.md" --enclosure-url http://127.0.0.1:8765/0.9.1.pkg >/dev/null 2>&1; then
+    fail "added to another app's feed"
+fi
+cmp "$F/foreign-before.xml" "$F/foreign.xml" || fail "foreign feed changed"
+ok "new feeds identify Maestro once, legacy feeds work and foreign feeds stay untouched"
+
 # ── feed.py promote ─────────────────────────────────────────────────────────
 cp "$F/t.xml" "$F/p.xml"
 ENCLOSURE_BEFORE="$(grep -F 'url="http://127.0.0.1:8765/0.9.0.pkg"' "$F/p.xml")"
@@ -209,8 +226,16 @@ done
 printf '## 0.8.40\n\n- No donation line.\n' > "$F/no-donation.md"
 mkdir -p "$R/Tools/lib" "$R/Apps/Maestro/MaestroCore" "$R/Apps/Maestro/MaestroApp/Resources" "$R/Drivers/Thunderbolt"
 cp "$REPO_ROOT/Tools/feed.py" "$REPO_ROOT/Tools/check-versions.py" "$REPO_ROOT/Tools/publish-release.sh" \
-   "$REPO_ROOT/Tools/promote-beta.sh" "$REPO_ROOT/Tools/verify-sparkle-feed.sh" "$R/Tools/"
+   "$REPO_ROOT/Tools/promote-beta.sh" "$REPO_ROOT/Tools/verify-sparkle-feed.sh" \
+   "$REPO_ROOT/Tools/verify-sparkle-package.swift" "$R/Tools/"
 cp "$REPO_ROOT/Tools/lib/release-common.sh" "$R/Tools/lib/"
+key_digest() {
+    python3 -I -c 'import base64, hashlib, pathlib, sys
+key = base64.b64decode(pathlib.Path(sys.argv[1]).read_text().strip(), validate=True)
+assert len(key) == 32
+print(hashlib.sha256(key).hexdigest())' "$1"
+}
+key_digest "$WORK/key/public" > "$R/Tools/released-sparkle-key.sha256"
 cat > "$R/Apps/Maestro/MaestroApp/Resources/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -341,6 +366,69 @@ cmp -s "$T/appcast.xml" "$F/base.xml" || fail "the tracked feed changed"
 [ ! -e "$S/calls" ] || ! grep -q '^gh ' "$S/calls" || fail "gh called during a refused publish"
 cmp -s "$FEED" "$F/base.xml" || fail "feed changed by a refused publish"
 ok "publish-release refuses dirty builds, another key, unnotarized packages, a missing --feed, no stated mode, and a local item in a tracked feed"
+
+# With a different signing file and a feed signed by that same file,
+# sign_update alone would accept both signatures. The shipped key must agree.
+(umask 077; swift "$WORK/key/gen.swift" > "$WORK/key/other" 2> "$WORK/key/other-public")
+content_of "$F/base.xml" > "$WORK/other.xml"
+"$SIGN_UPDATE" --ed-key-file "$WORK/key/other" "$WORK/other.xml" >/dev/null
+cp "$WORK/other.xml" "$WORK/other-before.xml"
+: > "$S/calls"
+if SPARKLE_ED_KEY_FILE="$WORK/key/other" "$R/Tools/publish-release.sh" --channel stable \
+    --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$WORK/other.xml" --github \
+    > "$WORK/other.out" 2>&1; then fail "published with a mismatched signing file"; fi
+grep -q "client SUPublicEDKey did not authenticate" "$WORK/other.out" || fail "wrong signer refusal"
+[ ! -s "$S/calls" ] || fail "called GitHub with another signer"
+cmp -s "$WORK/other.xml" "$WORK/other-before.xml" || fail "feed changed on signer refusal"
+ok "publish rejects a self-consistent feed and signer that the app does not trust"
+
+# Simulate a release that would pass the source key and signer checks but
+# uses a different key than the one in the installed clients.
+pin="$R/Tools/released-sparkle-key.sha256"
+key_digest "$WORK/key/other-public" > "$pin"
+for problem in mismatch absent; do
+    if [ "$problem" = absent ]; then mv "$pin" "$WORK/mismatched-pin"; fi
+    if "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" \
+        --notes "$F/n-0.8.40.md" --feed "$FEED" --github > "$WORK/pin.out" 2>&1; then
+        fail "published with $problem client pin"
+    fi
+    grep -q "must match the released clients" "$WORK/pin.out" || fail "wrong reason for $problem client pin"
+    [ ! -s "$S/calls" ] || fail "called GitHub with $problem client pin"
+    cmp -s "$FEED" "$F/base.xml" || fail "changed feed with $problem client pin"
+done
+key_digest "$WORK/key/public" > "$pin"
+ok "publish requires the independently recorded key from installed clients"
+
+# Replacing the input while the snapshot is being assessed must stop the
+# operation before either a release or a feed edit.
+cp "$WORK/S40.pkg" "$WORK/moving.pkg"
+cat > "$S/spctl-moving" <<'SH'
+#!/bin/bash
+printf 'changed' >> "$MOVING_PKG"
+exec "$(dirname "$0")/spctl" "$@"
+SH
+chmod 700 "$S/spctl-moving"
+if SPCTL_BIN="$S/spctl-moving" MOVING_PKG="$WORK/moving.pkg" "$R/Tools/publish-release.sh" \
+    --channel stable --pkg "$WORK/moving.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github \
+    > "$WORK/moving.out" 2>&1; then fail "published after input changed"; fi
+grep -q "input package changed during preflight" "$WORK/moving.out" || fail "wrong changed-input refusal"
+[ ! -s "$S/calls" ] || fail "called GitHub after input changed"
+cmp -s "$FEED" "$F/base.xml" || fail "feed changed after input changed"
+ok "publish refuses a package that changed during preflight"
+
+verify_public() {
+    SPARKLE_ED_KEY_FILE= /usr/bin/swift "$R/Tools/verify-sparkle-package.swift" \
+        "$R/Apps/Maestro/MaestroApp/Resources/Info.plist" "$@"
+}
+signature="$(field "$F/t.xml" 0.8.40 edSignature)"
+length="$(stat -f %z "$F/0.8.40.pkg")"
+verify_public "$F/0.8.40.pkg" "$signature" "$length" || fail "public verification"
+cp "$F/0.8.40.pkg" "$WORK/changed.pkg"
+python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); a=p.read_bytes(); p.write_bytes(bytes([a[0]^1])+a[1:])' "$WORK/changed.pkg"
+if verify_public "$WORK/changed.pkg" "$signature" "$length" >/dev/null 2>&1; then fail "changed package"; fi
+if verify_public "$F/0.8.40.pkg" "$signature" 1 >/dev/null 2>&1; then fail "wrong length"; fi
+if verify_public "$F/0.8.40.pkg" AAAA "$length" >/dev/null 2>&1; then fail "short signature"; fi
+ok "client public key alone verifies the package and rejects changed bytes, lengths and signatures"
 
 # Dry run: no release, no feed change.
 "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github --dry-run > "$WORK/dry.out"

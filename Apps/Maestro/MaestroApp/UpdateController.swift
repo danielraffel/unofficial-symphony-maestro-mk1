@@ -65,7 +65,7 @@ final class UpdateController: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.canCheckForUpdates = $0 }
             .store(in: &subscriptions)
-        // Every write of sessionInProgress in Sparkle 2.10.0 goes through the
+        // Every write of sessionInProgress in Sparkle 2.11.2 goes through the
         // property setter, so KVO sees it, though the header does not promise
         // it. The end of each cycle refreshes it too (delegate), and every
         // channel action reads the updater directly before it starts.
