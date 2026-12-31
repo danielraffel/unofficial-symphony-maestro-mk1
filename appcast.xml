@@ -7,6 +7,27 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>Updates for Unofficial Symphony Maestro</description>
     <language>en</language>
     <item>
+      <title>Maestro 1.0.11</title>
+      <pubDate>Thu, 31 Dec 2026 05:19:06 GMT</pubDate>
+      <sparkle:version>1.0.11</sparkle:version>
+      <sparkle:shortVersionString>1.0.11</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.11</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Faster Software Return and Master meters on the Mixer page. This update replaces the ThunderBridge and PCIe driver (build 178). Afterwards, with a ThunderBridge, unplug it and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **USB: Software Return and Master on the Mixer page follow the sound sooner.** Maestro read them from the Symphony ten times a second. When you play through **Maestro USB**, they now move with what your Mac plays, about twenty times a second, like the Input and Output pages. When your DAW plays through **USB Audio**, Maestro reads them about fifteen times a second, and ten while an input shows a level. It asks the Symphony for no more in total than before.
+- **ThunderBridge and Symphony 64 PCIe card: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast again.** The card now sends its levels about forty times a second instead of twenty. A short sound, such as a click, always shows. We have no PCIe card to test this on, so please tell us how it works.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.11/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="ax0q/n+SI8Jo04nwWibx5M/LFs/XcqlQNbXnd/2Z8Xc55Y7Rvdx1B3v2h5xnyBMHv2/3hkJqgBbpuguVA96yBg==" length="8388540" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.10</title>
       <pubDate>Wed, 30 Dec 2026 08:19:14 GMT</pubDate>
       <sparkle:version>1.0.10</sparkle:version>
@@ -3224,6 +3245,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: SZopWDQLRpqI5TvycTfLISPQqNT/BYOUGQpHNnozP9Dzgjos0qCR4OSAbbqp4uD3F7cx5Go0EkbVL7PGSQZuDA==
-length: 341252
+edSignature: LunxZPlDEiT9uNz8U1PKHFRcFLeRpj8P2wplbXXHXAsgdCZx1wsC8F7mJKhtKzFs+/046ZhcQMpKYSfGEA2sAQ==
+length: 343518
 -->
