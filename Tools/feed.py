@@ -35,6 +35,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +45,8 @@ GITHUB_RELEASES = 'https://github.com/danielraffel/unofficial-symphony-maestro-m
 ASSET = 'UnofficialSymphonyMaestro.pkg'
 SIGNATURE_PREFIX = '<!-- sparkle-signatures:\n'
 VERSION_RE = re.compile(r'\d+(\.\d+)*')
+BUNDLE_ID = 'com.danielraffel.maestro'
+SPARKLE_NS = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 
 
 class FeedError(SystemExit):
@@ -161,6 +164,23 @@ def read_feed(path: Path) -> str:
         raise FeedError(f'cannot read {path}: {error}')
 
 
+def has_maestro_identifier(content: str) -> bool:
+    """Allow historical feeds without an identifier. Reject a foreign one."""
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as error:
+        raise FeedError(f'invalid feed XML: {error}')
+    channels = root.findall('channel')
+    if root.tag != 'rss' or len(channels) != 1:
+        raise FeedError('expected one RSS channel')
+    ids = channels[0].findall(f'{{{SPARKLE_NS}}}bundleIdentifier')
+    if not ids:
+        return False
+    if len(ids) != 1 or (ids[0].text or '').strip() != BUNDLE_ID or len(ids[0]):
+        raise FeedError('expected a single Maestro bundle identifier')
+    return True
+
+
 def items_of(content: str) -> list[Item]:
     return [Item(m.start(), m.end(), content[m.start():m.end()])
             for m in re.finditer(r'<item>.*?</item>', mask_cdata(content), re.S)]
@@ -268,7 +288,14 @@ def command_add(args) -> None:
         if not closing:
             raise FeedError('the feed has no <channel>')
         position = closing.start()
-    write_signed(path, content[:position] + item + content[position:])
+    # Stage the identifier in newly signed feeds before requiring it in a
+    # later client. Old appcast versions and existing items stay untouched.
+    if not has_maestro_identifier(content):
+        item = f'    <sparkle:bundleIdentifier>{BUNDLE_ID}</sparkle:bundleIdentifier>\n' + item
+    updated = content[:position] + item + content[position:]
+    if not has_maestro_identifier(updated):
+        raise FeedError('could not add the Maestro bundle identifier')
+    write_signed(path, updated)
     print(f'Added {args.channel} {version} ({length} bytes) to {path}')
 
 
@@ -276,6 +303,7 @@ def command_promote(args) -> None:
     path = Path(args.feed)
     verify_feed_signature(path)
     content = split_signature(read_feed(path))
+    has_maestro_identifier(content)
     item = find_item(content, args.version)
     if item.channel != 'beta':
         raise FeedError(f'{args.version} is not a beta item')
@@ -324,6 +352,7 @@ def command_item(args) -> None:
 def command_lint(args) -> None:
     path = Path(args.feed)
     content = split_signature(read_feed(path))
+    has_maestro_identifier(content)
     problems = []
     seen: dict[tuple[int, ...], str] = {}
     for item in items_of(content):

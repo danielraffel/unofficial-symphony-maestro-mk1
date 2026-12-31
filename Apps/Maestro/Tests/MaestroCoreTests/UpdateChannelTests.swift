@@ -106,6 +106,21 @@ length: 1661
         #expect(snapshot.items.allSatisfy { $0.channel == nil || $0.channel == "beta" })
     }
 
+    @Test func updaterPreservesReleasedTrustAndRequiresSignedFeeds() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let info = try Data(contentsOf: repo.appendingPathComponent("Apps/Maestro/MaestroApp/Resources/Info.plist"))
+        let plist = try #require(try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any])
+        let key = try #require(plist["SUPublicEDKey"] as? String)
+        let bytes = try #require(Data(base64Encoded: key))
+        let pin = try String(contentsOf: repo.appendingPathComponent("Tools/released-sparkle-key.sha256"), encoding: .utf8)
+        #expect(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() == pin.trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(plist["SURequireSignedFeed"] as? Bool == true)
+        #expect(plist["SUVerifyUpdateBeforeExtraction"] as? Bool == true)
+        #expect(plist["SUSignedFeedFailureExpirationInterval"] as? Double == 0)
+        #expect(plist["SUAllowsAutomaticUpdates"] as? Bool == false)
+    }
+
     @Test func sparkleSignedFeedFailsWithAnotherKey() {
         let data = Data(Self.sparkleSignedFeed.utf8)
         #expect(SignedFeed.verifiedContent(data, publicKeyBase64: Signer().publicKeyBase64) == nil)

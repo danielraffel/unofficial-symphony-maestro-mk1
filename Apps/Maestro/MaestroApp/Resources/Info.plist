@@ -73,10 +73,16 @@
 	<false/>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/danielraffel/unofficial-symphony-maestro-mk1/main/appcast.xml</string>
+	<!-- A package update already needs the current key. Require a signed
+	     feed as well, even after a long period of failed checks. -->
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<real>0</real>
 	<key>SUPublicEDKey</key>
-	<!-- Keep this in sync with the public key recorded for the `ed25519`
-	     Sparkle signing item in the release keychain.  The old WRcK... key
-	     was retired; current feeds/packages are signed by this key. -->
+	<!-- Shipped since 0.8.14. Changing it requires a tested update bridge. -->
 	<string>A/1JcspAs19gjff6/VQabIVYG5UQgHa/bvXCKqzxI9U=</string>
 </dict>
 </plist>

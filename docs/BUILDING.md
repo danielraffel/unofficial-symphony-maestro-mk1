@@ -110,6 +110,29 @@ must generate their own key with Sparkle's `generate_keys`, embed their public
 key, and configure their own HTTPS appcast and release destinations. Never use
 the production appcast to rehearse an update.
 
+Maestro 0.8.14 introduced the current public key. Its installer was signed
+for 0.8.13, which used a different key. Anyone still on 0.8.13 can use the
+signed stable installer. Keep a path for clients that skip a release.
+
+`Tools/released-sparkle-key.sha256` is the SHA-256 of the decoded 32-byte
+public key from released clients. Publication and promotion check it
+independently of the candidate and signing file. Keep it fixed during routine
+releases. For a new fork, establish a separate pin before the first release.
+For a shipped product, change trust only with a tested upgrade and recovery
+path. Sparkle's [package updates](https://sparkle-project.org/documentation/package-updates/)
+need a signature from the key the installed client trusts.
+
+Sparkle verifies the signed feed and checks the download before extraction.
+The zero failure interval keeps an invalid feed from becoming acceptable
+after repeated failures. If the feed fails verification, restore a correctly
+signed feed. Do not relax the client policy. Test both the current feed and
+a separately signed successor before shipping.
+
+Adding a release with `Tools/feed.py` inserts Maestro’s `sparkle:bundleIdentifier`
+in the signed channel once. Older signed feeds lack that field. Enable
+`SURequireFeedBundleIdentifier` only after the published feed includes it
+and a released client has verified the transition.
+
 Freeze the final signed and stapled PKG before producing its Sparkle signature,
 SHA-256 and byte length. Any later change requires regenerating those values.
 Validate signature verification separately from an actual released-client update:

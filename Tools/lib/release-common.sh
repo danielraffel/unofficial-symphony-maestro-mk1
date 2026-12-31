@@ -94,6 +94,7 @@ verify_package_bytes() {  # $1 = file, $2 = edSignature, $3 = length
     # the public key embedded in the client, independent of that file.
     /usr/bin/swift "$RELEASE_REPO_ROOT/Tools/verify-sparkle-package.swift" \
         "$RELEASE_REPO_ROOT/Apps/Maestro/MaestroApp/Resources/Info.plist" "$1" "$2" "$3" \
+        "$RELEASE_REPO_ROOT/Tools/released-sparkle-key.sha256" \
         || die "the app's public key must verify the enclosure before release"
 }
 
