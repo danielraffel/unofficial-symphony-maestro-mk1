@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.12 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+A small update to how Maestro updates itself. The ThunderBridge and PCIe driver is the same as in 1.0.11 (build 178), so if you have 1.0.11, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **A newer version of the updater.** Maestro now uses Sparkle 2.11.2, the open-source software that finds and installs its updates.
+- **Stricter checks on updates.** Maestro has always refused an update that wasn't signed by us. It now also refuses a list of available updates that isn't signed by us, and checks an update's signature before unpacking it.
+- **A file inside the ThunderBridge driver could not be read by everyone on the Mac.** This made a check of the installed app's signature fail with "Permission denied". It didn't affect sound or how the driver works.
+
 ## 1.0.11 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
