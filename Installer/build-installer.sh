@@ -292,6 +292,9 @@ check_dext_cdhash "$DEXT_SRC" "$DEXT_EXPECTED_CDHASH" "$DEXT_EXPECTED_BUILD"
 
 mkdir -p "$APP_BUNDLE/Contents/Library/SystemExtensions"
 ditto "$DEXT_SRC" "$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE"
+# A root-owned 0600 profile prevents a standard user from verifying Maestro.
+# Change only the public distribution copy, keeping the signed bytes intact.
+chmod 644 "$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE/embedded.provisionprofile"
 echo "  Embedded $DEXT_BUNDLE (v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DEXT_SRC/Info.plist"))"
 
 # Embed the app's Developer ID profile — required for system-extension.install to survive AMFI.

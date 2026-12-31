@@ -13,6 +13,25 @@ PASS=0
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok - $*"; }
 
+# Reproduce the installed app's readability from mode-600 signing inputs.
+(
+    set -eu
+    DEXT_SRC="$WORK/test.dext"
+    DEXT_BUNDLE=test.dext
+    APP_BUNDLE="$WORK/test.app"
+    mkdir -p "$DEXT_SRC"
+    printf 'test profile' > "$DEXT_SRC/embedded.provisionprofile"
+    chmod 600 "$DEXT_SRC/embedded.provisionprofile"
+    sed -n '/^mkdir -p "\$APP_BUNDLE\/Contents\/Library\/SystemExtensions"/,/^echo "  Embedded \$DEXT_BUNDLE/{ /^echo /!p; }' \
+        "$REPO_ROOT/Installer/build-installer.sh" > "$WORK/stage-extension.sh"
+    . "$WORK/stage-extension.sh"
+    staged="$APP_BUNDLE/Contents/Library/SystemExtensions/$DEXT_BUNDLE/embedded.provisionprofile"
+    cmp -s "$DEXT_SRC/embedded.provisionprofile" "$staged" || exit 1
+    [ "$(stat -f '%Lp' "$DEXT_SRC/embedded.provisionprofile")" = 600 ] || exit 1
+    [ "$(stat -f '%Lp' "$staged")" = 644 ] || exit 1
+) || fail "the installed driver profile must be readable without changing the source"
+ok "the staged driver profile is readable and the private build input stays private"
+
 # ── Postinstall: reopen Maestro ─────────────────────────────────────────────
 CORE="$REPO_ROOT/Installer/scripts-core/postinstall"
 USB="$REPO_ROOT/Installer/scripts-usb/postinstall"
