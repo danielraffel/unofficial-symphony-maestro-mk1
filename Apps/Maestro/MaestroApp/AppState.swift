@@ -2921,10 +2921,10 @@ final class AppState: @unchecked Sendable {
     /// Over USB the unit has answered the mixer meter group with real levels
     /// on this connection (measured 2026-11-21 on a Symphony I/O: words 0-3
     /// are each mixer's Software Return before its fader, words 4-7 each
-    /// mixer's Master). From then on the Mixer page's Software Return and
-    /// Master meters are the unit's, as in the original, and the helper's
-    /// playback peaks and the worked-out Master level are not laid over them.
+    /// mixer's Master). Only for the log: `usbMixerMeters` combines them with
+    /// what the Mac plays.
     private var usbUnitMixerMetersSeen = false
+    private var usbMixerMeters = USBMixerMeters()
     /// Meter routing state requested on the previous poll (true = Output).
     /// A change means the firmware's next reply is its zeroed/phantom buffer
     /// (SymphonyIOMeterManager.cpp:159-163, :204-207) and must be discarded.
@@ -5495,6 +5495,7 @@ final class AppState: @unchecked Sendable {
         tdmOutputEchoStreak = 0
         tdmOutputReplyLogged = false
         usbUnitMixerMetersSeen = false
+        usbMixerMeters = USBMixerMeters()
         lastMeterPollWantedOutput = nil
 
         // Retry discovery with delays — XMOS firmware needs time to re-enumerate
@@ -5757,10 +5758,11 @@ final class AppState: @unchecked Sendable {
                 var cardPass: (words: [UInt32]?, read: Duration?)?
                 var newInput: [Double]
                 var newOutput: [Double]
+                var inputsRead = true
                 // USB: only the meters on screen are read (`USBMeterPlan`).
                 let usbPlan: USBMeterPlan? = self.tdmMeteringAvailable && device is XPCDeviceConnection
                     ? USBMeterPlan.plan(area: self.selectedArea, windowVisible: self.usbMeterWindowVisible(),
-                                        outputGroupUsable: !self.tdmOutputMeteringUnavailable)
+                                        outputGroupUsable: !self.tdmOutputMeteringUnavailable, pass: pollCount)
                     : nil
                 if let usbPlan, usbPlan.active {
                     if let line = self.usbMeterStatistics.tick("USB Audio", now: self.controlOnlyNow()) {
@@ -5851,10 +5853,15 @@ final class AppState: @unchecked Sendable {
                             }
                         } else {
                             // Input and mixer share the InputAndMixer routing
-                            // state, so reading both in one cycle costs nothing:
-                            // the routing does not change between them, which is
-                            // precisely what lets the second read see a refresh.
-                            inVal = try await self.readUSBMeter(xpcDev, scope: .input)
+                            // state, so taking turns costs nothing: the routing
+                            // does not change between them, which is precisely
+                            // what lets each read see a refresh.
+                            if usbPlan.input {
+                                inVal = try await self.readUSBMeter(xpcDev, scope: .input)
+                            } else {
+                                // The strips fall when their next reading comes.
+                                inputsRead = false
+                            }
                             // Mixer meters are shown on the Mixer page only.
                             if hwOutputUsable, usbPlan.mixer {
                                 mixVal = try await self.readUSBMeter(xpcDev, scope: .global)
@@ -5924,7 +5931,7 @@ final class AppState: @unchecked Sendable {
                             over[.mixer] = Self.overChannels(readings)
                             if !self.usbUnitMixerMetersSeen, mixBytes.contains(where: { $0 != 0 }) {
                                 self.usbUnitMixerMetersSeen = true
-                                print("[MeterPoll] USB: the unit reports mixer meters; Software Return and Master meters read from it. First reply: "
+                                print("[MeterPoll] USB: the unit reports mixer meters; Software Return and Master meters include it. First reply: "
                                     + mixBytes.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))
                             }
                             // The unit's Software Return words are taken
@@ -5942,30 +5949,27 @@ final class AppState: @unchecked Sendable {
                             rawMixer = hardware
                         }
 
-                        // Software return meters — measured in proxy render callback.
-                        // TDM group 2 does NOT contain SW Return levels without
-                        // FPGA meter tap configuration (which requires XLink register
-                        // writes, not possible via USB EP0).
-                        // Only until the unit has shown it reports these itself.
-                        if !self.usbUnitMixerMetersSeen || !hwOutputUsable {
-                            var blended = rawMixer ?? Array(repeating: -60.0, count: 8)
-                            let peaks = softwareOutputPeaks ?? []
+                        // The Mac's own playback, measured by the helper and
+                        // known on every pass (`USBMixerMeters`).
+                        let playback = softwareOutputPeaks.map { peaks in
+                            var levels = [Double](repeating: -60.0, count: USBMixerMeters.slots)
                             for mixer in 0..<2 {
                                 let source = self.mixerPreferences.integer(forKey: "mixerSoftwareReturnSource_\(mixer)")
-                                for side in 0..<2 {
-                                    let slot = 2 * mixer + side
-                                    let peak: Float = (0..<(peaks.count / 2)).contains(source) ? peaks[2 * source + side] : 0
-                                    blended[slot] = SoftwareOutputMeterMap.dBFS(linearPeak: peak)
-                                    blended[4 + slot] = USBMasterMeter.level(
-                                        unitMaster: blended[4 + slot], softwareReturnPeak: peak,
+                                guard (0..<(peaks.count / 2)).contains(source) else { continue }
+                                let trim = self.softwareReturnMeterGains[mixer]
+                                for (side, gain) in [trim.left, trim.right].enumerated() {
+                                    let peak = peaks[2 * source + side]
+                                    levels[2 * mixer + side] = SoftwareOutputMeterMap.dBFS(linearPeak: peak * Float(gain))
+                                    levels[4 + 2 * mixer + side] = USBMasterMeter.level(
+                                        unitMaster: -60.0, softwareReturnPeak: peak,
                                         gain: self.usbMasterMeterGains[mixer])
                                 }
                             }
-                            rawMixer = blended
+                            return levels
                         }
-                        if let rawMixer {
-                            self.mixerMeterLevels = self.smoothMeterLevels(\.mixerMeterLevels, raw: rawMixer)
-                        }
+                        if self.selectedArea != .mixer { self.usbMixerMeters = USBMixerMeters() }
+                        self.mixerMeterLevels = self.smoothMeterLevels(
+                            \.mixerMeterLevels, raw: self.usbMixerMeters.levels(software: playback, unit: rawMixer))
                     } catch {
                         // A failed read: `USBLossDetector` decides whether
                         // it is a unit that went away. Don't permanently
@@ -6051,7 +6055,11 @@ final class AppState: @unchecked Sendable {
                     let holdLastLevels = words == nil && CardMeterReadRule.holdsLastLevels(
                         readDue: allowMeterRead, audioRunning: tbAudioRunning,
                         missedPolls: cardMeterMissedPolls)
-                    if let words {
+                    // With the peaks of frames that came since the last pass.
+                    let shownWords = words.map {
+                        self.cardMeterFrames.note($0, now: ProcessInfo.processInfo.systemUptime)
+                    }
+                    if let words = shownWords {
                         // Thunderbolt: real hardware meters from the card FPGA meter DMA.
                         // Word peak = bits[31:24] → dB = 20*log10(peak/256). Layout (legacy):
                         // 0-31 = hardware inputs, 64-95 = host playback, 128-131 = mixer0/1 out.
@@ -6085,7 +6093,6 @@ final class AppState: @unchecked Sendable {
                         let unitInputs = self.freshUnitInputMeterLevels()
                         let unitOutputs = self.freshUnitOutputMeterLevels(.a)
                         let unitBOutputs = self.freshUnitOutputMeterLevels(.b)
-                        self.cardMeterFrames.note(words, now: ProcessInfo.processInfo.systemUptime)
                         if self.showsCardMeters(unitInputs: unitInputs != nil, unitOutputs: unitOutputs != nil) {
                             cardMetersShown = tbDev
                         }
@@ -6388,7 +6395,9 @@ final class AppState: @unchecked Sendable {
                 // when readings drop. Prevents "flashing" caused by polling faster (~20fps)
                 // than FPGA meter taps update (~25Hz), which returns stale/zero data between
                 // firmware refresh cycles.
-                self.inputMeterLevels = self.smoothMeterLevels(\.inputMeterLevels, raw: newInput)
+                if inputsRead {
+                    self.inputMeterLevels = self.smoothMeterLevels(\.inputMeterLevels, raw: newInput)
+                }
                 self.outputMeterLevels = self.smoothMeterLevels(\.outputMeterLevels, raw: newOutput)
                 self.updateMeterHolds(over: over)
                 self.noteCardMeterPass(cardPass, since: pollStart)
@@ -6439,7 +6448,7 @@ final class AppState: @unchecked Sendable {
         }
         let read = pass.read ?? .zero
         let now = controlOnlyNow()
-        cardMeterStatistics.pass(pass.words, read: pass.read.map { $0 / .seconds(1) },
+        cardMeterStatistics.pass(frames: cardMeterFrames.takeCount(), read: pass.read.map { $0 / .seconds(1) },
                                  work: (start.duration(to: .now) - read) / .seconds(1), now: now)
         if let line = cardMeterStatistics.tick(now: now) { noteMeterEvent(line) }
     }
@@ -6471,8 +6480,10 @@ final class AppState: @unchecked Sendable {
         while ContinuousClock.now < next, !unitMeterReplyArrived, !Task.isCancelled {
             if let cardMeters, cardMeterFrames.shouldLook(now: ProcessInfo.processInfo.systemUptime) {
                 let words = await Task.detached(priority: .userInitiated) { cardMeters.readMeters() }.value
-                if cardMeterFrames.look(words, now: ProcessInfo.processInfo.systemUptime) {
-                    cardMeterWordsFound = words
+                // Kept even when the wait goes on: the next pass shows its peaks.
+                let end = cardMeterFrames.look(words, now: ProcessInfo.processInfo.systemUptime)
+                if let words { cardMeterWordsFound = words }
+                if end {
                     return .cardFrame
                 }
             }
@@ -6674,6 +6685,7 @@ final class AppState: @unchecked Sendable {
         tdmOutputMeteringUnavailable = false
         tdmOutputEchoStreak = 0
         usbUnitMixerMetersSeen = false
+        usbMixerMeters = USBMixerMeters()
         tdmOutputReplyLogged = false
         lastMeterPollWantedOutput = nil
         if unitAIdentityState == .pending {

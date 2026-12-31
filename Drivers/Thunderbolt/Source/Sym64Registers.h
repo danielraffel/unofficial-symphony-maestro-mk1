@@ -26,12 +26,15 @@ static constexpr uint64_t kRegMeterHBA        = 0x20;  // Meter DMA host base ad
 // The card fills one frame while it sends the one before, so a sound shows one
 // to two timer periods late: 108 to 206 ms at 12800, measured on a ThunderBridge
 // with Tools/tb-meter-check.sh (2026-12-28; a frame every 105 ms). dext 171
-// halved the period on the ThunderBridge, dext 177 on the PCIe card too (not
-// measured there; no one here has one). The meter timer raises no interrupt of
-// its own (kRegIntMask enables only the A2H wrap; 5.86 a second measured).
+// halved the period on the ThunderBridge, dext 177 on the PCIe card too, and
+// dext 178 halves it again on both (the PCIe card is not measured; no one here
+// has one). The app keeps the peaks of every frame between two redraws
+// (CardMeterFrames); an older app can miss some. The meter timer raises no
+// interrupt of its own (kRegIntMask enables only the A2H wrap; 5.86 a second
+// measured).
 static constexpr uint32_t kMeterBufferWords   = 256;
 static constexpr uint64_t kMeterBufferBytes   = 1024;
-static constexpr uint32_t kMeterTimer         = 6400;  // 50 ms
+static constexpr uint32_t kMeterTimer         = 3200;  // 25 ms
 static constexpr uint32_t kMeterFPGAMinVersion = 20;
 static constexpr uint32_t kMeterPeakShift     = 24;   // peak magnitude in top 8 bits
 static constexpr uint32_t kMeterOverMask      = 0x2;  // over-level latched flag

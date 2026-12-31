@@ -31,7 +31,7 @@ private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
         lock.withLock { writeCount += 1 }
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
-        let status = lock.withLock { () -> Int64 in reads.append((bRequest, wValue)); return self.status }
+        let status = lock.withLock { () -> Int64 in reads.append((bRequest, wIndex)); return self.status }
         return XPCPropertyReply(status: status, data: status == 0 ? (payload ?? Data(count: Int(dataLength))) : Data())
     }
     func getSoftwareMeterLevels() async -> (Float, Float)? { (0, 0) }
@@ -49,7 +49,7 @@ struct USBMeterPlanTests {
     @Test("nothing is read while Maestro's window cannot be seen, on any page")
     func hiddenWindowReadsNothing() {
         for area in NavigationArea.allCases {
-            let plan = USBMeterPlan.plan(area: area, windowVisible: false, outputGroupUsable: true)
+            let plan = USBMeterPlan.plan(area: area, windowVisible: false, outputGroupUsable: true, pass: 0)
             #expect(!plan.active && plan.reads == 0, "\(area)")
         }
     }
@@ -57,30 +57,37 @@ struct USBMeterPlanTests {
     @Test("pages without meters read nothing")
     func pagesWithoutMeters() {
         for area in NavigationArea.allCases where !Self.meterPages.contains(area) {
-            let plan = USBMeterPlan.plan(area: area, windowVisible: true, outputGroupUsable: true)
+            let plan = USBMeterPlan.plan(area: area, windowVisible: true, outputGroupUsable: true, pass: 0)
             #expect(!plan.active && plan.reads == 0, "\(area)")
         }
     }
 
     @Test("each meter page reads only the groups it shows")
     func groupsPerPage() {
-        let input = USBMeterPlan.plan(area: .input, windowVisible: true, outputGroupUsable: true)
+        let input = USBMeterPlan.plan(area: .input, windowVisible: true, outputGroupUsable: true, pass: 0)
         #expect(input.active && input.input && !input.output && !input.mixer)
-        let output = USBMeterPlan.plan(area: .output, windowVisible: true, outputGroupUsable: true)
+        let output = USBMeterPlan.plan(area: .output, windowVisible: true, outputGroupUsable: true, pass: 0)
         #expect(output.active && output.output && !output.input && !output.mixer)
-        let mixer = USBMeterPlan.plan(area: .mixer, windowVisible: true, outputGroupUsable: true)
-        #expect(mixer.active && mixer.input && mixer.mixer && !mixer.output)
+        // The Mixer page's two groups in turn.
+        for pass in 0..<4 {
+            let mixer = USBMeterPlan.plan(area: .mixer, windowVisible: true, outputGroupUsable: true, pass: pass)
+            #expect(mixer.active && mixer.input == (pass % 2 == 0) && mixer.mixer == (pass % 2 == 1) && !mixer.output)
+            let inputs = USBMeterPlan.plan(area: .mixer, windowVisible: true, outputGroupUsable: false, pass: pass)
+            #expect(inputs.active && inputs.input && !inputs.mixer)
+        }
         // Output group known to be residue: software output meters, no unit read.
-        let software = USBMeterPlan.plan(area: .output, windowVisible: true, outputGroupUsable: false)
+        let software = USBMeterPlan.plan(area: .output, windowVisible: true, outputGroupUsable: false, pass: 0)
         #expect(software.active && software.reads == 0)
     }
 
     @Test("no page asks the unit for more than 20 groups a second")
     func readRate() {
         for area in Self.meterPages {
-            let plan = USBMeterPlan.plan(area: area, windowVisible: true, outputGroupUsable: true)
-            let seconds = Double(plan.interval.components.attoseconds) / 1e18 + Double(plan.interval.components.seconds)
-            #expect(Double(plan.reads) / seconds <= 20, "\(area)")
+            let plans = (0..<20).map {
+                USBMeterPlan.plan(area: area, windowVisible: true, outputGroupUsable: true, pass: $0)
+            }
+            let time = plans.reduce(Duration.zero) { $0 + $1.interval } / .seconds(1)
+            #expect(Double(plans.map(\.reads).reduce(0, +)) / time <= 20, "\(area)")
         }
     }
 }
@@ -280,6 +287,29 @@ struct USBMeterPollingTests {
         now += 0.125
         try await Task.sleep(for: .milliseconds(150))
         for i in peak.indices { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+    }
+
+    /// The unit has reported mixer meters, and a click plays from the Mac: the
+    /// Mixer page shows it without waiting for the unit, asks it for one group
+    /// at a time, and the input strips keep their pace.
+    @Test func usbMixerShowsPlaybackBetweenUnitReads() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .mixer)
+        unit.payload = Data(repeating: 0x01, count: 64)   // about -36 dBFS everywhere
+        state.startMeterPolling()
+        state.usbMasterMeterGains = [0.5, 0]   // starting works them out from saved settings
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + .seconds(20)
+        while !(state.mixerMeterLevels[4] > -40 && state.inputMeterLevels[0] > -40), ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(state.mixerMeterLevels[4] > -40)
+        unit.peaks = [1, 1]
+        while state.mixerMeterLevels[0] < -1, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(state.mixerMeterLevels[0] == 0 && abs(state.mixerMeterLevels[4] + 6.02) < 0.1)
+        #expect(state.mixerMeterLevels[6] < -30, "mixer 2's Master does not take it")
+        // The first ones include the start's health check, an input read.
+        let reads = unit.meterReads.dropFirst(2)
+        #expect(zip(reads, reads.dropFirst()).allSatisfy { $0 != $1 } && Set(reads) == [0, 2], "reads \(unit.meterReads)")
     }
 
     @Test func usbDiscardsFirstReplyAfterFailedSwitch() async throws {

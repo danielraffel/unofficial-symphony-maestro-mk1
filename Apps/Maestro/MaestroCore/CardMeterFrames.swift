@@ -1,60 +1,96 @@
 import Foundation
 
-/// When to look in the ThunderBridge / PCIe card's meter buffer for a new frame.
+/// When to look in the ThunderBridge / PCIe card's meter buffer for a new
+/// frame, and when a frame is worth a redraw.
 ///
-/// The card writes a frame about every 52 ms with driver 171 or later on a
-/// ThunderBridge and 177 on the PCIe card, and every 105 ms with older drivers
-/// (macOS can keep one running after an update). A loop that runs at its own pace shows a
-/// finished frame late, by up to its whole period; looking for the frame when
-/// it is due shows it within about 10 ms. The times below suit both.
+/// The card writes a frame about every 26 ms with driver 178 or later, 52 ms
+/// with 171 to 177 (the PCIe card: 177 only) and 105 ms with older drivers
+/// (macOS can keep one running after an update). A frame holds the peaks of its
+/// own time only, so none may be skipped: a click can be in just one. A pass
+/// shows the highest of all the frames since the pass before. The times below
+/// suit all three speeds.
 public struct CardMeterFrames: Sendable {
-    /// No look this soon after a frame: the next one is not due yet. It also
-    /// bounds the extra passes of the loop, whatever the card writes.
-    public static let quietAfterFrame: TimeInterval = 0.04
+    /// No look this soon after a frame: the next one is not due yet.
+    public static let quietAfterFrame: TimeInterval = 0.015
     /// Between two looks, including while the inputs are silent and every
     /// frame is the same.
     public static let lookSpacing: TimeInterval = 0.01
+    /// A new frame starts a pass this long after the last one, which keeps the
+    /// pace near 20 a second. A rise to twice the level (6 dB), such as a
+    /// click, starts one at once.
+    public static let steadyPass: TimeInterval = 0.04
 
     /// The longest pause between two passes while card meters are shown, so
     /// that falling meters move in even steps. With 105 ms frames, 50 ms puts
-    /// one pass halfway. With 52 ms frames it is a little longer than a frame,
-    /// so that the frame, not this limit, starts the pass; at 50 ms nearly
-    /// every frame would cost two. 65 ms for both (1.0.7 to 1.0.9) gave the
-    /// slower card steps of 65 and 40 ms in turn.
+    /// one pass halfway. With faster frames it is a little longer than the
+    /// time to the frame that starts the pass (52 ms), so that the frame, not
+    /// this limit, does; at 50 ms nearly every frame would cost two. 65 ms for
+    /// both (1.0.7 to 1.0.9) gave the slower card steps of 65 and 40 ms in turn.
     public var longestPause: TimeInterval { quickFrames >= 2 ? 0.065 : 0.05 }
     /// Frames in a row that came less than 80 ms apart; two settle it. Silent
     /// inputs write equal frames, so a long gap says nothing afterwards.
     private var quickFrames = 0
 
     private var words: [UInt32]?
+    /// The highest of each word since the last pass (the peak is its top byte).
+    private var peaks: [UInt32] = []
+    /// What the last pass showed.
+    private var shown: [UInt32] = []
     private var frameAt = -TimeInterval.infinity
     private var lookedAt = -TimeInterval.infinity
+    private var passAt = -TimeInterval.infinity
+    private var frames = 0
     /// Frames found by a look, before the loop's own next pass.
     public private(set) var caughtEarly = 0
 
     public init() {}
 
-    /// A pass of the loop read these words.
-    public mutating func note(_ words: [UInt32], now: TimeInterval) {
+    /// A pass of the loop read these words. Returns the words to show.
+    @discardableResult
+    public mutating func note(_ words: [UInt32], now: TimeInterval) -> [UInt32] {
         lookedAt = now
-        guard words != self.words else { return }
-        self.words = words
-        if quickFrames < 2 { quickFrames = now - frameAt < 0.08 ? quickFrames + 1 : 0 }
-        frameAt = now
+        passAt = now
+        add(words, now: now)
+        shown = peaks.count == words.count ? zip(peaks, words).map(max) : words
+        peaks = []
+        return shown
     }
 
     public func shouldLook(now: TimeInterval) -> Bool {
         now - frameAt >= Self.quietAfterFrame && now - lookedAt >= Self.lookSpacing
     }
 
-    /// The words a look found; true for a new frame. Nil (the driver was
-    /// caught mid-frame) is not one. The loop's next pass shows
-    /// the words and gives them to `note`.
+    /// The words a look found; true when they should be shown now. Nil (the
+    /// driver was caught mid-frame) is not a frame. The loop's next pass gives
+    /// the last words found to `note`, which adds the peaks before them.
     public mutating func look(_ words: [UInt32]?, now: TimeInterval) -> Bool {
         lookedAt = now
-        guard let words, words != self.words else { return false }
+        guard let words, add(words, now: now) else { return false }
         caughtEarly += 1
+        peaks = peaks.count == words.count ? zip(peaks, words).map(max) : words
+        return now - passAt >= Self.steadyPass || rises(words)
+    }
+
+    /// New frames since the last call.
+    public mutating func takeCount() -> Int {
+        defer { frames = 0 }
+        return frames
+    }
+
+    @discardableResult
+    private mutating func add(_ words: [UInt32], now: TimeInterval) -> Bool {
+        guard words != self.words else { return false }
+        self.words = words
+        frames += 1
+        if quickFrames < 2 { quickFrames = now - frameAt < 0.08 ? quickFrames + 1 : 0 }
+        frameAt = now
         return true
+    }
+
+    private func rises(_ words: [UInt32]) -> Bool {
+        guard shown.count == words.count else { return true }
+        // Below 8 of 256 (-30 dB) a rise can wait for the steady pace.
+        return zip(shown, words).contains { $1 >> 24 >= 8 && $1 >> 24 >= 2 * ($0 >> 24) }
     }
 }
 
@@ -64,15 +100,14 @@ public struct CardMeterStatistics: Sendable {
     private var shownAt: TimeInterval?
     private var passes = 0, frames = 0, reads = 0
     private var longestGap = 0.0, work = 0.0, longestWork = 0.0, read = 0.0, longestRead = 0.0
-    private var words: [UInt32]?
 
     public init() {}
 
-    /// One pass at `now`: its card words, the seconds the read took (nil: the
+    /// One pass at `now`: the frames that came since the last, the seconds the read took (nil: the
     /// wait had the words already) and the seconds of the pass itself.
-    public mutating func pass(_ words: [UInt32]?, read: TimeInterval?, work: TimeInterval, now: TimeInterval) {
+    public mutating func pass(frames: Int, read: TimeInterval?, work: TimeInterval, now: TimeInterval) {
         passes += 1
-        if let words, words != self.words { frames += 1; self.words = words }
+        self.frames += frames
         if let shownAt { longestGap = max(longestGap, now - shownAt) }
         shownAt = now
         self.work += work; longestWork = max(longestWork, work)
@@ -88,9 +123,9 @@ public struct CardMeterStatistics: Sendable {
                           time, Double(passes) / time, Double(frames) / time, longestGap * 1000,
                           work * 1000 / Double(max(1, passes)), longestWork * 1000,
                           read * 1000 / Double(max(1, reads)), longestRead * 1000)
-        let (words, shownAt) = (words, shownAt)
+        let shownAt = shownAt
         self = Self()
-        (self.started, self.words, self.shownAt) = (now, words, shownAt)
+        (self.started, self.shownAt) = (now, shownAt)
         return line
     }
 }

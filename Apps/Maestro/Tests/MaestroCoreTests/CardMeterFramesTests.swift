@@ -7,7 +7,7 @@ struct CardMeterFramesTests {
     func spacing() {
         var frames = CardMeterFrames()
         frames.note([1], now: 10)
-        #expect(!frames.shouldLook(now: 10.035))
+        #expect(!frames.shouldLook(now: 10.013))
         #expect(frames.shouldLook(now: 10.045))
         let same = frames.look([1], now: 10.045)
         #expect(!same && !frames.shouldLook(now: 10.05))
@@ -31,9 +31,9 @@ struct CardMeterFramesTests {
         #expect(!frames.shouldLook(now: 15.005) && frames.shouldLook(now: 15.011))
     }
 
-    @Test("a buffer that changes all the time adds at most one pass per 40 ms")
+    @Test("steady sound in every frame adds at most one pass per 40 ms")
     func bounded() {
-        var frames = CardMeterFrames(), passes = 0, now = 0.0, word: UInt32 = 0
+        var frames = CardMeterFrames(), passes = 0, now = 0.0, word: UInt32 = 100 << 24
         while now < 10 {
             word += 1
             if frames.shouldLook(now: now), frames.look([word], now: now) {
@@ -45,33 +45,54 @@ struct CardMeterFramesTests {
         #expect(passes <= 251)
     }
 
-    /// The meter loop against a card that writes a frame every `period`:
-    /// passes per second, how late the frames were picked up, and how much
-    /// the time between two passes varies.
-    private func run(period: Double) -> (passes: Double, late: Double, seen: Int, uneven: Double) {
-        var frames = CardMeterFrames(), now = 0.0, shown: UInt32 = 0
-        var late: [Double] = [], passes = [0.0]
+    /// The meter loop against a card that writes a frame every `period`, with
+    /// `level` the peak byte of frame n: when each pass ran and what it showed.
+    private func run(period: Double, level: (Int) -> UInt32) -> (passes: [(at: Double, peak: UInt32)], frames: Int) {
+        var frames = CardMeterFrames(), now = 0.0, passes: [(at: Double, peak: UInt32)] = [(0, 0)]
         while now < 20 {
             now += 0.0055   // the loop's 5 ms sleep, a little late
-            let word = UInt32(now / period)
-            let early = frames.shouldLook(now: now) && frames.look([word], now: now)
-            guard early || now - passes.last! >= frames.longestPause else { continue }
-            frames.note([word], now: now)
-            passes.append(now)
-            if word != shown { late.append(now - Double(word) * period); shown = word }
+            let n = Int(now / period)
+            // The low bits make every frame different, as real sound does.
+            let words = [level(n) << 24 | UInt32(n)]
+            let early = frames.shouldLook(now: now) && frames.look(words, now: now)
+            guard early || now - passes.last!.at >= frames.longestPause else { continue }
+            passes.append((now, frames.note(words, now: now)[0] >> 24))
         }
-        let gaps = zip(passes.dropFirst(), passes).map { $0 - $1 }.dropFirst(10)
-        let mean = gaps.reduce(0, +) / Double(gaps.count)
-        let uneven = (gaps.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(gaps.count)).squareRoot()
-        return (Double(passes.count) / 20, late.reduce(0, +) / Double(late.count), late.count, uneven)
+        return (passes, frames.takeCount())
     }
 
-    @Test("both card speeds: every frame is shown, soon, in even steps, without doubling the passes")
-    func paces() {
-        let fast = run(period: 0.0525), slow = run(period: 0.105)
-        #expect(fast.seen >= 378 && fast.late < 0.010 && fast.passes < 21, "\(fast)")
-        #expect(slow.seen >= 188 && slow.late < 0.010 && slow.passes < 21, "\(slow)")
-        #expect(fast.uneven < 0.008 && slow.uneven < 0.008, "\(fast.uneven) \(slow.uneven)")
+    @Test("all three card speeds: every frame counts, in even steps, about 20 passes a second",
+          arguments: [0.0262, 0.0525, 0.105])
+    func paces(period: Double) {
+        let result = run(period: period) { _ in 100 }
+        let gaps = zip(result.passes.dropFirst(), result.passes).map { $0.at - $1.at }.dropFirst(10)
+        let mean = gaps.reduce(0, +) / Double(gaps.count)
+        let uneven = (gaps.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(gaps.count)).squareRoot()
+        #expect(Double(result.frames) >= 20 / period - 3, "\(result.frames)")
+        #expect(Double(result.passes.count) / 20 < 21.5 && uneven < 0.008, "\(result.passes.count) \(uneven)")
+    }
+
+    @Test("a click in one frame is shown, at once, at all three card speeds", arguments: [0.0262, 0.0525, 0.105])
+    func click(period: Double) {
+        for frame in 100..<140 {
+            let result = run(period: period) { $0 == frame ? 128 : 2 }
+            let written = Double(frame) * period
+            let shown = result.passes.first { $0.peak == 128 }
+            #expect(shown != nil && shown!.at - written < 0.02, "frame \(frame): \(shown?.at ?? -1) after \(written)")
+            #expect(result.passes.filter { $0.peak == 128 }.count <= (period > 0.1 ? 3 : 2))
+        }
+    }
+
+    @Test("a pass shows the highest of the frames before it, once")
+    func keepsPeaks() {
+        var frames = CardMeterFrames()
+        frames.note([200 << 24, 9 << 24], now: 10)
+        let first = frames.look([150 << 24, 5 << 24], now: 10.02)
+        #expect(!first, "no clear rise: it waits for the steady pace")
+        let second = frames.look([90 << 24, 12 << 24], now: 10.041)
+        #expect(second)
+        #expect(frames.note([90 << 24, 12 << 24], now: 10.042) == [150 << 24, 12 << 24])
+        #expect(frames.note([80 << 24, 1 << 24], now: 10.09) == [80 << 24, 1 << 24])
     }
 
     @Test("silence between two sounds does not slow the pace down again")
@@ -89,7 +110,7 @@ struct CardMeterFramesTests {
         var statistics = CardMeterStatistics(), line: String?
         for i in 0...200 {
             let now = Double(i) * 0.05 + (i > 100 ? 0.25 : 0)
-            statistics.pass([UInt32(i / 2)], read: i % 2 == 0 ? 0.002 : nil, work: 0.001, now: now)
+            statistics.pass(frames: 1 - i % 2, read: i % 2 == 0 ? 0.002 : nil, work: 0.001, now: now)
             line = line ?? statistics.tick(now: now)
         }
         let text = try #require(line)

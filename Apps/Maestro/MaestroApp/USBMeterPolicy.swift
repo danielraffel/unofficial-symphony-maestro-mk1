@@ -15,7 +15,7 @@ import MaestroDevice
 /// window that can be seen, and nothing is read otherwise. The Input page
 /// reads the input group, the Output page the output group, and the Mixer page
 /// the input group (its strips) and the mixer group (Software Return and
-/// Master), less often, so no page reads more than about 20 groups a second.
+/// Master) in turn, so no page reads more than about 20 groups a second.
 struct USBMeterPlan: Equatable {
     /// A page that shows meters is on screen: the cycle runs (it may still
     /// read nothing from the unit, e.g. software output meters).
@@ -39,7 +39,8 @@ struct USBMeterPlan: Equatable {
     ///     minimized or covered).
     ///   - outputGroupUsable: the unit answers the output and mixer groups
     ///     with meter data (false once they are known to be residue).
-    static func plan(area: NavigationArea, windowVisible: Bool, outputGroupUsable: Bool) -> USBMeterPlan {
+    ///   - pass: counts the cycles.
+    static func plan(area: NavigationArea, windowVisible: Bool, outputGroupUsable: Bool, pass: Int) -> USBMeterPlan {
         guard windowVisible else { return USBMeterPlan() }
         switch area {
         case .input:
@@ -49,8 +50,12 @@ struct USBMeterPlan: Equatable {
             // come from the helper, not the unit.
             return USBMeterPlan(active: true, output: outputGroupUsable, interval: .milliseconds(50))
         case .mixer:
-            // Two groups a cycle: half the cycle rate keeps the total near 20 a second.
-            return USBMeterPlan(active: true, input: true, mixer: outputGroupUsable, interval: .milliseconds(100))
+            // One group a cycle, in turn: they share the unit's meter routing,
+            // and Software Return and Master also move on every cycle with
+            // what the Mac plays (`USBMixerMeters`). Until 1.0.10 both were
+            // read every 100 ms, which was slower than the other pages.
+            let mixer = outputGroupUsable && pass % 2 == 1
+            return USBMeterPlan(active: true, input: !mixer, mixer: mixer, interval: .milliseconds(50))
         case .inputRouting, .outputRouting, .deviceSettings, .appSettings:
             return USBMeterPlan()
         }

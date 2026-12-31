@@ -2057,14 +2057,14 @@ static void RunMonitorOutputChecks()
         CheckOutputsDirect("PCIe card, after a card re-init", r, 32, true);
         Finish(o, r);
     }
-    // The PCIe card sends meters only from FPGA 20 on, every 50 ms like the
-    // ThunderBridge (dext 177), also after the card is set up again.
+    // The PCIe card sends meters only from FPGA 20 on, every 25 ms like the
+    // ThunderBridge (dext 178), also after the card is set up again.
     for (uint32_t fpga : { 19u, 20u }) {
         Options o; o.name = "PCIe card meter timer"; o.legacy2100 = true; o.shortFlow = true;
         o.beforeStart = [fpga](FakeCard &card) { card.idReg = (fpga << 24) | 0x21; };
         Run r;
         RunScenario(o, r);
-        const uint32_t want = fpga < 20 ? 0 : 6400;
+        const uint32_t want = fpga < 20 ? 0 : 3200;
         CHECK(r.card.reg[kRegMeterTimer] == want, "%s: FPGA %u after Start: %u", o.name, fpga, r.card.reg[kRegMeterTimer]);
         ResetCardAndRecover(r);
         CHECK(r.card.reg[kRegMeterTimer] == want, "%s: FPGA %u after a re-init: %u", o.name, fpga, r.card.reg[kRegMeterTimer]);
