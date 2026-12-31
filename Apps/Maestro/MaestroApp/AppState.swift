@@ -5728,6 +5728,9 @@ final class AppState: @unchecked Sendable {
 
             var pollCount = 0
             var cardMeterMissedPolls = 0
+            // The helper keeps its peaks until they are read: after a time
+            // without reads they are of sound long gone.
+            var playbackPeaksStale = true
             var displayedUnitOutputStamp: [DeviceUnit: Date] = [:]
             // Set while this poll has sized the output bank for converters.
             var converterOutputBankSized = false
@@ -5762,7 +5765,10 @@ final class AppState: @unchecked Sendable {
                 // USB: only the meters on screen are read (`USBMeterPlan`).
                 let usbPlan: USBMeterPlan? = self.tdmMeteringAvailable && device is XPCDeviceConnection
                     ? USBMeterPlan.plan(area: self.selectedArea, windowVisible: self.usbMeterWindowVisible(),
-                                        outputGroupUsable: !self.tdmOutputMeteringUnavailable, pass: pollCount)
+                                        outputGroupUsable: !self.tdmOutputMeteringUnavailable,
+                                        mixerTurn: USBMeterPlan.mixerTurn(
+                                            pass: pollCount, unitLeads: self.usbMixerMeters.unitLeads,
+                                            inputs: self.inputMeterLevels + self.digitalInputMeterLevels))
                     : nil
                 if let usbPlan, usbPlan.active {
                     if let line = self.usbMeterStatistics.tick("USB Audio", now: self.controlOnlyNow()) {
@@ -5772,6 +5778,8 @@ final class AppState: @unchecked Sendable {
                 if let usbPlan, !usbPlan.active {
                     // No meter on screen: nothing is read from the unit. The
                     // unit's health is watched by `startUSBHealthTick`.
+                    playbackPeaksStale = true
+                    self.usbMixerMeters = USBMixerMeters()
                     newInput = self.inputMeterLevels
                     newOutput = self.outputMeterLevels
                 } else if let usbPlan, let xpcDev = device as? XPCDeviceConnection {
@@ -5879,7 +5887,9 @@ final class AppState: @unchecked Sendable {
                         // Reading resets the proxy's accumulators, so this is the
                         // only software-meter call in the cycle; SW Return L/R are
                         // channels 0/1 of it.
-                        let softwareOutputPeaks = await xpcDev.getSoftwareOutputPeaks()
+                        var softwareOutputPeaks = await xpcDev.getSoftwareOutputPeaks()
+                        if playbackPeaksStale { softwareOutputPeaks = nil }
+                        playbackPeaksStale = false
                         // A valid zero word is silence. Only the routing-switch reply is discarded.
                         if let inVal, case .data(let inBytes) = inVal {
                             let analog = self.tdmMeterReadings(from: inBytes, count: self.inputMeterLevels.count,
@@ -5976,6 +5986,7 @@ final class AppState: @unchecked Sendable {
                         // disable TDM; retry each cycle so we see when it is
                         // back (XPC fails fast when USB is down).
                         self.noteUSBReadFailed(error)
+                        playbackPeaksStale = true
                         newInput = self.inputMeterLevels
                         newOutput = self.outputMeterLevels
                     }

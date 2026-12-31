@@ -8,7 +8,7 @@ Faster Software Return and Master meters on the Mixer page. This update replaces
 
 ### What's changed
 
-- **USB: Software Return and Master on the Mixer page move with what your Mac plays,** about twenty times a second, like the Input and Output pages. They updated only ten times a second, and always waited for the Symphony's answer. Maestro does not ask the Symphony for more than before.
+- **USB: Software Return and Master on the Mixer page follow the sound sooner.** Maestro read them from the Symphony ten times a second. When you play through **Maestro USB**, they now move with what your Mac plays, about twenty times a second, like the Input and Output pages. When your DAW plays through **USB Audio**, Maestro reads them about fifteen times a second, and ten while an input shows a level. It asks the Symphony for no more in total than before.
 - **ThunderBridge and Symphony 64 PCIe card: the meters on the Mixer page and for Apogee converters follow the sound about twice as fast again.** The card now sends its levels about forty times a second instead of twenty. A short sound, such as a click, always shows. We have no PCIe card to test this on, so please tell us how it works.
 
 ## 1.0.10 (beta)

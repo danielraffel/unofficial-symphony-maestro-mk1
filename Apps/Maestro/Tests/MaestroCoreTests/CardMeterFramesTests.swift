@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import MaestroCore
 
@@ -81,6 +82,29 @@ struct CardMeterFramesTests {
             #expect(shown != nil && shown!.at - written < 0.02, "frame \(frame): \(shown?.at ?? -1) after \(written)")
             #expect(result.passes.filter { $0.peak == 128 }.count <= (period > 0.1 ? 3 : 2))
         }
+    }
+
+    @Test("music on 32 channels does not start a pass for every frame", arguments: [0.0262, 0.0525])
+    func music(period: Double) {
+        var random = SystemRandomNumberGenerator()
+        // Each channel: a beat of its own, 6 dB of movement around its decay.
+        let beats = (0..<32).map { _ in Double.random(in: 0.3...0.9, using: &random) }
+        var frames = CardMeterFrames(), now = 0.0, last = 0.0, passes = 0, written = -1, words = [UInt32](repeating: 0, count: 32)
+        while now < 30 {
+            now += 0.0055
+            if Int(now / period) != written {
+                written = Int(now / period)
+                words = beats.map { beat in
+                    let since = (Double(written) * period).truncatingRemainder(dividingBy: beat)
+                    return UInt32(200 * pow(10, -3 * since) * Double.random(in: 0.5...1, using: &random)) << 24
+                }
+            }
+            let early = frames.shouldLook(now: now) && frames.look(words, now: now)
+            guard early || now - last >= frames.longestPause else { continue }
+            frames.note(words, now: now); passes += 1; last = now
+        }
+        #expect(passes < 30 * 26, "\(Double(passes) / 30) a second")
+        print("music: \(Double(passes) / 30) passes a second at \(period)")
     }
 
     @Test("a pass shows the highest of the frames before it, once")

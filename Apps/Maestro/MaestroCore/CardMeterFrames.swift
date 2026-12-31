@@ -16,8 +16,9 @@ public struct CardMeterFrames: Sendable {
     /// frame is the same.
     public static let lookSpacing: TimeInterval = 0.01
     /// A new frame starts a pass this long after the last one, which keeps the
-    /// pace near 20 a second. A rise to twice the level (6 dB), such as a
-    /// click, starts one at once.
+    /// pace near 20 a second. A rise to four times what the falling bar shows (12 dB),
+    /// such as a click, starts one at once, but never twice in a row: at most
+    /// about 25 passes a second, whatever plays.
     public static let steadyPass: TimeInterval = 0.04
 
     /// The longest pause between two passes while card meters are shown, so
@@ -34,12 +35,14 @@ public struct CardMeterFrames: Sendable {
     private var words: [UInt32]?
     /// The highest of each word since the last pass (the peak is its top byte).
     private var peaks: [UInt32] = []
-    /// What the last pass showed.
-    private var shown: [UInt32] = []
+    /// The bars' levels at the last pass, 0 to 255: they fall 40 dB a second
+    /// (`MeterFall`), so a frame below them changes nothing on screen.
+    private var bars: [Double] = []
     private var frameAt = -TimeInterval.infinity
     private var lookedAt = -TimeInterval.infinity
     private var passAt = -TimeInterval.infinity
     private var frames = 0
+    private var early = false
     /// Frames found by a look, before the loop's own next pass.
     public private(set) var caughtEarly = 0
 
@@ -49,9 +52,12 @@ public struct CardMeterFrames: Sendable {
     @discardableResult
     public mutating func note(_ words: [UInt32], now: TimeInterval) -> [UInt32] {
         lookedAt = now
-        passAt = now
         add(words, now: now)
-        shown = peaks.count == words.count ? zip(peaks, words).map(max) : words
+        let shown = peaks.count == words.count ? zip(peaks, words).map(max) : words
+        let left = fallen(by: now)
+        bars = shown.enumerated().map { max(Double($1 >> 24), bars.count == shown.count ? bars[$0] * left : 0) }
+        early = now - passAt < Self.steadyPass
+        passAt = now
         peaks = []
         return shown
     }
@@ -68,7 +74,7 @@ public struct CardMeterFrames: Sendable {
         guard let words, add(words, now: now) else { return false }
         caughtEarly += 1
         peaks = peaks.count == words.count ? zip(peaks, words).map(max) : words
-        return now - passAt >= Self.steadyPass || rises(words)
+        return now - passAt >= Self.steadyPass || (!early && rises(words, now: now))
     }
 
     /// New frames since the last call.
@@ -87,10 +93,15 @@ public struct CardMeterFrames: Sendable {
         return true
     }
 
-    private func rises(_ words: [UInt32]) -> Bool {
-        guard shown.count == words.count else { return true }
+    private func fallen(by now: TimeInterval) -> Double {
+        pow(10, -2 * max(0, min(now - passAt, 1)))
+    }
+
+    private func rises(_ words: [UInt32], now: TimeInterval) -> Bool {
+        guard bars.count == words.count else { return true }
+        let left = fallen(by: now)
         // Below 8 of 256 (-30 dB) a rise can wait for the steady pace.
-        return zip(shown, words).contains { $1 >> 24 >= 8 && $1 >> 24 >= 2 * ($0 >> 24) }
+        return zip(bars, words).contains { $1 >> 24 >= 8 && Double($1 >> 24) >= 4 * $0 * left }
     }
 }
 

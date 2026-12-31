@@ -39,8 +39,8 @@ struct USBMeterPlan: Equatable {
     ///     minimized or covered).
     ///   - outputGroupUsable: the unit answers the output and mixer groups
     ///     with meter data (false once they are known to be residue).
-    ///   - pass: counts the cycles.
-    static func plan(area: NavigationArea, windowVisible: Bool, outputGroupUsable: Bool, pass: Int) -> USBMeterPlan {
+    ///   - mixerTurn: whose turn it is on the Mixer page (`mixerTurn`).
+    static func plan(area: NavigationArea, windowVisible: Bool, outputGroupUsable: Bool, mixerTurn: Bool) -> USBMeterPlan {
         guard windowVisible else { return USBMeterPlan() }
         switch area {
         case .input:
@@ -54,11 +54,22 @@ struct USBMeterPlan: Equatable {
             // and Software Return and Master also move on every cycle with
             // what the Mac plays (`USBMixerMeters`). Until 1.0.10 both were
             // read every 100 ms, which was slower than the other pages.
-            let mixer = outputGroupUsable && pass % 2 == 1
+            let mixer = outputGroupUsable && mixerTurn
             return USBMeterPlan(active: true, input: !mixer, mixer: mixer, interval: .milliseconds(50))
         case .inputRouting, .outputRouting, .deviceSettings, .appSettings:
             return USBMeterPlan()
         }
+    }
+}
+
+extension USBMeterPlan {
+    /// Whether this pass on the Mixer page reads the mixer group, not the
+    /// inputs. They take turns; three of four go to the mixer group while it
+    /// is the only source for what an app plays through the Symphony's own USB
+    /// device and no input is high enough to light a meter.
+    static func mixerTurn(pass: Int, unitLeads: Bool, inputs: [Double]) -> Bool {
+        let quiet = inputs.allSatisfy { $0 <= -48 }
+        return unitLeads && quiet ? pass % 4 != 0 : pass % 2 == 1
     }
 }
 

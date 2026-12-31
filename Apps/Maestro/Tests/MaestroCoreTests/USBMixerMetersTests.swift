@@ -8,20 +8,22 @@ struct USBMixerMetersTests {
     /// What the bars show for playback and an input that reaches the Masters.
     /// The unit is read on odd passes and reports the highest level since its
     /// last read, `late` seconds behind the Mac.
-    private func bars(passes: Int, late: Double = 0.03, helper: Bool = true,
+    private func bars(passes: Int, late: Double = 0.03, helper: Bool = true, mostlyMixer: Bool = false,
                       input: (Double) -> Double = { _ in -60 },
                       playback: (Double) -> Double) -> [[Double]] {
         func peak(_ level: (Double) -> Double, _ from: Double, _ to: Double) -> Double {
             stride(from: from, to: to, by: 0.001).map(level).max() ?? -60
         }
+        var lastRead = -0.05
         var meters = USBMixerMeters(), shown = [Double](repeating: -60, count: 8), result: [[Double]] = []
         for pass in 0..<passes {
             let now = Double(pass) * 0.05
             let mac = peak(playback, now - 0.05, now)
             var unit: [Double]?
-            if pass % 2 == 1 {
-                let played = peak(playback, now - 0.1 - late, now - late)
-                let master = max(played, peak(input, now - 0.1 - late, now - late))
+            if meters.unitLeads && mostlyMixer ? pass % 4 != 0 : pass % 2 == 1 {
+                let played = peak(playback, lastRead - late, now - late)
+                let master = max(played, peak(input, lastRead - late, now - late))
+                lastRead = now
                 unit = Array(repeating: played, count: 4) + Array(repeating: master, count: 4)
             }
             let raw = meters.levels(software: helper ? Array(repeating: mac, count: 8) : nil, unit: unit)
@@ -63,6 +65,23 @@ struct USBMixerMetersTests {
     @Test("sound the helper does not see, or no helper: the unit's levels")
     func unitOnly() {
         let bars = bars(passes: 10, helper: false) { _ in -12 }
-        for pass in 2..<10 { #expect(bars[pass][0] == -12 && bars[pass][4] == -12) }
+        for pass in 4..<10 { #expect(bars[pass][0] == -12 && bars[pass][4] == -12) }
+    }
+
+    /// An app that plays to the Symphony's own USB device. Up to 1.0.10 a click
+    /// showed up to 100 ms after the unit had it, on every click.
+    @Test("clicks only the unit reports: soon, and falling from the next pass on")
+    func unitClicks() {
+        var delays: [Int] = []
+        let bars = bars(passes: 400, helper: false, mostlyMixer: true) { $0.truncatingRemainder(dividingBy: 0.487) < 0.002 ? -6 : -60 }
+        for click in 3..<38 {
+            let first = Int((Double(click) * 0.487 + 0.03) / 0.05) + 1
+            guard let seen = (first..<first + 4).first(where: { bars[$0][0] == -6 }) else {
+                Issue.record("click \(click) never showed"); continue
+            }
+            delays.append(seen - first)
+            for pass in seen + 1..<seen + 6 { #expect(abs(bars[pass - 1][0] - bars[pass][0] - 2) < 0.001, "click \(click)") }
+        }
+        #expect(delays.filter { $0 == 0 }.count * 10 > delays.count * 6 && delays.max()! <= 1, "\(delays)")
     }
 }
