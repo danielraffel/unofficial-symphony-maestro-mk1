@@ -223,7 +223,7 @@ done
 SPARKLE_SRC="$REPO_ROOT/Apps/Maestro/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 if [ ! -d "$SPARKLE_SRC" ]; then
     echo "ERROR: Sparkle.framework not found at $SPARKLE_SRC"
-    echo "Run a release build first so SwiftPM resolves Sparkle 2.10.0."
+    echo "Run a release build first so SwiftPM resolves the pinned Sparkle version."
     exit 1
 fi
 ditto "$SPARKLE_SRC" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
