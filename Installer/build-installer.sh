@@ -440,12 +440,18 @@ echo "  core payload: Maestro.app (dext embedded), restore LaunchAgent"
 echo "  usb  payload: ApogeeSymIO.driver, MaestroVolumeProxy, LaunchDaemon"
 
 # make_component_plist (Tools/lib/package-checks.sh) marks every top-level bundle
-# non-relocatable and not version-checked; check_not_version_checked proves it.
+# non-relocatable and not version-checked; check_component_package proves it.
 # shellcheck source=../Tools/lib/package-checks.sh
 . "$REPO_ROOT/Tools/lib/package-checks.sh"
 
 CORE_PKG="$BUILD_DIR/SymphonyMaestroCore.pkg"
 USB_PKG="$BUILD_DIR/SymphonyMaestroUSB.pkg"
+
+prepare_component_modes "$CORE_ROOT"
+prepare_component_modes "$USB_ROOT"
+codesign --verify --deep --strict "$CORE_ROOT/Applications/Maestro.app"
+codesign --verify --strict "$USB_ROOT/Library/Audio/Plug-Ins/HAL/ApogeeSymIO.driver"
+codesign --verify --strict "$USB_ROOT/usr/local/bin/MaestroVolumeProxy"
 
 make_component_plist "$CORE_ROOT" "$BUILD_DIR/component-core.plist"
 pkgbuild \
@@ -470,8 +476,8 @@ pkgbuild \
 echo "Component package built: $USB_PKG"
 
 # An older Maestro package must replace a newer app (going back to stable).
-check_not_version_checked "$CORE_PKG"
-check_not_version_checked "$USB_PKG"
+check_component_package "$CORE_PKG"
+check_component_package "$USB_PKG"
 
 # ── 5. Build distribution .pkg (with installer screens) ────────────────────
 
