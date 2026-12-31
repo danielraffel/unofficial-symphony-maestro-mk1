@@ -13,6 +13,9 @@
 ///   --proxy-soft-limit-roundtrip  Temporarily write/read -4 dBFS on input 1, then restore
 ///   --proxy-soft-limit-measure  Play a short near-full-scale tone and compare input peaks
 ///   --proxy-software-return-roundtrip  Round-trip AEsR sources 1–2 through 15–16 on both mixers
+///   --usb-mixer-routes  Read-only: what plays on each output, and the mixers' settings
+///   --usb-mixer-levels  Play a quiet tone on output 3 and compare the unit's Software Return
+///                       and Master levels with Maestro's own, at several settings; puts all back
 ///   --wait          Wait for device to appear (useful after reconnect)
 ///   --probe-inputs  Probe input/output properties via daemon IPC across channels/scopes
 ///   --thunderbolt-timing  Read the ThunderBridge dext timing/health snapshot (read-only)
@@ -66,6 +69,10 @@ struct HardwareTest {
                 let v = try? await c.getProperty(PropertyAddress(selector: .routing, scope: .input, element: dest))
                 print("USB in \(d + 1) (dest \(dest)): source \(v.map { "\($0)" } ?? "unreadable")")
             }
+            return
+        }
+        if args.contains("--usb-mixer-routes") || args.contains("--usb-mixer-levels") {
+            await runUSBMixerLevels(play: args.contains("--usb-mixer-levels"))
             return
         }
         if args.contains("--usb-meter-groups") {
@@ -847,6 +854,133 @@ struct HardwareTest {
         }
         return false
     }
+}
+
+// MARK: - --usb-mixer-levels mode
+
+/// Plays a steady tone on channel 3 of a device; every other channel is silent.
+private final class ChannelThreeTone {
+    private let device: AudioDeviceID
+    private var proc: AudioDeviceIOProcID?
+    private var frame = 0.0
+
+    init?(device: AudioDeviceID, dBFS: Double) {
+        self.device = device
+        let level = Float(pow(10, dBFS / 20))
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { [unowned self] _, _, _, output, _ in
+            let buffers = UnsafeMutableAudioBufferListPointer(output)
+            var base = 0, frames = 0
+            for buffer in buffers {
+                guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                let width = Int(buffer.mNumberChannels)
+                frames = Int(buffer.mDataByteSize) / 4 / max(1, width)
+                memset(data, 0, Int(buffer.mDataByteSize))
+                if (base..<(base + width)).contains(2) {
+                    for f in 0..<frames {
+                        data[f * width + 2 - base] = level * Float(sin(2 * .pi * 997 * (self.frame + Double(f)) / 48_000))
+                    }
+                }
+                base += width
+            }
+            self.frame += Double(frames)
+        }
+        guard status == noErr, let proc, AudioDeviceStart(device, proc) == noErr else { return nil }
+    }
+
+    func stop() {
+        guard let proc else { return }
+        AudioDeviceStop(device, proc); AudioDeviceDestroyIOProcID(device, proc)
+        self.proc = nil
+    }
+}
+
+/// The app works out Software Return and Master from the helper's peaks
+/// (`USBMasterMeter`) and shows a unit level only when it is more than 1 dB
+/// higher (`USBMixerMeters`). So both must agree within 1 dB at every setting.
+/// Uses a mixer that plays on no output, so the tone is heard on output 3 only.
+func runUSBMixerLevels(play: Bool) async {
+    guard let (_, identifier) = CoreAudioDeviceConnection.discoverSymphonyIO() else { print("FAIL: no Symphony"); return }
+    let unit = XPCDeviceConnection(identifier: identifier)
+    func value(_ selector: AudioPropertySelector, _ element: UInt32) async -> PropertyValue? {
+        for _ in 0..<3 {
+            if let v = try? await unit.getProperty(.init(selector: selector, element: element)) { return v }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return nil
+    }
+    var sources: [UInt32: UInt32] = [:], unread: [UInt32] = []
+    for destination in Array(UInt32(32)...63) + Array(UInt32(224)...227) {
+        if case .uint32(let source)? = await value(.route, destination) { sources[destination] = source } else { unread.append(destination) }
+    }
+    print("routes (destination: source): " + sources.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: " "))
+    print("unreadable: \(unread)")
+    let free = [0, 1].filter { mixer in
+        let base = UInt32(mixer == 0 ? SymphonyIORoutingAddress.mixer0Base : SymphonyIORoutingAddress.mixer1Base)
+        return !sources.values.contains { $0 == base || $0 == base + 1 }
+    }
+    print("channel 3 (source 194) plays on destinations \(sources.filter { $0.value == 194 }.keys.sorted()); mixers on no output: \(free.map { $0 + 1 })")
+    let strips: [(String, UInt32)] = [("Software Return", UInt32(USBMixerStrip.softwareReturn)), ("Master", UInt32(USBMixerStrip.master))]
+    for mixer in 0..<2 {
+        let base = UInt32(mixer + 1) << 16
+        print("mixer \(mixer + 1): source \(String(describing: await value(.mixerSoftwareReturnID, base)))")
+        for (name, strip) in strips {
+            print("  \(name): level \(String(describing: await value(.mixerChannelLevel, base | strip)))"
+                + " mute \(String(describing: await value(.mixerChannelMute, base | strip)))"
+                + " solo \(String(describing: await value(.mixerChannelSolo, base | strip)))")
+        }
+    }
+    guard play else { return }
+    guard unread.isEmpty, let mixer = free.last else { print("STOP: every mixer may play on an output"); return }
+    let base = UInt32(mixer + 1) << 16, ret = base | strips[0].1, master = base | strips[1].1
+    guard case .uint32(let source)? = await value(.mixerSoftwareReturnID, base),
+          let device = CoreAudioDeviceConnection.deviceID(named: "Symphony I/O : Maestro USB") else { print("STOP: cannot read the source, or no Maestro USB"); return }
+    @discardableResult func set(_ selector: AudioPropertySelector, _ element: UInt32, _ v: PropertyValue) async -> Bool {
+        let ok = await unit.setUnitMixerWithRetry(.init(selector: selector, element: element), value: v)
+        if !ok { print("  write \(selector) \(element) failed") }
+        return ok
+    }
+    var ok = await set(.mixerSoftwareReturnID, base, .uint32(1))   // USB 3-4
+    let tone = ChannelThreeTone(device: device, dBFS: -24)
+    if tone == nil { print("STOP: the tone did not start"); ok = false }
+    var failures = ok ? 0 : 1
+    let cases: [(String, Double, Bool, Double)] = [
+        ("all at 0 dB", 0, false, 0), ("return -20", -20, false, 0), ("return +6", 6, false, 0),
+        ("master -12", 0, false, -12), ("return -6, master -6", -6, false, -6), ("return muted", 0, true, 0), ("back to 0 dB", 0, false, 0),
+    ]
+    if ok {
+        for (name, level, muted, masterLevel) in cases {
+            await set(.mixerChannelLevel, ret, .float64(level)); await set(.mixerChannelMute, ret, .bool(muted))
+            await set(.mixerChannelLevel, master, .float64(masterLevel))
+            try? await Task.sleep(for: .milliseconds(600))
+            _ = await unit.getSoftwareOutputPeaks()
+            _ = try? await unit.getProperty(.init(selector: .meterData, scope: .global))
+            var peak: Float = 0, unitLevels = [Double](repeating: -60, count: 8)
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if let p = await unit.getSoftwareOutputPeaks(), p.count > 2 { peak = max(peak, p[2]) }
+                if case .data(let bytes)? = try? await unit.getProperty(.init(selector: .meterData, scope: .global)) {
+                    unitLevels = zip(unitLevels, TDMMeterPayload.mixerLevels(bytes)).map(max)
+                }
+            }
+            let gain = USBMasterMeter.gain(softwareReturnLevelDB: level, softwareReturnMuted: muted, masterLevelDB: masterLevel)
+            let own = (SoftwareOutputMeterMap.dBFS(linearPeak: peak), USBMasterMeter.level(unitMaster: -60, softwareReturnPeak: peak, gain: gain))
+            let theirs = (unitLevels[mixer * 2], unitLevels[4 + mixer * 2])
+            let good = abs(own.0 - theirs.0) <= 1 && abs(own.1 - theirs.1) <= 1
+            if !good { failures += 1 }
+            print("  \(good ? "pass" : "FAIL") \(name.padding(toLength: 22, withPad: " ", startingAt: 0)) Software Return: Maestro \(String(format: "%.1f", own.0)), unit \(String(format: "%.1f", theirs.0)); Master: Maestro \(String(format: "%.1f", own.1)), unit \(String(format: "%.1f", theirs.1))")
+        }
+    }
+    tone?.stop()
+    // Back to what Maestro has saved: the unit's strips cannot all be read.
+    let saved = UserDefaults(suiteName: "com.danielraffel.maestro")
+    let wide = saved?.dictionaryRepresentation().first { $0.key.hasPrefix("mixerWideState.unit:") && !$0.key.hasSuffix(".snapshot") }?.value as? [String: Any]
+    await set(.mixerChannelLevel, ret, .float64(wide?["mixerSWReturnLeftLevel_\(mixer)"] as? Double ?? 0))
+    await set(.mixerChannelMute, ret, .bool(false))
+    await set(.mixerChannelLevel, master, .float64(wide?["mixerMasterLevel_\(mixer)"] as? Double ?? 0))
+    await set(.mixerSoftwareReturnID, base, .uint32(source))
+    try? await Task.sleep(for: .milliseconds(200))
+    print("put back: source \(String(describing: await value(.mixerSoftwareReturnID, base))), return \(String(describing: await value(.mixerChannelLevel, ret))), master \(String(describing: await value(.mixerChannelLevel, master)))")
+    print(failures == 0 ? "PASSED" : "FAILED (\(failures))")
 }
 
 // MARK: - --usb-meter-groups mode
