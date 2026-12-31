@@ -1808,7 +1808,8 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
                 s.meterOvers[banks[1].id] = [digital + 1]
                 #expect(fold.isOver() && view.meter.over(1) && !view.meter.over())
                 clear()
-                try await waitForView(window) { bus.units[i].writes.count == mark + 2 }
+                // A click while a clear is still finishing is ignored, so wait for that too.
+                try await waitForView(window) { bus.units[i].writes.count == mark + 2 && !p.session.busy }
                 #expect(!fold.isOver() && !view.meter.over(1))
                 #expect(bus.units[i].writes.suffix(2).map(\.op) == [0x13, 0x13])
                 #expect(bus.units[1 - i].writes == other)
