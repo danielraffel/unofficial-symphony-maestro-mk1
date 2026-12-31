@@ -90,6 +90,11 @@ verify_package_bytes() {  # $1 = file, $2 = edSignature, $3 = length
     [ "$actual" = "$3" ] || die "$1 is $actual bytes; the feed says $3"
     "$SIGN_UPDATE" --ed-key-file "$SPARKLE_ED_KEY_FILE" --verify "$1" "$2" >/dev/null \
         || die "$1 does not match the feed item's edSignature"
+    # sign_update verifies with the configured signing file. Also check with
+    # the public key embedded in the client, independent of that file.
+    /usr/bin/swift "$RELEASE_REPO_ROOT/Tools/verify-sparkle-package.swift" \
+        "$RELEASE_REPO_ROOT/Apps/Maestro/MaestroApp/Resources/Info.plist" "$1" "$2" "$3" \
+        || die "the app's public key must verify the enclosure before release"
 }
 
 # The package must be notarized and signed by Developer ID Installer with the team ID.

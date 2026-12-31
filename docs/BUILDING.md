@@ -121,3 +121,35 @@ entitlements, and deliberately test installation, driver activation, audio and
 updating on a suitable machine. Installation changes system audio components;
 unit tests cannot replace these hardware checks. Source publication, website
 deployment and release/appcast publication are separate operations.
+
+### Test the upgrade before publishing
+
+1. Run `Tools/test-feed-tools.sh` and `Tools/test-installer-tools.sh`. They use
+   temporary files and stand-ins for release operations. Publication checks
+   the same package snapshot with Sparkle and with the public key in the app
+   source. Verify the final package against each **older** client as well.
+   Read the signature and decimal length from the intended enclosure in the
+   signed test feed. The following check needs only public data.
+
+   ```sh
+   /usr/bin/swift Tools/verify-sparkle-package.swift \
+     "$OLD_APP/Contents/Info.plist" "$PKG" "$ED_SIGNATURE" "$LENGTH"
+   ```
+
+2. Use a fresh disposable Mac guest per starting version. Verify the published
+   stable and beta packages, then use their original signed apps. Share only
+   the test assets with the guest, read-only. Keep signing keys on the build
+   Mac. Serve a copy of the signed feed and assets on guest loopback. Set the
+   guest's `SUFeedURL` preference for `com.danielraffel.maestro` to that feed
+   before opening the app. Confirm the requests reach the local server.
+3. Check that Stable skips a beta and Beta offers it. Promote only the private
+   feed copy, keeping the same enclosure. On the old stable client, serve an
+   invalid package of the same length and confirm rejection with no installed
+   change. Restore the original bytes, recheck the digest and test the upgrade
+   directly from stable. Test the beta upgrade in its separate guest.
+4. Record each starting version, package hash, installed app and framework
+   versions, signatures, receipts, driver identity and channel preference.
+   Relaunch and check that neither channel offers the same build again. A
+   same-team Sparkle command-line client can exercise unattended installation.
+   Check the interactive authorization path and physical audio separately.
+   Discard the test guests and keep the original images intact.

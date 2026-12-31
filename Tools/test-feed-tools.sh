@@ -209,7 +209,8 @@ done
 printf '## 0.8.40\n\n- No donation line.\n' > "$F/no-donation.md"
 mkdir -p "$R/Tools/lib" "$R/Apps/Maestro/MaestroCore" "$R/Apps/Maestro/MaestroApp/Resources" "$R/Drivers/Thunderbolt"
 cp "$REPO_ROOT/Tools/feed.py" "$REPO_ROOT/Tools/check-versions.py" "$REPO_ROOT/Tools/publish-release.sh" \
-   "$REPO_ROOT/Tools/promote-beta.sh" "$REPO_ROOT/Tools/verify-sparkle-feed.sh" "$R/Tools/"
+   "$REPO_ROOT/Tools/promote-beta.sh" "$REPO_ROOT/Tools/verify-sparkle-feed.sh" \
+   "$REPO_ROOT/Tools/verify-sparkle-package.swift" "$R/Tools/"
 cp "$REPO_ROOT/Tools/lib/release-common.sh" "$R/Tools/lib/"
 cat > "$R/Apps/Maestro/MaestroApp/Resources/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -341,6 +342,52 @@ cmp -s "$T/appcast.xml" "$F/base.xml" || fail "the tracked feed changed"
 [ ! -e "$S/calls" ] || ! grep -q '^gh ' "$S/calls" || fail "gh called during a refused publish"
 cmp -s "$FEED" "$F/base.xml" || fail "feed changed by a refused publish"
 ok "publish-release refuses dirty builds, another key, unnotarized packages, a missing --feed, no stated mode, and a local item in a tracked feed"
+
+# With a different signing file and a feed signed by that same file,
+# sign_update alone would accept both signatures. The shipped key must agree.
+(umask 077; swift "$WORK/key/gen.swift" > "$WORK/key/other" 2> "$WORK/key/other-public")
+content_of "$F/base.xml" > "$WORK/other.xml"
+"$SIGN_UPDATE" --ed-key-file "$WORK/key/other" "$WORK/other.xml" >/dev/null
+cp "$WORK/other.xml" "$WORK/other-before.xml"
+: > "$S/calls"
+if SPARKLE_ED_KEY_FILE="$WORK/key/other" "$R/Tools/publish-release.sh" --channel stable \
+    --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$WORK/other.xml" --github \
+    > "$WORK/other.out" 2>&1; then fail "published with a mismatched signing file"; fi
+grep -q "client SUPublicEDKey did not authenticate" "$WORK/other.out" || fail "wrong signer refusal"
+[ ! -s "$S/calls" ] || fail "called GitHub with another signer"
+cmp -s "$WORK/other.xml" "$WORK/other-before.xml" || fail "feed changed on signer refusal"
+ok "publish rejects a self-consistent feed and signer that the app does not trust"
+
+# Replacing the input while the snapshot is being assessed must stop the
+# operation before either a release or a feed edit.
+cp "$WORK/S40.pkg" "$WORK/moving.pkg"
+cat > "$S/spctl-moving" <<'SH'
+#!/bin/bash
+printf 'changed' >> "$MOVING_PKG"
+exec "$(dirname "$0")/spctl" "$@"
+SH
+chmod 700 "$S/spctl-moving"
+if SPCTL_BIN="$S/spctl-moving" MOVING_PKG="$WORK/moving.pkg" "$R/Tools/publish-release.sh" \
+    --channel stable --pkg "$WORK/moving.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github \
+    > "$WORK/moving.out" 2>&1; then fail "published after input changed"; fi
+grep -q "input package changed during preflight" "$WORK/moving.out" || fail "wrong changed-input refusal"
+[ ! -s "$S/calls" ] || fail "called GitHub after input changed"
+cmp -s "$FEED" "$F/base.xml" || fail "feed changed after input changed"
+ok "publish refuses a package that changed during preflight"
+
+verify_public() {
+    SPARKLE_ED_KEY_FILE= /usr/bin/swift "$R/Tools/verify-sparkle-package.swift" \
+        "$R/Apps/Maestro/MaestroApp/Resources/Info.plist" "$@"
+}
+signature="$(field "$F/t.xml" 0.8.40 edSignature)"
+length="$(stat -f %z "$F/0.8.40.pkg")"
+verify_public "$F/0.8.40.pkg" "$signature" "$length" || fail "public verification"
+cp "$F/0.8.40.pkg" "$WORK/changed.pkg"
+python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); a=p.read_bytes(); p.write_bytes(bytes([a[0]^1])+a[1:])' "$WORK/changed.pkg"
+if verify_public "$WORK/changed.pkg" "$signature" "$length" >/dev/null 2>&1; then fail "changed package"; fi
+if verify_public "$F/0.8.40.pkg" "$signature" 1 >/dev/null 2>&1; then fail "wrong length"; fi
+if verify_public "$F/0.8.40.pkg" AAAA "$length" >/dev/null 2>&1; then fail "short signature"; fi
+ok "client public key alone verifies the package and rejects changed bytes, lengths and signatures"
 
 # Dry run: no release, no feed change.
 "$R/Tools/publish-release.sh" --channel stable --pkg "$WORK/S40.pkg" --notes "$F/n-0.8.40.md" --feed "$FEED" --github --dry-run > "$WORK/dry.out"
