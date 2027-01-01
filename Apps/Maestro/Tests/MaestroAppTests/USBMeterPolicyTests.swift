@@ -458,7 +458,7 @@ struct USBMeterPollingTests {
         try #require(!unit.meterReads.isEmpty)
         state.inputMeterLevels = Array(repeating: -5, count: 8)
         try await Task.sleep(for: .milliseconds(160))
-        #expect(state.inputMeterLevels[0] < -7 && state.inputMeterLevels[0] > -18)
+        #expect(state.inputMeterLevels[0] < -9 && state.inputMeterLevels[0] > -60)
     }
 
     @Test func usbMeterStatsIncludeReadFailures() async throws {

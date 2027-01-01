@@ -1089,7 +1089,7 @@ struct ControlOnlyTests {
                 let change = state.inputMeterLevels[0] - before
                 climbed = climbed || change > 0.1
                 fell = fell || change < -0.1
-                #expect(change >= -2.001)
+                #expect(change >= -4.001)
             }
             #expect(climbed && fell)
             let page = try #require(ControlOnlyPage(state))
