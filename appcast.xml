@@ -8,6 +8,33 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <language>en</language>
     <sparkle:bundleIdentifier>com.danielraffel.maestro</sparkle:bundleIdentifier>
     <item>
+      <title>Maestro 1.0.13</title>
+      <pubDate>Fri, 01 Jan 2027 09:43:43 GMT</pubDate>
+      <sparkle:version>1.0.13</sparkle:version>
+      <sparkle:shortVersionString>1.0.13</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.13</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Meters that follow the sound more closely. The ThunderBridge and PCIe driver is the same as in 1.0.12 (build 178), so if you have 1.0.11 or 1.0.12, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### Changes that may affect your setup
+
+- **The meters fall twice as fast, on every connection.** They now fall 80 dB a second, closer to the Symphony's front panel. Before, they fell 40, as in Apogee's app. To go back, choose **View › Meter Fall Speed › Slow**. There is also a **Medium**.
+
+### What's changed
+
+- **Maestro USB: Software Return and Master on the Mixer page react sooner.** They now follow what your Mac plays about 60 times a second instead of 20. Maestro asks the Symphony for no more than before. With **USB Audio**, these meters still depend on what the Symphony reports, so they react as they did.
+- **USB: the input meters on the Mixer page fall in smaller, even steps.**
+- **Help has a Meters section,** which explains why the meters react differently on each connection. Choose **View › Meter Fall Speed › About Meter Speed**.
+- **Links to Help open at the right section.** When Help wasn't open yet, they could stop at a different one.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.13/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="5IdbLBabOgDsmI5lceT8r20r6eeo5L0bmdbmLFRBM2lNcvffN2fet5pXdpwMGUc/6zVwmiWFEJE84zA3QOdTCA==" length="8401509" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.12</title>
       <pubDate>Fri, 01 Jan 2027 08:01:03 GMT</pubDate>
       <sparkle:version>1.0.12</sparkle:version>
@@ -3268,6 +3295,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Sp0xPqYS3tdD1ec2dUnnAtajo/B/rCiwKtHAEYZ7ECYaX4QXBY22TYOb/b1A8NIj7jIM3F4qCO+6lCqawg3GCw==
-length: 345708
+edSignature: CxA6QWXbZywGYjyUIMC089IUsjruZnTIiegV5C5WHnd9uFhjq4JFDKg8W19xWlP+XaxgQQ5ie/Qc2nz4j9/vCg==
+length: 348198
 -->
