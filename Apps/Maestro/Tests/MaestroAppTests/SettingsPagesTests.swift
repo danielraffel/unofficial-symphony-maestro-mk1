@@ -113,7 +113,10 @@ struct SettingsPagesTests {
         #expect(notes.count == 1)
         for index in notes {
             #expect(lines[index].contains("if showsBothUnitsFooter"))
-            #expect(lines[index - 1].contains("} footer: {"))
+            // In Pro Tools HD and Standalone modes the footer is the note about
+            // who controls the clock, as text under the section, not a box.
+            #expect(lines[index - 1].contains("if page != nil { controlOnlyNote }"))
+            #expect(lines[index - 2].contains("} footer: {"))
         }
         #expect(view.contains("private var showsBothUnitsFooter: Bool { appState.unitPickerVisible }"))
     }

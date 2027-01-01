@@ -1975,6 +1975,9 @@ struct OutputChannelStripView: View {
     var meterLevel: Double = -60
     var meterPeakHold: Double = -60
     var showTrims: Bool = false
+    /// Trims are shown and the unit gave none for this output: the row under
+    /// the meter stays empty, and the strip as tall as those beside it.
+    var reservesTrimRow = false
     var onAnalogRefChange: ((UInt32) -> Void)?
     var onDigitalRefChange: ((UInt32) -> Void)?
     var onTrimChange: ((Double) -> Void)?
@@ -2167,6 +2170,8 @@ struct OutputChannelStripView: View {
                 .padding(.top, 4)
                 .transition(.opacity)
                 .animation(.easeInOut(duration: 0.15), value: showTrims)
+            } else if reservesTrimRow {
+                Color.clear.frame(height: InputChannelStripView.readoutRowHeight)
             }
         }
         .frame(width: 112)
@@ -2187,6 +2192,7 @@ extension OutputChannelStripView {
         Self(channel: .constant(strip.output), label: "Line \(strip.id + 1)",
              appState: strip.page.state, unit: strip.page.slot, meterIndex: strip.id,
              showTrims: showTrims && strip[.trim] != nil,
+             reservesTrimRow: showTrims && strip[.trim] == nil,
              onAnalogRefChange: strip.action(.level, encode: UInt8.init),
              onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
              onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,

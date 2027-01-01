@@ -188,6 +188,9 @@ private struct ControlOnlyEditor: View {
     var body: some View {
         ControlOnlyColumns(page: page, area: area, strips: page.strips(for: area), showTrims: showTrims,
                            analogStripHeight: analogStripHeight, editing: $editing, focus: $focus)
+            // Dividers and the control panel end with this unit's strips, not
+            // with the taller ones of a unit beside it.
+            .fixedSize(horizontal: false, vertical: true)
             .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
             .onChange(of: editing) { _, strip in
                 if let strip { scrollTo(TrimStripID(strip: strip, unit: page.slot)) }

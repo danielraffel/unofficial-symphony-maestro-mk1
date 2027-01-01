@@ -1538,6 +1538,9 @@ struct InputChannelStripView: View {
     var meterLevel: Double = -60
     var meterPeakHold: Double = -60
     var showTrims: Bool = false
+    /// Trims are shown and this strip has none (Mic, Instrument): it keeps the
+    /// row under the meter empty, to stay as tall as the strips beside it.
+    var reservesTrimRow = false
     var providesCaptionAnchors = false
     /// dext 153: a DAW switched this channel's 48V on (display only; see
     /// `PhantomDisplay`). The button shows ON when either side has it on.
@@ -1883,7 +1886,7 @@ struct InputChannelStripView: View {
                 .padding(.top, 4)
                 .transition(.opacity)
                 .animation(.easeInOut(duration: 0.15), value: showTrims)
-            } else if rackHasMicPre && showTrims {
+            } else if (rackHasMicPre && showTrims) || reservesTrimRow {
                 // With trims shown the line strips have a readout row here, so
                 // a Mic / Instrument strip reserves it too and every strip's
                 // Group / Insert / Ø-48-HPF rows sit at the same height. With
@@ -1926,7 +1929,7 @@ struct InputChannelStripView: View {
 
     /// Heights of the rows that are reserved rather than omitted, so a MicPre
     /// strip and the Line strip beside it stay on the same grid.
-    private static let readoutRowHeight: CGFloat = 21
+    static let readoutRowHeight: CGFloat = 22
     private static let captionRowHeight: CGFloat = 16
     private static let pillRowHeight: CGFloat = 18
     private static let buttonRowHeight: CGFloat = 16
@@ -2120,6 +2123,7 @@ extension InputChannelStripView {
         return Self(channel: .constant(strip.input), label: label,
                     appState: strip.page.state, unit: strip.page.slot, meterIndex: strip.id,
                     showTrims: showTrims && strip[.trim] != nil,
+                    reservesTrimRow: showTrims && strip[.trim] == nil,
                     onPhantomChange: strip.action(.phantom, encode: { $0 ? 1 : 0 }),
                     onPhaseChange: strip.action(.phase, encode: { $0 ? 1 : 0 }),
                     onHPFChange: strip.action(.hpf, encode: { $0 ? 1 : 0 }),

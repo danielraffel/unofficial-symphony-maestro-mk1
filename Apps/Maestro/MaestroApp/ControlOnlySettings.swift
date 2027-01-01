@@ -313,9 +313,10 @@ extension AppState {
         }
         func append(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
                     frontPanelRead: USBControlRequest? = nil, trimReadback: USBControlRequest? = nil,
+                    unavailable: Set<UInt8> = [],
                     validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)? = nil,
                     write: @escaping (UInt8, ControlOnlyConnection) async throws -> USBControlRequest) {
-            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, retryOnFailure: false) { value, edit in
+            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: false) { value, edit in
                 try await edit.write(write(value, edit.unit))
             }
         }
@@ -475,11 +476,24 @@ extension AppState {
                         let trimReply = await read(query)
                         if trimReply == nil { missing = true }
                         if let trim = trimReply, trim[0] == 1 {
-                            let choices: Choices = stride(from: range.lowerBound, through: range.upperBound,
-                                                          by: spec.step).map { db in
-                                (UInt8(bitPattern: Int8((db / spec.step).rounded())), String(format: "%.1f dB", db))
+                            // Whole steps, not dB: adding 0.1 up from -2.0 rounds
+                            // past 0.0, which left 0 dB out of the -2...0 range an
+                            // output has at -20 dBFS and hid its trim.
+                            let steps = Int((range.lowerBound / spec.step).rounded())...Int((range.upperBound / spec.step).rounded())
+                            var choices: Choices = steps.map {
+                                (UInt8(bitPattern: Int8($0)), String(format: "%.1f dB", Double($0) * spec.step))
                             }
-                            append(area, key(.trim), choices, trim[1], trimReadback: query, validateTrim: { connection in
+                            // The unit can hold a trim outside the range: the
+                            // 12.7 dB an earlier Maestro left (`carriedTrimByte`),
+                            // or a rise kept when the output's digital reference
+                            // went to -20 dBFS. Shown as it is, so that it can be
+                            // seen and reset, but it cannot be chosen.
+                            let inRange = choices.contains { $0.0 == trim[1] }
+                            if !inRange {
+                                choices.append((trim[1], String(format: "%.1f dB", Double(Int8(bitPattern: trim[1])) * spec.step)))
+                            }
+                            append(area, key(.trim), choices, trim[1], trimReadback: query,
+                                   unavailable: inRange ? [] : [trim[1]], validateTrim: { connection in
                                 guard try await connection.read(levelRead).first == byte else { throw DeviceConnectionError.notConnected }
                             }) { value, _ in
                                 SymphonyIORequestBuilder.setAnalogReferenceLevel(channel: UInt16(channel),

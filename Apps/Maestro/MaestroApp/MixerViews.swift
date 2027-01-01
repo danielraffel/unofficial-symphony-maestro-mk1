@@ -1199,9 +1199,9 @@ struct MixerView: View {
             .background(
                 RoundedRectangle(cornerRadius: 4)
                     .fill(selectedChannels.contains(MixerSelection.master)
-                          ? Color.accentColor.opacity(0.7) : RackPalette.masterName)
+                          ? Color.accentColor.opacity(0.7) : RackPalette.well)
             )
-            .foregroundStyle(selectedChannels.contains(MixerSelection.master) ? Color.white : RackPalette.masterNameText)
+            .foregroundStyle(selectedChannels.contains(MixerSelection.master) ? Color.white : Color.primary)
 
         // Spacer matching pan knob(36) + 3 + panPill(~22) + 3 + breathingRoom(14) + alignment(9)
         Spacer().frame(height: MixerPanLane.height)

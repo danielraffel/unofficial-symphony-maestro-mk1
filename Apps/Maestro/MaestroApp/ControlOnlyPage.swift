@@ -216,7 +216,7 @@ struct ControlOnlyStrip: Identifiable {
 struct ControlOnlyRack: View {
     let page: ControlOnlyPage
     let area: NavigationArea
-    @State private var showTrims = false
+    @State var showTrims = false
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
     /// Measured height of an analog strip, so the digital meters match it as on the normal pages.
     @State private var analogStripHeight: CGFloat = 0
@@ -311,8 +311,9 @@ struct ControlOnlyColumns: View {
         let coax = [0, 1].compactMap { page.settings[.coax(area, $0)] }
         let monitorShown = area == .output
             && (page.unit.supportsMonitor || page.monitorRows.contains { $0.edit != nil })
+        let panelShown = monitorShown || !coax.isEmpty
         return HStack(alignment: .top, spacing: 0) {
-            AnalogChannelStrips(indices: strips, sectionFollows: monitorShown || !coax.isEmpty,
+            AnalogChannelStrips(indices: strips, sectionFollows: panelShown,
                                 openingOffset: openingOffset,
                                 before: { _ in EmptyView() }) { strip in
                 let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: focus) { current, forward in
@@ -349,26 +350,34 @@ struct ControlOnlyColumns: View {
                         #endif
                 }
             }
-            if area == .output {
-                if page.unit.supportsMonitor {
-                    // As the Output page: no divider after the last strip.
-                    AudioOutputControlsView(appState: page.state, unit: page.slot, monitorFor: page)
-                } else { monitorColumn }
-            }
-            if !coax.isEmpty {
-                if monitorShown { RackDivider() }
-                DigitalCoaxColumn(isInput: area == .input) {
-                    ForEach(coax) { row in coaxMenu(row) }
+            // As the Input and Output pages: the monitor and DIGITAL columns
+            // are one outlined panel, with a divider between them and none
+            // after the last strip.
+            if panelShown {
+                HStack(alignment: .top, spacing: 0) {
+                    if area == .output {
+                        if page.unit.supportsMonitor {
+                            AudioOutputControlsView(appState: page.state, unit: page.slot, monitorFor: page)
+                        } else { monitorColumn }
+                    }
+                    if !coax.isEmpty {
+                        if monitorShown { RackDivider(color: RackPalette.panelDivider) }
+                        DigitalCoaxColumn(isInput: area == .input) {
+                            ForEach(coax) { row in coaxMenu(row) }
+                        }
+                        .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                    }
                 }
-                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                .fixedSize(horizontal: false, vertical: true)
+                .rackSectionOutline()
             }
             if page.unit.supportsMeters, let layout = page.layout {
                 let pairs = area == .input ? layout.digitalInputPairs : layout.digitalOutputPairs
                 ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
                     // As the Output page: none before the first digital pair.
-                    if index > 0 || coax.isEmpty { RackDivider() }
+                    if index > 0 || !panelShown { RackDivider() }
                     ControlOnlyDigitalMeter(page: page, pair: pair, input: area == .input, height: analogStripHeight)
-                        .rackCardRounding(leading: index == 0 && !coax.isEmpty)
+                        .rackCardRounding(leading: index == 0 && panelShown)
                         .opacity(page.session.metersUnavailable ? 0 : 1)
                 }
             }

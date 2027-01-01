@@ -424,35 +424,22 @@ struct DeviceSettingsView: View {
     }
 
     /// Who sets the clock, rate and routing in Pro Tools HD and Standalone
-    /// modes. Above the form: a grouped Form on macOS ignores
-    /// listRowBackground, and draws the heading after a header-only section small.
-    /// Tint and border as `OriginalApogeeDriversWarning`.
+    /// modes: quiet text under the Clock section (owner, 2027-01-01; it was a
+    /// blue box across the page).
     private var controlOnlyNote: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "info.circle.fill").foregroundStyle(.blue)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             // No fixedSize: measured at no width it makes the window taller.
             Text(appState.controlOnlySettingsCaption)
                 .accessibilityElement(children: .combine)
-            Spacer(minLength: 8)
             SeeHelpLink(section: .proToolsHD, appState: appState, popover: .constant(false), label: "Learn more")
+                .controlSize(.small) // as small as the note
                 .fixedSize()
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8).strokeBorder(Color.blue.opacity(0.45), lineWidth: 1)
-        }
         .accessibilityElement(children: .contain)
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
     }
 
     private func settingsForm(_ page: ControlOnlyPage?) -> some View {
         settingsSections(page)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if page != nil { controlOnlyNote.padding(.bottom, 4).background(RackPalette.page) }
-            }
         .navigationTitle("Device Settings")
     }
 
@@ -770,7 +757,8 @@ struct DeviceSettingsView: View {
         } header: {
             Text("Clock")
         } footer: {
-            if showsBothUnitsFooter { Text("Applies to both units.") }
+            if page != nil { controlOnlyNote }
+            else if showsBothUnitsFooter { Text("Applies to both units.") }
         }
     }
 

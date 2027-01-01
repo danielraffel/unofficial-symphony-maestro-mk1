@@ -77,6 +77,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
     var hpDims: [UInt8] = [1, 0], hpSums: [UInt8] = [0, 1]
     var speakerSet: UInt8 = 3
     var inputTrims: [UInt16: UInt8] = [:], outputTrims: [UInt16: UInt8] = [:]
+    var outputDigital: [UInt16: UInt8] = [:]
     /// The trim the firmware stores per channel and level, keyed by
     /// `typeTrimKey`. Like the firmware it keeps whatever byte[1] said, 127 included.
     var typeTrims: [UInt32: UInt8] = [:]
@@ -163,7 +164,8 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         case (0x60, 0, 0..<8): bytes = [outputLevel]
         case (0x20, 0x8001, 2..<8): bytes = [1, inputTrims[index] ?? 0xf7]
         case (0x20, 1...2, 0..<8): bytes = [1, outputTrims[index] ?? 0xf7]
-        case (0x21, 0x8000, 2..<8), (0x21, 0, 0..<8): bytes = [3]
+        case (0x21, 0x8000, 2..<8): bytes = [3]
+        case (0x21, 0, 0..<8): bytes = [outputDigital[index] ?? 3]
         case (0x20, _, _): bytes = [0, 0] // a level's stored trim, never set
         case (0x22, 0, 0..<8): bytes = [2]
         case (0x34, 0, 0...1): bytes = [1]
@@ -1058,6 +1060,101 @@ struct ControlOnlyTests {
         await state.resetControlOnlyTrims(.output, on: unit)
         #expect(fixture.writes == (0..<8).map { Transfer(0x20, 0, UInt16($0), [1, 0]) })
         #expect(fixture.legacy.isEmpty)
+    }
+
+    /// A tester's outputs at -20 dBFS had no trim at 0.0 dB, and inputs that had
+    /// been on Mic none either (2027-01-01): the value was not among the choices.
+    @Test func everyStoredTrimIsShownAndCanBeReset() async throws {
+        let fixture = ControlFixture()
+        for (channel, trim) in [(0, 0), (1, -20), (2, 127), (3, 10)] as [(UInt16, Int8)] {
+            fixture.outputDigital[channel] = 0
+            fixture.outputTrims[channel] = UInt8(bitPattern: trim)
+        }
+        fixture.inputTrims = [2: 127, 3: 0]
+        let state = await launch(fixture)
+        func trim(_ area: NavigationArea, _ channel: Int) throws -> ControlOnlySetting {
+            try #require(ControlOnlyPage(state)?.settings[.channel(area, channel, .trim)])
+        }
+        #expect(try (0..<4).map { try trim(.output, $0).displayed } == ["0.0 dB", "-2.0 dB", "12.7 dB", "1.0 dB"])
+        #expect(try trim(.output, 0).choices.map(\.0) == (-20...0).map { UInt8(bitPattern: Int8($0)) })
+        #expect(try trim(.output, 4).choices.map(\.0) == (-20...20).map { UInt8(bitPattern: Int8($0)) })
+        #expect(try trim(.output, 0).unavailable.isEmpty && trim(.output, 2).unavailable == [127])
+        #expect(try trim(.input, 2).displayed == "12.7 dB" && trim(.input, 3).displayed == "0.0 dB")
+        let unit = try #require(state.controlOnly)
+        fixture.writes = []
+        await state.resetControlOnlyTrims(.input, on: unit)
+        await state.resetControlOnlyTrims(.output, on: unit)
+        #expect(fixture.writes.contains(Transfer(0x20, 0x8000, 2, [1, 0])))
+        #expect(fixture.writes.contains(Transfer(0x20, 0, 2, [1, 0])) && fixture.writes.contains(Transfer(0x20, 0, 3, [1, 0])))
+        #expect(!fixture.writes.contains { $0.index == 0 && $0.value == 0 }, "0 dB needs no write")
+        #expect(try trim(.input, 2).displayed == "0.0 dB" && trim(.output, 2).displayed == "0.0 dB")
+    }
+
+    /// Show Trims keeps every strip as tall as its neighbours, a Mic input or
+    /// an output without a trim included.
+    @Test(arguments: [NavigationArea.input, .output], [false, true])
+    func stripsAreEquallyTallWithTrims(area: NavigationArea, dark: Bool) async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        fixture.supportsMeters = true
+        fixture.outputDigital = [0: 0, 1: 0]
+        fixture.outputTrims = [0: 0, 1: 127]
+        fixture.inputTrims = [2: 127, 3: 0]
+        let state = await launch(fixture)
+        // An output whose trim never came.
+        state.controlOnlyRows.removeAll { $0.key == .channel(.output, 5, .trim) }
+        state.selectedArea = area
+        let page = try #require(ControlOnlyPage(state))
+        #if DEBUG
+        var frames: [String: CGRect] = [:]
+        DrawnControls.frame = { frames[$0] = $1 }
+        defer { DrawnControls.frame = nil }
+        #endif
+        let window = try await draw(ControlOnlyRack(page: page, area: area, showTrims: true).environment(state),
+                                    size: NSSize(width: 1700, height: 520), dark: dark, name: "hd-\(area.rawValue)")
+        defer { window.close() }
+        #if DEBUG
+        #expect(frames.count == 8)
+        let heights = Set(frames.values.map { $0.height.rounded() })
+        #expect(heights.count == 1, "\(frames)")
+        #endif
+    }
+
+    @Test(arguments: [false, true]) func drawsTheQuietClockNote(dark: Bool) async throws {
+        let fixture = ControlFixture()
+        fixture.version = 18
+        fixture.clockSource = 1 // as a tester's unit reports under Pro Tools
+        let state = await launch(fixture)
+        #expect(ControlOnlyPage(state)?.clockSource == "Pro Tools")
+        state.selectedArea = .deviceSettings
+        try await draw(DeviceSettingsView(appState: state).environment(state),
+                       size: NSSize(width: 900, height: 760), dark: dark, name: "hd-settings").close()
+    }
+
+    @Test(arguments: [false, true]) func drawsMasterLikeTheOtherMixerNames(dark: Bool) async throws {
+        let state = AppState(arguments: ["--simulate-primary-board", "--simulate-cards", "3,1"])
+        state.selectedArea = .mixer
+        try await draw(MixerView(appState: state).environment(state),
+                       size: NSSize(width: 2000, height: 420), dark: dark, name: "mixer").close()
+    }
+
+    /// Draws off screen; saves a picture when MAESTRO_HD_PICTURES names a folder.
+    @discardableResult
+    private func draw(_ view: some View, size: NSSize, dark: Bool, name: String) async throws -> NSWindow {
+        let window = OffscreenWindow(contentRect: NSRect(origin: NSPoint(x: -9000, y: 0), size: size),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+        window.contentView = host
+        for _ in 0..<25 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(20)) }
+        if let folder = ProcessInfo.processInfo.environment["MAESTRO_HD_PICTURES"] {
+            let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.effectiveAppearance.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: rep) }
+            try #require(rep.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+        }
+        return window
     }
 
     @Test func version13CapabilitiesAreIndependentAndSimulationMetersMove() async throws {

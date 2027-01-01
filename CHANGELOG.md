@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.14 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Missing trims in Pro Tools HD and Standalone modes are back. The ThunderBridge and PCIe driver is the same as in 1.0.13 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: every output shows its trim again.** With **Show Trims** on, an output with its digital reference at -20 dBFS and its trim at 0.0 dB had no trim fader.
+- **Pro Tools HD and Standalone modes: a trim outside the normal range is now shown too.** Earlier versions could leave an input or output with a 12.7 dB trim when its level was changed. Maestro hid such a trim, and **Reset Trims** skipped it. If you see one, press **Reset Trims** to set all the trims on that page to 0 dB. That channel's level will change, so turn your monitors down first.
+- **Output page: the trim scale of an output at -20 dBFS reads 0, -1, -2.** It read "0, -0, -1, -2, -2".
+- **Channel strips keep the same height with Show Trims on** in these modes, also when a channel has no trim.
+- **The Speaker, Headphone and Digital controls have the same outlined panel in these modes** as on the normal Input and Output pages.
+- **Device Settings: the note about Pro Tools controlling the clock is now a line of small text** under the Clock section instead of a blue box at the top.
+- **Mixer: the Master name looks like the other channel names.**
+
 ## 1.0.13 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

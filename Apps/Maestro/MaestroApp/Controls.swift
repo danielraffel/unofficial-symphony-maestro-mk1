@@ -311,11 +311,6 @@ enum RackPalette {
     /// as well as colour; at the deepest step they were nearly as dark as the
     /// lit green, and an idle meter read as a muddy column (owner, 2026-12-17).
     static let unlit = dynamic(dark: 0x141415, light: 0xC9C9C9)
-    /// Master's name: dark keeps the well with orange text (as Logic), light a
-    /// warm fill with dark text (as Live). The light fill is a golden amber
-    /// beside the light Solo (owner, 2026-12-17; it was a peach).
-    static let masterName = dynamic(dark: 0x1C1C1E, light: 0xE8BD78)
-    static let masterNameText = dynamic(dark: 0xF0B46C, light: 0x2A1A08)
     /// The routing grid's hover row and column: the Sum to Mono purple mixed
     /// into the row grey (35% dark, 30% light), a nod to Apogee's logo; a
     /// routed cell on it keeps its grey over this purple (owner, 2026-12-17).
@@ -849,7 +844,8 @@ struct FaderView: View {
     private var normalizedValue: Double {
         let span = range.upperBound - range.lowerBound
         guard span > 0 else { return 0 }
-        return (value - range.lowerBound) / span
+        // A Symphony can hold a trim outside the range: the cap stays on the track.
+        return min(max((value - range.lowerBound) / span, 0), 1)
     }
 
     /// Whether the fader is currently being dragged (exposed for external readout styling).
@@ -970,7 +966,8 @@ struct FaderView: View {
                                     // whole dB) starts from the step below,
                                     // the level that is playing, so a click
                                     // without movement changes nothing heard.
-                                    dragStartValue = step >= 1 ? (value / step).rounded(.down) * step : value
+                                    dragStartValue = step >= 1 ? (value / step).rounded(.down) * step
+                                        : min(max(value, range.lowerBound), range.upperBound)
                                     dragStartY = gesture.startLocation.y
                                     // Snapshot batch start levels if Option held
                                     if NSEvent.modifierFlags.contains(.option) {
@@ -1097,6 +1094,9 @@ struct FaderView: View {
     private func majorMarks() -> [Double] {
         if range.lowerBound == -2 && range.upperBound == 2 {
             return [-2, -1, 0, 1, 2]
+        } else if range.lowerBound == -2 && range.upperBound == 0 {
+            // An output's trim at -20 dBFS: whole dB, since quarters read "-0".
+            return [-2, -1, 0]
         } else if range.lowerBound == -48 && range.upperBound == 0 {
             // Matches Input/Output meter scale: every 6 dB from -48 to 0
             return [-48, -42, -36, -30, -24, -18, -12, -6, 0]
@@ -1116,6 +1116,8 @@ struct FaderView: View {
         let majors = Set(majorMarks())
         if range.lowerBound == -2 && range.upperBound == 2 {
             return [-1.5, -0.5, 0.5, 1.5].filter { !majors.contains($0) }
+        } else if range.lowerBound == -2 && range.upperBound == 0 {
+            return [-1.5, -0.5]
         } else if range.upperBound == 85 {
             return [5, 15, 30, 50, 70].filter { !majors.contains($0) }
         } else if range.lowerBound == -48 && range.upperBound == 0 {
