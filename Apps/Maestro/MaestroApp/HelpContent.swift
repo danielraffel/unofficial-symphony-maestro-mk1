@@ -7,7 +7,7 @@ import MaestroCore
 /// The sections of Help, in no particular order. A pop-up's "See Help for
 /// more." names one of these.
 enum HelpSectionID: String {
-    case whatItDoes, connecting, controls, settings, clock, inputOutput, modules
+    case whatItDoes, connecting, controls, settings, clock, inputOutput, meters, modules
     case micPreStrip, micPreQuestions, routing, mixer, mixerUSB, volumeKeys
     case vbus, usbOutput, interfaceMode, proToolsHD, twoUnits, troubleshooting
     case apogeeDrivers, uninstalling, about, feedback, donate

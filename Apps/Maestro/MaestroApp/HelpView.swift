@@ -39,6 +39,33 @@ private struct HelpWindowReader: NSViewRepresentable {
     func updateNSView(_ view: Reader, context: Context) {}
 }
 
+/// Scrolls the page to a section. The page is lazy: sections not drawn yet have
+/// only a guessed height, so one scroll can stop short, several sections away.
+/// It repeats, as sections are drawn, until the section is at the top.
+@MainActor
+private final class HelpJump {
+    /// Where each drawn section starts, from the top edge of the page.
+    var tops: [HelpSectionID: CGFloat] = [:]
+    private var task: Task<Void, Never>?
+
+    func stop() { task?.cancel() }
+
+    func go(to section: HelpSectionID, scroll: @escaping () -> Void) {
+        task?.cancel()
+        scroll()
+        task = Task {
+            var there = 0
+            for _ in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(20))
+                if Task.isCancelled { return }
+                there = abs(tops[section] ?? .infinity) < 2 ? there + 1 : 0
+                if there == 3 { return }
+                if there == 0 { scroll() }
+            }
+        }
+    }
+}
+
 // MARK: - Help View
 
 /// In-app rendered help. Deliberately succinct — the goal is to answer the
@@ -48,6 +75,8 @@ private struct HelpWindowReader: NSViewRepresentable {
 /// The text is data (`HelpSection.all`, below), so the page, the section list
 /// and the search field all read the same strings.
 struct HelpView: View {
+    /// Tests: where the drawn sections start.
+    var onTops: (([HelpSectionID: CGFloat]) -> Void)?
     @Environment(AppState.self) private var appState
 
     /// Whether the 8MicPre module is installed (or simulated) in either slot.
@@ -82,6 +111,7 @@ struct HelpView: View {
     @State private var jump: HelpSectionID?
     /// The section at the top of the page, marked in the list as you scroll.
     @State private var current: HelpSectionID?
+    @State private var jumping = HelpJump()
     /// The last arrow press: Up (-1) or Down (+1), and a count that changes
     /// with every press so that two presses the same way are both seen.
     @State private var arrowStep = 0
@@ -137,11 +167,13 @@ struct HelpView: View {
                     }
                     .coordinateSpace(name: "helpScroll")
                     .onPreferenceChange(HelpSectionTops.self) { tops in
+                        jumping.tops = tops
                         current = HelpSearch.currentSection(tops: tops, order: sections.map(\.id))
+                        onTops?(tops)
                     }
                     .onChange(of: jump) { _, section in
                         guard let section else { return }
-                        proxy.scrollTo(section, anchor: .top)
+                        jumping.go(to: section) { proxy.scrollTo(section, anchor: .top) }
                         jump = nil
                     }
                 }
@@ -178,6 +210,7 @@ struct HelpView: View {
             .onDisappear {
                 if let arrowMonitor { NSEvent.removeMonitor(arrowMonitor) }
                 arrowMonitor = nil
+                jumping.stop()
                 // The window keeps this view when it closes; the next opening
                 // starts without an old search.
                 query = ""
@@ -387,7 +420,7 @@ extension HelpSection {
     /// Every section, in the order Help shows them. The Mic Pre sections are
     /// there only when an 8MicPre module is.
     static func all(micPreInstalled: Bool, shortcuts: HelpShortcuts = HelpShortcuts()) -> [HelpSection] {
-        [whatItDoes, connecting, controls, settings(shortcuts), clock, inputOutput, modules]
+        [whatItDoes, connecting, controls, settings(shortcuts), clock, inputOutput, meters, modules]
             + (micPreInstalled ? [micPreStrip, micPreQuestions] : [])
             + [routing, mixer, mixerUSB, volumeKeys, usbOutput, vbus, interfaceMode, proToolsHD, twoUnits,
                troubleshooting, apogeeDrivers, uninstalling, about, feedback, donate]
@@ -476,24 +509,6 @@ extension HelpSection {
             HelpItem(title: "Why doesn't the D/A meter move when I change a Trim?", blocks: [
                 .text("The D/A meter shows the level **before** conversion, so the trim is applied after the point being measured. This is expected. To calibrate against a trim you need to measure the analog output itself with an external voltmeter — send a 1 kHz sine at the digital reference level and adjust the trim until the meter reads the analog reference you chose (1.228 V AC for +4 dBu)."),
             ]),
-            HelpItem(title: "What does the Over indicator actually mean?", blocks: [
-                .text("It lights when **three or more consecutive full-scale samples** occur. Three samples on their own are very unlikely to be audible — treat it as an early warning that the level should come down rather than as proof of damage."),
-                .text("On USB, Over lights use the unit’s Input, Output and Mixer meter data where available. On ThunderBridge and PCIe, Over lights on the Output page come from the unit’s own output meters (driver build 144 or later). On the Input and Mixer pages they light when the card’s meter reaches full scale (0 dBFS)."),
-            ]),
-            HelpItem(title: "How long are Peaks and Overs held?", blocks: [
-                .text("Set **Peak Hold** and **Over Hold** in **Device Settings › Front Panel**. Peak Hold Off hides the peak mark. With 2 Seconds it holds, then falls. Over Hold Off lights for a tenth of a second, and 2 Seconds lights for two seconds on screen. Infinite holds until you click an Over light, choose **Clear Meters**, or clear meters with the front-panel encoder. Older saved Auto Clear settings use 2 Seconds."),
-            ]),
-            HelpItem(title: "Why do the meters react differently on each connection?", blocks: [
-                .text("It depends on how Maestro gets each level:"),
-                .bullet("Maestro USB", "the sound from your Mac passes through Maestro on its way to the Symphony, so Maestro can measure it directly. **Software Return** and **Master** on the Mixer page show it about 60 times a second."),
-                .bullet("USB Audio", "macOS sends the sound straight to the Symphony, so Maestro never sees it and has to ask the Symphony for the levels. That is 10 to 15 times a second for **Software Return** and **Master**."),
-                .bullet("Inputs and the Output page, over either USB connection", "these are measured inside the Symphony, so Maestro has to ask for them too, up to 20 times a second."),
-                .bullet("PCIe and ThunderBridge", "on the Mixer page, the card sends its levels to the Mac by itself, about 40 times a second with the current driver."),
-                .text("**Why not ask more often over USB?** Those requests share the USB connection with your audio. In an early beta that asked more often, Maestro USB audio cut out. We fixed several things at once, so we can't say that this alone caused it, but Maestro now asks no more than about 20 times a second."),
-            ]),
-            HelpItem(title: "How do I change how fast the meters fall?", blocks: [
-                .text("Choose **View › Meter Fall Speed**. It applies to every connection. **Fast**, the default, falls 80 dB a second, which is closer to the Symphony's front panel. **Medium** falls 60. **Slow** falls 40, as in Apogee's app. This changes only how the bars fall, not how soon they rise."),
-            ]),
             HelpItem(title: "Why do the outputs still say \"Line\" when I've set up speakers?", blocks: [
                 .text("Output channels keep their **Line 1, Line 2 …** names in every mode. The menu under the **Speaker** knob on the Output page (Analog Out Format) changes what the outputs *do* — whether the level knob, Mute, Dim and Sum to Mono apply to them — but it does not rename them. Apogee labels the first pair **Monitor Out** on the rear panel; that is a label on the hardware, not a name that changes on screen."),
                 .text("Option-click **Mute**, **Dim** or **Sum to Mono** to apply that setting to the speaker and both headphone outputs. Plain clicks affect only the output beside the button. Choosing **2 Speaker Sets** or **3 Speaker Sets** copies the Line 1-2 source to each active speaker pair, as in Apogee's software. Leaving speaker sets or resetting the Output tab restores freed pairs to their defaults. Front-panel **Mute All** updates the speaker and both headphones together."),
@@ -505,6 +520,29 @@ extension HelpSection {
             HelpItem(title: "How do I use the AES port on an 8x8 card?", blocks: [
                 .text("Press the card's **DIG I/O** button so it selects **AES**, then turn the Symphony off and on again. Its digital channels then read **AES** in Maestro."),
                 .text("Clocking: over USB the Symphony is the clock master, so set the other AES device to follow the clock on its AES input. Over ThunderBridge you can also choose one of the card's AES inputs in **Clock Source** to lock the Symphony to the other device."),
+            ]),
+        ])
+    }
+
+    private static var meters: HelpSection {
+        HelpSection(id: .meters, title: "Meters", items: [
+            HelpItem(title: "Why do the meters react differently on each connection?", blocks: [
+                .text("It depends on how Maestro gets each level:"),
+                .bullet("Maestro USB", "the sound from your Mac passes through Maestro on its way to the Symphony, so Maestro can measure it directly. **Software Return** and **Master** on the Mixer page show it about 60 times a second."),
+                .bullet("USB Audio", "macOS sends the sound straight to the Symphony, so Maestro never sees it and has to ask the Symphony for the levels. That is 10 to 15 times a second for **Software Return** and **Master**."),
+                .bullet("Inputs and the Output page, over either USB connection", "these are measured inside the Symphony, so Maestro has to ask for them too, up to 20 times a second."),
+                .bullet("PCIe and ThunderBridge", "on the Mixer page, the card sends its levels to the Mac by itself, about 40 times a second with the current driver."),
+                .text("**Why not ask more often over USB?** Those requests share the USB connection with your audio. In an early beta that asked more often, Maestro USB audio cut out. We fixed several things at once, so we can't say that this alone caused it, but Maestro now asks no more than about 20 times a second."),
+            ]),
+            HelpItem(title: "How do I change how fast the meters fall?", blocks: [
+                .text("Choose **View › Meter Fall Speed**. It applies to every connection. **Fast**, the default, falls 80 dB a second, which is closer to the Symphony's front panel. **Medium** falls 60. **Slow** falls 40, as in Apogee's app. This changes only how the bars fall, not how soon they rise."),
+            ]),
+            HelpItem(title: "What does the Over indicator actually mean?", blocks: [
+                .text("It lights when **three or more consecutive full-scale samples** occur. Three samples on their own are very unlikely to be audible — treat it as an early warning that the level should come down rather than as proof of damage."),
+                .text("On USB, Over lights use the unit’s Input, Output and Mixer meter data where available. On ThunderBridge and PCIe, Over lights on the Output page come from the unit’s own output meters (driver build 144 or later). On the Input and Mixer pages they light when the card’s meter reaches full scale (0 dBFS)."),
+            ]),
+            HelpItem(title: "How long are Peaks and Overs held?", blocks: [
+                .text("Set **Peak Hold** and **Over Hold** in **Device Settings › Front Panel**. Peak Hold Off hides the peak mark. With 2 Seconds it holds, then falls. Over Hold Off lights for a tenth of a second, and 2 Seconds lights for two seconds on screen. Infinite holds until you click an Over light, choose **Clear Meters**, or clear meters with the front-panel encoder. Older saved Auto Clear settings use 2 Seconds."),
             ]),
         ])
     }

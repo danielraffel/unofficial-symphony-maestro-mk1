@@ -193,15 +193,15 @@ struct MaestroApp: App {
                 }
                 Menu("Meter Fall Speed") {
                     Picker("Meter Fall Speed", selection: Bindable(appState).meterFallSpeed) {
-                        Text("Slow (as in Apogee's App)").tag(MeterFallSpeed.slow)
+                        Text("Slow").tag(MeterFallSpeed.slow)
                         Text("Medium").tag(MeterFallSpeed.medium)
-                        Text("Fast (Default)").tag(MeterFallSpeed.fast)
+                        Text("Fast").tag(MeterFallSpeed.fast)
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
                     Divider()
                     Button("About Meter Speed") {
-                        HelpWindow.open(at: .inputOutput, state: appState, openWindow: openWindow)
+                        HelpWindow.open(at: .meters, state: appState, openWindow: openWindow)
                     }
                 }
                 // On the Mixer page only; the page does it, as a click on

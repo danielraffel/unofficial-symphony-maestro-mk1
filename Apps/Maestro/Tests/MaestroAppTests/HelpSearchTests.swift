@@ -50,8 +50,8 @@ struct HelpSearchTests {
             #expect(shown.map(\.id) == all.map(\.id))
             #expect(shown.map(\.items.count) == all.map(\.items.count))
         }
-        #expect(all.count == 24)
-        #expect(HelpSection.all(micPreInstalled: false).count == 22)
+        #expect(all.count == 25)
+        #expect(HelpSection.all(micPreInstalled: false).count == 23)
     }
 
     @Test("A word in a question's title finds that question")

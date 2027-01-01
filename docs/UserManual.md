@@ -35,7 +35,7 @@ If the Symphony isn't found over USB after a Mac restart but appears once you sw
 
 Controls depend on installed modules and the selected transport. The app's built-in Help provides contextual guidance. A **Simulated** or **no hardware** indicator means the view represents a simulated configuration, not confirmation of connected hardware operation.
 
-## How the meters move
+## Meters
 
 How soon a meter reacts depends on how Maestro gets the level:
 

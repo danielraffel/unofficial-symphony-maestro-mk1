@@ -14,7 +14,8 @@ Meters that follow the sound more closely. The ThunderBridge and PCIe driver is 
 
 - **Maestro USB: Software Return and Master on the Mixer page react sooner.** They now follow what your Mac plays about 60 times a second instead of 20. Maestro asks the Symphony for no more than before. With **USB Audio**, these meters still depend on what the Symphony reports, so they react as they did.
 - **USB: the input meters on the Mixer page fall in smaller, even steps.**
-- **Help explains why the meters react differently on each connection.** Choose **View › Meter Fall Speed › About Meter Speed**.
+- **Help has a Meters section,** which explains why the meters react differently on each connection. Choose **View › Meter Fall Speed › About Meter Speed**.
+- **Links to Help open at the right section.** When Help wasn't open yet, they could stop at a different one.
 
 ## 1.0.12 (beta)
 
