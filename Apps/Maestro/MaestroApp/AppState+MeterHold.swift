@@ -68,7 +68,9 @@ extension AppState {
         updateMeterHolds(over: over, session: controlOnlySession)
     }
 
-    func updateMeterHolds(over: [DisplayMeterBank: Set<Int>], session: ControlOnlySession) {
+    /// `mixerOnly`: between two passes of the meter loop, when only Software
+    /// Return and Master moved.
+    func updateMeterHolds(over: [DisplayMeterBank: Set<Int>], session: ControlOnlySession, mixerOnly: Bool = false) {
         let now = controlOnlyPair == nil ? ProcessInfo.processInfo.systemUptime : controlOnlyNow()
 
         func advance(_ bank: DisplayMeterBank, _ levels: [Double], _ settings: MeterDisplaySettings) -> [Double] {
@@ -99,6 +101,11 @@ extension AppState {
         }
 
         let settingsA = meterDisplaySettings(for: device, session: session)
+        if mixerOnly {
+            let peaks = advance(.mixer, mixerMeterLevels, settingsA)
+            if peaks != mixerPeakHold { mixerPeakHold = peaks }
+            return
+        }
         let settingsB = meterDisplaySettings(for: unitBDevice, session: session)
         inputPeakHold = advance(.input, inputMeterLevels, settingsA)
         outputPeakHold = advance(.output, outputMeterLevels, settingsA)

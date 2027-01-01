@@ -35,8 +35,8 @@ public struct CardMeterFrames: Sendable {
     private var words: [UInt32]?
     /// The highest of each word since the last pass (the peak is its top byte).
     private var peaks: [UInt32] = []
-    /// The bars' levels at the last pass, 0 to 255: they fall 40 dB a second
-    /// (`MeterFall`), so a frame below them changes nothing on screen.
+    /// The bars' levels at the last pass, 0 to 255: they fall
+    /// `fallRate` dB a second, so a frame below them changes nothing on screen.
     private var bars: [Double] = []
     private var frameAt = -TimeInterval.infinity
     private var lookedAt = -TimeInterval.infinity
@@ -46,7 +46,10 @@ public struct CardMeterFrames: Sendable {
     /// Frames found by a look, before the loop's own next pass.
     public private(set) var caughtEarly = 0
 
-    public init() {}
+    /// dB a second (`MeterFallSpeed`).
+    public var fallRate: Double
+
+    public init(fallRate: Double = MeterFallSpeed.standard.rate) { self.fallRate = fallRate }
 
     /// A pass of the loop read these words. Returns the words to show.
     @discardableResult
@@ -94,7 +97,7 @@ public struct CardMeterFrames: Sendable {
     }
 
     private func fallen(by now: TimeInterval) -> Double {
-        pow(10, -2 * max(0, min(now - passAt, 1)))
+        pow(10, -fallRate / 20 * max(0, min(now - passAt, 1)))
     }
 
     private func rises(_ words: [UInt32], now: TimeInterval) -> Bool {

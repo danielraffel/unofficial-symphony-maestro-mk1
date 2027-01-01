@@ -483,6 +483,17 @@ extension HelpSection {
             HelpItem(title: "How long are Peaks and Overs held?", blocks: [
                 .text("Set **Peak Hold** and **Over Hold** in **Device Settings › Front Panel**. Peak Hold Off hides the peak mark. With 2 Seconds it holds, then falls. Over Hold Off lights for a tenth of a second, and 2 Seconds lights for two seconds on screen. Infinite holds until you click an Over light, choose **Clear Meters**, or clear meters with the front-panel encoder. Older saved Auto Clear settings use 2 Seconds."),
             ]),
+            HelpItem(title: "Why do the meters react differently on each connection?", blocks: [
+                .text("It depends on how Maestro gets each level:"),
+                .bullet("Maestro USB", "the sound from your Mac passes through Maestro on its way to the Symphony, so Maestro can measure it directly. **Software Return** and **Master** on the Mixer page show it about 60 times a second."),
+                .bullet("USB Audio", "macOS sends the sound straight to the Symphony, so Maestro never sees it and has to ask the Symphony for the levels. That is 10 to 15 times a second for **Software Return** and **Master**."),
+                .bullet("Inputs and the Output page, over either USB connection", "these are measured inside the Symphony, so Maestro has to ask for them too, up to 20 times a second."),
+                .bullet("PCIe and ThunderBridge", "on the Mixer page, the card sends its levels to the Mac by itself, about 40 times a second with the current driver."),
+                .text("**Why not ask more often over USB?** Those requests share the USB connection with your audio. In an early beta that asked more often, Maestro USB audio cut out. We fixed several things at once, so we can't say that this alone caused it, but Maestro now asks no more than about 20 times a second."),
+            ]),
+            HelpItem(title: "How do I change how fast the meters fall?", blocks: [
+                .text("Choose **View › Meter Fall Speed**. It applies to every connection. **Fast**, the default, falls 80 dB a second, which is closer to the Symphony's front panel. **Medium** falls 60. **Slow** falls 40, as in Apogee's app. This changes only how the bars fall, not how soon they rise."),
+            ]),
             HelpItem(title: "Why do the outputs still say \"Line\" when I've set up speakers?", blocks: [
                 .text("Output channels keep their **Line 1, Line 2 …** names in every mode. The menu under the **Speaker** knob on the Output page (Analog Out Format) changes what the outputs *do* — whether the level knob, Mute, Dim and Sum to Mono apply to them — but it does not rename them. Apogee labels the first pair **Monitor Out** on the rear panel; that is a label on the hardware, not a name that changes on screen."),
                 .text("Option-click **Mute**, **Dim** or **Sum to Mono** to apply that setting to the speaker and both headphone outputs. Plain clicks affect only the output beside the button. Choosing **2 Speaker Sets** or **3 Speaker Sets** copies the Line 1-2 source to each active speaker pair, as in Apogee's software. Leaving speaker sets or resetting the Output tab restores freed pairs to their defaults. Front-panel **Mute All** updates the speaker and both headphones together."),

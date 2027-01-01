@@ -27,7 +27,7 @@ struct USBMixerMetersTests {
                 unit = Array(repeating: played, count: 4) + Array(repeating: master, count: 4)
             }
             let raw = meters.levels(software: helper ? Array(repeating: mac, count: 8) : nil, unit: unit)
-            shown = MeterFall.levels(previous: shown, raw: raw, elapsed: 0.05)
+            shown = MeterFall.levels(previous: shown, raw: raw, elapsed: 0.05, rate: 40)
             result.append(shown)
         }
         return result
@@ -60,6 +60,59 @@ struct USBMixerMetersTests {
     func inputStops() {
         let bars = bars(passes: 40, input: { $0 < 1 ? -10 : -60 }) { _ in -60 }
         #expect(bars[20][4] == -10 && bars[26][4] < -15)
+    }
+
+    /// The same with the Mac's playback shown every 10 ms between the passes.
+    private func quickBars(seconds: Double, late: Double = 0.03, unitOnly: @escaping (Double) -> Double = { _ in -60 },
+                           playback: @escaping (Double) -> Double) -> [(at: Double, bars: [Double])] {
+        func peak(_ level: (Double) -> Double, _ from: Double, _ to: Double) -> Double {
+            stride(from: from, to: to, by: 0.001).map(level).max() ?? -60
+        }
+        var meters = USBMixerMeters(), shown = [Double](repeating: -60, count: 8), earlier: [Double]?
+        var lastRead = -0.05, result: [(at: Double, bars: [Double])] = []
+        for step in 0..<Int(seconds * 100) {
+            let now = Double(step) * 0.01
+            let mac = [Double](repeating: peak(playback, now - 0.01, now), count: 8)
+            let raw: [Double]
+            if step % 5 == 0 {
+                var unit: [Double]?
+                if step % 10 == 0 {
+                    unit = Array(repeating: max(peak(playback, lastRead - late, now - late),
+                                                peak(unitOnly, lastRead - late, now - late)), count: 8)
+                    lastRead = now
+                }
+                raw = meters.levels(software: mac, alreadyShown: earlier, unit: unit)
+                earlier = nil
+            } else {
+                raw = meters.between(software: mac)
+                earlier = zip(earlier ?? mac, mac).map(max)
+            }
+            shown = MeterFall.levels(previous: shown, raw: raw, elapsed: 0.01, rate: 80)
+            result.append((now, shown))
+        }
+        return result
+    }
+
+    @Test("between passes: a click shows within 10 ms, then only falls", arguments: [0.0, 0.03, 0.06])
+    func quickClick(late: Double) {
+        for at in stride(from: 0.501, to: 0.6, by: 0.007) {
+            let bars = quickBars(seconds: 1.5, late: late) { $0 >= at && $0 < at + 0.002 ? -6 : -60 }
+            let after = bars.filter { $0.at >= at + 0.002 }
+            #expect(after[0].at < at + 0.0121 && after[0].bars.allSatisfy { $0 == -6 }, "at \(at)")
+            for (a, b) in zip(after, after.dropFirst()) {
+                #expect(zip(a.bars, b.bars).allSatisfy { $0 - $1 > 0.79 || $1 == -60 }, "at \(at), \(b.at)")
+            }
+        }
+    }
+
+    @Test("between passes: a click only the unit reports still shows, and a steady one holds")
+    func quickUnitOnly() {
+        for at in stride(from: 0.501, to: 0.6, by: 0.007) {
+            let bars = quickBars(seconds: 1, unitOnly: { $0 >= at && $0 < at + 0.002 ? -6 : -60 }) { _ in -60 }
+            #expect(bars.contains { $0.bars[0] == -6 }, "at \(at)")
+        }
+        let steady = quickBars(seconds: 1, unitOnly: { _ in -12 }) { _ in -60 }
+        #expect(steady.filter { $0.at > 0.3 }.allSatisfy { $0.bars[4] == -12 })
     }
 
     @Test("sound the helper does not see, or no helper: the unit's levels")

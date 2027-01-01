@@ -808,7 +808,7 @@ struct ControlOnlyTests {
         await poll.tick(state, unit: unit, area: .input)
         let peak = try #require(state.inputMeterLevels.first)
         fixture.meterBytes = Data(count: 64)
-        for (time, fall) in [(3.05, 2.0), (3.15, 6.0), (4.15, 16.0)] {
+        for (time, fall) in [(3.05, 4.0), (3.15, 12.0), (4.15, 32.0)] {
             fixture.clock = time
             await poll.tick(state, unit: unit, area: .input)
             #expect(abs(state.inputMeterLevels[0] - (peak - fall)) < 0.001)

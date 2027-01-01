@@ -191,6 +191,19 @@ struct MaestroApp: App {
                 if appState.showsClearMetersCommand {
                     ClearMetersCommand(appState: appState)
                 }
+                Menu("Meter Fall Speed") {
+                    Picker("Meter Fall Speed", selection: Bindable(appState).meterFallSpeed) {
+                        Text("Slow (as in Apogee's App)").tag(MeterFallSpeed.slow)
+                        Text("Medium").tag(MeterFallSpeed.medium)
+                        Text("Fast (Default)").tag(MeterFallSpeed.fast)
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                    Divider()
+                    Button("About Meter Speed") {
+                        HelpWindow.open(at: .inputOutput, state: appState, openWindow: openWindow)
+                    }
+                }
                 // On the Mixer page only; the page does it, as a click on
                 // Mix 1/Mix 2 does.
                 if appState.selectedArea == .mixer, !appState.isControlOnlyUnit {

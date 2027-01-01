@@ -29,15 +29,17 @@ public struct USBMixerMeters: Equatable, Sendable {
     public var unitLeads: Bool { passesSincePlayback < 40 }
 
     /// One pass. `software` is nil when the helper did not answer, `unit` on a
-    /// pass that did not read the unit's mixer meters.
-    public mutating func levels(software: [Double]?, unit: [Double]?) -> [Double] {
+    /// pass that did not read the unit's mixer meters. `alreadyShown` is the
+    /// Mac's playback since the last pass that `between` has put on screen: it
+    /// explains what the unit reports, but must not lift the bars again.
+    public mutating func levels(software: [Double]?, alreadyShown: [Double]? = nil, unit: [Double]?) -> [Double] {
         let software = Self.sized(software)
-        recent = zip(recent, software).map(max)
+        recent = zip(zip(recent, software).map(max), Self.sized(alreadyShown)).map(max)
         if passesSincePlayback < Int.max { passesSincePlayback += 1 }
         guard let unit = unit.map({ Self.sized($0) }) else {
             // Nothing new from the unit: a steady level stays, and one that was
             // in the last read only, such as a click, starts to fall.
-            return zip(software, zip(unitOnly, unitOnlyBefore).map(min)).map(max)
+            return between(software: software)
         }
         unitOnlyBefore = unitOnly
         for slot in 0..<Self.slots {
@@ -48,6 +50,11 @@ public struct USBMixerMeters: Equatable, Sendable {
         earlier = recent
         recent = Self.silence
         return zip(software, unitOnly).map(max)
+    }
+
+    /// What to show between two passes, when only the Mac's playback is new.
+    public func between(software: [Double]) -> [Double] {
+        zip(Self.sized(software), zip(unitOnly, unitOnlyBefore).map(min)).map(max)
     }
 
     private static func sized(_ levels: [Double]?) -> [Double] {

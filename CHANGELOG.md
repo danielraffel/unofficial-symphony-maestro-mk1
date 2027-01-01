@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.13 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Meters that follow the sound more closely. The ThunderBridge and PCIe driver is the same as in 1.0.12 (build 178), so if you have 1.0.11 or 1.0.12, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### Changes that may affect your setup
+
+- **The meters fall twice as fast, on every connection.** They now fall 80 dB a second, closer to the Symphony's front panel. Before, they fell 40, as in Apogee's app. To go back, choose **View › Meter Fall Speed › Slow**. There is also a **Medium**.
+
+### What's changed
+
+- **Maestro USB: Software Return and Master on the Mixer page react sooner.** They now follow what your Mac plays about 60 times a second instead of 20. Maestro asks the Symphony for no more than before. With **USB Audio**, these meters still depend on what the Symphony reports, so they react as they did.
+- **USB: the input meters on the Mixer page fall in smaller, even steps.**
+- **Help explains why the meters react differently on each connection.** Choose **View › Meter Fall Speed › About Meter Speed**.
+
 ## 1.0.12 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

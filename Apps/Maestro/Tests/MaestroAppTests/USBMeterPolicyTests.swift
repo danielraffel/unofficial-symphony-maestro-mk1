@@ -23,9 +23,16 @@ private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
     var peaks: [Float]?
     /// The highest since the last read, as the helper keeps it.
     var heldPeaks: [Float]?
+    /// How long each answer of the helper, and of the unit, takes.
+    var helperDelay: Duration = .zero, unitDelay: Duration = .zero
+    private var peakReadCount = 0
+    var peakReads: Int { lock.withLock { peakReadCount } }
     func getSoftwareOutputPeaks() async -> [Float]? {
-        defer { if heldPeaks != nil { heldPeaks = [0, 0] } }
-        return heldPeaks ?? peaks
+        lock.withLock { peakReadCount += 1 }
+        let answer = heldPeaks ?? peaks
+        if heldPeaks != nil { heldPeaks = [0, 0] }
+        if helperDelay > .zero { try? await Task.sleep(for: helperDelay) }
+        return answer
     }
 
     var meterReads: [UInt16] { lock.withLock { reads.filter { $0.request == 0x30 }.map(\.group) } }
@@ -37,6 +44,7 @@ private final class MeterReadUnit: XPCTransport, @unchecked Sendable {
     }
     func sendGetProperty(bRequest: UInt8, wValue: UInt16, wIndex: UInt16, dataLength: UInt16) async throws -> XPCPropertyReply {
         let status = lock.withLock { () -> Int64 in reads.append((bRequest, wIndex)); return self.status }
+        if unitDelay > .zero { try? await Task.sleep(for: unitDelay) }
         return XPCPropertyReply(status: status, data: status == 0 ? (payload ?? Data(count: Int(dataLength))) : Data())
     }
     func getSoftwareMeterLevels() async -> (Float, Float)? { (0, 0) }
@@ -203,7 +211,7 @@ struct USBMeterPollingTests {
         driver.meterWords = Array(repeating: 0, count: 132)
         now += 0.125
         try await Task.sleep(for: .milliseconds(130))
-        for i in [0, 5] { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+        for i in [0, 5] { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 10)) < 0.001) }
     }
 
     private func makeCardState(visible: Bool = true) throws -> (AppState, ThunderboltDeviceConnection, FakeThunderboltDriver) {
@@ -301,7 +309,7 @@ struct USBMeterPollingTests {
         unit.peaks = [0, 0]
         now += 0.125
         try await Task.sleep(for: .milliseconds(150))
-        for i in peak.indices { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 5)) < 0.001) }
+        for i in peak.indices { #expect(abs(state.mixerMeterLevels[i] - (peak[i] - 10)) < 0.001) }
     }
 
     /// The unit has reported mixer meters, and a click plays from the Mac: the
@@ -348,6 +356,80 @@ struct USBMeterPollingTests {
         unit.heldPeaks = [1, 1]
         while state.mixerMeterLevels[0] < -20, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
         #expect(state.mixerMeterLevels[0] > -20, "a sound played now shows")
+    }
+
+    /// Also with the window hidden, which the quick reads must notice too.
+    @Test func soundPlayedWhileHiddenDoesNotShowLater() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .mixer)
+        unit.heldPeaks = [0, 0]
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        try await Task.sleep(for: .milliseconds(300))
+        state.usbMeterWindowVisible = { false }
+        try await Task.sleep(for: .milliseconds(400))
+        let hidden = unit.peakReads
+        unit.heldPeaks = [1, 1]
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(unit.peakReads == hidden, "nobody asks the helper while hidden")
+        state.usbMeterWindowVisible = { true }
+        let limit = ContinuousClock.now + .seconds(20)
+        while unit.peakReads < hidden + 6, ContinuousClock.now < limit {
+            #expect(state.mixerMeterLevels.allSatisfy { $0 == -60 })
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// A slow unit, and a helper that takes a moment: a click shows while the
+    /// unit has not answered, rises once and is not lost.
+    @Test func aClickShowsWhileTheUnitIsSlow() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .mixer)
+        unit.heldPeaks = [0, 0]
+        unit.helperDelay = .milliseconds(5); unit.unitDelay = .milliseconds(400)
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + .seconds(20)
+        while unit.peakReads < 4, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        for _ in 0..<3 {
+            while state.mixerMeterLevels[0] > -60, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+            let reads = unit.meterReads.count, before = unit.peakReads
+            unit.heldPeaks = [1, 1]
+            var rises = 0, last = -60.0, shownAfter: Int?
+            let end = ContinuousClock.now + .milliseconds(600)
+            while ContinuousClock.now < end {
+                let level = state.mixerMeterLevels[0]
+                if level > last { rises += 1; shownAfter = shownAfter ?? unit.meterReads.count - reads }
+                last = level
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(rises == 1, "rises \(rises)")
+            #expect((shownAfter ?? 9) <= 1 && unit.peakReads - before > 6, "after \(String(describing: shownAfter)) unit reads")
+        }
+    }
+
+    /// The Mixer page reads the inputs on every other pass; the strips fall on
+    /// each, and never below what was last read.
+    @Test func usbMixerStripsFallOnEveryPass() async throws {
+        let (state, _, unit) = try makeState(visible: true, area: .mixer)
+        unit.payload = Data(repeating: 0x01, count: 64)   // about -36 dBFS everywhere
+        state.startMeterPolling()
+        defer { state.stopMeterPolling() }
+        let limit = ContinuousClock.now + .seconds(20)
+        while state.inputMeterLevels[0] < -40, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        let steady = state.inputMeterLevels[0]
+        for _ in 0..<40 {
+            #expect(state.inputMeterLevels[0] == steady)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        unit.payload = Data(count: 64)
+        var levels: Set<Double> = [steady]
+        let reads = unit.meterReads.count
+        while state.inputMeterLevels[0] > -60, ContinuousClock.now < limit {
+            levels.insert(state.inputMeterLevels[0])
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(state.inputMeterLevels[0] == -60)
+        let inputReads = unit.meterReads.dropFirst(reads).filter { $0 == 0 }.count
+        #expect(levels.count > inputReads, "\(levels.count) steps in \(inputReads) reads")
     }
 
     @Test func usbDiscardsFirstReplyAfterFailedSwitch() async throws {

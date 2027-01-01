@@ -35,6 +35,19 @@ If the Symphony isn't found over USB after a Mac restart but appears once you sw
 
 Controls depend on installed modules and the selected transport. The app's built-in Help provides contextual guidance. A **Simulated** or **no hardware** indicator means the view represents a simulated configuration, not confirmation of connected hardware operation.
 
+## How the meters move
+
+How soon a meter reacts depends on how Maestro gets the level:
+
+- **Maestro USB:** the sound from your Mac passes through Maestro on its way to the Symphony, so Maestro can measure it directly. **Software Return** and **Master** on the Mixer page show it about 60 times a second.
+- **USB Audio:** macOS sends the sound straight to the Symphony, so Maestro never sees it and has to ask the Symphony for the levels. That is 10 to 15 times a second for **Software Return** and **Master**.
+- **Inputs and the Output page, over either USB connection:** these are measured inside the Symphony, so Maestro has to ask for them too, up to 20 times a second.
+- **PCIe and ThunderBridge:** on the Mixer page, the card sends its levels to the Mac by itself, about 40 times a second with the current driver.
+
+Requests over USB share the connection with your audio. In an early beta that asked more often, Maestro USB audio cut out. We fixed several things at once, so we can't say that this alone caused it, but Maestro now asks no more than about 20 times a second.
+
+To change how fast the bars fall, choose **View › Meter Fall Speed**. It applies to every connection. **Fast**, the default, falls 80 dB a second, which is closer to the Symphony's front panel. **Medium** falls 60. **Slow** falls 40, as in Apogee's app. This changes only how the bars fall, not how soon they rise.
+
 ## Channel names
 
 Optical channels are named after the card's optical format and the sample rate:

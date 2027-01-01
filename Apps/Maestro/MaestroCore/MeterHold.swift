@@ -105,11 +105,30 @@ public struct MeterHold: Equatable, Sendable {
     }
 }
 
+/// View › Meter Fall Speed: how fast the bars fall, on every connection.
+/// Apogee's app: 20 dB per half second (APAudioMeterView.m). The default is
+/// faster, close to the Symphony's front panel (owner, 2027-01-01).
+public enum MeterFallSpeed: String, CaseIterable, Sendable {
+    case slow, medium, fast
+
+    public static let standard = Self.fast
+
+    /// dB a second.
+    public var rate: Double {
+        switch self {
+        case .slow: 40
+        case .medium: 60
+        case .fast: 80
+        }
+    }
+}
+
 /// Displayed bar levels in dBFS. A long pause advances at most a quarter second.
 public enum MeterFall {
-    public static func levels(previous: [Double], raw: [Double], elapsed: TimeInterval) -> [Double] {
+    /// `rate` is in dB a second (`MeterFallSpeed`).
+    public static func levels(previous: [Double], raw: [Double], elapsed: TimeInterval, rate: Double) -> [Double] {
         var levels = previous
-        let drop = 40 * min(0.25, max(0, elapsed))
+        let drop = rate * min(0.25, max(0, elapsed))
         for index in 0..<min(previous.count, raw.count) {
             levels[index] = max(raw[index], previous[index] - drop)
         }
