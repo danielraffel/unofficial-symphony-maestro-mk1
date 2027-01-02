@@ -1419,13 +1419,13 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     public func applyConverterPreset(_ writes: [ConverterPreset.Write], signature: String,
                                      recoveryCount: UInt32?) throws {
         try withPresetLock {
-            cardMixers.isBypassed = true
             for (index, write) in writes.enumerated() {
                 guard isConnected, let state = converterState(), state.port1Converters,
                       ConverterSystem(state: state)?.routingSignature == signature,
                       linkState()?.recoveryCount == recoveryCount else {
                     throw ThunderboltPreset.RecallError.failed("the converters changed while the preset was loading")
                 }
+                cardMixers.isBypassed = true
                 do {
                     switch write {
                     case .route(let command): try sendConverterRouting(command)

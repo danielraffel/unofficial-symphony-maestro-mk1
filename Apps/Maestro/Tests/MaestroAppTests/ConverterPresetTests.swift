@@ -48,7 +48,7 @@ struct ConverterPresetTests {
     }
 
     /// Converters on port 1 (and 2), or a Symphony I/O with converters on port 2.
-    private func rig(port1: [UInt32], port2: [UInt32], symphony: Bool = false, build: UInt32 = 178) throws -> Rig {
+    private func rig(port1: [UInt32], port2: [UInt32], symphony: Bool = false, build: UInt32 = 178, config: UInt32 = 0) throws -> Rig {
         let settings = SavedDefaults()
         Rig.clear()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ConverterPreset-\(UUID())")
@@ -70,22 +70,27 @@ struct ConverterPresetTests {
         driver.driverBuild = build
         s.servingDextBuild = .build(build)
         if !symphony {
-            connect(s, driver, port1: port1, port2: port2, symphony: symphony)
+            connect(s, driver, port1: port1, port2: port2, symphony: symphony, config: config)
             s.device = tb
         }
-        connect(s, driver, port1: port1, port2: port2, symphony: symphony)
+        connect(s, driver, port1: port1, port2: port2, symphony: symphony, config: config)
         return Rig(s: s, tb: tb, driver: driver, directory: directory, settings: settings)
     }
 
-    private func connect(_ s: AppState, _ driver: FakeThunderboltDriver, port1: [UInt32], port2: [UInt32], symphony: Bool) {
+    private func connect(_ s: AppState, _ driver: FakeThunderboltDriver, port1: [UInt32], port2: [UInt32], symphony: Bool,
+                         config: UInt32 = 0) {
         let ok = ConverterState.unitInquireOK | ConverterState.unitXtdOK
         func words(_ units: [UInt32]) -> [UInt32] { (units.map { $0 | ok } + [0, 0, 0, 0]).prefix(4).map { $0 } }
         let report = ConverterState(
             flags: (port1.isEmpty ? 0 : ConverterState.flagPort1Converters)
                 | (port2.isEmpty ? 0 : ConverterState.flagPort2Converters) | ConverterState.flagHealthy,
             unitCount: [symphony ? 1 : port1.count, port2.count],
-            units: [symphony ? [0xFFFF | (0xFFFF << 8) | ok, 0, 0, 0] : words(port1), words(port2)], config: 0)
+            units: [symphony ? [0xFFFF | (0xFFFF << 8) | ok, 0, 0, 0] : words(port1), words(port2)], config: config)
         driver.converterStateOverride = report
+        // The Device Type chosen for a unit: Maestro sends it when it connects.
+        for unit in ConverterSystem(state: report)?.countedUnits ?? [] where unit.kind == .ddAsDA {
+            ConverterConfig.saveDeviceType(.ddAsDA, unit: unit, simulated: false)
+        }
         let both = !port2.isEmpty
         driver.port2 = both ? SecondPortState(portCount: 2, audio: SecondPortState.audioStage2
             | SecondPortState.audioActiveFlag | SecondPortState.audioPublished64) : nil
@@ -93,10 +98,10 @@ struct ConverterPresetTests {
         driver.portSelectionOverride = selection.rawValue
         s.secondPortState = driver.port2
         s.portSelection.deviceReported(dataSourceID: selection.rawValue, state: driver.port2)
-        let system = ConverterSystem(state: report)
         s.connectedUnitProbeWord = port1.first.map { 0xF0CC_0000 | $0 } ?? 0   // as the driver reports it
-        s.connectedUnit = symphony ? nil : system?.connectedUnit
-        s.converterSystem = system
+        if s.device == nil { s.converterSystem = ConverterSystem(state: report) }
+        else { s.refreshConverterSystem() }   // what the app does
+        if s.converterSystem?.connectedUnit == nil { s.connectedUnit = nil }
         if symphony {   // setting `connectedUnit` starts the identification again
             s.unitAIdentity = 0x5E_0000_0003
             s.unitAIdentityState = .known(0x5E_0000_0003)
@@ -241,6 +246,24 @@ struct ConverterPresetTests {
         try await second.s.loadPresetBundle(from: rig.url(), associateWithDocument: false)
         #expect(saved(second) == before)
         rig.s.currentSetupURL = nil
+    }
+
+    /// The reported chain word for word: the DD-16X is set to DA-16X, which
+    /// the driver reports back in `config` and the signature carries.
+    @Test func theReportedChainWithItsDeviceType() async throws {
+        let rig = try rig(port1: [Self.ad, Self.da, Self.da], port2: [Self.da, Self.dd | ConverterState.unitTypeIsDA], config: 0x2000)
+        defer { rig.cleanUp() }
+        #expect(rig.s.converterSystem?.routingSignature == "p1u1r03-p1u2r0c-p1u3r0c-p2u1r0c-p2u2r0fda")
+        try fill(rig, seed: 1)
+        let before = saved(rig)
+        try await rig.s.savePresetBundle(to: rig.url(), associateWithDocument: false)
+        try fill(rig, seed: 2)
+        try await rig.s.loadPresetBundle(from: rig.url(), associateWithDocument: false)
+        #expect(saved(rig) == before && rig.s.statusMessage == "Settings loaded.")
+        // The same units with the other Device Type are another chain.
+        let other = try self.rig(port1: [Self.ad, Self.da, Self.da], port2: [Self.da, Self.dd])
+        defer { other.cleanUp() }
+        await expectRefused(other, rig.url(), "Device Type")
     }
 
     private func expectRefused(_ rig: Rig, _ url: URL, _ part: String) async {

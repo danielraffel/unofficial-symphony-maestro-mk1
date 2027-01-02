@@ -83,6 +83,8 @@ struct SymphonyPresetTraceTests {
         defer { settings.restore() }
         let (s, _, driver) = try Self.state(twoUnits: twoUnits, identity: 0x5E_0000_0001)
         try #require(s.unitBOnCard == twoUnits)
+        s.refreshConverterSystem()   // as the app does: a Symphony I/O never looks like converters
+        #expect(s.converterSystem == nil && s.device.flatMap { $0 as? ThunderboltDeviceConnection }.flatMap(s.converterRestoreIsReady) == nil)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SymphonyPreset-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
