@@ -43,8 +43,19 @@ struct ControlOnlySetting: Identifiable {
     var unavailable: Set<UInt8> = []
     var retryOnFailure = false
     let edit: (@MainActor (UInt8, ControlOnlyEdit) async throws -> Void)?
+    /// The setting's own read, when no other setting depends on it
+    /// (`ControlOnlyKey.standsAlone`): all there is to read after an edit.
+    var readback: USBControlRequest?
 
-    var displayed: String { choices.first { $0.0 == value }?.1 ?? "" }
+    var displayed: String { label(value) }
+    func label(_ value: UInt8) -> String { choices.first { $0.0 == value }?.1 ?? "" }
+
+    /// The value in a reply to `readback`, if it is one this row can have.
+    func value(from reply: Data?) -> UInt8? {
+        // A trim's reply is [1 when the level is the channel's own, trim].
+        let byte = trimReadback == nil ? reply?.first : (reply?.first == 1 ? reply?.last : nil)
+        return byte.flatMap { byte in choices.contains { $0.0 == byte } ? byte : nil }
+    }
 }
 
 /// Recheck the attachment and wake generation between transfers in a user edit.
@@ -305,18 +316,21 @@ extension AppState {
         let switches: Choices = [(0, "Off"), (1, "On")]
         func appendEdit(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
                         frontPanelRead: USBControlRequest? = nil, trimReadback: USBControlRequest? = nil, validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)? = nil, unavailable: Set<UInt8> = [], retryOnFailure: Bool = true,
+                        query: USBControlRequest? = nil,
                         edit: @escaping @MainActor (UInt8, ControlOnlyEdit) async throws -> Void) {
             guard let value else { missing = true; return }
             guard choices.contains(where: { $0.0 == value }) else { return }
             rows.append(ControlOnlySetting(key: key, area: area, choices: choices, value: value,
-                                           frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: retryOnFailure, edit: edit))
+                                           frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: retryOnFailure, edit: edit,
+                                           readback: key.standsAlone ? trimReadback ?? query : nil))
         }
         func append(_ area: NavigationArea, _ key: ControlOnlyKey, _ choices: Choices, _ value: UInt8?,
                     frontPanelRead: USBControlRequest? = nil, trimReadback: USBControlRequest? = nil,
                     unavailable: Set<UInt8> = [],
                     validateTrim: (@MainActor (ControlOnlyConnection) async throws -> Void)? = nil,
+                    query: USBControlRequest? = nil,
                     write: @escaping (UInt8, ControlOnlyConnection) async throws -> USBControlRequest) {
-            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: false) { value, edit in
+            appendEdit(area, key, choices, value, frontPanelRead: frontPanelRead, trimReadback: trimReadback, validateTrim: validateTrim, unavailable: unavailable, retryOnFailure: false, query: query) { value, edit in
                 try await edit.write(write(value, edit.unit))
             }
         }
@@ -330,7 +344,7 @@ extension AppState {
             let value = bool ? data.first : decoded.asUInt32.flatMap(UInt8.init(exactly:))
             guard let value else { missing = true; return nil }
             guard choices.contains(where: { $0.0 == value }) else { return nil }
-            append(area, key, choices, value, frontPanelRead: frontPanel ? query : nil) { value, _ in
+            append(area, key, choices, value, frontPanelRead: frontPanel ? query : nil, query: query) { value, _ in
                 try SymphonyIOPropertyMapper.buildWriteRequest(for: address,
                     value: bool ? .bool(value == 1) : .uint32(UInt32(value)))
             }
@@ -342,9 +356,10 @@ extension AppState {
 
         if unit.identifier.mode == .proToolsHD {
             let op = SymphonyIOCommand.proToolsStarSync.rawValue
-            let star = await read(USBControlRequest(direction: .read, request: op, data: Data(count: 1)))?.first
+            let query = USBControlRequest(direction: .read, request: op, data: Data(count: 1))
+            let star = await read(query)?.first
             // SymphonyIO.cpp:1272,1863-1874 and SymphonyIOControl.cpp:922-955.
-            append(.deviceSettings, .loopSync, [(0, "On"), (1, "Off")], star) { byte, _ in
+            append(.deviceSettings, .loopSync, [(0, "On"), (1, "Off")], star, query: query) { byte, _ in
                 USBControlRequest(direction: .write, request: op, data: Data([byte]))
             }
         }
@@ -392,7 +407,7 @@ extension AppState {
                 let value = await read(query)?.first
                 appendEdit(.output, ControlOnlyMonitor.key(selector), choices, value,
                            frontPanelRead: isLevel || mutes.contains(selector) ? query : nil,
-                           retryOnFailure: false) { selected, edit in
+                           retryOnFailure: false, query: query) { selected, edit in
                     if let output = mutes.firstIndex(of: selector) {
                         let level = levels[output]
                         let levelRead = try SymphonyIOPropertyMapper.buildReadRequest(for: PropertyAddress(selector: level))
@@ -676,6 +691,7 @@ extension AppState {
                 && (!session.requiresValidation || session.generation(in: self) == generation) && wakeValidationGeneration == wake && !hardwareWritesSuspended && !Task.isCancelled
         }
         session.busy = true
+        session.readingBack = true
         var pollSucceeded = false
         defer { if current() { session.requestHealth?.recordPoll(success: pollSucceeded) } }
         defer {
@@ -708,6 +724,7 @@ extension AppState {
 
     @MainActor
     func editControlOnly(_ row: ControlOnlySetting, to value: UInt8, on unit: ControlOnlyConnection, session: ControlOnlySession) async {
+        guard let row = await rowWhenReadable(row, on: unit, session: session) else { return }
         guard controlOnlyPending == nil, session.connection(in: self) === unit, !session.busy, session.levelGesture == nil, !hardwareWritesSuspended, session.isActive(in: self),
               session.rows.contains(where: { $0.revision == row.revision }),
               let apply = row.edit, !row.unavailable.contains(value), row.choices.contains(where: { $0.0 == value }) else { return }
@@ -752,10 +769,52 @@ extension AppState {
         }
         guard current() else { return }
         session.readingBack = true
+        // A switch or menu nothing else depends on: read it back and no more.
+        // The full re-read takes about a second, which held up the control and
+        // ignored every other click (a tester, 1.0.15).
+        if acknowledged, let query = row.readback {
+            let reply = try? await unit.read(query)
+            guard current() else { return }
+            if let read = row.value(from: reply), let i = session.rows.firstIndex(where: { $0.revision == row.revision }) {
+                session.rows[i].value = read
+                session.busy = false
+                return
+            }
+        } else if acknowledged {
+            session.chosen = (row.key, value)
+        }
         await refreshControlOnlySettings(unit, session: session, recallAtConnect: false)
         if current(), case let .bank(bank) = row.key {
             let readback = session.latestBanks?[bank - 1]
             noteUSBEvent(prefix + "Meter bank \(bank) edit: wrote \(value) (\(acknowledged ? "acknowledged" : "unconfirmed")), read-back \(readback.map(String.init) ?? "not read")")
+        }
+    }
+
+    /// `row` as it is once the reads in progress have ended: they may have
+    /// replaced it. nil when the unit or the setting went away meanwhile, or a
+    /// later edit of the same setting is waiting too.
+    @MainActor
+    private func rowWhenReadable(_ row: ControlOnlySetting, on unit: ControlOnlyConnection,
+                                 session: ControlOnlySession) async -> ControlOnlySetting? {
+        guard session.busy, session.readingBack else { return row }
+        let generation = session.generation(in: self)
+        let wake = wakeValidationGeneration
+        let id = UUID()
+        session.waitingEdits[row.key] = id
+        defer { if session.waitingEdits[row.key] == id { session.waitingEdits[row.key] = nil } }
+        let deadline = ContinuousClock.now + .seconds(5)
+        // Until nothing at all is going on: another waiting edit may go first.
+        while session.busy || session.levelGesture != nil, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+            guard session.waitingEdits[row.key] == id, session.connection(in: self) === unit,
+                  session.generation(in: self) == generation, wakeValidationGeneration == wake,
+                  !hardwareWritesSuspended, !Task.isCancelled else { return nil }
+        }
+        // A trim or gain of another level counts in other steps, so a value
+        // chosen for the level before a change must not reach the new one.
+        return session.rows.first {
+            $0.key == row.key && $0.trimReadback?.value == row.trimReadback?.value
+                && $0.frontPanelRead?.request == row.frontPanelRead?.request
         }
     }
 

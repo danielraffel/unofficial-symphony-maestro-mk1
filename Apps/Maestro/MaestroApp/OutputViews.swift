@@ -988,7 +988,7 @@ struct AudioOutputControlsView: View {
                 if controlPage == nil || controlPage?.settings[.headphone(1)] != nil {
                     // HP 1 routing dropdown below knob
                     PillMenu(
-                        text: controlPage?.settings[.headphone(1)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp1Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
+                        text: controlPage.flatMap { page in page.settings[.headphone(1)].map(page.shown) } ?? hpSourceOptions.first(where: { $0.0 == hp1Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
                         fontSize: 8,
                         pillHeight: 18,
                         toolTip: "Headphone 1 Routing — selects the software outputs routed to "
@@ -1055,7 +1055,7 @@ struct AudioOutputControlsView: View {
                 if controlPage == nil || controlPage?.settings[.headphone(2)] != nil {
                     // HP 2 routing dropdown below knob
                     PillMenu(
-                        text: controlPage?.settings[.headphone(2)]?.displayed ?? hpSourceOptions.first(where: { $0.0 == hp2Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
+                        text: controlPage.flatMap { page in page.settings[.headphone(2)].map(page.shown) } ?? hpSourceOptions.first(where: { $0.0 == hp2Source })?.1 ?? (monitorTarget.unit == .b ? "Unknown" : "Line 1-2"),
                         fontSize: 8,
                         pillHeight: 18,
                         toolTip: "Headphone 2 Routing — selects the software outputs routed to "
@@ -1157,7 +1157,7 @@ struct AudioOutputControlsView: View {
             // menu room for "Stereo (Out 1-2)" clear of its hover chevron.
             HStack(spacing: 2) {
                 PillMenu(
-                    text: speakerConfigLabels.first(where: { $0.0 == speakerConfig })?.1
+                    text: speakerConfigLabels.first(where: { $0.0 == (controlPage?.chosen(.mainFormat) ?? speakerConfig) })?.1
                         ?? speakerConfigLabels.first?.1 ?? "Line",
                     fontSize: 8,
                     pillHeight: 18,
@@ -2060,7 +2060,7 @@ struct OutputChannelStripView: View {
                 // Analog reference level
                 if let onAnalogRefChange {
                     PillMenu(
-                        text: analogRefLabels.first(where: { $0.0 == channel.analogRefLevel })?.1 ?? "+4 dBu",
+                        text: analogRefLabels.first(where: { $0.0 == (controlStrip?.chosen(.level) ?? channel.analogRefLevel) })?.1 ?? "+4 dBu",
                         toolTip: "Analog Ref Level — the analog reference for this D/A channel. "
                                + "+4 dBu for 'pro' gear; -10 dBV for semi-pro, hi-fi or musical "
                                + "instrument gear."
@@ -2077,7 +2077,7 @@ struct OutputChannelStripView: View {
                 // Digital reference level
                 if controlStrip == nil || onDigitalRefChange != nil {
                     PillMenu(
-                        text: digitalRefLabels.first(where: { $0.0 == channel.digitalRefLevel })?.1 ?? "-16 dBfs",
+                        text: digitalRefLabels.first(where: { $0.0 == (controlStrip?.chosen(.digital) ?? channel.digitalRefLevel) })?.1 ?? "-16 dBfs",
                         toolTip: "Digital Ref Level — the digital reference for this D/A channel; "
                                + "a lower setting leaves more headroom. At -20 dBfs the Trim range "
                                + "shrinks to 0 … -2 dB."

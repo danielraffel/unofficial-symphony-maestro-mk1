@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.16 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Faster buttons and menus in Pro Tools HD and Standalone modes. The ThunderBridge and PCIe driver is the same as in 1.0.15 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: buttons and menus respond right away.** Mute, Dim, Sum to Mono, Soft Limit, the analog level and the other buttons and menus took about a second to show a change, because Maestro first read every setting back from the Symphony.
+- **Pro Tools HD and Standalone modes: a click made right after another one is no longer lost.** Maestro ignored it while it was still reading.
+
 ## 1.0.15 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

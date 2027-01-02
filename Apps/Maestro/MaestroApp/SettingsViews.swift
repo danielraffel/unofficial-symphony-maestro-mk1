@@ -384,7 +384,7 @@ struct DeviceSettingsView: View {
             #endif
             settingsForm(page)
                 .disabled(appState.hardwareWritesSuspended)
-                .allowsHitTesting(!page.session.busy)   // no grey flash on every edit
+                .allowsHitTesting(!page.session.busy || page.session.readingBack)   // no grey flash on every edit
         } else if appState.controlOnlyPair != nil {
             ControlOnlyWaitingView(state: appState, slot: appState.selectedUnit)
         } else {
@@ -399,7 +399,7 @@ struct DeviceSettingsView: View {
 
     @ViewBuilder private func controlPicker(_ page: ControlOnlyPage, _ key: ControlOnlyKey, _ title: String) -> some View {
         if let row = page.settings[key] {
-            settingsPicker(title, selection: Binding(get: { row.value }, set: { page.edit(row, to: $0) }),
+            settingsPicker(title, selection: Binding(get: { page.shownValue(row) }, set: { page.edit(row, to: $0) }),
                            choices: row.choices)
         }
     }

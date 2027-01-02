@@ -38,6 +38,7 @@ final class ControlOnlySession {
         refreshTask = nil
         knobOwners.removeAll()
         levelGesture = nil
+        waitingEdits.removeAll()
         busy = false
         rows = []
         cards = (nil, nil)
@@ -56,18 +57,26 @@ final class ControlOnlySession {
         didSet {
             if !busy {
                 readingBack = false
+                chosen = nil
                 wakeKnobs()
             }
         }
     }
-    /// The writes of an edit are done and only its settings re-read is left.
-    /// Ends with `busy`.
-    @ObservationIgnored var readingBack = false
+    /// Nothing is being written: what is left of an edit, or the 10-second
+    /// front panel check, only reads. Ends with `busy`. An edit made now waits
+    /// for the reads instead of being lost (`editControlOnly`).
+    var readingBack = false
+    /// A choice the unit has accepted, for its menu to show while the settings
+    /// that depend on it are re-read. Ends with `busy`. Never used as the
+    /// setting's value: the level decides which controls a strip has.
+    var chosen: (key: ControlOnlyKey, value: UInt8)?
+    /// The latest edit waiting for `readingBack` to end, per setting.
+    @ObservationIgnored var waitingEdits: [ControlOnlyKey: UUID] = [:]
     /// Meters keep moving while a knob or fader is held and while settings are
     /// re-read after an edit: the helper takes one request at a time. They pause
     /// for an edit's own writes, because a headphone source change depends on two
     /// reads with nothing in between (`ControlOnlyEdit.setHeadphone`), and for
-    /// the reads at connect, on a retry and in the 10-second front panel check.
+    /// the reads at connect and on a retry.
     var metersMayRead: Bool { !busy || readingBack }
     var levelGesture: ControlOnlyLevelGesture? {
         didSet { if levelGesture == nil { wakeKnobs() } }

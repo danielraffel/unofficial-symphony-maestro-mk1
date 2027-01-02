@@ -28,6 +28,18 @@ enum ControlOnlyKey: Hashable {
     case coax(NavigationArea, Int), optical(Int), headphone(Int), bank(Int)
     case mainFormat, peakHold, overHold, loopSync
 
+    /// No other setting's value, choices or presence depends on this one.
+    /// A level, an output's digital reference (its trim range), a gain group,
+    /// an insert, a format, a source or a meter bank does not stand alone.
+    var standsAlone: Bool {
+        switch self {
+        case .monitor, .speakerSwitch, .peakHold, .overHold, .loopSync: true
+        case .channel(_, _, .trim), .channel(.input, _, .digital), .channel(_, _, .softLimit), .channel(_, _, .gain),
+             .channel(_, _, .phase), .channel(_, _, .hpf), .channel(_, _, .phantom), .channel(_, _, .insertReturn): true
+        default: false
+        }
+    }
+
     var label: String {
         switch self {
         case let .channel(area, index, field): "\(area.rawValue) \(index + 1) \(field.rawValue)"
@@ -96,6 +108,18 @@ struct ControlOnlyPage {
         } else {
             layout = nil
         }
+    }
+
+    /// What a setting's menu shows: the choice just made while the settings
+    /// that depend on it are re-read, otherwise the value.
+    func shownValue(_ row: ControlOnlySetting) -> UInt8 {
+        session.chosen.flatMap { $0.key == row.key ? $0.value : nil } ?? row.value
+    }
+    func shown(_ row: ControlOnlySetting) -> String { row.label(shownValue(row)) }
+
+    /// The same for a menu that has its own names, only while it differs.
+    func chosen(_ key: ControlOnlyKey) -> UInt32? {
+        session.chosen.flatMap { $0.key == key ? UInt32($0.value) : nil }
     }
 
     @discardableResult
@@ -185,6 +209,8 @@ struct ControlOnlyStrip: Identifiable {
         guard area == .input, let row = self[.level], row.choices.count == 1 else { return nil }
         return row.displayed
     }
+
+    func chosen(_ field: ControlOnlyChannelField) -> UInt32? { page.chosen(.channel(area, id, field)) }
 
     var showsSignalMeter: Bool { page.unit.supportsMeters && !page.session.metersUnavailable }
 
@@ -409,10 +435,10 @@ struct ControlOnlyColumns: View {
                 Text("SPDIF Coax\n\(pair) \(area == .input ? "Replaces" : "Mirrors")")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
-                PillMenu(text: row.displayed, fontSize: 9, pillHeight: 20, toolTip: row.id,
+                PillMenu(text: page.shown(row), fontSize: 9, pillHeight: 20, toolTip: row.id,
                          options: row.choices.map { value, name in (name, { page.edit(row, to: value) }) })
                     .accessibilityLabel(row.id)
-                    .accessibilityValue(row.displayed)
+                    .accessibilityValue(page.shown(row))
             }
         }
     }
@@ -420,13 +446,13 @@ struct ControlOnlyColumns: View {
     private func menu(_ row: ControlOnlySetting) -> some View {
         VStack(spacing: 3) {
             Text(row.key == .mainFormat ? "Main Output" : row.id).font(.caption.bold())
-            DisablablePillMenu(text: row.displayed, toolTip: row.id,
+            DisablablePillMenu(text: page.shown(row), toolTip: row.id,
                                options: row.choices.map { byte, name in
                 (name, !row.unavailable.contains(byte), { page.edit(row, to: byte) })
             })
             .disabled(row.choices.count < 2)
             .accessibilityLabel(row.id)
-            .accessibilityValue(row.displayed)
+            .accessibilityValue(page.shown(row))
         }
     }
 }

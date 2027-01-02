@@ -1702,7 +1702,7 @@ struct InputChannelStripView: View {
                     Text(levelLabel).font(.caption).accessibilityLabel("Analog Level, \(levelLabel)")
                 } else if let onInputTypeChange {
                     PillMenu(
-                        text: inputTypeName(channel.inputType),
+                        text: inputTypeName(controlStrip?.chosen(.level) ?? channel.inputType),
                         toolTip: "Analog Level — Sets the analog reference level (+4 dBu for pro gear, -10 dBV for consumer)",
                         options: inputTypeLabels.map { val, name in
                             // The parent runs the full transition (clamp gain/trim,
@@ -1949,7 +1949,7 @@ struct InputChannelStripView: View {
                 }
                 .frame(height: Self.captionRowHeight)
                 PillMenu(
-                    text: InputChannelLogic.groupName(channel.group),
+                    text: InputChannelLogic.groupName(controlStrip?.chosen(.group) ?? channel.group),
                     highlight: channel.group != InputChannelLogic.groupOff,
                     highlightColor: .teal,
                     toolTip: "Group — chooses a Level Trim group, for controlling the Level Trim of multiple inputs simultaneously. Any level offset that exists before inputs are grouped is preserved after a group is chosen.",
@@ -2001,7 +2001,7 @@ struct InputChannelStripView: View {
                 }
                 .frame(height: Self.captionRowHeight)
                 DisablablePillMenu(
-                    text: InputChannelLogic.insertName(channel.insert, labels: insertLabels),
+                    text: InputChannelLogic.insertName(controlStrip?.chosen(.insert) ?? channel.insert, labels: insertLabels),
                     highlight: channel.insert != InputChannelLogic.insertNone,
                     highlightColor: .blue,
                     toolTip: "Insert Select — inserts one of the eight rear-panel send/return pairs into the input signal path. The insert point occurs after the mic pre and high-pass filter and before the A/D conversion stage. Each insert can serve only one channel.",

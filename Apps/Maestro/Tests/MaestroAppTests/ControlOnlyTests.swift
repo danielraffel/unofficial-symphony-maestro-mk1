@@ -171,7 +171,7 @@ final class ControlFixture: XPCTransport, @unchecked Sendable {
         case (0x34, 0, 0...1): bytes = [1]
         case (0x35, 0, 0...1), (0x36, 0, 0...1): bytes = [2]
         case (0x60, _, 8..<16), (0x21, _, 8..<16), (0x22, _, 8..<16): bytes = [1]
-        case (0xc3, 0, 0), (0xc4, 0, 1): bytes = [gain]
+        case (0xc3, 0, 0), (0xc4, 0, 0...1): bytes = [gain]
         case (0xc5, 0, 0...1): bytes = [phase]
         case (0xca, 0, 0...1): bytes = [hpf]
         case (0xc6, 0, 0): bytes = [phantom]
@@ -990,6 +990,85 @@ struct ControlOnlyTests {
         #expect(fixture.events.isEmpty)
     }
 
+    /// A tester's report on 1.0.15: in Pro Tools HD mode a switch or menu took
+    /// about a second to change, because every setting was read first, and a
+    /// second click in that time was lost.
+    @Test func aSwitchIsReadBackAloneAndFollowsEveryClick() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        func page() throws -> ControlOnlyPage { try #require(ControlOnlyPage(state)) }
+        let cases: [(ControlOnlyKey, UInt8, UInt16, UInt16, UInt8)] = [
+            (.monitor(.headphone1Mute), 0x24, 0, 0, 1), (.monitor(.headphone1Dim), 0xe7, 0, 0, 0),
+            (.monitor(.headphone2SumToMono), 0xe8, 0, 1, 0), (.speakerSwitch(.dim), 0xe7, 0, 2, 1),
+            (.loopSync, 0x53, 0, 0, 0)
+        ]
+        for (key, op, value, index, new) in cases {
+            let row = try #require(page().settings[key])
+            try #require(row.value != new)
+            let read = ControlEvent.get(Transfer(op, value, index, [1]))
+            fixture.events = []
+            await (try page()).edit(row, to: new).value
+            #expect(fixture.events.last == read && fixture.events.contains(.set(Transfer(op, value, index, [new]))))
+            #expect(fixture.events.count <= 3, "\(key): \(fixture.events)")
+            let after = try #require(page().settings[key])
+            #expect(after.value == new && after.revision == row.revision && !state.controlOnlyBusy)
+            // And back, with the row the page already has.
+            await (try page()).edit(row, to: row.value).value
+            #expect(try page().settings[key]?.value == row.value)
+        }
+
+        // At the lowest level Mute is not sent; the unit's own value stays.
+        fixture.hpLevels = [64, 38]
+        let mute = try #require(page().settings[.monitor(.headphone1Mute)])
+        fixture.writes = []
+        await (try page()).edit(mute, to: 1).value
+        #expect(fixture.writes.isEmpty && ControlOnlyPage(state)?.reading(.headphone1Mute) == 0)
+        fixture.hpLevels = [31, 38]
+
+        // Nothing read back: everything is read, as before.
+        let dim = try #require(page().settings[.monitor(.headphone2Dim)])
+        fixture.events = []
+        fixture.didWriteControl = { [unowned fixture] in if $0.op == 0xe7 { fixture.failRead = 0xe7 } }
+        await (try page()).edit(dim, to: 1).value
+        #expect(fixture.events.contains(.get(Transfer(0xa1, 0, 0, [1]))))
+        fixture.didWriteControl = nil
+        fixture.failRead = nil
+    }
+
+    /// A level decides which controls a strip has, so everything is still read
+    /// after it. Its menu shows the choice meanwhile, and a click waits its turn.
+    @Test func aLevelShowsAtOnceAndAClickDuringTheReReadWaits() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        let session = state.controlOnlySession
+        let page = try #require(ControlOnlyPage(state))
+        let key = ControlOnlyKey.channel(.input, 0, .level) // Mic, then Instrument
+        let level = try #require(page.settings[key]), mute = try #require(page.settings[.monitor(.headphone1Mute)])
+        try #require(level.value == 3)
+        let edit = page.edit(level, to: 4)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !session.readingBack && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(session.busy && session.readingBack)
+        #expect(page.shownValue(level) == 4 && page.chosen(key) == 4 && page.settings[key]?.value == 3)
+        // Two clicks on one switch: the later one counts.
+        let first = page.edit(mute, to: 1), last = page.edit(mute, to: 0)
+        let dim = page.edit(try #require(page.settings[.monitor(.headphone1Dim)]), to: 0)
+        // A gain typed for Mic must not become the Instrument gain.
+        let gain = page.edit(try #require(page.settings[.channel(.input, 0, .gain)]), to: 50)
+        await edit.value
+        await gain.value
+        #expect(session.chosen == nil || session.busy)
+        await first.value
+        await last.value
+        await dim.value
+        #expect(fixture.writes.filter { $0.op == 0x24 } == [Transfer(0x24, 0, 0, [0])])
+        #expect(fixture.writes.filter { $0.op == 0xe7 } == [Transfer(0xe7, 0, 0, [0])])
+        #expect(!fixture.writes.contains { $0.bytes.contains(50) } && ControlOnlyPage(state)?.settings[key]?.value == 4)
+        #expect(!session.busy && !session.readingBack && session.chosen == nil && session.waitingEdits.isEmpty)
+    }
+
     /// A tester's report on 1.0.14: every meter on the page froze while a trim,
     /// gain or level was held, and for the settings re-read after a switch.
     @Test func metersMoveWhileAControlIsHeldAndSettingsAreReRead() async throws {
@@ -1022,9 +1101,9 @@ struct ControlOnlyTests {
         state.controlOnlyBusy = false
 
         // The re-read after the edit does not hold the meters up.
-        let row = try #require(ControlOnlyPage(state)?.settings[.loopSync])
+        let row = try #require(ControlOnlyPage(state)?.settings[.channel(.input, 2, .level)])
         let session = state.controlOnlySession
-        let edit = try #require(ControlOnlyPage(state)).edit(row, to: row.value == 0 ? 1 : 0)
+        let edit = try #require(ControlOnlyPage(state)).edit(row, to: row.value == 1 ? 2 : 1)
         before = meterReads()
         var duringReRead = 0
         let deadline = ContinuousClock.now + .seconds(5)
