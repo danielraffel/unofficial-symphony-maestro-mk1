@@ -8,6 +8,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <language>en</language>
     <sparkle:bundleIdentifier>com.danielraffel.maestro</sparkle:bundleIdentifier>
     <item>
+      <title>Maestro 1.0.15</title>
+      <pubDate>Sat, 02 Jan 2027 04:14:19 GMT</pubDate>
+      <sparkle:version>1.0.15</sparkle:version>
+      <sparkle:shortVersionString>1.0.15</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.15</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Meters that keep moving in Pro Tools HD and Standalone modes. The ThunderBridge and PCIe driver is the same as in 1.0.14 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: the meters keep moving while you adjust something.** They froze for as long as you held a trim, mic preamp gain, headphone or speaker control, and for up to about a second and a half after you changed a switch or a menu.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.15/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="yBXQrrMqEvLOfEgXKkUm13Xawgz78ZDT+Fp0qpA9G50NlNgEoqizuPxOzPoRK14pats7zYLkiIaRbSsQkQdXBw==" length="8398645" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.14</title>
       <pubDate>Sat, 02 Jan 2027 00:47:08 GMT</pubDate>
       <sparkle:version>1.0.14</sparkle:version>
@@ -3323,6 +3343,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: RuE5zFCGejs/SYfDLW+Qu2RcHZ/kO7PZsGrOlf9Ck//VyybKPiBjQ9q2clpwF4BZcrMLfSBY1KupTYcep41ODA==
-length: 351267
+edSignature: a8E811IVobgMJcQAM+32q6RGHtQWxW+/U9jb6YqGID7P91Rcv2qcuEuFTiGqLmGVo6wlkhmJ+YNQmkeICI/EBQ==
+length: 353086
 -->
