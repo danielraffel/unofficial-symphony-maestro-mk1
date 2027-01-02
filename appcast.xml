@@ -8,6 +8,34 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <language>en</language>
     <sparkle:bundleIdentifier>com.danielraffel.maestro</sparkle:bundleIdentifier>
     <item>
+      <title>Maestro 1.0.14</title>
+      <pubDate>Sat, 02 Jan 2027 00:47:08 GMT</pubDate>
+      <sparkle:version>1.0.14</sparkle:version>
+      <sparkle:shortVersionString>1.0.14</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.14</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Missing trims in Pro Tools HD and Standalone modes are back. The ThunderBridge and PCIe driver is the same as in 1.0.13 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: every output shows its trim again.** With **Show Trims** on, an output with its digital reference at -20 dBFS and its trim at 0.0 dB had no trim fader.
+- **Pro Tools HD and Standalone modes: a trim outside the normal range is now shown too.** Earlier versions could leave an input or output with a 12.7 dB trim when its level was changed. Maestro hid such a trim, and **Reset Trims** skipped it. If you see one, press **Reset Trims** to set all the trims on that page to 0 dB. That channel's level will change, so turn your monitors down first.
+- **Pro Tools HD and Standalone modes: Show Trims stays on** when you go to another page or quit Maestro, separately for Input and Output. It turned itself off when you left the page.
+- **Output page: the trim scale of an output at -20 dBFS reads 0, -1, -2.** It read "0, -0, -1, -2, -2".
+- **Channel strips keep the same height with Show Trims on** in these modes, also when a channel has no trim.
+- **The Speaker, Headphone and Digital controls have the same outlined panel in these modes** as on the normal Input and Output pages.
+- **With two Symphonys in these modes,** each unit's strips have rounded corners beside its name, and the panels and dividing lines are as tall as the strips next to them.
+- **Device Settings: the note about Pro Tools controlling the clock is now a line of small text** under the Clock section instead of a blue box at the top.
+- **Mixer: the Master name looks like the other channel names.**
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.14/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="udklr0ePohXBno863dyEbvR9QT8Tk9t51+jN7B797Kn3kPnO425l7Z+CQFCzAz57aUkQ/upaNs324QtK1KaDCg==" length="8399327" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.13</title>
       <pubDate>Fri, 01 Jan 2027 09:43:43 GMT</pubDate>
       <sparkle:version>1.0.13</sparkle:version>
@@ -3295,6 +3323,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: CxA6QWXbZywGYjyUIMC089IUsjruZnTIiegV5C5WHnd9uFhjq4JFDKg8W19xWlP+XaxgQQ5ie/Qc2nz4j9/vCg==
-length: 348198
+edSignature: RuE5zFCGejs/SYfDLW+Qu2RcHZ/kO7PZsGrOlf9Ck//VyybKPiBjQ9q2clpwF4BZcrMLfSBY1KupTYcep41ODA==
+length: 351267
 -->
