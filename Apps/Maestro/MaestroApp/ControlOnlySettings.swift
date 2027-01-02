@@ -751,6 +751,7 @@ extension AppState {
             noteUSBEvent(prefix + "\(row.id) edit \(acknowledged ? "acknowledged" : "unconfirmed")")
         }
         guard current() else { return }
+        session.readingBack = true
         await refreshControlOnlySettings(unit, session: session, recallAtConnect: false)
         if current(), case let .bank(bank) = row.key {
             let readback = session.latestBanks?[bank - 1]
@@ -793,7 +794,9 @@ extension AppState {
             }
             catch { break }
         }
-        if current() { await refreshControlOnlySettings(unit, session: session, recallAtConnect: false) }
+        guard current() else { return }
+        session.readingBack = true
+        await refreshControlOnlySettings(unit, session: session, recallAtConnect: false)
     }
 
     private static func bankLabel(_ raw: UInt8) -> String {

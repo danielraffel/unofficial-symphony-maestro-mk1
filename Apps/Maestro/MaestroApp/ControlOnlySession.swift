@@ -53,8 +53,22 @@ final class ControlOnlySession {
     var report: XPCHelperVersionReply?
     var clock: ControlOnlyClock?
     var busy = false {
-        didSet { if !busy { wakeKnobs() } }
+        didSet {
+            if !busy {
+                readingBack = false
+                wakeKnobs()
+            }
+        }
     }
+    /// The writes of an edit are done and only its settings re-read is left.
+    /// Ends with `busy`.
+    @ObservationIgnored var readingBack = false
+    /// Meters keep moving while a knob or fader is held and while settings are
+    /// re-read after an edit: the helper takes one request at a time. They pause
+    /// for an edit's own writes, because a headphone source change depends on two
+    /// reads with nothing in between (`ControlOnlyEdit.setHeadphone`), and for
+    /// the reads at connect, on a retry and in the 10-second front panel check.
+    var metersMayRead: Bool { !busy || readingBack }
     var levelGesture: ControlOnlyLevelGesture? {
         didSet { if levelGesture == nil { wakeKnobs() } }
     }

@@ -990,6 +990,56 @@ struct ControlOnlyTests {
         #expect(fixture.events.isEmpty)
     }
 
+    /// A tester's report on 1.0.14: every meter on the page froze while a trim,
+    /// gain or level was held, and for the settings re-read after a switch.
+    @Test func metersMoveWhileAControlIsHeldAndSettingsAreReRead() async throws {
+        let fixture = ControlFixture()
+        fixture.supportsMeters = true
+        fixture.supportsMonitor = true
+        let state = await launch(fixture)
+        let poll = try #require(state.controlOnlyMeterPoll)
+        let unit = try #require(state.controlOnly)
+        let page = try #require(ControlOnlyPage(state))
+        state.usbMeterWindowVisible = { true }
+        state.selectedArea = .input
+        fixture.clock = 4
+        await poll.tick(state, unit: unit, area: .input) // the first frame is discarded
+        func meterReads() -> Int { fixture.readOps.filter { $0 == 0x30 }.count }
+
+        let gesture = try #require(ControlOnlyLevelGesture(page: page, selector: .headphone2Level))
+        gesture.send(19)
+        var before = meterReads()
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(meterReads() == before + 1 && !state.inputMeterLevels.isEmpty)
+        await gesture.finish()
+        #expect(fixture.writes.contains(Transfer(0x23, 0, 1, [19])) && state.controlOnlyLevelGesture == nil)
+
+        // An edit's own writes still have the unit to themselves.
+        state.controlOnlyBusy = true
+        before = meterReads()
+        await poll.tick(state, unit: unit, area: .input)
+        #expect(meterReads() == before)
+        state.controlOnlyBusy = false
+
+        // The re-read after the edit does not hold the meters up.
+        let row = try #require(ControlOnlyPage(state)?.settings[.loopSync])
+        let session = state.controlOnlySession
+        let edit = try #require(ControlOnlyPage(state)).edit(row, to: row.value == 0 ? 1 : 0)
+        before = meterReads()
+        var duringReRead = 0
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if session.busy && session.readingBack {
+                await poll.tick(state, unit: unit, area: .input)
+                duringReRead += 1
+            } else if duringReRead > 0 { break }
+            await Task.yield()
+        }
+        await edit.value
+        #expect(duringReRead > 0 && meterReads() >= before + duringReRead)
+        #expect(!session.busy && !session.readingBack && session.metersMayRead)
+    }
+
     @Test func meterPollSerializesAndDropsReplyForDepartedPage() async throws {
         let fixture = ControlFixture()
         fixture.supportsMeters = true

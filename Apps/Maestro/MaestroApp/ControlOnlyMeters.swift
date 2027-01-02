@@ -150,7 +150,7 @@ final class ControlOnlyMeterPoll {
         session.beginPolling(page: area, now: state.controlOnlyNow())
         if let line = statistics.tick("Control-only", now: state.controlOnlyNow()) { state.noteMeterEvent(prefix + line) }
         guard !read.pending else { statistics.skipped += 1; return }
-        guard !session.busy, session.levelGesture == nil, state.controlOnlyNow() >= nextRead,
+        guard session.metersMayRead, state.controlOnlyNow() >= nextRead,
               let first = session.cards.0, let second = session.cards.1 else { return }
         let input = area == .input
         let wanted: SymphonyIOMeterGroup = input ? .input : .output

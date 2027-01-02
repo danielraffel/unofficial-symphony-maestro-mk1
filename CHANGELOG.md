@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.15 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Meters that keep moving in Pro Tools HD and Standalone modes. The ThunderBridge and PCIe driver is the same as in 1.0.14 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: the meters keep moving while you adjust something.** They froze for as long as you held a trim, mic preamp gain, headphone or speaker control, and for up to about a second and a half after you changed a switch or a menu.
+
 ## 1.0.14 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
