@@ -8,6 +8,29 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <language>en</language>
     <sparkle:bundleIdentifier>com.danielraffel.maestro</sparkle:bundleIdentifier>
     <item>
+      <title>Maestro 1.0.16</title>
+      <pubDate>Sat, 02 Jan 2027 08:30:50 GMT</pubDate>
+      <sparkle:version>1.0.16</sparkle:version>
+      <sparkle:shortVersionString>1.0.16</sparkle:shortVersionString>
+      <sparkle:channel>beta</sparkle:channel>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <sparkle:fullReleaseNotesLink>https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/tag/v1.0.16</sparkle:fullReleaseNotesLink>
+      <description sparkle:format="markdown"><![CDATA[
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Faster buttons and menus in Pro Tools HD and Standalone modes, and a tidier Input page. The ThunderBridge and PCIe driver is the same as in 1.0.15 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Pro Tools HD and Standalone modes: buttons and menus respond right away.** Mute, Dim, Sum to Mono, Soft Limit, the analog level and the other buttons and menus took about a second to show a change, because Maestro first read every setting back from the Symphony.
+- **Pro Tools HD and Standalone modes: a click made right after another one is no longer lost.** Maestro ignored it while it was still reading.
+- **Input page: shorter strips with an 8MicPre until you use a mic preamp.** The space for Group, Insert and the Ø, 48V and 80Hz buttons now appears when an input is set to Mic or Instrument, and goes away when none is. It used to be there all the time. This is the same in every mode.
+- **Input and Output pages: everything changes height together.** When you show or hide the trims, or set an input to Mic or Instrument, the strips, the lines between them, and the Speaker, Digital and ADAT columns now grow and shrink as one. Before, the strips moved first and the rest jumped after them.
+      ]]></description>
+      <enclosure url="https://github.com/danielraffel/unofficial-symphony-maestro-mk1/releases/download/v1.0.16/UnofficialSymphonyMaestro.pkg" sparkle:edSignature="4hrpenWYzzoVIRJqmziz+cOygp+qHT6GSSzR3xUEOnu8P7E/d46W2nqGju+uc8HrIqF84TY25Ll21nr824rDAA==" length="8413129" type="application/octet-stream" sparkle:installationType="package"></enclosure>
+    </item>
+    <item>
       <title>Maestro 1.0.15</title>
       <pubDate>Sat, 02 Jan 2027 04:14:19 GMT</pubDate>
       <sparkle:version>1.0.15</sparkle:version>
@@ -3343,6 +3366,6 @@ If you appreciate this work, please consider donating to the [San Francisco Mari
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: a8E811IVobgMJcQAM+32q6RGHtQWxW+/U9jb6YqGID7P91Rcv2qcuEuFTiGqLmGVo6wlkhmJ+YNQmkeICI/EBQ==
-length: 353086
+edSignature: 4lzH0F0VyEKAsRwSH9gU1L/ixp9cvgGt07P8x/96S5vWWBdqWwCiqa/DfHKdbSF9FODjVyXkTR34zo8N+YCNCQ==
+length: 355675
 -->
