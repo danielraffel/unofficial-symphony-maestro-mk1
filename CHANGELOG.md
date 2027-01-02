@@ -10,9 +10,11 @@ Missing trims in Pro Tools HD and Standalone modes are back. The ThunderBridge a
 
 - **Pro Tools HD and Standalone modes: every output shows its trim again.** With **Show Trims** on, an output with its digital reference at -20 dBFS and its trim at 0.0 dB had no trim fader.
 - **Pro Tools HD and Standalone modes: a trim outside the normal range is now shown too.** Earlier versions could leave an input or output with a 12.7 dB trim when its level was changed. Maestro hid such a trim, and **Reset Trims** skipped it. If you see one, press **Reset Trims** to set all the trims on that page to 0 dB. That channel's level will change, so turn your monitors down first.
+- **Pro Tools HD and Standalone modes: Show Trims stays on** when you go to another page or quit Maestro, separately for Input and Output. It turned itself off when you left the page.
 - **Output page: the trim scale of an output at -20 dBFS reads 0, -1, -2.** It read "0, -0, -1, -2, -2".
 - **Channel strips keep the same height with Show Trims on** in these modes, also when a channel has no trim.
 - **The Speaker, Headphone and Digital controls have the same outlined panel in these modes** as on the normal Input and Output pages.
+- **With two Symphonys in these modes,** each unit's strips have rounded corners beside its name, and the panels and dividing lines are as tall as the strips next to them.
 - **Device Settings: the note about Pro Tools controlling the clock is now a line of small text** under the Clock section instead of a blue box at the top.
 - **Mixer: the Master name looks like the other channel names.**
 

@@ -1448,6 +1448,13 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
                 let strips = frames.filter { !$0.key.hasPrefix("panel") }
                 #expect(strips.keys.filter { $0.hasPrefix("0.") }.count == (folds == 0 ? 8 : 0))
                 #expect(strips.keys.filter { $0.hasPrefix("1.") }.count == (folds < 2 ? 24 : 0))
+                // One row: the unit without the 8MicPre is as tall as the one with
+                // it, and so is its name panel. Stacked, each panel fits its own.
+                let heights = { (key: String) in Set(frames.filter { $0.key.hasPrefix(key) }.map { $0.value.height.rounded() }) }
+                if folds == 0, !stacked { #expect(Set(frames.values.map { $0.height.rounded() }).count == 1, "\(frames)") }
+                if folds == 0, stacked {
+                    #expect(heights("0.") == heights("panel Symphony 1") && heights("1.") == heights("panel Symphony 2"))
+                }
                 for (slot, mode) in [first, second].enumerated() {
                     let title = "panel Symphony \(slot + 1) " + (mode == "hd" ? "Pro Tools HD" : "Standalone")
                     #expect(frames[title] != nil)

@@ -831,6 +831,17 @@ final class AppState: @unchecked Sendable {
         guard !isControlOnlyUnit else { return }
         setUnitBoolPreference(value, input ? "inputShowTrims" : "outputShowTrims", unit: unit)
     }
+    /// Pro Tools HD and Standalone modes: one setting for each page, kept like
+    /// the normal pages' (one button covers both Symphonys there).
+    private static func controlOnlyTrimsKey(_ area: NavigationArea) -> String { "controlOnly\(area.rawValue)ShowTrims" }
+    func controlOnlyShowsTrims(_ area: NavigationArea) -> Bool {
+        _ = unitPreferenceRevision
+        return stateDefaults.bool(forKey: Self.controlOnlyTrimsKey(area))
+    }
+    func toggleControlOnlyTrims(_ area: NavigationArea) {
+        stateDefaults.set(!controlOnlyShowsTrims(area), forKey: Self.controlOnlyTrimsKey(area))
+        unitPreferenceRevision &+= 1
+    }
     /// For the menu and for pages that show one unit: the chosen unit's.
     var showInputTrims: Bool {
         get { showTrims(input: true, unit: activeUnit) }

@@ -52,14 +52,14 @@ struct ControlOnlyWaitingView: View {
 struct ControlOnlyRackToolbar: View {
     let state: AppState
     let area: NavigationArea
-    @Binding var showTrims: Bool
     @State private var pending: ControlOnlyPage?
 
     var body: some View {
         let pages = DeviceUnit.allCases.compactMap { state.controlPage(for: $0) }.filter { page in
             page.strips(for: area).contains { $0[.trim] != nil }
         }
-        let toggle = { showTrims.toggle() }
+        let showTrims = state.controlOnlyShowsTrims(area)
+        let toggle = { state.toggleControlOnlyTrims(area) }
         HStack {
             if !pages.isEmpty {
                 #if DEBUG
@@ -115,8 +115,18 @@ struct ControlOnlyRackSection: View {
     let stacked: Bool
     let stripHeight: CGFloat
     let scrollTo: (TrimStripID) -> Void
+    /// This unit's own strips; `stripHeight` is the tallest unit's.
+    @State private var ownHeight: CGFloat = 0
 
     private var input: Bool { area == .input }
+
+    /// In one row, an open unit without an 8MicPre is as tall as the one with it.
+    private var rowHasMicPre: Bool {
+        !stacked && DeviceUnit.allCases.contains {
+            state.controlPage(for: $0)?.layout?.slot2 == .micPre8
+                && !state.converterDisplay.isFolded(AppState.foldID($0), page: ids)
+        }
+    }
 
     var body: some View {
         if let page = state.controlPage(for: slot) {
@@ -151,7 +161,11 @@ struct ControlOnlyRackSection: View {
         let mode = page?.session.notAnswering == true ? "Not answering" : state.controlOnlyUnits.indices.contains(slot.rawValue)
             ? state.controlOnlyUnits[slot.rawValue].mode.modeDescription : ""
         let startsRow = stacked || slot == .a || state.converterDisplay.isFolded(AppState.foldID(.a), page: ids)
-        let height = stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)
+        // The name panel is as tall as the strips beside it: its own, and those
+        // of the unit before it in the same row.
+        let besideOwnOnly = startsRow && fold?.isFolded != true && page?.readyForDisplay == true && ownHeight > 0
+        let height = besideOwnOnly ? ownHeight
+            : stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 ConverterUnitPanel(title: slot.symphonyTitle, model: "Symphony I/O", channels: mode,
@@ -164,7 +178,7 @@ struct ControlOnlyRackSection: View {
                     #endif
                 if let page, page.readyForDisplay {
                     if fold?.isFolded != true {
-                        ControlOnlyEditor(page: page, area: area, showTrims: showTrims, scrollTo: scrollTo)
+                        ControlOnlyEditor(page: page, area: area, showTrims: showTrims, rowHasMicPre: rowHasMicPre, scrollTo: scrollTo)
                     }
                 } else {
                     ControlOnlyWaitingView(state: state, slot: slot)
@@ -173,6 +187,7 @@ struct ControlOnlyRackSection: View {
             if let page { ControlOnlyRetries(page: page, area: area) }
         }
         .fixedSize()
+        .onPreferenceChange(AnalogStripHeightKey.self) { if $0 > 0 { ownHeight = $0 } }
     }
 }
 
@@ -180,6 +195,7 @@ private struct ControlOnlyEditor: View {
     let page: ControlOnlyPage
     let area: NavigationArea
     let showTrims: Bool
+    let rowHasMicPre: Bool
     let scrollTo: (TrimStripID) -> Void
     @State private var analogStripHeight: CGFloat = 0
     @State private var editing: Int?
@@ -187,7 +203,7 @@ private struct ControlOnlyEditor: View {
 
     var body: some View {
         ControlOnlyColumns(page: page, area: area, strips: page.strips(for: area), showTrims: showTrims,
-                           analogStripHeight: analogStripHeight, editing: $editing, focus: $focus)
+                           analogStripHeight: analogStripHeight, inUnitSection: true, rowHasMicPre: rowHasMicPre, editing: $editing, focus: $focus)
             // Dividers and the control panel end with this unit's strips, not
             // with the taller ones of a unit beside it.
             .fixedSize(horizontal: false, vertical: true)

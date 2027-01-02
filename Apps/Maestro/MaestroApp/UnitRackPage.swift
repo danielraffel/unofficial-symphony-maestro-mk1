@@ -129,7 +129,6 @@ struct UnitRackPage: View {
     let input: Bool
 
     @State private var stripHeight: CGFloat = 0
-    @State private var showUSBTrims = false
     @State private var reset: RackReset?
     @State private var errors: [DeviceUnit: String] = [:]
     @State private var loads = SerialLoads()
@@ -148,7 +147,7 @@ struct UnitRackPage: View {
         let units = appState.controlOnlyPair == nil ? appState.shownSymphonyUnits : [.a, .b]
         VStack(spacing: 0) {
             if appState.controlOnlyPair != nil {
-                ControlOnlyRackToolbar(state: appState, area: area, showTrims: $showUSBTrims)
+                ControlOnlyRackToolbar(state: appState, area: area)
             } else {
                 toolbar(units)
             }
@@ -256,7 +255,7 @@ struct UnitRackPage: View {
                 if appState.controlOnlyPair != nil {
                     let ids = appState.foldableUnits(input: input).map(\.id)
                     ForEach(units, id: \.self) { slot in
-                        ControlOnlyRackSection(state: appState, slot: slot, area: area, showTrims: showUSBTrims,
+                        ControlOnlyRackSection(state: appState, slot: slot, area: area, showTrims: appState.controlOnlyShowsTrims(area),
                                                ids: ids, stacked: isStacked, stripHeight: stripHeight,
                                                scrollTo: { scrollProxy.scrollTo($0) })
                     }

@@ -1090,6 +1090,20 @@ struct ControlOnlyTests {
         #expect(try trim(.input, 2).displayed == "0.0 dB" && trim(.output, 2).displayed == "0.0 dB")
     }
 
+    /// A tester's Show Trims was off again after a visit to another page (2027-01-01).
+    @Test func showTrimsIsKeptForEachPageAndAfterARelaunch() async throws {
+        let fixture = ControlFixture()
+        let state = await launch(fixture)
+        #expect(!state.controlOnlyShowsTrims(.input) && !state.controlOnlyShowsTrims(.output))
+        state.toggleControlOnlyTrims(.input)
+        for area in [NavigationArea.output, .deviceSettings, .input] { state.selectedArea = area }
+        #expect(state.controlOnlyShowsTrims(.input) && !state.controlOnlyShowsTrims(.output))
+        let relaunched = await launch(fixture)
+        #expect(relaunched.controlOnlyShowsTrims(.input) && !relaunched.controlOnlyShowsTrims(.output))
+        relaunched.toggleControlOnlyTrims(.input)
+        #expect(!relaunched.controlOnlyShowsTrims(.input))
+    }
+
     /// Show Trims keeps every strip as tall as its neighbours, a Mic input or
     /// an output without a trim included.
     @Test(arguments: [NavigationArea.input, .output], [false, true])
@@ -1104,13 +1118,14 @@ struct ControlOnlyTests {
         // An output whose trim never came.
         state.controlOnlyRows.removeAll { $0.key == .channel(.output, 5, .trim) }
         state.selectedArea = area
+        state.toggleControlOnlyTrims(area)
         let page = try #require(ControlOnlyPage(state))
         #if DEBUG
         var frames: [String: CGRect] = [:]
         DrawnControls.frame = { frames[$0] = $1 }
         defer { DrawnControls.frame = nil }
         #endif
-        let window = try await draw(ControlOnlyRack(page: page, area: area, showTrims: true).environment(state),
+        let window = try await draw(ControlOnlyRack(page: page, area: area).environment(state),
                                     size: NSSize(width: 1700, height: 520), dark: dark, name: "hd-\(area.rawValue)")
         defer { window.close() }
         #if DEBUG

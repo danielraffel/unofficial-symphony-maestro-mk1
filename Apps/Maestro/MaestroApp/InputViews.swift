@@ -2112,7 +2112,8 @@ struct InputChannelStripView: View {
 }
 
 extension InputChannelStripView {
-    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil) -> Self {
+    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil,
+                            rowHasMicPre: Bool = false) -> Self {
         let layout = strip.page.layout
         let preamp = layout?.slot2 == .micPre8 && strip.id < min(8, layout?.slot1.analogInputChannels ?? 0)
         let options = strip[.insert].map { row in
@@ -2133,7 +2134,7 @@ extension InputChannelStripView {
                     onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
                     onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,
                     showZoneColoring: strip.page.state.showMeterZoneColoring, boardType: layout?.cardForAnalogInputStrip(strip.id) ?? .none,
-                    channelNumber: strip.id + 1, micPreBacked: preamp, rackHasMicPre: layout?.slot2 == .micPre8,
+                    channelNumber: strip.id + 1, micPreBacked: preamp, rackHasMicPre: rowHasMicPre || layout?.slot2 == .micPre8,
                     insertOptions: options,
                     onGroupChange: strip.action(.group, encode: UInt8.init),
                     onInsertChange: strip.action(.insert, encode: UInt8.init),
