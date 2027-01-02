@@ -38,13 +38,18 @@ final class PresetLibrary {
             at: directory, includingPropertiesForKeys: nil)) ?? []
         names = items
             .filter { $0.pathExtension == "mst2" }
-            .map { $0.deletingPathExtension().lastPathComponent }
+            .map { Self.name(ofFile: $0.deletingPathExtension().lastPathComponent) }
             .sorted(by: { $0.localizedCompare($1) == .orderedAscending })
     }
 
     func url(for name: String) -> URL {
-        directory.appendingPathComponent("\(name).mst2")
+        directory.appendingPathComponent(Self.fileName(for: name) + ".mst2")
     }
+
+    /// A "/" in a name, as in "44.1/48", would be a folder in the path, and
+    /// saving failed. Kept as ":" in the file name, which Finder shows as "/".
+    nonisolated static func fileName(for name: String) -> String { name.replacingOccurrences(of: "/", with: ":") }
+    nonisolated static func name(ofFile file: String) -> String { file.replacingOccurrences(of: ":", with: "/") }
 
     func save(preset: MaestroPreset, named name: String) throws {
         try FileManager.default.createDirectory(

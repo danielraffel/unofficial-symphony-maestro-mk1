@@ -388,6 +388,7 @@ extension AppState {
 
     private var recentSetupRestoreIsReady: Bool {
         if let thunderbolt = device as? ThunderboltDeviceConnection {
+            if let ready = converterRestoreIsReady(thunderbolt) { return ready }
             if portSelection.selection == .ports1And2 {
                 return unitBInputRoutingAllowed && !twoUnitReplayNeeded && !twoUnitReplayRunning
             }

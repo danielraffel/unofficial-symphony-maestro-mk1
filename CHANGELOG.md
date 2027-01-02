@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.17 (beta)
+
+If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
+
+Presets for converters, and two preset fixes for the Symphony I/O. The ThunderBridge and PCIe driver is the same as in 1.0.16 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+
+### What's changed
+
+- **Converters (AD-16X, DA-16X, DD-16X and Rosetta): the Presets menu, File › Save and Open Preset now work.** They only gave an error. A preset holds the converters' routing both ways, both mixers, the channel names and the meter hold times. It opens with the same converters in the same order. Thanks to ginger for reporting it.
+- **Converters connected behind a Symphony I/O are saved too.** A preset or setup file used to hold only the Symphony I/O. Presets you already have still open, and leave the converters as they are.
+- **Open the most recent setup file at launch now also works with converters.**
+- **ThunderBridge and PCIe: a preset brings back the Software Return level.** After you opened one, the mixers went back to the level from before.
+- **ThunderBridge and PCIe: a preset with different Software Return settings on Mixer 1 and Mixer 2 opens.** It could be saved, but not opened.
+- **Preset names can have a slash,** as in "44.1/48". Saving one failed.
+
 ## 1.0.16 (beta)
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).

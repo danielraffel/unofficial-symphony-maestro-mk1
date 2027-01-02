@@ -261,7 +261,8 @@ public final class FakeThunderboltDriver: ThunderboltDriverClient, @unchecked Se
             }
             if command == ThunderboltCardRouting.outputRouteCommand, port == 0, !flagged {
                 guard payload.count == 3, sent.payload[0] < 64,
-                      sent.payload[0] < ThunderboltCardRouting.unitBChannelBase || unitBActiveLocked || mixed else {
+                      sent.payload[0] < ThunderboltCardRouting.unitBChannelBase || unitBActiveLocked || mixed
+                          || (system?.port2Counted == true && system?.ports[0].isEmpty == false) else {
                     throw DeviceConnectionError.transportError("fake driver: card output route refused")
                 }
             }

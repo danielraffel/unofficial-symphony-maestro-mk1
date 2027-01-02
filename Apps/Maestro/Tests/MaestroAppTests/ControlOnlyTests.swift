@@ -1754,13 +1754,17 @@ struct ControlOnlyTests {
         for dropped in [unit, nil] {
             state.connectionMode = .disconnected
             state.device = dropped
+            // Checked at once: Maestro's own search for the unit runs as well,
+            // and may connect or disconnect it during the wait.
+            #expect(!state.isControlOnlyUnit)
             try await Task.sleep(for: .milliseconds(150))
-            #expect(!state.isControlOnlyUnit && state.selectedArea == .deviceSettings,
+            #expect(state.selectedArea == .deviceSettings,
                     "\(dropped == nil ? "gone" : "disconnected") \(state.isControlOnlyUnit) \(state.selectedArea) \(String(describing: state.connectedControlOnly))")
             state.device = unit
             state.connectionMode = .hardware
+            #expect(state.isControlOnlyUnit)
             try await Task.sleep(for: .milliseconds(150))
-            #expect(state.isControlOnlyUnit && state.selectedArea == .deviceSettings,
+            #expect(state.selectedArea == .deviceSettings,
                     "\(dropped == nil ? "gone" : "disconnected") \(state.isControlOnlyUnit) \(state.selectedArea) \(String(describing: state.connectedControlOnly))")
         }
         // Back in another mode, its own last page opens.

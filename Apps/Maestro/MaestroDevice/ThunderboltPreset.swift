@@ -37,6 +37,10 @@ public struct ThunderboltPreset: Codable, Sendable, Equatable {
     /// (Mac output n plays XLink n), so a file of the other order means
     /// other channels where the cards move (`routingApplies`).
     public var channelOrder: String?
+    /// The converters on port 2 behind this Symphony I/O: their routes and
+    /// mixer strips (1.0.17). Absent without converters and in older files,
+    /// which leave the converters as they are. Older versions ignore it.
+    public var converters: ConverterPreset.Chain?
 
     public static func channelOrderTag(_ order: ThunderboltChannelOrder) -> String {
         order == .analogFirst ? "analogFirst" : "cardByCard"
@@ -176,8 +180,11 @@ public struct ThunderboltPreset: Codable, Sendable, Equatable {
     public enum RecallError: LocalizedError {
         case unsupported(String)
         case failed(String)
+        /// Nothing was saved.
+        case cannotSave(String)
         public var errorDescription: String? {
             switch self {
+            case .cannotSave(let why): return "Cannot save this preset: \(why)"
             case .unsupported(let why): return "Cannot recall this preset: \(why)"
             case .failed(let why): return "Preset recall failed: \(why)"
             }
@@ -284,8 +291,6 @@ public struct ThunderboltPreset: Codable, Sendable, Equatable {
             }
         }
         if mixers.count == 2 {
-            try require(mixers[0].softwareReturn == mixers[1].softwareReturn,
-                        "independent software-return strips are not supported by this preset format.")
         }
         for mixer in mixers {
             try require(mixer.channels.count == layout.mixerChannelCount && mixer.source < (hostChannels == 64 || outputRoutes.count == 64 ? 32 : UInt32(oneUnitSoftwareReturnPairs)),
@@ -553,7 +558,10 @@ public extension ThunderboltPreset {
         }
     }
 
+    static let convertersOnlyReason = "it was saved with converters only. Connect the same converters to load it."
+
     static func loadBundle(from url: URL, layout: CardLayout) throws -> (preset: ThunderboltPreset, legacy: Bool) {
+        if ConverterPreset.isBundle(url) { throw RecallError.unsupported(convertersOnlyReason) }
         var directory: ObjCBool = false
         FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
         let preset: ThunderboltPreset

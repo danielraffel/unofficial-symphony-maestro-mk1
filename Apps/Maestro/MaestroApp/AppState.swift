@@ -375,6 +375,13 @@ final class AppState: @unchecked Sendable {
     @ObservationIgnored private var converterRoutingPendingEdits = 0
     @ObservationIgnored private var converterRoutingRestoreNonce: UInt64?
     @ObservationIgnored var converterRoutingNeedsDefaults: Set<String> = []
+    /// A converter preset is being written (about a second): routing and
+    /// mixer edits wait, so none is saved under the preset.
+    @ObservationIgnored var converterPresetLoading = false
+    /// A converter preset failed partway: what is saved goes back on the units.
+    @ObservationIgnored var converterPresetRestoreOwed = false
+    @ObservationIgnored var converterPresetRestoreAttempts = 0
+    @ObservationIgnored var converterPresetRestoreAfter = Date.distantPast
     @ObservationIgnored let converterRoutingEditGeneration = MixerEditGeneration()
     @ObservationIgnored var mixerResetsInFlight = 0
     @ObservationIgnored private var converterConfigApplyTask: Task<Void, Never>?
@@ -2023,12 +2030,46 @@ final class AppState: @unchecked Sendable {
         return send
     }
 
+    /// A whole converter preset, in the same queue as every routing command.
+    @MainActor
+    func queueConverterPreset(_ body: @escaping @Sendable () throws -> Void) async throws {
+        let previous = converterRoutingTail
+        let work = Task<Void, any Error> {
+            _ = await previous?.value
+            try await Task.detached(priority: .userInitiated) { try body() }.value
+        }
+        converterRoutingTail = Task {
+            _ = await work.result
+            return ConverterRoutingResult()
+        }
+        try await work.value
+    }
+
+    /// Whether what is saved for the converters has been put on them since
+    /// they were found, so that a setup opened at launch is not overwritten
+    /// by it. Nil without converters.
+    @MainActor
+    func converterRestoreIsReady(_ tb: ThunderboltDeviceConnection) -> Bool? {
+        guard converterSystem != nil || converterRoutingSurface else { return nil }
+        if converterRoutingSurface {
+            guard converterRoutingLayout != nil, let signature = converterRoutingSignature else { return false }
+            return converterRoutingReplayedSignature == signature && !converterRoutingReplayNeeded
+                && !converterMixerRestoreInFlight
+                && (port2ConverterMixerChannels.isEmpty || converterMixerRestoreActivation != nil)
+        }
+        guard !tb.cardMixers.needsRestore, cardMixerRestoreRun == nil else { return false }
+        guard mixedPort2ConverterRouting else { return !cardOutputTableReplayNeeded }
+        return converterRoutingRestoreActivation != nil && !converterRoutingRestoreOwed
+            && !converterRoutingRestoreInFlight && !converterMixerRestoreInFlight
+    }
+
     /// A Port 2 edit saves both desired channels before queueing their writes.
     /// Port-1 converter layouts retain their per-command rollback behaviour.
     @MainActor
     func changeConverterRouting(_ edits: ConverterRoutingEdits, commands: [ConverterRouting.Command],
                                 completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
-        guard converterRoutingLayout != nil, !hardwareWritesSuspended else { completion(false); return }
+        guard converterRoutingLayout != nil, !hardwareWritesSuspended, !converterPresetLoading else { completion(false); return }
+        markSetupEdited(.routing)
         if mixedPort2ConverterRouting {
             guard let store = converterRoutingStore else { completion(false); return }
             let connection = device
@@ -2080,7 +2121,8 @@ final class AppState: @unchecked Sendable {
         let store = converterRoutingStore
         let signature = converterRoutingSignature
         let connection = device as AnyObject?
-        guard let signature, converterRoutingLayout != nil, !hardwareWritesSuspended else { return false }
+        guard let signature, converterRoutingLayout != nil, !hardwareWritesSuspended, !converterPresetLoading else { return false }
+        markSetupEdited(.routing)
         if mixedPort2ConverterRouting {
             converterRoutingEditGeneration.invalidate()
             converterRoutingPendingEdits += 1
@@ -2150,6 +2192,7 @@ final class AppState: @unchecked Sendable {
             await serviceConverterRoutingRestore(tb)
             return
         }
+        if converterPresetRestoreOwed, setupRecallDepth == 0 { await serviceConverterPresetRestore(tb) }
         await servicePort2ConverterMixerRestore(tb)
     }
 
@@ -8430,7 +8473,11 @@ final class AppState: @unchecked Sendable {
         // Core Audio can keep the ThunderBridge device around while the Symphony is off.
         let captureDevice = connectionMode == .disconnected ? nil : device
         if let connection = captureDevice as? ThunderboltDeviceConnection {
-            try await saveThunderboltPresetBundle(to: url, connection: connection)
+            if converterRoutingSurface {
+                try saveConverterPresetBundle(to: url, connection: connection)
+            } else {
+                try await saveThunderboltPresetBundle(to: url, connection: connection)
+            }
             if associateWithDocument {
                 currentSetupURL = url
                 setupDocumentEdited = setupEditRevision != editRevision
@@ -8520,8 +8567,12 @@ final class AppState: @unchecked Sendable {
         }
         var notice: String?
         if let connection = device as? ThunderboltDeviceConnection {
-            try await loadThunderboltPresetBundle(from: url, connection: connection,
-                                                  recallsMonitorLevels: recallsMonitorLevels)
+            if converterRoutingSurface {
+                try await loadConverterPresetBundle(from: url, connection: connection)
+            } else {
+                try await loadThunderboltPresetBundle(from: url, connection: connection,
+                                                      recallsMonitorLevels: recallsMonitorLevels)
+            }
             if associateWithDocument {
                 currentSetupURL = url
                 setupDocumentEdited = false
@@ -8532,6 +8583,7 @@ final class AppState: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: url.appendingPathComponent(ThunderboltPreset.fileName).path) {
             throw ThunderboltPreset.RecallError.unsupported("this hardware preset requires a ThunderBridge connection.")
         }
+        if ConverterPreset.isBundle(url) { throw ThunderboltPreset.RecallError.unsupported(ThunderboltPreset.convertersOnlyReason) }
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
 

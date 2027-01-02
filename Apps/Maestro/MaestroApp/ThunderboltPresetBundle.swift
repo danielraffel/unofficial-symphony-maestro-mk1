@@ -9,18 +9,29 @@ extension AppState {
         func add(_ value: String) { lock.lock(); values.append(value); lock.unlock() }
         var all: [String] { lock.lock(); defer { lock.unlock() }; return values }
     }
-    /// Refuse unknown boards and converters before touching hardware or preferences.
+    /// Refuse unknown boards before touching hardware or preferences.
+    /// Converters on port 1 have their own presets (`ConverterPreset`).
     @MainActor
     private func requireSymphonyPreset() throws {
-        guard connectedUnit == nil, converterSystem == nil, cardLayout.isKnown,
+        guard !converterRoutingSurface, cardLayout.isKnown,
               RoutingResetGuard.refusalReason(board1: primaryBoardReading, board2: secondaryBoardReading) == nil else {
-            throw ThunderboltPreset.RecallError.unsupported("this recall requires Symphony I/O with known cards.")
+            throw ThunderboltPreset.RecallError.unsupported("the cards in the Symphony I/O have not been identified yet.")
         }
     }
 
     @MainActor
     func saveThunderboltPresetBundle(to url: URL, connection: ThunderboltDeviceConnection) async throws {
+        do {
+            try await captureThunderboltPresetBundle(to: url, connection: connection)
+        } catch ThunderboltPreset.RecallError.unsupported(let why) {
+            throw ThunderboltPreset.RecallError.cannotSave(why)
+        }
+    }
+
+    @MainActor
+    private func captureThunderboltPresetBundle(to url: URL, connection: ThunderboltDeviceConnection) async throws {
         try requireSymphonyPreset()
+        let port2Signature = converterSystem?.routingSignature
         let layout = cardLayout
         if unitBOnCard && !unitBInputRoutingAllowed {
             throw ThunderboltPreset.RecallError.unsupported("unit B is not configured at 64 channels.")
@@ -61,6 +72,7 @@ extension AppState {
         seed.outputRoutes = (0..<32).map { channel in
             playedBy[UInt8(channel)].flatMap { saved[$0] } ?? UInt8(channel)
         }
+        seed.converters = port2ConverterPresetChain()
         let b = unitBOnCard ? unitBDevice as? ThunderboltUnitBConnection : nil
         let bLayout = unitBLayout
         var bSeed: ThunderboltPreset?
@@ -102,7 +114,8 @@ extension AppState {
                         return captured
                     }
                 }
-                return try connection.capturePreset(capturedSeed, layout: layout, onSkipped: warnings.add)
+                return try connection.capturePreset(capturedSeed, layout: layout, port2Signature: port2Signature,
+                                                    onSkipped: warnings.add)
             }
         }.value
         try preset.writeBundle(to: url)
@@ -131,7 +144,12 @@ extension AppState {
                                                recallsMonitorLevels: Bool) async throws {
         guard !hardwareWritesSuspended else { throw DeviceConnectionError.notConnected }
         try requireSymphonyPreset()
-        let (preset, legacy) = try ThunderboltPreset.loadBundle(from: url, layout: cardLayout)
+        var (preset, legacy) = try ThunderboltPreset.loadBundle(from: url, layout: cardLayout)
+        // With converters on port 2 the driver takes no card input routes for
+        // the Symphony's channels, and the app offers none.
+        let port2Signature = converterSystem?.routingSignature
+        if port2Signature != nil { preset.cardInputRoutes = nil }
+        let converterSkip = preset.converters.flatMap(port2ConverterPresetSkipReason)
         let priorInputRoutes = thunderboltCaptureRoutes(unit: .a)
         beginRecall()
         defer { finishRecall() }
@@ -160,11 +178,12 @@ extension AppState {
         let restoresRouting = legacy || preset.routingApplies(current: orderA.order, currentB: orderB?.order)
         if !restoresRouting { recallWarnings.add(ThunderboltPreset.routingSkippedNote(current: orderA.order)) }
         recallWritesStarted = true
-        try await Task.detached {
+        try await Task.detached { [preset, legacy] in
             try connection.withPresetLock {
                 let aWrites = try connection.presetWrites(preset, layout: layout, legacy: legacy, channels: cardChannels,
                                                           recallsMonitorLevels: recallsMonitorLevels,
                                                           restoresRouting: restoresRouting, channelOrder: orderA,
+                                                          port2Signature: port2Signature,
                                                           onSkipped: recallWarnings.add)
                 if recallB, let b, let bLayout, let saved = preset.unitB {
                     try b.withPresetLock {
@@ -186,7 +205,8 @@ extension AppState {
                                                 unitBGeneration: admissionFence.1)
                     }
                 } else {
-                    try connection.applyPresetWrites(aWrites, layout: layout, recoveryCount: admissionFence.0)
+                    try connection.applyPresetWrites(aWrites, layout: layout, recoveryCount: admissionFence.0,
+                                                     port2Signature: port2Signature)
                 }
             }
         }.value
@@ -227,6 +247,7 @@ extension AppState {
                 saved.inputRoutes.enumerated().map { (destination: UInt8(192 + $0.offset), source: $0.element) },
                 columns: bLayout.inputRoutingColumns)) }
         }
+        if let converterSkip { recallWarnings.add(converterSkip) }
         let warningText = recallWarnings.all
         statusMessage = (skip.map { "Unit A loaded. " + $0 } ?? "Settings loaded.")
             + (warningText.isEmpty ? "" : " " + warningText.joined(separator: " "))
@@ -256,6 +277,7 @@ extension AppState {
                 symphonyCardInputStore?.save(symphonyCardInputEdits)
             }
         }
+        if let chain = preset.converters, converterSkip == nil { commitPort2ConverterPreset(chain, connection: connection) }
         if !legacy, restoresRouting, cardChannels == 64, let bLayout {
             let sources = try ThunderboltPreset.cardTable(preset.outputRoutes.map(Int.init), channels: 64)
             unitBOutputRoutingCache?.save(outputGrid(sources: Array(sources.dropFirst(32)).map(UInt8.init), layout: bLayout, channels: 64,

@@ -64,7 +64,7 @@ struct MixerEditorState {
     /// heard there (`AppState.usbHelperOutdated`, said in the status bar).
     func canEdit(_ appState: AppState) -> Bool {
         scopes.allSatisfy(\.isWritable) && scopes == appState.mixerViewScopes
-            && !appState.hardwareWritesSuspended
+            && !appState.hardwareWritesSuspended && !appState.converterPresetLoading
             && !appState.usbMixerEditsBlockedByOldHelper
     }
 

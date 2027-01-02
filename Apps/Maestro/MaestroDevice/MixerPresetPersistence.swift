@@ -13,6 +13,12 @@ extension ChannelStateStore {
             }
             preferences.set(mixer.master, forKey: "mixerMasterLevel_\(index)")
             MixerStateSnapshot.saveSoftwareReturn(mixer.softwareReturn, mixer: index, preferences: preferences)
+            // The levels the Mixer page and every restore read first. Without
+            // them the level from before the load came back (before 1.0.17).
+            for side in ["Left", "Right"] {
+                preferences.set(mixer.master, forKey: "mixerMaster\(side)Level_\(index)")
+                preferences.set(mixer.softwareReturn.level, forKey: "mixerSWReturn\(side)Level_\(index)")
+            }
         }
     }
 }

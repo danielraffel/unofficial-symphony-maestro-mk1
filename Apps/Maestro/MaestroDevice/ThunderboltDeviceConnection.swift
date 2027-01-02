@@ -423,11 +423,11 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
 
     /// Capture the readable state under the same lock used by recall and UI
     /// writes. Write-only fields in `seed` come from the app's existing stores.
-    public func capturePreset(_ seed: ThunderboltPreset, layout: CardLayout,
+    public func capturePreset(_ seed: ThunderboltPreset, layout: CardLayout, port2Signature: String? = nil,
                               onSkipped: @Sendable @escaping (String) -> Void = { _ in }) throws -> ThunderboltPreset {
         presetLock.lock()
         defer { presetLock.unlock() }
-        try checkPresetLayout(layout)
+        try checkPresetLayout(layout, port2Signature: port2Signature)
         var preset = seed
         for (channel, source) in presetOutputRoutes where Int(channel) < preset.outputRoutes.count {
             preset.outputRoutes[Int(channel)] = source
@@ -454,8 +454,15 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         return data
     }
 
-    private func checkPresetLayout(_ layout: CardLayout, recoveryCount: UInt32? = nil) throws {
-        guard isConnected, let converters = dextClient.readConverterState(), converters.flags & 3 == 0,
+    /// `port2Signature`: the converters on port 2 behind this Symphony I/O,
+    /// which must still be those. Without it no converter may be connected.
+    private func checkPresetLayout(_ layout: CardLayout, recoveryCount: UInt32? = nil,
+                                   port2Signature: String? = nil) throws {
+        func sameConverters(_ state: ConverterState) -> Bool {
+            guard let port2Signature else { return state.flags & 3 == 0 }
+            return !state.port1Converters && ConverterSystem(state: state)?.routingSignature == port2Signature
+        }
+        guard isConnected, let converters = dextClient.readConverterState(), sameConverters(converters),
               [32, 64].contains(presetChannelCount()),
               layout.isKnown, layout.converter == nil, layout.converterLayout == nil,
               recoveryCount.map({ linkState()?.recoveryCount == $0 }) ?? true,
@@ -497,8 +504,9 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     public func presetWrites(_ preset: ThunderboltPreset, layout: CardLayout, legacy: Bool = false,
                              channels: Int? = nil, recallsMonitorLevels: Bool = true,
                              restoresRouting: Bool = true, channelOrder: ThunderboltUnitChannelOrder? = nil,
+                             port2Signature: String? = nil,
                              onSkipped: ((String) -> Void)? = nil) throws -> [ThunderboltPreset.Write] {
-        try checkPresetLayout(layout)
+        try checkPresetLayout(layout, port2Signature: port2Signature)
         let servingBuild = servingDriverBuild()
         let cardInputSupported = if case .build(let build) = servingBuild { build >= 132 } else { false }
         let currentRoutes = (0..<32).compactMap { index -> ThunderboltInputMeterMap.Route? in
@@ -550,10 +558,10 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
     /// A recall that fails partway leaves no output on a mixer it touched
     /// (`quarantineCardMixers`) and the restore owed.
     public func applyPresetWrites(_ writes: [ThunderboltPreset.Write], layout: CardLayout,
-                                  recoveryCount: UInt32?) throws {
+                                  recoveryCount: UInt32?, port2Signature: String? = nil) throws {
         presetLock.lock()
         defer { presetLock.unlock() }
-        try checkPresetLayout(layout, recoveryCount: recoveryCount)
+        try checkPresetLayout(layout, recoveryCount: recoveryCount, port2Signature: port2Signature)
         var touched: Set<Int> = []
         var routed = false
         for write in writes {
@@ -566,7 +574,7 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
         }
         do {
             try ThunderboltPreset.recall(CardOutputTableOrder.ordered(writes), send: { write in
-                try self.checkPresetLayout(layout, recoveryCount: recoveryCount)
+                try self.checkPresetLayout(layout, recoveryCount: recoveryCount, port2Signature: port2Signature)
                 switch write {
                 case .property(let address, let value):
                     // In Line mode the HAL volume belongs to HP1. A preset's speaker
@@ -585,7 +593,7 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             }, unlock: {
                 // Preserve the original unlock/read-back even when the recovery
                 // fence changed; topology and connection are still required.
-                try self.checkPresetLayout(layout)
+                try self.checkPresetLayout(layout, port2Signature: port2Signature)
                 try self.dextClient.sendVendorCommand(command: 0xDD, value: 0, payload: Data([0]))
                 let reply = try self.dextClient.readVendorCommand(command: 0xDD, value: 0, responseLength: 1)
                 return reply == Data([0])
@@ -1400,6 +1408,33 @@ public final class ThunderboltDeviceConnection: DeviceConnection, @unchecked Sen
             presetCardInputRoutes = Dictionary(uniqueKeysWithValues: (0..<32).map { ($0, $0) })
         } else {
             presetCardInputRoutes = SymphonyCardInputRouting.applying([command], to: presetCardInputRoutes)
+        }
+    }
+
+    /// Write a converter preset under the lock every other write takes. The
+    /// chain and the driver state are checked before each write, so nothing
+    /// lands on other units. Converters only: the rule that waits for a card
+    /// mixer to be written is off for them, and the order of `writes` keeps
+    /// the mixers off the outputs instead.
+    public func applyConverterPreset(_ writes: [ConverterPreset.Write], signature: String,
+                                     recoveryCount: UInt32?) throws {
+        try withPresetLock {
+            cardMixers.isBypassed = true
+            for (index, write) in writes.enumerated() {
+                guard isConnected, let state = converterState(), state.port1Converters,
+                      ConverterSystem(state: state)?.routingSignature == signature,
+                      linkState()?.recoveryCount == recoveryCount else {
+                    throw ThunderboltPreset.RecallError.failed("the converters changed while the preset was loading")
+                }
+                do {
+                    switch write {
+                    case .route(let command): try sendConverterRouting(command)
+                    case .mixer(let address, let value): try writeProperty(address, value: value)
+                    }
+                } catch {
+                    throw ThunderboltPreset.RecallError.failed("write \(index + 1) of \(writes.count): \(error)")
+                }
+            }
         }
     }
 
