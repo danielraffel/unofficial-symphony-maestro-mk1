@@ -1755,11 +1755,13 @@ struct ControlOnlyTests {
             state.connectionMode = .disconnected
             state.device = dropped
             try await Task.sleep(for: .milliseconds(150))
-            #expect(!state.isControlOnlyUnit && state.selectedArea == .deviceSettings)
+            #expect(!state.isControlOnlyUnit && state.selectedArea == .deviceSettings,
+                    "\(dropped == nil ? "gone" : "disconnected") \(state.isControlOnlyUnit) \(state.selectedArea) \(String(describing: state.connectedControlOnly))")
             state.device = unit
             state.connectionMode = .hardware
             try await Task.sleep(for: .milliseconds(150))
-            #expect(state.isControlOnlyUnit && state.selectedArea == .deviceSettings)
+            #expect(state.isControlOnlyUnit && state.selectedArea == .deviceSettings,
+                    "\(dropped == nil ? "gone" : "disconnected") \(state.isControlOnlyUnit) \(state.selectedArea) \(String(describing: state.connectedControlOnly))")
         }
         // Back in another mode, its own last page opens.
         state.connectionMode = .disconnected

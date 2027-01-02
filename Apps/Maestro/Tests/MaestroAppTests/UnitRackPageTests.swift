@@ -295,11 +295,12 @@ struct UnitRackPageTests {
     /// Draws the page many times while Show Trims changes its height, and finds
     /// where a strip and each column beside it end. By hand: it needs an idle Mac.
     @Test("The strips and the columns beside them change height together", .enabled(if:
-        ProcessInfo.processInfo.environment["MAESTRO_HEIGHT_STEPS"] != nil), arguments: [true, false])
-    func columnsFollowTheStrips(input: Bool) async throws {
+        ProcessInfo.processInfo.environment["MAESTRO_HEIGHT_STEPS"] != nil), arguments: (ProcessInfo.processInfo.environment["MAESTRO_HEIGHT_STEPS"] ?? "").split(separator: ",").map(String.init))
+    func columnsFollowTheStrips(_ change: String) async throws {
+        let input = change != "output", mic = change.hasSuffix("mic")
         let putBack = keepDefaults()
         let seconds = Animation.stripHeightSeconds
-        defer { putBack(); DrawnControls.frame = nil; Animation.stripHeightSeconds = seconds }
+        defer { putBack(); DrawnControls.frame = nil; DrawnControls.record = nil; Animation.stripHeightSeconds = seconds }
         Animation.stripHeightSeconds = 3
         let s = try state(second: nil)
         s.primaryBoardType = .optical
@@ -308,7 +309,27 @@ struct UnitRackPageTests {
         s.setShowTrims(false, input: input, unit: .a)
         var frames: [String: CGRect] = [:]
         DrawnControls.frame = { frames[$0] = $1 }
-        let window = input ? window(AudioInputControlsView(appState: s, unit: .a).environment(s), width: 1700)
+        var levels: [(String, () -> Void)] = []
+        DrawnControls.record = { help, control in
+            if help.hasPrefix("Analog Level"), case .menu(let options) = control, options.contains(where: { $0.0 == "Mic" }) {
+                levels = options
+            }
+        }
+        var hd: AppState?
+        func set(_ level: AnalogInputLevel, _ channel: Int) async throws {
+            let page = try #require(hd.flatMap { ControlOnlyPage($0) })
+            await page.edit(try #require(page.settings[.channel(.input, channel, .level)]), to: UInt8(level.rawValue)).value
+        }
+        if change == "hd mic" {
+            let simulated = AppState(arguments: ["--simulate-control-only", "hd", "--simulate-cards", "3,1"])
+            await simulated.completeLaunchDiscovery()
+            simulated.selectedArea = .input
+            hd = simulated
+            try await set(.plus4dBu, 0)
+            try await set(.plus4dBu, 1)
+        }
+        let window = hd != nil ? window(InputControlsView(appState: hd!).environment(hd!), width: 1700)
+            : input ? window(AudioInputControlsView(appState: s, unit: .a).environment(s), width: 1700)
             : window(AudioOutputControlsView(appState: s, unit: .a).environment(s), width: 1700)
         defer { window.close() }
         try await settle(window, 60)
@@ -333,18 +354,24 @@ struct UnitRackPageTests {
         for shown in [true, false] {
             taken = []
             try take(.zero)
-            s.setShowTrims(shown, input: input, unit: .a)
+            if hd != nil {
+                try await set(shown ? .mic : .plus4dBu, 2)
+            } else if mic {
+                try #require(levels.first { $0.0 == (shown ? "Mic" : "+4 dBu") }).1()
+            } else {
+                s.setShowTrims(shown, input: input, unit: .a)
+            }
             let start = ContinuousClock.now
             while ContinuousClock.now - start < .milliseconds(3600) {
                 for _ in 0..<12 { slice(); try await Task.sleep(for: .milliseconds(5)) }
                 try take(ContinuousClock.now - start)
             }
-            print("steps", input ? "input" : "output", shown ? "grow" : "shrink", frames["0.7"]!.height)
+            print("steps", change, shown ? "grow" : "shrink", frames["0.7"]!.height)
             for (index, (time, rep)) in taken.enumerated() {
                 print("steps", time, ends(rep))
                 if let folder = ProcessInfo.processInfo.environment["MAESTRO_PAIR_SHOTS"] {
                     try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder)
-                        .appendingPathComponent("step-\(input ? "input" : "output")-\(shown ? "grow" : "shrink")-\(index).png"))
+                        .appendingPathComponent("step-\(change)-\(shown ? "grow" : "shrink")-\(index).png"))
                 }
             }
         }
