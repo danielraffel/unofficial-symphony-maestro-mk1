@@ -17,6 +17,41 @@ struct AnalogStripHeightKey: PreferenceKey {
     }
 }
 
+/// How tall a column in a rack row is.
+enum RackHeight: Equatable {
+    /// As its content.
+    case natural
+    /// Where the row has no open strip to follow.
+    case fixed(CGFloat)
+    /// As the strips in its row. The layout gives every column the same height
+    /// at once, so they all move together when the strips grow or shrink; a
+    /// measured height would reach the others a step later.
+    case row
+}
+
+extension View {
+    func rackHeight(_ height: RackHeight) -> some View {
+        let fixed: CGFloat? = switch height {
+        case .natural: nil
+        case .fixed(let value): value
+        case .row: 0
+        }
+        return frame(minHeight: fixed, idealHeight: fixed, maxHeight: height == .row ? .infinity : fixed, alignment: .top)
+    }
+}
+
+extension Animation {
+    /// For anything that changes the strips' height. Apply it to the whole
+    /// rack, so strips, dividers, panels and corners move as one.
+    static var stripHeight: Animation { .easeInOut(duration: stripHeightSeconds) }
+    #if DEBUG
+    /// A test slows it down to look at the steps.
+    nonisolated(unsafe) static var stripHeightSeconds = 0.2
+    #else
+    static let stripHeightSeconds = 0.2
+    #endif
+}
+
 #if DEBUG
 /// Lets a test use the controls a page draws: menus and gestures cannot be
 /// driven in one. Not in released builds.
@@ -1651,15 +1686,23 @@ enum StripBuildOrder {
 /// building it does not lay out the rack again.
 private struct DeferredStrip<Content: View>: View {
     let step: Int?
-    let height: CGFloat?
+    /// What it will need, so the row does not grow as the strips are built.
+    let height: CGFloat
     @ViewBuilder let content: () -> Content
     @State private var built = false
 
     var body: some View {
         if let step {
-            Color.clear
-                .frame(width: StripBuildOrder.stripWidth, height: height)
-                .overlay(alignment: .top) { if built { content() } }
+            // Once built it counts toward the row's height like any other strip.
+            ZStack(alignment: .top) {
+                if built {
+                    content()
+                } else {
+                    Color.clear
+                        .frame(width: StripBuildOrder.stripWidth)
+                        .frame(minHeight: 0, idealHeight: height, maxHeight: .infinity)
+                }
+            }
                 .task {
                     guard !built else { return }
                     try? await Task.sleep(for: .milliseconds(60 + StripBuildOrder.interval * step))
@@ -1691,8 +1734,8 @@ struct AnalogChannelStrips<Item: Identifiable, Before: View, Strip: View>: View 
     var openingOffset: CGFloat = 0
     /// Up to this many strips are built at once: fewer beside another unit's.
     var deferAbove = StripBuildOrder.deferAbove
-    /// The measured height of the strips built first.
-    var stripHeight: CGFloat?
+    /// What a strip needs, for those not built yet; 0 leaves it to the others.
+    var stripHeight: CGFloat = 0
     @ViewBuilder var before: (Item) -> Before
     @ViewBuilder var strip: (Item) -> Strip
     @State private var order = StripBuildOrder.Memory<Item.ID>()

@@ -199,26 +199,157 @@ struct UnitRackPageTests {
         #expect(heights[0] - heights[1] == ConverterUnitPanel.symphonyStripHeight(input: input) - ConverterUnitPanel.foldedRowHeight)
     }
 
-    /// A preamp card's extra rows once made its unit end lower than the other.
-    @Test("In one row, a unit without a preamp card is as tall as the one with it", arguments: [DeviceUnit.a, .b])
-    func unlikeUnitsAreEquallyTall(micPreOn unit: DeviceUnit) async throws {
-        defer { forgetLayout() }
-        let s = try state(second: unit == .b ? "optical+micPre8" : "16x16")
-        if unit == .a { s.primaryBoardType = .optical; s.secondaryBoardType = .micPre8 }
-        for shown in [DeviceUnit.a, .b] { s.setShowTrims(true, input: true, unit: shown) }
-        var heights: [CGFloat] = []
-        for each in [DeviceUnit.a, .b] {
-            let section = SymphonyRackSection(
-                foldIDs: ["symphony.a", "symphony.b"], isStacked: false, startsRow: true, foldedHeight: 260,
-                openingOffset: 0, namesUnit: true, reset: nil, loads: SerialLoads(), scrollTo: { _ in }, report: { _ in })
-            let view = AudioInputControlsView(appState: s, unit: each, section: section).environment(s)
-            let window = window(view)
-            defer { window.close() }
-            try await settle(window, 30)
-            heights.append(window.contentView!.fittingSize.height)
+    #if DEBUG
+    /// A preamp card's extra rows once made its unit end lower than the other,
+    /// and took room under every strip with no input at Mic or Instrument.
+    @Test("Strips grow together while an input is at Mic or Instrument, and only then",
+          arguments: [nil, .a, .b] as [DeviceUnit?], [false, true])
+    func stripsGrowOnlyForMicInputs(micPreOn unit: DeviceUnit?, trims: Bool) async throws {
+        let putBack = keepDefaults()
+        defer { putBack(); DrawnControls.record = nil; DrawnControls.frame = nil }
+        let s = try state(second: unit == nil ? nil : unit == .b ? "optical+micPre8" : "16x16")
+        if unit != .b { s.primaryBoardType = .optical; s.secondaryBoardType = .micPre8 }
+        s.isHardwareInitialized = true
+        for shown in [DeviceUnit.a, .b] { s.setShowTrims(trims, input: true, unit: shown) }
+        for store in [s.channelStateStore, s.unitBChannelStateStore] {
+            store.save((0..<16).map { _ in InputChannelState() }, for: ChannelStateStore.inputKey)
         }
-        #expect(heights[0] > 200 && heights[0] == heights[1], "\(heights)")
+        s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
+        s.converterDisplay.stackUnits(false)
+        var levels: [[(String, () -> Void)]] = [], frames: [String: CGRect] = [:]
+        DrawnControls.record = { help, control in
+            if help.hasPrefix("Analog Level"), case .menu(let options) = control, options.contains(where: { $0.0 == "Mic" }) {
+                levels.append(options)
+            }
+        }
+        DrawnControls.frame = { frames[$0] = $1 }
+        let window = unit == nil ? window(AudioInputControlsView(appState: s, unit: .a).environment(s), width: 2200)
+            : window(UnitRackPage(appState: s, input: true).environment(s))
+        defer { window.close() }
+        func settled(_ name: String) async throws -> (first: CGRect, heights: Set<CGFloat>) {
+            try await settle(window, 60)
+            if let folder = ProcessInfo.processInfo.environment["MAESTRO_PAIR_SHOTS"] {
+                let host = try #require(window.contentView)
+                let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: rep)
+                try #require(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: folder)
+                    .appendingPathComponent("normal-\(unit?.name ?? "one")-\(trims ? "trims" : "plain")-\(name).png"))
+            }
+            return (try #require(frames["0.0"]), Set(frames.values.map { $0.height.rounded() }))
+        }
+        let line = try await settled("line")
+        levels = levels.suffix(1) // the same strip throughout
+        let strip = levels[0]
+        try #require(strip.first { $0.0 == "Mic" }).1()
+        let mic = try await settled("mic")
+        try #require(strip.first { $0.0 == "+4 dBu" }).1()
+        let back = try await settled("back")
+        #expect(frames.count == (unit == nil ? 8 : unit == .a ? 24 : 32), "\(frames.keys.sorted())")
+        #expect(line.heights.count == 1 && mic.heights.count == 1 && back.heights == line.heights, "\(line) \(mic) \(back)")
+        // What a strip not built yet takes, so the row does not move as it opens.
+        #expect(line.first.height == ConverterUnitPanel.symphonyStripHeight(input: true, trims: trims))
+        #expect(mic.first.height == ConverterUnitPanel.symphonyStripHeight(input: true, trims: trims, preampRows: true))
+        #expect(mic.first.minX == line.first.minX && mic.first.minY == line.first.minY, "\(line.first) \(mic.first)")
     }
+    #endif
+
+    #if DEBUG
+    private func slice() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005)) }
+
+    /// Every kind of row, for looking at. By hand.
+    @Test("Pictures of converter and folded rows", .enabled(if: ProcessInfo.processInfo.environment["MAESTRO_ROW_SHOTS"] != nil),
+          arguments: [true, false])
+    func drawRows(input: Bool) async throws {
+        defer { forgetLayout() }
+        let folder = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["MAESTRO_ROW_SHOTS"]))
+        for (kind, folds, stacked) in [("converters", 0, false), ("converters", 1, false), ("converters", 9, false), ("converters", 1, true),
+                                       ("mixed", 0, false), ("mixed", 1, false), ("mixed", 1, true), ("two", 1, false), ("two", 9, false), ("two", 1, true)] {
+            forgetLayout()
+            let s: AppState
+            if kind == "converters" {
+                s = AppState()
+                s.converterSystem = try #require(ConverterSystem(simulationName: "ad16x+da16x+ad16x+da16x"))
+                s.connectedUnit = s.converterSystem?.connectedUnit
+                s.converterDisplay.isStacked = stacked
+            } else {
+                s = try state(second: kind == "two" ? "16x16" : nil, converters: kind == "two" ? nil : "ad16x+da16x")
+                s.primaryBoardType = .optical
+                s.secondaryBoardType = .micPre8
+                s.converterDisplay.stackUnits(stacked)
+            }
+            let ids = s.foldableUnits(input: input).map(\.id)
+            s.converterDisplay.setAll(ids, folded: false)
+            s.converterDisplay.setAll(Array(ids.prefix(folds)), folded: true)
+            let window = input ? window(InputControlsView(appState: s).environment(s), width: 3000)
+                : window(OutputControlsView(appState: s).environment(s), width: 3000)
+            defer { window.close() }
+            try await settle(window, 60)
+            let host = try #require(window.contentView)
+            let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(
+                "\(input ? "in" : "out")-\(kind)-\(folds)-\(stacked ? "stacked" : "row").png"))
+        }
+    }
+
+    /// Draws the page many times while Show Trims changes its height, and finds
+    /// where a strip and each column beside it end. By hand: it needs an idle Mac.
+    @Test("The strips and the columns beside them change height together", .enabled(if:
+        ProcessInfo.processInfo.environment["MAESTRO_HEIGHT_STEPS"] != nil), arguments: [true, false])
+    func columnsFollowTheStrips(input: Bool) async throws {
+        let putBack = keepDefaults()
+        let seconds = Animation.stripHeightSeconds
+        defer { putBack(); DrawnControls.frame = nil; Animation.stripHeightSeconds = seconds }
+        Animation.stripHeightSeconds = 3
+        let s = try state(second: nil)
+        s.primaryBoardType = .optical
+        s.secondaryBoardType = .micPre8
+        s.isHardwareInitialized = true
+        s.setShowTrims(false, input: input, unit: .a)
+        var frames: [String: CGRect] = [:]
+        DrawnControls.frame = { frames[$0] = $1 }
+        let window = input ? window(AudioInputControlsView(appState: s, unit: .a).environment(s), width: 1700)
+            : window(AudioOutputControlsView(appState: s, unit: .a).environment(s), width: 1700)
+        defer { window.close() }
+        try await settle(window, 60)
+        let host = try #require(window.contentView)
+        let last = try #require(frames["0.7"])
+        // Inside the last strip, the panel after it, and an ADAT column.
+        let columns = [last.minX + 3, last.maxX + 30, last.maxX + (input ? 250 : 420)].map { Int($0) }
+        var taken: [(Duration, NSBitmapImageRep)] = []
+        func take(_ time: Duration) throws {
+            host.layoutSubtreeIfNeeded()
+            let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            taken.append((time, rep))
+        }
+        func ends(_ rep: NSBitmapImageRep) -> [Int] {
+            let scale = rep.pixelsWide / Int(host.bounds.width)
+            return columns.map { x in
+                let ground = rep.colorAt(x: x * scale, y: rep.pixelsHigh - 60)
+                return (0..<rep.pixelsHigh - 60).last { rep.colorAt(x: x * scale, y: $0) != ground }.map { $0 / scale } ?? -1
+            }
+        }
+        for shown in [true, false] {
+            taken = []
+            try take(.zero)
+            s.setShowTrims(shown, input: input, unit: .a)
+            let start = ContinuousClock.now
+            while ContinuousClock.now - start < .milliseconds(3600) {
+                for _ in 0..<12 { slice(); try await Task.sleep(for: .milliseconds(5)) }
+                try take(ContinuousClock.now - start)
+            }
+            print("steps", input ? "input" : "output", shown ? "grow" : "shrink", frames["0.7"]!.height)
+            for (index, (time, rep)) in taken.enumerated() {
+                print("steps", time, ends(rep))
+                if let folder = ProcessInfo.processInfo.environment["MAESTRO_PAIR_SHOTS"] {
+                    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder)
+                        .appendingPathComponent("step-\(input ? "input" : "output")-\(shown ? "grow" : "shrink")-\(index).png"))
+                }
+            }
+        }
+    }
+    #endif
 
     @Test("Show Trims covers both units")
     func trimsButton() throws {
@@ -244,7 +375,7 @@ struct UnitRackPageTests {
             HStack(alignment: .top, spacing: 0) {
                 ForEach([DeviceUnit.a, .b], id: \.self) { unit in
                     let section = SymphonyRackSection(
-                        foldIDs: ["symphony.a", "symphony.b"], isStacked: false, startsRow: unit == .a, foldedHeight: 260,
+                        foldIDs: ["symphony.a", "symphony.b"], isStacked: false, startsRow: unit == .a, foldedHeight: .fixed(260),
                         openingOffset: 0, namesUnit: true, reset: harness.reset?.unit == unit ? harness.reset : nil,
                         loads: loads, scrollTo: { _ in }, report: { _ in })
                     if input {
@@ -322,7 +453,7 @@ struct UnitRackPageTests {
         let drawn = Drawn(), loads = SerialLoads()
         DrawnControls.record = { drawn.controls.append(($0, $1)) }
         let section = SymphonyRackSection(
-            foldIDs: ["symphony.a", "symphony.b"], isStacked: true, startsRow: true, foldedHeight: 260,
+            foldIDs: ["symphony.a", "symphony.b"], isStacked: true, startsRow: true, foldedHeight: .fixed(260),
             openingOffset: 0, namesUnit: true, reset: nil, loads: loads, scrollTo: { _ in }, report: { _ in })
         let window = input
             ? window(AudioInputControlsView(appState: s, unit: unit, section: section).environment(s))

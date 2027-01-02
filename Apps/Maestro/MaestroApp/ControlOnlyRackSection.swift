@@ -115,15 +115,14 @@ struct ControlOnlyRackSection: View {
     let stacked: Bool
     let stripHeight: CGFloat
     let scrollTo: (TrimStripID) -> Void
-    /// This unit's own strips; `stripHeight` is the tallest unit's.
-    @State private var ownHeight: CGFloat = 0
 
     private var input: Bool { area == .input }
 
-    /// In one row, an open unit without an 8MicPre is as tall as the one with it.
-    private var rowHasMicPre: Bool {
+    /// In one row, every open unit is as tall as one with an input at Mic or
+    /// Instrument.
+    private var rowShowsPreampRows: Bool {
         !stacked && DeviceUnit.allCases.contains {
-            state.controlPage(for: $0)?.layout?.slot2 == .micPre8
+            input && state.controlPage(for: $0)?.showsPreampRows == true
                 && !state.converterDisplay.isFolded(AppState.foldID($0), page: ids)
         }
     }
@@ -156,16 +155,22 @@ struct ControlOnlyRackSection: View {
                              showZoneColoring: state.showMeterZoneColoring, isStacked: stacked, noun: "unit")
     }
 
+    private func hasOpenStrips(_ slot: DeviceUnit) -> Bool {
+        guard let page = state.controlPage(for: slot), page.readyForDisplay, !page.strips(for: area).isEmpty else { return false }
+        return !state.converterDisplay.isFolded(AppState.foldID(slot), page: ids)
+    }
+
     private func section(_ page: ControlOnlyPage?) -> some View {
         let fold = fold(page)
         let mode = page?.session.notAnswering == true ? "Not answering" : state.controlOnlyUnits.indices.contains(slot.rawValue)
             ? state.controlOnlyUnits[slot.rawValue].mode.modeDescription : ""
         let startsRow = stacked || slot == .a || state.converterDisplay.isFolded(AppState.foldID(.a), page: ids)
-        // The name panel is as tall as the strips beside it: its own, and those
-        // of the unit before it in the same row.
-        let besideOwnOnly = startsRow && fold?.isFolded != true && page?.readyForDisplay == true && ownHeight > 0
-        let height = besideOwnOnly ? ownHeight
-            : stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)
+        // The name panel is as tall as the strips beside it: its own, or for a
+        // folded unit those of the other one in the same row.
+        let open = hasOpenStrips(slot)
+        let foldedInRow = !open && fold?.isFolded == true && !stacked && DeviceUnit.allCases.contains(where: hasOpenStrips)
+        let height = open || foldedInRow ? RackHeight.row
+            : .fixed(stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 ConverterUnitPanel(title: slot.symphonyTitle, model: "Symphony I/O", channels: mode,
@@ -178,7 +183,7 @@ struct ControlOnlyRackSection: View {
                     #endif
                 if let page, page.readyForDisplay {
                     if fold?.isFolded != true {
-                        ControlOnlyEditor(page: page, area: area, showTrims: showTrims, rowHasMicPre: rowHasMicPre, scrollTo: scrollTo)
+                        ControlOnlyEditor(page: page, area: area, showTrims: showTrims, rowShowsPreampRows: rowShowsPreampRows, scrollTo: scrollTo)
                     }
                 } else {
                     ControlOnlyWaitingView(state: state, slot: slot)
@@ -186,8 +191,7 @@ struct ControlOnlyRackSection: View {
             }
             if let page { ControlOnlyRetries(page: page, area: area) }
         }
-        .fixedSize()
-        .onPreferenceChange(AnalogStripHeightKey.self) { if $0 > 0 { ownHeight = $0 } }
+        .fixedSize(horizontal: true, vertical: !foldedInRow)
     }
 }
 
@@ -195,19 +199,14 @@ private struct ControlOnlyEditor: View {
     let page: ControlOnlyPage
     let area: NavigationArea
     let showTrims: Bool
-    let rowHasMicPre: Bool
+    let rowShowsPreampRows: Bool
     let scrollTo: (TrimStripID) -> Void
-    @State private var analogStripHeight: CGFloat = 0
     @State private var editing: Int?
     @FocusState private var focus: Int?
 
     var body: some View {
         ControlOnlyColumns(page: page, area: area, strips: page.strips(for: area), showTrims: showTrims,
-                           analogStripHeight: analogStripHeight, inUnitSection: true, rowHasMicPre: rowHasMicPre, editing: $editing, focus: $focus)
-            // Dividers and the control panel end with this unit's strips, not
-            // with the taller ones of a unit beside it.
-            .fixedSize(horizontal: false, vertical: true)
-            .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+                           inUnitSection: true, rowShowsPreampRows: rowShowsPreampRows, editing: $editing, focus: $focus)
             .onChange(of: editing) { _, strip in
                 if let strip { scrollTo(TrimStripID(strip: strip, unit: page.slot)) }
             }

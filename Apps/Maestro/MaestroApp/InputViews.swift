@@ -94,8 +94,6 @@ struct AudioInputControlsView: View {
     /// SPDIF Coax Replace values per board.
     @State private var spdifReplace1: UInt32 = 0
     @State private var spdifReplace2: UInt32 = 0
-    /// Measured height of the tallest analog strip — used to match ADAT/DIGITAL heights.
-    @State private var analogStripHeight: CGFloat = 0
     /// True once `initializeChannels()` has run. The DIGITAL column is gated on
     /// this rather than on `!channels.isEmpty`: a card with no analog inputs at
     /// all (a 16 Digital In / 16 Analog Out) has zero strips, and gating on the
@@ -182,11 +180,16 @@ struct AudioInputControlsView: View {
         InputChannelLogic.micPreIsUsable(
             primary: scope.primaryBoardType, secondary: scope.secondaryBoardType)
     }
-    /// In one row every unit leaves room for the preamp buttons when one of
-    /// them has them, so they are equally tall.
-    private var rowHasMicPre: Bool {
-        guard let section, !section.isStacked else { return micPreInstalled }
-        return appState.shownSymphonyUnits.contains { Self.hasMicPre(appState.scope($0)) }
+    /// Whether one of this unit's inputs is at Mic or Instrument, and so shows
+    /// the preamp rows.
+    private var showsPreampRows: Bool {
+        channels.prefix(analogInputStripCount).enumerated().contains { index, channel in
+            InputChannelLogic.showsPreampControls(
+                micPreBacked: InputChannelLogic.isMicPreBacked(
+                    number: index + 1, micPreInstalled: micPreInstalled,
+                    hostAnalogInputChannels: micPreHostAnalogInputs),
+                level: AnalogInputLevel(rawValue: channel.inputType) ?? .plus4dBu)
+        }
     }
 
     /// Analog INPUT channels contributed by the card the MicPre delegates onto --
@@ -235,12 +238,12 @@ struct AudioInputControlsView: View {
     /// Converters on this page when no Symphony I/O is connected.
     private var converterCount: Int { layout.converterLayout?.channelRanges(input: true).count ?? 0 }
     private var isStacked: Bool { appState.converterDisplay.isStacked && converterCount > 1 }
-    /// The section columns' height: the measured strips', or a strip's usual
-    /// height while every converter is folded and there is none to measure.
-    private var sectionHeight: CGFloat? {
-        if analogStripHeight > 0 { return analogStripHeight }
+    /// The section columns' height: the strips', or a strip's usual height
+    /// while every converter is folded and there is none to follow.
+    private var sectionHeight: RackHeight {
+        guard min(channels.count, analogInputStripCount) > 0 else { return .natural }
         let folds = converterFolds
-        return !isStacked && !folds.isEmpty && folds.allSatisfy(\.self) ? ConverterUnitPanel.stripHeight : nil
+        return !folds.isEmpty && folds.allSatisfy(\.self) ? .fixed(ConverterUnitPanel.stripHeight) : .row
     }
     /// Whether each converter on the page is folded, in order.
     private var converterFolds: [Bool] {
@@ -319,8 +322,8 @@ struct AudioInputControlsView: View {
             if fold?.isFolded != true { rackColumns }
         }))
         // Its own width too: in a shorter row the Speaker panel took the rest.
-        .fixedSize()
-        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+        // In one long row it is as tall as the tallest unit.
+        .fixedSize(horizontal: true, vertical: section.isStacked)
         .refusesInputWhileLoading(!canEditHardware)
         .onChange(of: section.reset) { _, reset in
             switch reset?.kind {
@@ -339,6 +342,7 @@ struct AudioInputControlsView: View {
     @ViewBuilder private var rackColumns: some View {
         // Once for the page, not once a strip.
         let labels = inputChannelLabels
+        let preampRows = showsPreampRows
         let ranges = layout.converterLayout?.channelRanges(input: true) ?? []
         let unitRanges = Dictionary(ranges.map { ($0.first, $0) }, uniquingKeysWith: { first, _ in first })
         let foldIDs = ranges.map(\.foldID)
@@ -357,7 +361,8 @@ struct AudioInputControlsView: View {
                             openingOffset: section?.openingOffset ?? (rememberControlTabScrollPositions
                                 ? appState.controlTabScrollOffset(for: .input) : 0),
                             deferAbove: section == nil ? StripBuildOrder.deferAbove : 0,
-                            stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
+                            stripHeight: ranges.isEmpty ? ConverterUnitPanel.symphonyStripHeight(
+                                input: true, trims: showTrims, preampRows: preampRows) : 0) { item in
             if let range = unitRanges[item.strip + 1] {
                 ConverterUnitLabelColumn(range: range, input: true,
                                          matchHeight: sectionHeight,
@@ -450,7 +455,7 @@ struct AudioInputControlsView: View {
                 micPreBacked: InputChannelLogic.isMicPreBacked(
                     number: i + 1, micPreInstalled: micPreInstalled,
                     hostAnalogInputChannels: micPreHostAnalogInputs),
-                rackHasMicPre: rowHasMicPre,
+                rackShowsPreampRows: preampRows,
                 insertOptions: InputChannelLogic.insertOptions(
                     forChannel: i, in: channels, labels: insertLabels),
                 insertLabels: insertLabels,
@@ -465,6 +470,11 @@ struct AudioInputControlsView: View {
             .background(GeometryReader { geo in
                 Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
             })
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                DrawnControls.frame?("\(unit.rawValue).\(i)", $0)
+            }
+            #endif
             .id(TrimStripID(strip: i, unit: unit))
         }
 
@@ -499,7 +509,7 @@ struct AudioInputControlsView: View {
                     )
                 }
             }
-            .frame(height: isStacked ? nil : sectionHeight, alignment: .top)
+            .rackHeight(isStacked ? .natural : sectionHeight)
             .fixedSize(horizontal: false, vertical: isStacked)
             .rackSectionOutline(leadingGap: !isStacked && folds.last != true && !followsUnitPanel)
             .pinnedToPageEdge(isStacked)
@@ -700,13 +710,13 @@ struct AudioInputControlsView: View {
                         }
                         .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
                         .channelRack(isStacked: isStacked)
+                        .animation(.stripHeight, value: [showTrims, showsPreampRows])
                         .frame(maxHeight: .infinity, alignment: .top) // keep digital columns anchored like Output
                         // Leaves room for an always-visible scroll bar (mouse
                         // users); filling the whole view hid the bar on this page.
                         .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
                         .padding(.horizontal, 9)
                         .padding(.vertical, 8)
-                        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
                     }
                     // Tab can move editing to a strip that is scrolled out of view;
                     // bring it in by the smallest amount (no move when already visible).
@@ -1274,7 +1284,7 @@ struct ADATStereoPairView: View {
     let left: LevelReading
     let right: LevelReading
     /// When set, the strip matches this total height — Spacer fills gap between label and meters.
-    var matchHeight: CGFloat? = nil
+    var matchHeight = RackHeight.natural
     /// Input analog strips have three fixed setting rows and a 16-point
     /// breathing row before their meter. Reuse that top lane so digital
     /// meters share both meter edges with the analog columns.
@@ -1310,7 +1320,7 @@ struct ADATStereoPairView: View {
                 .maestroHelp(label)
 
             // Spacer fills the gap where analog strips have pills — pushes meters to bottom
-            if matchHeight != nil {
+            if matchHeight != .natural {
                 if alignInputMeter {
                     // 3 rows of 18 pt + 2 gaps of 3 pt, + 16 breathing, + 3 gap.
                     Spacer().frame(height: 79)
@@ -1356,7 +1366,7 @@ struct ADATStereoPairView: View {
         // in the original (Maestro 2.10.5, bug 11832), faded so it reads as
         // inactive. The strip has no controls, so it sends nothing.
         .opacity(isNotApplicable ? Self.notApplicableOpacity : 1)
-        .frame(height: matchHeight, alignment: .top)
+        .rackHeight(matchHeight)
         .background(
             // Square, except beside a section (`rackCardRounding`); the rack
             // rounds its own outer corners (`channelRack`).
@@ -1558,7 +1568,6 @@ struct InputChannelStripView: View {
     var onTrimChange: ((Double) -> Void)?
 
     var controlStrip: ControlOnlyStrip? = nil
-    var rackHeight: CGFloat? = nil
     var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
     @State private var stripKnob = ControlOnlyKnobEdit()
 
@@ -1585,18 +1594,20 @@ struct InputChannelStripView: View {
     var channelNumber: Int = 1
     /// Whether a MicPre8 module feeds this channel (device inputs 1-8).
     var micPreBacked: Bool = false
-    /// Whether ANY channel in this rack can show MicPre controls.
+    /// Whether ANY channel in this rack shows MicPre controls now: one is at
+    /// Mic or Instrument.
     ///
     /// The Group / Insert / preamp-button rows are reserved as blank space on
     /// channels that cannot use them, so every strip in the rack keeps the same
     /// height and the meters share one baseline -- `AnalogStripHeightKey` takes
     /// the max across strips, so a ragged rack stretches the digital columns too.
-    /// But when NO strip in the rack can ever show them there is nothing to align
+    /// But when NO strip in the rack shows them there is nothing to align
     /// against, and reserving anyway just adds ~110 pt of dead space below every
-    /// meter. Legacy sized its strip view once at 82x270 and swapped contents
+    /// meter. So the strips grow when the first input is set to Mic or
+    /// Instrument, and shrink after the last one (owner, 2027-01-01). Legacy sized its strip view once at 82x270 and swapped contents
     /// inside it (`APAnalogInputView.xib`); it never grew a rack that had no
     /// MicPre.
-    var rackHasMicPre: Bool = false
+    var rackShowsPreampRows: Bool = false
     /// Insert popup contents for THIS channel — insert IDs are exclusive across
     /// channels, so an ID claimed elsewhere arrives with `enabled == false`.
     var insertOptions: [(value: UInt32, name: String, enabled: Bool)] = []
@@ -1709,7 +1720,7 @@ struct InputChannelStripView: View {
                             // clear phantom when leaving Mic, push to hardware).
                             // The channel still has its old level here, so
                             // the parent can keep that level's trim.
-                            (name, { onInputTypeChange(val) })
+                            (name, { withAnimation(.stripHeight) { onInputTypeChange(val) } })
                         }
                     )
                     .inputCaptionAnchor(.analogLevel, enabled: providesCaptionAnchors)
@@ -1854,7 +1865,6 @@ struct InputChannelStripView: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .offset(x: hasSideControl ? 0 : -8) // center the group visually within the strip
             .inputCaptionAnchor(.levelTrim, enabled: providesCaptionAnchors)
-            .animation(.easeInOut(duration: 0.15), value: showTrims)
 
             // Trim readout + Meter Level readout — a LINE-strip row (User's Guide
             // p. 55, items 6 and 8). A Mic/Instrument strip has neither: its gain
@@ -1885,8 +1895,7 @@ struct InputChannelStripView: View {
                 .offset(x: 0)
                 .padding(.top, 4)
                 .transition(.opacity)
-                .animation(.easeInOut(duration: 0.15), value: showTrims)
-            } else if (rackHasMicPre && showTrims) || reservesTrimRow {
+            } else if showTrims || reservesTrimRow {
                 // With trims shown the line strips have a readout row here, so
                 // a Mic / Instrument strip reserves it too and every strip's
                 // Group / Insert / Ø-48-HPF rows sit at the same height. With
@@ -1916,13 +1925,13 @@ struct InputChannelStripView: View {
         .frame(width: 112)
         // The same inset on all four sides (owner, 2026-12-17).
         .padding(5)
-        .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
+        // As tall as the tallest strip in the row.
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(
             // Square, except beside a section (`rackCardRounding`); the rack
             // rounds its own outer corners (`channelRack`).
             ChannelRackCardFill()
         )
-        .animation(.easeInOut(duration: 0.15), value: showTrims)
     }
 
     // MARK: - Row grid (Apogee's order, reserved on every strip)
@@ -1958,7 +1967,7 @@ struct InputChannelStripView: View {
                     }
                 )
             }
-        } else if rackHasMicPre {
+        } else if rackShowsPreampRows {
             Color.clear.frame(height: Self.captionRowHeight + 2 + Self.pillRowHeight)
         }
     }
@@ -2010,7 +2019,7 @@ struct InputChannelStripView: View {
                     }
                 )
             }
-        } else if rackHasMicPre {
+        } else if rackShowsPreampRows {
             Color.clear.frame(height: Self.captionRowHeight + 2 + Self.pillRowHeight)
         }
     }
@@ -2100,7 +2109,7 @@ struct InputChannelStripView: View {
                 }
             }
             .frame(height: Self.buttonRowHeight)
-        } else if rackHasMicPre {
+        } else if rackShowsPreampRows {
             Color.clear.frame(height: Self.buttonRowHeight)
         }
     }
@@ -2112,8 +2121,8 @@ struct InputChannelStripView: View {
 }
 
 extension InputChannelStripView {
-    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil,
-                            rowHasMicPre: Bool = false) -> Self {
+    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>,
+                            rackShowsPreampRows: Bool = false) -> Self {
         let layout = strip.page.layout
         let preamp = layout?.slot2 == .micPre8 && strip.id < min(8, layout?.slot1.analogInputChannels ?? 0)
         let options = strip[.insert].map { row in
@@ -2132,9 +2141,9 @@ extension InputChannelStripView {
                     onGainChange: strip.action(.gain, encode: { UInt8($0.rounded()) }),
                     onInputTypeChange: strip.action(.level, encode: UInt8.init),
                     onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
-                    onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,
+                    onTrimChange: strip.trimAction, controlStrip: strip, trimEntry: entry,
                     showZoneColoring: strip.page.state.showMeterZoneColoring, boardType: layout?.cardForAnalogInputStrip(strip.id) ?? .none,
-                    channelNumber: strip.id + 1, micPreBacked: preamp, rackHasMicPre: rowHasMicPre || layout?.slot2 == .micPre8,
+                    channelNumber: strip.id + 1, micPreBacked: preamp, rackShowsPreampRows: rackShowsPreampRows,
                     insertOptions: options,
                     onGroupChange: strip.action(.group, encode: UInt8.init),
                     onInsertChange: strip.action(.insert, encode: UInt8.init),

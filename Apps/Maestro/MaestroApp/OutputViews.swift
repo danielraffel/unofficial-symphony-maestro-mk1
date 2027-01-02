@@ -96,8 +96,6 @@ struct AudioOutputControlsView: View {
     @State private var spdifMirror1: UInt32 = 1
     /// SPDIF Coax 3-4 Mirrors value.
     @State private var spdifMirror2: UInt32 = 1
-    /// Measured height of the tallest analog strip — used to match ADAT/DIGITAL heights.
-    @State private var analogStripHeight: CGFloat = 0
 
     // Speaker / HP state — inline in output tab
     @State private var aSpeakerDim: Bool = false
@@ -298,12 +296,12 @@ struct AudioOutputControlsView: View {
     /// Converters on this page when no Symphony I/O is connected.
     private var converterCount: Int { layout.converterLayout?.channelRanges(input: false).count ?? 0 }
     private var isStacked: Bool { appState.converterDisplay.isStacked && converterCount > 1 }
-    /// The section columns' height: the measured strips', or a strip's usual
-    /// height while every converter is folded and there is none to measure.
-    private var sectionHeight: CGFloat? {
-        if analogStripHeight > 0 { return analogStripHeight }
+    /// The section columns' height: the strips', or a strip's usual height
+    /// while every converter is folded and there is none to follow.
+    private var sectionHeight: RackHeight {
+        guard min(channels.count, analogOutputStripCount) > 0 else { return .natural }
         let folds = converterFolds
-        return !isStacked && !folds.isEmpty && folds.allSatisfy(\.self) ? ConverterUnitPanel.stripHeight : nil
+        return !folds.isEmpty && folds.allSatisfy(\.self) ? .fixed(ConverterUnitPanel.stripHeight) : .row
     }
     /// Whether each converter on the page is folded, in order.
     private var converterFolds: [Bool] {
@@ -393,8 +391,8 @@ struct AudioOutputControlsView: View {
             if fold?.isFolded != true { rackColumns }
         }))
         // Its own width too: in a shorter row the Speaker panel took the rest.
-        .fixedSize()
-        .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
+        // In one long row it is as tall as the tallest unit.
+        .fixedSize(horizontal: true, vertical: section.isStacked)
         .refusesInputWhileLoading(!canEditHardware)
         .onChange(of: section.reset) { _, reset in
             switch reset?.kind {
@@ -432,7 +430,8 @@ struct AudioOutputControlsView: View {
                             openingOffset: section?.openingOffset ?? (rememberControlTabScrollPositions
                                 ? appState.controlTabScrollOffset(for: .output) : 0),
                             deferAbove: section == nil ? StripBuildOrder.deferAbove : 0,
-                            stripHeight: analogStripHeight > 0 ? analogStripHeight : nil) { item in
+                            stripHeight: ranges.isEmpty ? ConverterUnitPanel.symphonyStripHeight(
+                                input: false, trims: showTrims) : 0) { item in
             if let range = unitRanges[item.strip + 1] {
                 ConverterUnitLabelColumn(range: range, input: false,
                                          matchHeight: sectionHeight,
@@ -466,6 +465,11 @@ struct AudioOutputControlsView: View {
             .background(GeometryReader { geo in
                 Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
             })
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                DrawnControls.frame?("\(unit.rawValue).\(i)", $0)
+            }
+            #endif
             .id(TrimStripID(strip: i, unit: unit))
         }
 
@@ -496,10 +500,10 @@ struct AudioOutputControlsView: View {
                     outputMonitorSection
                     if hasDigitalIO {
                         RackDivider(color: RackPalette.panelDivider)
-                        digital.frame(height: sectionHeight, alignment: .top)
+                        digital.rackHeight(sectionHeight)
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: sectionHeight != .row)
                 .rackSectionOutline(leadingGap: folds.last != true && !followsUnitPanel)
             }
         }
@@ -673,10 +677,10 @@ struct AudioOutputControlsView: View {
                     }
                     .fixedSize(horizontal: false, vertical: true) // dividers match strip height, not page height
                     .channelRack(isStacked: isStacked)
+                    .animation(.stripHeight, value: showTrims)
                     .frame(maxHeight: .infinity, alignment: .top) // fill page, content at top, scrollbar at bottom
                     .padding(.horizontal, 9)
                     .padding(.vertical, 8)
-                    .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
                 }
                 // Tab can move editing to a strip that is scrolled out of view;
                 // bring it in by the smallest amount (no move when already visible).
@@ -1082,7 +1086,9 @@ struct AudioOutputControlsView: View {
         .padding(.vertical, 6)
         // No strip fill: this is a section, not a channel strip, and has to
         // read differently from the strips beside it (owner, 2026-12-16).
-        .frame(height: isStacked ? nil : sectionHeight, alignment: .top)
+        // Beside HD-mode strips, as they are, and never cut short.
+        .frame(maxHeight: controlPage == nil ? nil : .infinity, alignment: .top)
+        .rackHeight(isStacked || controlPage != nil ? .natural : sectionHeight)
     }
 
     private var speakerMonitorSection: some View {
@@ -1983,7 +1989,6 @@ struct OutputChannelStripView: View {
     var onTrimChange: ((Double) -> Void)?
 
     var controlStrip: ControlOnlyStrip?
-    var rackHeight: CGFloat?
     var showsSignalMeter: Bool { controlStrip?.showsSignalMeter ?? true }
     @State private var stripKnob = ControlOnlyKnobEdit()
 
@@ -2140,7 +2145,6 @@ struct OutputChannelStripView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .offset(x: showTrims ? 0 : -8) // center the group visually within the strip
-            .animation(.easeInOut(duration: 0.15), value: showTrims)
 
             // Pill-styled readouts below meter — only when trims visible
             if showTrims {
@@ -2169,7 +2173,6 @@ struct OutputChannelStripView: View {
                 .offset(x: 0)
                 .padding(.top, 4)
                 .transition(.opacity)
-                .animation(.easeInOut(duration: 0.15), value: showTrims)
             } else if reservesTrimRow {
                 Color.clear.frame(height: InputChannelStripView.readoutRowHeight)
             }
@@ -2177,25 +2180,25 @@ struct OutputChannelStripView: View {
         .frame(width: 112)
         // The same inset on all four sides (owner, 2026-12-17).
         .padding(5)
-        .frame(minHeight: rackHeight, maxHeight: rackHeight == nil ? nil : .infinity, alignment: .top)
+        // As tall as the tallest strip in the row.
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(
             // Square, except beside a section (`rackCardRounding`); the rack
             // rounds its own outer corners (`channelRack`).
             ChannelRackCardFill()
         )
-        .animation(.easeInOut(duration: 0.15), value: showTrims)
     }
 }
 
 extension OutputChannelStripView {
-    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>, rackHeight: CGFloat? = nil) -> Self {
+    static func controlOnly(_ strip: ControlOnlyStrip, showTrims: Bool, entry: LevelReadoutEntry<Int>) -> Self {
         Self(channel: .constant(strip.output), label: "Line \(strip.id + 1)",
              appState: strip.page.state, unit: strip.page.slot, meterIndex: strip.id,
              showTrims: showTrims && strip[.trim] != nil,
              reservesTrimRow: showTrims && strip[.trim] == nil,
              onAnalogRefChange: strip.action(.level, encode: UInt8.init),
              onDigitalRefChange: strip.action(.digital, encode: UInt8.init),
-             onTrimChange: strip.trimAction, controlStrip: strip, rackHeight: rackHeight, trimEntry: entry,
+             onTrimChange: strip.trimAction, controlStrip: strip, trimEntry: entry,
              showZoneColoring: strip.page.state.showMeterZoneColoring)
     }
 }

@@ -25,7 +25,7 @@ struct StripBuildOrderTests {
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
                     AnalogChannelStrips(indices: (0..<48).map(Item.init), openingOffset: page.offset,
-                                        stripHeight: page.height, before: { _ in EmptyView() }) {
+                                        before: { _ in EmptyView() }) {
                         Built(index: $0.id, counts: counts, height: page.height)
                     }
                 }

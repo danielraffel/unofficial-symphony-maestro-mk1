@@ -1470,6 +1470,58 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
         }
     }
 
+    #if DEBUG
+    /// The 8MicPre's rows take no room until an input is at Mic or Instrument;
+    /// then every strip and name panel in the row grows, and shrinks again
+    /// after the last one. The meters stay where they are.
+    @Test(arguments: [nil, false, true] as [Bool?])
+    func inputStripsGrowOnlyForMicInputs(stacked: Bool?) async throws {
+        let restore = preserveLayout()
+        defer { restore() }
+        let bus = PairBus()
+        let second = ["--simulate-control-only-second", "hd", "--simulate-control-only-pair", "--simulate-cards-second", "6,3"]
+        let s = AppState(arguments: ["--simulate-control-only", "hd", "--simulate-cards", "3,1"] + (stacked == nil ? [] : second),
+                         defaults: bus.units[0].defaults)
+        s.controlOnlyNow = { bus.time }
+        s.usbMeterWindowVisible = { true }
+        await s.completeLaunchDiscovery()
+        if let stacked {
+            await bus.settle(s)
+            s.converterDisplay.setAll(s.foldableUnits(input: true).map(\.id), folded: false)
+            s.stackUnits(stacked, input: true)
+        }
+        bus.time = 4
+        s.selectedArea = .input
+        var frames: [String: CGRect] = [:]
+        DrawnControls.frame = { frames[$0] = $1 }
+        defer { DrawnControls.frame = nil }
+        let window = mount(s, width: stacked == nil ? 2600 : stacked! ? 4100 : 5900, height: stacked == true ? 1000 : 600)
+        defer { window.close() }
+        func settled(_ name: String) async throws -> (first: CGRect, heights: Set<CGFloat>) {
+            let end = ContinuousClock.now + .milliseconds(800)
+            try await waitForView(window) { ContinuousClock.now > end }
+            try save(window, "strips-\(stacked.map { $0 ? "stacked" : "side" } ?? "one")-\(name)")
+            return (try #require(frames["0.0"]), Set(frames.filter { stacked != true || $0.key.hasPrefix("0.") || $0.key.hasPrefix("panel Symphony 1") }
+                .map { $0.value.height.rounded() }))
+        }
+        func set(_ channel: Int, _ level: AnalogInputLevel) async throws {
+            let row = try #require(try page(s, 0).settings[.channel(.input, channel, .level)])
+            await (try page(s, 0)).edit(row, to: UInt8(level.rawValue)).value
+        }
+        let tall = try await settled("mic")
+        try await set(0, .plus4dBu)
+        let instrument = try await settled("instrument")
+        try await set(1, .plus4dBu)
+        let line = try await settled("line")
+        try await set(3, .mic)
+        let again = try await settled("again")
+        #expect(tall.heights.count == 1 && line.heights.count == 1, "\(tall) \(line)")
+        #expect(instrument.heights == tall.heights && again.heights == tall.heights)
+        #expect(tall.first.height - line.first.height > 80)
+        #expect(tall.first.minX == line.first.minX)
+    }
+    #endif
+
     @Test func renderWaitingAndSettings() async throws {
         let restore = preserveLayout()
         defer { restore() }
@@ -1796,7 +1848,7 @@ extension StandardDefaultsSuites.ControlOnlyPairTests {
             let digital = try #require(pair.meterIndex)
             s[keyPath: banks[1].levels][digital] = -17
             s[keyPath: banks[1].levels][digital + 1] = -19
-            let view = ControlOnlyDigitalMeter(page: p, pair: pair, input: input, height: 300)
+            let view = ControlOnlyDigitalMeter(page: p, pair: pair, input: input, height: .fixed(300))
             #expect(view.meter.reading()().level == -17)
             #expect(view.meter.reading(1)().level == -19)
             let fold = try #require(section.fold(p))

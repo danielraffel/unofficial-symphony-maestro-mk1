@@ -176,6 +176,14 @@ struct ControlOnlyPage {
         return keys.compactMap { settings[$0] }
     }
 
+    /// Whether one of the 8MicPre's inputs is at Mic or Instrument.
+    var showsPreampRows: Bool {
+        guard let layout, layout.slot2 == .micPre8 else { return false }
+        return strips(for: .input).contains {
+            $0.id < min(8, layout.slot1.analogInputChannels) && $0.level.isPreampLevel
+        }
+    }
+
     func strips(for area: NavigationArea) -> [ControlOnlyStrip] {
         guard let layout else { return [] }
         let count = area == .input ? layout.analogInputStripCount : layout.analogOutputStripCount
@@ -243,8 +251,6 @@ struct ControlOnlyRack: View {
     let page: ControlOnlyPage
     let area: NavigationArea
     @AppStorage("rememberControlTabScrollPositions") private var rememberControlTabScrollPositions = true
-    /// Measured height of an analog strip, so the digital meters match it as on the normal pages.
-    @State private var analogStripHeight: CGFloat = 0
     @State private var confirmReset = false
     @State private var editing: Int?
     @FocusState private var focus: Int?
@@ -283,15 +289,14 @@ struct ControlOnlyRack: View {
                         // strips' content; the rack fills the page so the scroll
                         // bar sits flush at the bottom.
                         ControlOnlyColumns(page: page, area: area, strips: strips, showTrims: showTrims,
-                                           analogStripHeight: analogStripHeight,
                                            openingOffset: rememberControlTabScrollPositions
                                                ? page.state.controlTabScrollOffset(for: area) : 0,
                                            editing: $editing, focus: $focus)
                             .fixedSize(horizontal: false, vertical: true)
                             .channelRack()
+                            .animation(.stripHeight, value: [showTrims, area == .input && page.showsPreampRows])
                             .frame(maxHeight: .infinity, alignment: .top)
                             .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
-                            .onPreferenceChange(AnalogStripHeightKey.self) { analogStripHeight = $0 }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 8)
                     }
@@ -315,28 +320,28 @@ struct ControlOnlyColumns: View {
     let area: NavigationArea
     let strips: [ControlOnlyStrip]
     let showTrims: Bool
-    let analogStripHeight: CGFloat
+    /// The strips', as on the normal pages.
+    private var height: RackHeight { strips.isEmpty ? .natural : .row }
     let openingOffset: CGFloat
     /// In a unit's section beside its name panel, where the outer strips are
     /// rounded; alone, the rack rounds its own ends (`channelRack`).
     let inUnitSection: Bool
-    /// The unit beside this one has an 8MicPre: its taller strips set the row's
-    /// height, as on the normal Input page.
-    let rowHasMicPre: Bool
+    /// An input of the unit beside this one is at Mic or Instrument: its taller
+    /// strips set the row's height, as on the normal Input page.
+    let rowShowsPreampRows: Bool
     @Binding var editing: Int?
     let focus: FocusState<Int?>.Binding
 
     init(page: ControlOnlyPage, area: NavigationArea, strips: [ControlOnlyStrip], showTrims: Bool,
-         analogStripHeight: CGFloat, openingOffset: CGFloat = 0, inUnitSection: Bool = false, rowHasMicPre: Bool = false, editing: Binding<Int?>,
+         openingOffset: CGFloat = 0, inUnitSection: Bool = false, rowShowsPreampRows: Bool = false, editing: Binding<Int?>,
          focus: FocusState<Int?>.Binding) {
         self.page = page
         self.area = area
         self.strips = strips
         self.showTrims = showTrims
-        self.analogStripHeight = analogStripHeight
         self.openingOffset = openingOffset
         self.inUnitSection = inUnitSection
-        self.rowHasMicPre = rowHasMicPre
+        self.rowShowsPreampRows = rowShowsPreampRows
         self._editing = editing
         self.focus = focus
     }
@@ -346,12 +351,15 @@ struct ControlOnlyColumns: View {
         let monitorShown = area == .output
             && (page.unit.supportsMonitor || page.monitorRows.contains { $0.edit != nil })
         let panelShown = monitorShown || !coax.isEmpty
+        let preampRows = rowShowsPreampRows || (area == .input && page.showsPreampRows)
         let pairs = !page.unit.supportsMeters ? []
             : (area == .input ? page.layout?.digitalInputPairs : page.layout?.digitalOutputPairs) ?? []
         return HStack(alignment: .top, spacing: 0) {
             AnalogChannelStrips(indices: strips, sectionFollows: panelShown || (inUnitSection && pairs.isEmpty),
                                 startsSection: { inUnitSection && $0.id == strips.first?.id },
                                 openingOffset: openingOffset,
+                                stripHeight: ConverterUnitPanel.symphonyStripHeight(
+                                    input: area == .input, trims: showTrims, preampRows: preampRows),
                                 before: { _ in EmptyView() }) { strip in
                 let entry = LevelReadoutEntry(id: strip.id, editing: $editing, focus: focus) { current, forward in
                     LevelEntry.neighbour(of: current, in: strips.map(\.id), forward: forward) { index in
@@ -364,7 +372,7 @@ struct ControlOnlyColumns: View {
                 let _ = DrawnControls.readout?(id, entry)
                 #endif
                 if area == .input {
-                    InputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry, rowHasMicPre: rowHasMicPre)
+                    InputChannelStripView.controlOnly(strip, showTrims: showTrims, entry: entry, rackShowsPreampRows: preampRows)
                         .background(GeometryReader { geo in
                             Color.clear.preference(key: AnalogStripHeightKey.self, value: geo.size.height)
                         })
@@ -402,16 +410,16 @@ struct ControlOnlyColumns: View {
                         DigitalCoaxColumn(isInput: area == .input) {
                             ForEach(coax) { row in coaxMenu(row) }
                         }
-                        .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                        .rackHeight(height)
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: height != .row)
                 .rackSectionOutline()
             }
             ForEach(Array(pairs.enumerated()), id: \.offset) { index, pair in
                 // As the Output page: none before the first digital pair.
                 if index > 0 || !panelShown { RackDivider() }
-                ControlOnlyDigitalMeter(page: page, pair: pair, input: area == .input, height: analogStripHeight)
+                ControlOnlyDigitalMeter(page: page, pair: pair, input: area == .input, height: height)
                     .rackCardRounding(leading: index == 0 && panelShown,
                                       trailing: inUnitSection && index == pairs.count - 1)
                     .opacity(page.session.metersUnavailable ? 0 : 1)
@@ -424,7 +432,7 @@ struct ControlOnlyColumns: View {
         if !rows.isEmpty {
             VStack(spacing: 6) { ForEach(rows) { row in menu(row) } }
                 .frame(width: 128).padding(.horizontal, 8).padding(.vertical, 6)
-                .frame(height: analogStripHeight > 0 ? analogStripHeight : nil, alignment: .top)
+                .rackHeight(height)
         }
     }
 
@@ -532,7 +540,7 @@ struct ControlOnlyDigitalMeter: View {
     let page: ControlOnlyPage
     let pair: CardLayout.DigitalPair
     let input: Bool
-    let height: CGFloat
+    let height: RackHeight
 
     var meter: ControlOnlyMeter {
         ControlOnlyMeter(state: page.state, bank: ControlMeterBank.banks(page.slot, input: input)[1], index: pair.meterIndex)

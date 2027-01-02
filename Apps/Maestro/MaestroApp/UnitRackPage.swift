@@ -82,7 +82,7 @@ struct SymphonyRackSection {
     /// No gap before the panel: it starts a row, or follows another panel.
     let startsRow: Bool
     /// For a folded unit, which has no strip to measure.
-    let foldedHeight: CGFloat
+    let foldedHeight: RackHeight
     /// The page's scroll position, from where this unit's strips start.
     let openingOffset: CGFloat
     /// The confirmations name the unit when there is another.
@@ -100,7 +100,7 @@ struct SymphonyUnitPanel: View {
     let input: Bool
     let section: SymphonyRackSection
     let fold: ConverterFold?
-    let height: CGFloat?
+    let height: RackHeight
 
     var body: some View {
         let first = unit == .a ? 1 : 33
@@ -265,12 +265,15 @@ struct UnitRackPage: View {
             }
                 .fixedSize(horizontal: false, vertical: true)
                 .channelRack(isStacked: isStacked)
+                .animation(.stripHeight, value: heightCauses(units))
                 .frame(maxHeight: .infinity, alignment: .top)
                 .modifier(ViewportMinHeight { StripRackSizing.height(in: $0) })
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
                 // Kept while every unit is folded and there is none to measure.
-                .onPreferenceChange(AnalogStripHeightKey.self) { if $0 > 0 { stripHeight = $0 } }
+                .onPreferenceChange(AnalogStripHeightKey.self) { height in
+                    if height > 0 { stripHeight = height }
+                }
         }
     }
 
@@ -278,7 +281,9 @@ struct UnitRackPage: View {
                                    _ scrollProxy: ScrollViewProxy) -> some View {
         let converters = appState.port2ConverterSection
         let ids = appState.foldableUnits(input: input).map(\.id)
-        let height = stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)
+        let usual = stripHeight > 0 ? stripHeight : ConverterUnitPanel.symphonyStripHeight(input: input)
+        // Stacked rows are each as tall as their own strips.
+        let height = !isStacked && units.contains { hasOpenStrips($0, ids) } ? RackHeight.row : .fixed(usual)
         let offset = rememberControlTabScrollPositions ? appState.controlTabScrollOffset(for: area) : 0
         ForEach(units, id: \.self) { unit in
             let section = SymphonyRackSection(
@@ -300,7 +305,7 @@ struct UnitRackPage: View {
                             .foregroundStyle(.secondary)
                             .padding(12)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: height != .row)
                 } else if input {
                     AudioInputControlsView(appState: appState, unit: unit, section: section)
                 } else {
@@ -326,6 +331,22 @@ struct UnitRackPage: View {
                 showZoneColoring: appState.showMeterZoneColoring,
                 onClear: appState.clearMeters)
         }
+    }
+
+    private func hasOpenStrips(_ unit: DeviceUnit, _ ids: [String]) -> Bool {
+        let layout = appState.scope(unit).cardLayout
+        return !appState.hasNoIOCards(on: unit) && !display.isFolded(AppState.foldID(unit), page: ids)
+            && (input ? layout.analogInputStripCount : layout.analogOutputStripCount) > 0
+    }
+
+    /// What makes the strips taller or shorter, as far as this page knows it;
+    /// a unit's own level menus animate their change themselves.
+    private func heightCauses(_ units: [DeviceUnit]) -> [Bool] {
+        if appState.controlOnlyPair != nil {
+            return [appState.controlOnlyShowsTrims(area)]
+                + units.map { input && appState.controlPage(for: $0)?.showsPreampRows == true }
+        }
+        return units.map { appState.showTrims(input: input, unit: $0) }
     }
 
     /// Whether a unit's part ends in an outlined panel, which leaves the gap

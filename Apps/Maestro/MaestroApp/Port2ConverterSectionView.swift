@@ -4,7 +4,7 @@ import MaestroCore
 struct ConverterUnitLabelColumn: View {
     let range: ConverterSystem.UnitChannelRange
     let input: Bool
-    var matchHeight: CGFloat?
+    var matchHeight = RackHeight.natural
     var isFirst = false
     var fold: ConverterFold?
 
@@ -23,7 +23,9 @@ struct ConverterUnitPanel: View {
     static let stripHeight: CGFloat = 260
     /// The same for a Symphony I/O's strip, trims hidden, which has its level
     /// menus and Over light too.
-    static func symphonyStripHeight(input: Bool) -> CGFloat { input ? 323 : 302 }
+    static func symphonyStripHeight(input: Bool, trims: Bool = false, preampRows: Bool = false) -> CGFloat {
+        (input ? 323 : 302) + (trims ? 25 : 0) + (preampRows ? 97 : 0)
+    }
     /// What 16 folded meters take: 5 pt each and 1.5 pt between them.
     static let width: CGFloat = 102.5
     /// The panel's three lines, and a folded row's meters.
@@ -32,15 +34,15 @@ struct ConverterUnitPanel: View {
     let title: String
     let model: String
     let channels: String
-    var matchHeight: CGFloat?
+    var matchHeight = RackHeight.natural
     var isFirst = false
     /// Nil where there is nothing to fold.
     var fold: ConverterFold?
 
     private var isFolded: Bool { fold?.isFolded == true }
-    private var height: CGFloat? {
-        if isFolded, fold?.isStacked == true { return Self.foldedRowHeight }
-        return matchHeight ?? (isFolded ? Self.stripHeight : nil)
+    private var height: RackHeight {
+        if isFolded, fold?.isStacked == true { return .fixed(Self.foldedRowHeight) }
+        return matchHeight == .natural && isFolded ? .fixed(Self.stripHeight) : matchHeight
     }
 
     var body: some View {
@@ -92,7 +94,7 @@ struct ConverterUnitPanel: View {
         .frame(width: Self.width, alignment: .leading)
         .padding(.vertical, 6)
         .padding(.horizontal, 10)
-        .frame(height: height, alignment: .top)
+        .rackHeight(height)
         .rackSectionOutline(leadingGap: !isFirst)
     }
 }
@@ -119,7 +121,7 @@ struct Port2ConverterSectionView: View {
     /// Read only as the meters draw (`LevelReading`).
     let levels: @MainActor () -> [Double]
     /// The analog strips' height, so the pair strips match the row.
-    var matchHeight: CGFloat? = nil
+    var matchHeight = RackHeight.natural
     var showZoneColoring: Bool = false
     /// The page's Clear Meters action. Passing it gives these strips the same
     /// over-indicator lane, and so the same scale position, as the AES strips.

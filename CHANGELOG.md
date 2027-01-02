@@ -4,12 +4,14 @@
 
 If you find this useful and you’re motivated to support it, please consider making a donation to the [SF-Marin Food Bank ↗](https://www.sfmfoodbank.org/).
 
-Faster buttons and menus in Pro Tools HD and Standalone modes. The ThunderBridge and PCIe driver is the same as in 1.0.15 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
+Faster buttons and menus in Pro Tools HD and Standalone modes, and a tidier Input page. The ThunderBridge and PCIe driver is the same as in 1.0.15 (build 178), so if you have 1.0.11 or later, there's nothing to unplug or restart. If you update from an older version, unplug the ThunderBridge and plug it in again, or restart the Mac. With a PCIe card, restart the Mac. USB-only setups need nothing.
 
 ### What's changed
 
 - **Pro Tools HD and Standalone modes: buttons and menus respond right away.** Mute, Dim, Sum to Mono, Soft Limit, the analog level and the other buttons and menus took about a second to show a change, because Maestro first read every setting back from the Symphony.
 - **Pro Tools HD and Standalone modes: a click made right after another one is no longer lost.** Maestro ignored it while it was still reading.
+- **Input page: shorter strips with an 8MicPre until you use a mic preamp.** The space for Group, Insert and the Ø, 48V and 80Hz buttons now appears when an input is set to Mic or Instrument, and goes away when none is. It used to be there all the time. This is the same in every mode.
+- **Input and Output pages: everything changes height together.** When you show or hide the trims, or set an input to Mic or Instrument, the strips, the lines between them, and the Speaker, Digital and ADAT columns now grow and shrink as one. Before, the strips moved first and the rest jumped after them.
 
 ## 1.0.15 (beta)
 
